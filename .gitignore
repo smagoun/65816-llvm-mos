@@ -1,0 +1,11 @@
+# Ephemeral: regenerable via setup.sh
+tools/
+.cache/
+
+# Claude Code tool state
+.claude/
+
+# Editor / OS
+*.swp
+*.swo
+.DS_Store

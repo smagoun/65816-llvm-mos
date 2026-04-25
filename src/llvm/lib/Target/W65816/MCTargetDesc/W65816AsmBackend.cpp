@@ -1,0 +1,116 @@
+//===-- W65816AsmBackend.cpp - W65816 Assembler Backend -------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Skeleton assembler backend.  Fixup resolution, relaxation and nop
+// generation are left unimplemented; they will be filled in once the
+// instruction encodings are defined.
+//
+//===----------------------------------------------------------------------===//
+
+#include "MCTargetDesc/W65816FixupKinds.h"
+#include "MCTargetDesc/W65816MCTargetDesc.h"
+#include "llvm/BinaryFormat/ELF.h"
+#include "llvm/MC/MCAsmBackend.h"
+#include "llvm/MC/MCContext.h"
+#include "llvm/MC/MCELFObjectWriter.h"
+#include "llvm/MC/MCObjectWriter.h"
+#include "llvm/MC/MCSubtargetInfo.h"
+#include "llvm/MC/MCTargetOptions.h"
+#include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/raw_ostream.h"
+
+using namespace llvm;
+
+namespace {
+
+class W65816AsmBackend : public MCAsmBackend {
+  uint8_t OSABI;
+
+public:
+  W65816AsmBackend(const MCSubtargetInfo &STI, uint8_t OSABI)
+      : MCAsmBackend(llvm::endianness::little), OSABI(OSABI) {}
+  ~W65816AsmBackend() override = default;
+
+  void applyFixup(const MCFragment &F, const MCFixup &Fixup,
+                  const MCValue &Target, uint8_t *Data, uint64_t Value,
+                  bool IsResolved) override {
+    maybeAddReloc(F, Fixup, Target, Value, IsResolved);
+    if (!IsResolved) {
+      // Leave the bytes zero; the linker will fill them via the recorded
+      // relocation.
+      return;
+    }
+
+    unsigned Offset = Fixup.getOffset();
+    unsigned Width;
+    switch (Fixup.getKind()) {
+    case W65816::fixup_8:
+    case W65816::fixup_8_pcrel:
+      Width = 1;
+      break;
+    case W65816::fixup_16:
+    case W65816::fixup_16_pcrel:
+      Width = 2;
+      break;
+    case W65816::fixup_24:
+      Width = 3;
+      break;
+    default:
+      // Generic FK_Data_* kinds are already handled by the generic code
+      // in the object writer; nothing to patch here.
+      return;
+    }
+
+    // Little-endian patch.
+    for (unsigned i = 0; i < Width; ++i) {
+      Data[Offset + i] = static_cast<uint8_t>((Value >> (8 * i)) & 0xff);
+    }
+  }
+
+  std::unique_ptr<MCObjectTargetWriter>
+  createObjectTargetWriter() const override {
+    return createW65816ELFObjectWriter(OSABI);
+  }
+
+  MCFixupKindInfo getFixupKindInfo(MCFixupKind Kind) const override {
+    // clang-format off
+    const static MCFixupKindInfo Infos[W65816::NumTargetFixupKinds] = {
+      // name             offset bits flags
+      {"fixup_8",             0,  8, 0},
+      {"fixup_16",            0, 16, 0},
+      {"fixup_24",            0, 24, 0},
+      {"fixup_8_pcrel",       0,  8, 0},
+      {"fixup_16_pcrel",      0, 16, 0},
+    };
+    // clang-format on
+    static_assert(std::size(Infos) == W65816::NumTargetFixupKinds,
+                  "Not all fixup kinds added to Infos array");
+
+    if (Kind < FirstTargetFixupKind)
+      return MCAsmBackend::getFixupKindInfo(Kind);
+
+    return Infos[Kind - FirstTargetFixupKind];
+  }
+
+  bool writeNopData(raw_ostream &OS, uint64_t Count,
+                    const MCSubtargetInfo *STI) const override {
+    // The 65816 NOP is a single 0xEA byte.
+    for (uint64_t I = 0; I < Count; ++I)
+      OS << char(0xEA);
+    return true;
+  }
+};
+
+} // end anonymous namespace
+
+MCAsmBackend *llvm::createW65816MCAsmBackend(const Target &T,
+                                             const MCSubtargetInfo &STI,
+                                             const MCRegisterInfo &MRI,
+                                             const MCTargetOptions &Options) {
+  return new W65816AsmBackend(STI, ELF::ELFOSABI_STANDALONE);
+}
