@@ -24,6 +24,7 @@ add_llvm_target(W65816CodeGen
   W65816RegisterInfo.cpp
   W65816SelectionDAGInfo.cpp
   W65816Subtarget.cpp
+  W65816StackSlotCleanup.cpp
   W65816TargetMachine.cpp
   W65816AsmPrinter.cpp
   W65816MCInstLower.cpp

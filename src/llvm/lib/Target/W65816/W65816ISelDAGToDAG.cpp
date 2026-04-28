@@ -71,17 +71,52 @@ void W65816DAGToDAGISel::Select(SDNode *Node) {
     return;
   }
 
-  // Defer to the auto-generated selector for everything else.  Custom
-  // selection paths (frame-index, wrapper, etc.) will land here later.
+  // Custom selection: bare FrameIndex SDValue used as an i16 pointer
+  // value (e.g. `&arr[0]` for a stack-allocated array).  The
+  // auto-generated selector has no pattern for `(i16 frameindex)`
+  // because tablegen doesn't expose FrameIndex as a leaf type — so
+  // ISel fails with "Cannot select: FrameIndex" before ever reaching
+  // a load/store-context fold.  Convert it to ADDframe (FI, 0); the
+  // frame-index elimination pass turns ADDframe into TSC + CLC + ADC
+  // #(offset+stackSize), producing SP+offset in A.
+  if (Node->getOpcode() == ISD::FrameIndex) {
+    SDLoc DL(Node);
+    int FI = cast<FrameIndexSDNode>(Node)->getIndex();
+    SDValue TFI = CurDAG->getTargetFrameIndex(FI, MVT::i16);
+    SDValue Zero = CurDAG->getTargetConstant(0, DL, MVT::i16);
+    CurDAG->SelectNodeTo(Node, W65816::ADDframe, MVT::i16, TFI, Zero);
+    return;
+  }
+
+  // Defer to the auto-generated selector for everything else.
   SelectCode(Node);
 }
 
 bool W65816DAGToDAGISel::SelectFrameIndex(SDValue N, SDValue &Base,
                                           SDValue &Offset) {
+  // Bare FrameIndex: offset 0.
   if (auto *FIN = dyn_cast<FrameIndexSDNode>(N)) {
     Base = CurDAG->getTargetFrameIndex(FIN->getIndex(), MVT::i16);
     Offset = CurDAG->getTargetConstant(0, SDLoc(N), MVT::i16);
     return true;
+  }
+  // (add FrameIndex, const): fold the const into the memfi offset.
+  // Type legalization emits this shape when splitting a multi-byte
+  // load/store at a stack slot into multiple smaller loads (e.g. an
+  // i32 spill becomes two i16 loads, with the high load at FI+2).
+  // Without this, the bare FrameIndex inside the add is left as an
+  // unmatched i16 leaf and ISel reports "Cannot select FrameIndex".
+  if (N.getOpcode() == ISD::ADD) {
+    SDValue LHS = N.getOperand(0);
+    SDValue RHS = N.getOperand(1);
+    if (auto *FIN = dyn_cast<FrameIndexSDNode>(LHS)) {
+      if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+        Base = CurDAG->getTargetFrameIndex(FIN->getIndex(), MVT::i16);
+        Offset = CurDAG->getTargetConstant(CN->getSExtValue(),
+                                           SDLoc(N), MVT::i16);
+        return true;
+      }
+    }
   }
   return false;
 }

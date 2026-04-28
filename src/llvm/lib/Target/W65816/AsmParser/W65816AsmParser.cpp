@@ -200,7 +200,13 @@ public:
   }
 
   bool isPCRel8()  const {
-    return Kind == k_Addr && isConstant(Addr) && constFitsUnsigned(Addr, 8);
+    // Branch targets are typically symbols (resolved by the assembler /
+    // linker into the final 8-bit signed offset).  Accept any address
+    // expression — constant in-range, or symbolic.  Constants outside
+    // 8 bits are rejected so they fall through to PCRel16 / longer
+    // forms instead of silently overflowing.
+    return Kind == k_Addr &&
+           (!isConstant(Addr) || constFitsUnsigned(Addr, 8));
   }
   bool isPCRel16() const {
     return Kind == k_Addr &&

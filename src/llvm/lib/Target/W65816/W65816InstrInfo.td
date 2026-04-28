@@ -54,6 +54,31 @@ def W65816cmp  : SDNode<"W65816ISD::CMP",   SDT_W65816Cmp,  [SDNPOutGlue]>;
 def W65816brcc : SDNode<"W65816ISD::BR_CC", SDT_W65816BrCC,
                         [SDNPHasChain, SDNPInGlue]>;
 
+// Push A onto the stack.  Used by LowerCall to pass extra args.
+// Takes Chain + Glue (with A pre-loaded via CopyToReg), produces
+// Chain + Glue.  Has a side effect (SP changes) and stores to
+// memory.  In 16-bit M mode, pushes 2 bytes and decrements SP by 2;
+// the call's ADJCALLSTACKUP pseudo unwinds those bytes via
+// tsc;clc;adc #N;tcs after the JSL returns.
+def W65816push : SDNode<"W65816ISD::PUSH", SDTNone,
+                        [SDNPHasChain, SDNPInGlue, SDNPOutGlue,
+                         SDNPSideEffect, SDNPMayStore]>;
+
+// Push X onto the stack.  Same shape as W65816push but the value to
+// push is glued from CopyToReg(X) instead of CopyToReg(A).
+def W65816pushx : SDNode<"W65816ISD::PUSH_X", SDTNone,
+                         [SDNPHasChain, SDNPInGlue, SDNPOutGlue,
+                          SDNPSideEffect, SDNPMayStore]>;
+
+// SELECT_CC: takes (TVal, FVal, CC) plus a glue value carrying the
+// flags from a preceding W65816cmp.  Lowered by EmitInstrWithCustomInserter
+// into a CMP (already in the BB) + Bxx + diamond CFG + PHI.
+def SDT_W65816SelectCC : SDTypeProfile<1, 3, [SDTCisSameAs<0, 1>,
+                                              SDTCisSameAs<0, 2>,
+                                              SDTCisVT<3, i8>]>;
+def W65816selectcc : SDNode<"W65816ISD::SELECT_CC", SDT_W65816SelectCC,
+                            [SDNPInGlue]>;
+
 //===----------------------------------------------------------------------===//
 // Pseudo Instructions
 //===----------------------------------------------------------------------===//
@@ -71,13 +96,50 @@ def ADJCALLSTACKUP   : W65816Pseudo<(outs),
                                                         timm:$amt2)]>;
 }
 
-let isReMaterializable = 1 in
-def ADDframe : W65816Pseudo<(outs PtrRegs:$dst),
+// LEA-equivalent: compute the address (SP + frame_offset + offset) of a
+// stack slot and place it in A.  Selected from a bare ISD::FrameIndex
+// SDValue in W65816DAGToDAGISel::Select; expanded by eliminateFrameIndex
+// into TSC + CLC + ADC #disp.  Output is Acc16 because the address ends
+// up in A; PtrRegs (which only contains SP) is the wrong class.
+let isReMaterializable = 1, hasSideEffects = 0,
+    mayLoad = 0, mayStore = 0 in
+def ADDframe : W65816Pseudo<(outs Acc16:$dst),
                             (ins i16imm:$base, i16imm:$offset),
                             "# ADDframe PSEUDO", []>;
 
 // The retglue node lowers directly to RTL (see Returns section below).
 // No separate RET pseudo — the real MC instruction handles the pattern.
+
+// Push A onto the stack.  Expanded in AsmPrinter to MC `PHA`.  Used by
+// LowerCall to pass extra args; the matching `tsc;clc;adc #N;tcs` SP
+// unwind happens in eliminateCallFramePseudoInstr for ADJCALLSTACKUP.
+let Defs = [SP], Uses = [A, SP], mayStore = 1, hasSideEffects = 1 in {
+def PUSH16 : W65816Pseudo<(outs), (ins), "# PUSH16",
+                          [(W65816push)]>;
+}
+// Push X onto the stack.  Used by LowerCall when an outgoing arg's
+// SDValue is already in X (e.g. forwarding the i32-first-arg-in-A:X
+// hi half).  Saves a TXA+spill round-trip.  Expansion: PHX.
+let Defs = [SP], Uses = [X, SP], mayStore = 1, hasSideEffects = 1 in {
+def PUSH16X : W65816Pseudo<(outs), (ins), "# PUSH16X",
+                           [(W65816pushx)]>;
+}
+
+// SELECT_CC16: implements (set Acc16:$dst, (W65816selectcc tval, fval, cc))
+// where the CMP that produced the flags has already been emitted (its
+// glue is implicit via the P register).  EmitInstrWithCustomInserter
+// expands this into a Bxx + 2 BBs + PHI.  Marked usesCustomInserter so
+// the codegen invokes our hook; Uses=[P] so MachineSched keeps the CMP
+// adjacent.
+let usesCustomInserter = 1, Uses = [P], hasSideEffects = 1 in {
+def SELECT_CC16 : W65816Pseudo<(outs Acc16:$dst),
+                               (ins Acc16:$tval, Acc16:$fval, i8imm:$cc),
+                               "# SELECT_CC16 $dst, $tval, $fval, $cc",
+                               [(set Acc16:$dst,
+                                     (W65816selectcc Acc16:$tval,
+                                                     Acc16:$fval,
+                                                     timm:$cc))]>;
+}
 
 //===----------------------------------------------------------------------===//
 // Codegen pseudos that expand to MC instructions in the AsmPrinter.
@@ -94,6 +156,15 @@ let isAsCheapAsAMove = 1, isReMaterializable = 1,
 def LDAi16imm : W65816Pseudo<(outs Acc16:$dst), (ins i16imm:$imm),
                              "# LDAi16imm $dst, $imm",
                              [(set Acc16:$dst, (i16 imm:$imm))]>;
+// Materialise an i16 constant directly in X (Idx16).  Useful when the
+// constant's only consumer is `CopyToReg($x)` — saves an LDA+TAX
+// round-trip (and the A-clobber that round-trip implies).  Common for
+// the high half of `(zext i16 to i32)` returns, where hi=const-zero.
+let isReMaterializable = 1, isAsCheapAsAMove = 1, hasSideEffects = 0,
+    mayLoad = 0, mayStore = 0 in
+def LDXi16imm : W65816Pseudo<(outs Idx16:$dst), (ins i16imm:$imm),
+                             "# LDXi16imm $dst, $imm",
+                             [(set Idx16:$dst, (i16 imm:$imm))]>;
 def LDAi8imm  : W65816Pseudo<(outs Acc8:$dst), (ins i8imm:$imm),
                              "# LDAi8imm $dst, $imm",
                              [(set Acc8:$dst, (i8 imm:$imm))]>;
@@ -177,8 +248,13 @@ def : Pat<(store Acc16:$src, (W65816Wrapper texternalsym:$s)),
 // source and dest to A — there is only one Acc16 register so this is
 // implicit, but stating it lets the register allocator coalesce
 // without needing a COPY.
+//
+// Defs = [P] models the C-flag side-effect.  Required so tablegen can
+// connect this instruction to the SDNode `addc` / `subc` (SDNPOutGlue),
+// which is what the type legalizer emits as the lo half of a multi-
+// precision add/sub when ADDC/SUBC is Legal (see W65816ISelLowering ctor).
 let Constraints = "$src = $dst",
-    hasSideEffects = 0, mayLoad = 0, mayStore = 0 in {
+    hasSideEffects = 0, mayLoad = 0, mayStore = 0, Defs = [P] in {
 def ADCi16imm : W65816Pseudo<(outs Acc16:$dst),
                              (ins Acc16:$src, i16imm:$imm),
                              "# ADCi16imm $dst, $src, $imm",
@@ -191,10 +267,19 @@ def SBCi16imm : W65816Pseudo<(outs Acc16:$dst),
                                    (sub Acc16:$src, imm:$imm))]>;
 }
 
+// addc/subc: same as add/sub on this target (CLC then ADC, SEC then SBC),
+// but the SDNode produces a Glue carrying the post-op carry into a
+// subsequent adde/sube.  Tablegen wires the Glue to the P register
+// because the instruction has Defs = [P].
+def : Pat<(addc Acc16:$src, imm:$imm),
+          (ADCi16imm Acc16:$src, imm:$imm)>;
+def : Pat<(subc Acc16:$src, imm:$imm),
+          (SBCi16imm Acc16:$src, imm:$imm)>;
+
 // ADC/SBC from a 16-bit absolute address.  Folds a load on the
 // right-hand side of an add/sub into the carry-arithmetic op.
 let Constraints = "$src = $dst",
-    hasSideEffects = 0, mayLoad = 1, mayStore = 0 in {
+    hasSideEffects = 0, mayLoad = 1, mayStore = 0, Defs = [P] in {
 def ADCabs : W65816Pseudo<(outs Acc16:$dst),
                           (ins Acc16:$src, i32imm:$addr),
                           "# ADCabs $dst, $src, $addr", []>;
@@ -214,6 +299,61 @@ def : Pat<(sub Acc16:$src,
 def : Pat<(sub Acc16:$src,
               (i16 (load (W65816Wrapper texternalsym:$s)))),
           (SBCabs Acc16:$src, texternalsym:$s)>;
+def : Pat<(addc Acc16:$src,
+              (i16 (load (W65816Wrapper tglobaladdr:$g)))),
+          (ADCabs Acc16:$src, tglobaladdr:$g)>;
+def : Pat<(addc Acc16:$src,
+              (i16 (load (W65816Wrapper texternalsym:$s)))),
+          (ADCabs Acc16:$src, texternalsym:$s)>;
+def : Pat<(subc Acc16:$src,
+              (i16 (load (W65816Wrapper tglobaladdr:$g)))),
+          (SBCabs Acc16:$src, tglobaladdr:$g)>;
+def : Pat<(subc Acc16:$src,
+              (i16 (load (W65816Wrapper texternalsym:$s)))),
+          (SBCabs Acc16:$src, texternalsym:$s)>;
+
+// adde/sube: the chained ADC/SBC for the hi half of a multi-precision
+// add/sub.  Reads the C flag from the previous addc/adde (Uses = [P]),
+// produces a fresh carry/borrow (Defs = [P]).  AsmPrinter expansion
+// emits a bare ADC/SBC with no preceding CLC/SEC; eliminateFrameIndex
+// for ADCEfi/SBCEfi skips the carry-prefix step that the standalone
+// ADCfi/SBCfi rely on.
+let Constraints = "$src = $dst",
+    hasSideEffects = 0, mayLoad = 0, mayStore = 0,
+    Uses = [P], Defs = [P] in {
+def ADCEi16imm : W65816Pseudo<(outs Acc16:$dst),
+                              (ins Acc16:$src, i16imm:$imm),
+                              "# ADCEi16imm $dst, $src, $imm",
+                              [(set Acc16:$dst,
+                                    (adde Acc16:$src, imm:$imm))]>;
+def SBCEi16imm : W65816Pseudo<(outs Acc16:$dst),
+                              (ins Acc16:$src, i16imm:$imm),
+                              "# SBCEi16imm $dst, $src, $imm",
+                              [(set Acc16:$dst,
+                                    (sube Acc16:$src, imm:$imm))]>;
+}
+let Constraints = "$src = $dst",
+    hasSideEffects = 0, mayLoad = 1, mayStore = 0,
+    Uses = [P], Defs = [P] in {
+def ADCEabs : W65816Pseudo<(outs Acc16:$dst),
+                           (ins Acc16:$src, i32imm:$addr),
+                           "# ADCEabs $dst, $src, $addr", []>;
+def SBCEabs : W65816Pseudo<(outs Acc16:$dst),
+                           (ins Acc16:$src, i32imm:$addr),
+                           "# SBCEabs $dst, $src, $addr", []>;
+}
+def : Pat<(adde Acc16:$src,
+              (i16 (load (W65816Wrapper tglobaladdr:$g)))),
+          (ADCEabs Acc16:$src, tglobaladdr:$g)>;
+def : Pat<(adde Acc16:$src,
+              (i16 (load (W65816Wrapper texternalsym:$s)))),
+          (ADCEabs Acc16:$src, texternalsym:$s)>;
+def : Pat<(sube Acc16:$src,
+              (i16 (load (W65816Wrapper tglobaladdr:$g)))),
+          (SBCEabs Acc16:$src, tglobaladdr:$g)>;
+def : Pat<(sube Acc16:$src,
+              (i16 (load (W65816Wrapper texternalsym:$s)))),
+          (SBCEabs Acc16:$src, texternalsym:$s)>;
 
 // (add Acc16, Acc16) — same value added to itself, equivalent to a 1-bit
 // left shift.  Pattern needs a tied input so the result lands in A.
@@ -293,6 +433,27 @@ def NEGA16 : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$src),
                           [(set Acc16:$dst, (sub (i16 0), Acc16:$src))]>;
 }
 
+// Multi-precision negation: lo + hi halves of `-x` where x is i32.
+// LLVM splits `0 - x` into `(subc 0, x_lo)` and `(sube 0, x_hi)`.
+// We implement both via the ADD chain `~x + carry` since INC doesn't
+// touch C; the bit pattern of C from `~x + 1` matches what `subc 0, x`
+// would set (C=1 iff x was 0, i.e. no borrow).
+//   NEGC16  matches subc → "EOR #$FFFF; CLC; ADC #1"   (5 bytes)
+//   NEGE16  matches sube → "EOR #$FFFF; ADC #0"        (4 bytes, uses C-in)
+let Constraints = "$src = $dst",
+    hasSideEffects = 0, mayLoad = 0, mayStore = 0, Defs = [P] in {
+def NEGC16 : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$src),
+                          "# NEGC16 $dst, $src",
+                          [(set Acc16:$dst, (subc (i16 0), Acc16:$src))]>;
+}
+let Constraints = "$src = $dst",
+    hasSideEffects = 0, mayLoad = 0, mayStore = 0,
+    Uses = [P], Defs = [P] in {
+def NEGE16 : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$src),
+                          "# NEGE16 $dst, $src",
+                          [(set Acc16:$dst, (sube (i16 0), Acc16:$src))]>;
+}
+
 // Bitwise NOT pattern moved below EORi16imm definition.
 
 // 16-bit bitwise ops: AND / OR / XOR against an immediate or memory
@@ -340,6 +501,71 @@ def : Pat<(xor Acc16:$src, (i16 (load (W65816Wrapper tglobaladdr:$g)))),
 def : Pat<(xor Acc16:$src, (i16 -1)),
           (EORi16imm Acc16:$src, 0xFFFF)>;
 
+// (srl x, 15): extract bit 15 to bit 0 (yields 0 or 1).  The
+// type-legalizer's SHL_PARTS expansion of `i32 << 1` needs this for
+// the high-half "carry from low" slot, and routing it through the
+// __lshrhi3 libcall costs ~10 bytes per i32 shift-by-1.  Inline as
+// `ASL A; LDA #0; ROL A` (3 bytes): ASL puts bit 15 into C and
+// trashes A; LDA #0 doesn't touch C; ROL A folds C into bit 0.
+//
+// (shl x, 15): move bit 0 to bit 15 (yields 0 or 0x8000).  Used by
+// SRL_PARTS / SRA_PARTS expansion of `i32 >> 1` for the low-half
+// "carry from hi" slot.  Mirror sequence: `LSR A; LDA #0; ROR A`.
+let Constraints = "$src = $dst",
+    hasSideEffects = 0, mayLoad = 0, mayStore = 0, Defs = [P] in {
+def SRL15A : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$src),
+                          "# SRL15A $dst, $src",
+                          [(set Acc16:$dst, (srl Acc16:$src, (i16 15)))]>;
+def SHL15A : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$src),
+                          "# SHL15A $dst, $src",
+                          [(set Acc16:$dst, (shl Acc16:$src, (i16 15)))]>;
+}
+// (srl x, 8): high byte to low byte, zero high byte.  XBA swaps the
+// two bytes of A (in 16-bit M); AND #$00FF clears the new high byte.
+// 4 bytes total — much shorter than the __lshrhi3 libcall path.  Used
+// by i32 shift-by-8 SHL_PARTS expansion for the cross-half slot.
+//
+// (shl x, 8): low byte to high byte, zero low byte.  Mirror.
+let Constraints = "$src = $dst",
+    hasSideEffects = 0, mayLoad = 0, mayStore = 0 in {
+def SRL8A : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$src),
+                         "# SRL8A $dst, $src",
+                         [(set Acc16:$dst, (srl Acc16:$src, (i16 8)))]>;
+def SHL8A : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$src),
+                         "# SHL8A $dst, $src",
+                         [(set Acc16:$dst, (shl Acc16:$src, (i16 8)))]>;
+}
+// (sra x, 15): sign-fill — yields $0000 if x is non-negative, $FFFF
+// if negative.  Used by i32 sext-from-i16 type-legalization for the
+// hi half (avoids the __ashrhi3 libcall path).  Sequence:
+// `ASL A; LDA #0; SBC #0; EOR #-1` (when our SBCi16imm uses SEC + SBC,
+// LDA #0; SBC #0 produces $FFFF if C=0, $0000 if C=1; EOR #-1 flips).
+// Actually simpler since SBC sets carry differently: see AsmPrinter
+// expansion for the exact 5-byte sequence.
+let Constraints = "$src = $dst",
+    hasSideEffects = 0, mayLoad = 0, mayStore = 0, Defs = [P] in {
+def SRA15A : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$src),
+                          "# SRA15A $dst, $src",
+                          [(set Acc16:$dst, (sra Acc16:$src, (i16 15)))]>;
+}
+
+// sext_inreg from i1: broadcast bit 0 to all bits.  LLVM emits this
+// for `(c & 1) ? -1 : 0` patterns (e.g. CRC inner loops).  The result
+// is `-(x & 1)` — 0 if bit 0 was clear, 0xFFFF if set.  Mask to bit
+// 0 then two's-complement-negate.  Three pseudos = ~7 bytes.
+def : Pat<(sext_inreg Acc16:$src, i1),
+          (NEGA16 (ANDi16imm Acc16:$src, 1))>;
+
+// sext_inreg from i8: branchless `((x & 0xFF) ^ 0x80) - 0x80` trick
+// (same sequence LowerSignExtend uses for ISD::SIGN_EXTEND i8->i16).
+// LLVM emits this when expanding a sextload-i16-from-i8 (we set
+// SEXTLOAD i8 to Expand in the lowering ctor) and for explicit
+// `(int)(signed char)` casts.
+def : Pat<(sext_inreg Acc16:$src, i8),
+          (SBCi16imm (EORi16imm
+                         (ANDi16imm Acc16:$src, 0x00FF), 0x0080),
+                     0x0080)>;
+
 // Frame-index loads/stores: take a FrameIndex + offset (packed into a
 // single MIOperandInfo) and expand (in eliminateFrameIndex) into an
 // LDA / STA d,S with the offset baked in.  Used by LowerFormalArguments
@@ -350,7 +576,12 @@ def memfi : Operand<i16> {
   let PrintMethod   = "printFrameMem";
 }
 
-let mayLoad = 1, hasSideEffects = 0, mayStore = 0 in {
+// LDAfi is rematerializable when the FI is a fixed (immutable) arg
+// slot — see W65816InstrInfo::isReMaterializableImpl.  Without this,
+// greedy regalloc spills every arg load to a fresh local slot then
+// reloads from there, ballooning every i32-arg function by 4-6 insns.
+let mayLoad = 1, hasSideEffects = 0, mayStore = 0,
+    isReMaterializable = 1 in {
 def LDAfi : W65816Pseudo<(outs Acc16:$dst), (ins memfi:$addr),
                          "# LDAfi $dst, $addr", []>;
 }
@@ -369,20 +600,53 @@ def : Pat<(i16 (load addr_fi:$addr)),
 def : Pat<(store Acc16:$src, addr_fi:$addr),
           (STAfi Acc16:$src, addr_fi:$addr)>;
 
+// i8 access to a FrameIndex slot.  The slots holding i8 values are
+// allocated as 2 bytes (CC_W65816 promotes i8 args to i16; spills also
+// align), so reading 2 bytes is safe even for an i8 value — we just
+// narrow to Acc8.  Extending loads mask the high byte (zext) or leave
+// it (anyext).  Truncating store writes the full i16 (overwrites the
+// 2-byte slot's high byte with whatever sits in A's high byte; safe
+// since the slot holds an i8 and no other consumer reads that high
+// byte).
+def : Pat<(i8 (load addr_fi:$addr)),
+          (COPY_TO_REGCLASS (LDAfi addr_fi:$addr), Acc8)>;
+def : Pat<(i16 (zextloadi8 addr_fi:$addr)),
+          (ANDi16imm (LDAfi addr_fi:$addr), 0xFF)>;
+def : Pat<(i16 (extloadi8 addr_fi:$addr)),
+          (LDAfi addr_fi:$addr)>;
+def : Pat<(store Acc8:$src, addr_fi:$addr),
+          (STAfi (COPY_TO_REGCLASS Acc8:$src, Acc16), addr_fi:$addr)>;
+def : Pat<(truncstorei8 Acc16:$src, addr_fi:$addr),
+          (STAfi Acc16:$src, addr_fi:$addr)>;
+
 // Frame-index folding into ADC / SBC / AND / ORA / EOR / CMP.  Same
 // shape as the *abs variants but the second operand is a stack slot.
+// ADCfi/SBCfi mark P as Def so they can match `addc`/`subc` (the lo
+// half of a multi-precision split — see ADCi16imm comment above).
 let Constraints = "$src = $dst",
     hasSideEffects = 0, mayLoad = 1, mayStore = 0 in {
+let Defs = [P] in {
 def ADCfi : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$src, memfi:$addr),
                          "# ADCfi $dst, $src, $addr", []>;
 def SBCfi : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$src, memfi:$addr),
                          "# SBCfi $dst, $src, $addr", []>;
+}
 def ANDfi : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$src, memfi:$addr),
                          "# ANDfi $dst, $src, $addr", []>;
 def ORAfi : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$src, memfi:$addr),
                          "# ORAfi $dst, $src, $addr", []>;
 def EORfi : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$src, memfi:$addr),
                          "# EORfi $dst, $src, $addr", []>;
+}
+// ADCEfi / SBCEfi: chained ADC/SBC, hi half of a multi-precision split.
+// Read carry from previous addc/adde/subc/sube via Uses = [P].
+let Constraints = "$src = $dst",
+    hasSideEffects = 0, mayLoad = 1, mayStore = 0,
+    Uses = [P], Defs = [P] in {
+def ADCEfi : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$src, memfi:$addr),
+                          "# ADCEfi $dst, $src, $addr", []>;
+def SBCEfi : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$src, memfi:$addr),
+                          "# SBCEfi $dst, $src, $addr", []>;
 }
 let hasSideEffects = 0, mayLoad = 1, mayStore = 0, Defs = [P] in {
 def CMPfi : W65816Pseudo<(outs), (ins Acc16:$lhs, memfi:$addr),
@@ -392,6 +656,14 @@ def : Pat<(add Acc16:$src, (i16 (load addr_fi:$addr))),
           (ADCfi Acc16:$src, addr_fi:$addr)>;
 def : Pat<(sub Acc16:$src, (i16 (load addr_fi:$addr))),
           (SBCfi Acc16:$src, addr_fi:$addr)>;
+def : Pat<(addc Acc16:$src, (i16 (load addr_fi:$addr))),
+          (ADCfi Acc16:$src, addr_fi:$addr)>;
+def : Pat<(subc Acc16:$src, (i16 (load addr_fi:$addr))),
+          (SBCfi Acc16:$src, addr_fi:$addr)>;
+def : Pat<(adde Acc16:$src, (i16 (load addr_fi:$addr))),
+          (ADCEfi Acc16:$src, addr_fi:$addr)>;
+def : Pat<(sube Acc16:$src, (i16 (load addr_fi:$addr))),
+          (SBCEfi Acc16:$src, addr_fi:$addr)>;
 def : Pat<(and Acc16:$src, (i16 (load addr_fi:$addr))),
           (ANDfi Acc16:$src, addr_fi:$addr)>;
 def : Pat<(or  Acc16:$src, (i16 (load addr_fi:$addr))),
@@ -433,11 +705,217 @@ def : Pat<(W65816cmp Acc16:$lhs,
               (i16 (load (W65816Wrapper texternalsym:$s)))),
           (CMPabs Acc16:$lhs, texternalsym:$s)>;
 
-// Two-Acc16 ops: deferred — needs proper frame setup so the register
-// allocator can spill one operand to a local stack slot.  Without
-// reserved frame space, the spill goes to a negative SP offset and
-// eliminateFrameIndex bails.  See SESSION_STATE §6 for the
-// dependency chain.
+// 16-bit byte swap: XBA exchanges A.high and A.low.  Pattern matches
+// the (bswap Acc16) SDNode emitted by clang for byte-reverse loops.
+let Constraints = "$src = $dst",
+    hasSideEffects = 0, mayLoad = 0, mayStore = 0 in {
+def XBA16 : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$src),
+                         "# XBA16 $dst, $src",
+                         [(set Acc16:$dst, (bswap Acc16:$src))]>;
+}
+
+// Two-Acc16 binary ops.  We have only one A register, so when both
+// operands are computed values (neither a foldable load/imm/global) we
+// must spill one to a stack slot.  Each pseudo's custom inserter
+// allocates a fresh slot and emits a STAfi+OPfi sequence; the
+// register allocator handles the surrounding spills/reloads.
+// hasSideEffects=1 tells the validator the pseudo may load/store
+// without requiring a matching SDNode pattern (the stores are added
+// by the inserter, not visible in the DAG pattern).
+//
+// Defs = [P] on ADD_RR/SUB_RR matches the C-flag side-effect of the
+// underlying ADC/SBC, letting these pseudos serve `addc`/`subc` (the
+// lo half of an i32 split) as well as plain `add`/`sub`.
+let usesCustomInserter = 1, hasSideEffects = 1 in {
+let Defs = [P] in {
+def ADD_RR : W65816Pseudo<(outs Acc16:$dst),
+                          (ins Acc16:$src1, Acc16:$src2),
+                          "# ADD_RR $dst, $src1, $src2",
+                          [(set Acc16:$dst,
+                                (add Acc16:$src1, Acc16:$src2))]>;
+def SUB_RR : W65816Pseudo<(outs Acc16:$dst),
+                          (ins Acc16:$src1, Acc16:$src2),
+                          "# SUB_RR $dst, $src1, $src2",
+                          [(set Acc16:$dst,
+                                (sub Acc16:$src1, Acc16:$src2))]>;
+}
+def AND_RR : W65816Pseudo<(outs Acc16:$dst),
+                          (ins Acc16:$src1, Acc16:$src2),
+                          "# AND_RR $dst, $src1, $src2",
+                          [(set Acc16:$dst,
+                                (and Acc16:$src1, Acc16:$src2))]>;
+def ORA_RR : W65816Pseudo<(outs Acc16:$dst),
+                          (ins Acc16:$src1, Acc16:$src2),
+                          "# ORA_RR $dst, $src1, $src2",
+                          [(set Acc16:$dst,
+                                (or  Acc16:$src1, Acc16:$src2))]>;
+def EOR_RR : W65816Pseudo<(outs Acc16:$dst),
+                          (ins Acc16:$src1, Acc16:$src2),
+                          "# EOR_RR $dst, $src1, $src2",
+                          [(set Acc16:$dst,
+                                (xor Acc16:$src1, Acc16:$src2))]>;
+}
+def : Pat<(addc Acc16:$src1, Acc16:$src2),
+          (ADD_RR Acc16:$src1, Acc16:$src2)>;
+def : Pat<(subc Acc16:$src1, Acc16:$src2),
+          (SUB_RR Acc16:$src1, Acc16:$src2)>;
+
+// Chained-carry two-Acc16 add/sub for the hi half of i32 splits.
+// Inserter mirrors ADD_RR (STAfi spill + ADCEfi load-fold) but emits
+// the carry-chain pseudo so the previous addc/adde's C flag is
+// consumed instead of overwritten by a CLC.  Uses+Defs = [P]
+// reflects the carry chain through the SDNode.
+let usesCustomInserter = 1, hasSideEffects = 1,
+    Uses = [P], Defs = [P] in {
+def ADDE_RR : W65816Pseudo<(outs Acc16:$dst),
+                           (ins Acc16:$src1, Acc16:$src2),
+                           "# ADDE_RR $dst, $src1, $src2",
+                           [(set Acc16:$dst,
+                                 (adde Acc16:$src1, Acc16:$src2))]>;
+def SUBE_RR : W65816Pseudo<(outs Acc16:$dst),
+                           (ins Acc16:$src1, Acc16:$src2),
+                           "# SUBE_RR $dst, $src1, $src2",
+                           [(set Acc16:$dst,
+                                 (sube Acc16:$src1, Acc16:$src2))]>;
+}
+let usesCustomInserter = 1, hasSideEffects = 1, Defs = [P] in {
+def CMP_RR : W65816Pseudo<(outs), (ins Acc16:$lhs, Acc16:$rhs),
+                          "# CMP_RR $lhs, $rhs",
+                          [(W65816cmp Acc16:$lhs, Acc16:$rhs)]>;
+}
+
+// Pointer dereference.  The 65816 can't deref a register pointer
+// directly — the indirect addressing modes all read the pointer from
+// memory (DP or stack).  These pseudos spill the Acc16 pointer to a
+// fresh stack slot, set Y=0, and emit LDA/STA (slot,S),Y.  Y gets
+// clobbered as a side effect.  hasSideEffects=1 covers the spill
+// store the inserter adds, in addition to the deref.
+let usesCustomInserter = 1, hasSideEffects = 1, mayLoad = 1,
+    Defs = [Y] in {
+def LDAptr : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$ptr),
+                          "# LDAptr $dst, $ptr",
+                          [(set Acc16:$dst, (load Acc16:$ptr))]>;
+}
+let usesCustomInserter = 1, hasSideEffects = 1, mayStore = 1,
+    Defs = [Y] in {
+def STAptr : W65816Pseudo<(outs), (ins Acc16:$val, Acc16:$ptr),
+                          "# STAptr $val, $ptr",
+                          [(store Acc16:$val, Acc16:$ptr)]>;
+}
+
+// i8 zero-extending pointer load: do a 16-bit LDA (slot,s),y and mask
+// the high byte.  Reads one byte past the source — fine for byte-array
+// iteration where the buffer is at least 2 bytes long.  A future
+// SEP/REP-aware mode pass could switch to a true 8-bit LDA.
+def : Pat<(i16 (zextloadi8 Acc16:$ptr)),
+          (ANDi16imm (LDAptr Acc16:$ptr), 0xFF)>;
+// Anyext byte load via pointer: consumer doesn't care about the high
+// byte, so just LDA (16-bit).  Same 1-byte-past-buffer caveat as
+// zextloadi8.
+def : Pat<(i16 (extloadi8 Acc16:$ptr)),
+          (LDAptr Acc16:$ptr)>;
+// And the equivalent for absolute addresses (byte loads via global ptr).
+// (Already covered for Wrapper(global) above; this catches the case
+// where the ptr is materialised as a value.)
+
+// Intermediate pseudos used by the LDAptr/STAptr inserters.  Each takes
+// a memfi describing the slot containing the pointer; eliminateFrameIndex
+// resolves it to LDA_StackRelIndY / STA_StackRelIndY with the right d-byte.
+// Y must hold 0 at the issue point (the inserter emits LDY #0 first).
+let mayLoad = 1, hasSideEffects = 0, mayStore = 0, Uses = [Y] in {
+def LDAfi_indY : W65816Pseudo<(outs Acc16:$dst), (ins memfi:$addr),
+                              "# LDAfi_indY $dst, $addr", []>;
+}
+let mayStore = 1, hasSideEffects = 0, mayLoad = 0, Uses = [Y] in {
+def STAfi_indY : W65816Pseudo<(outs), (ins Acc16:$src, memfi:$addr),
+                              "# STAfi_indY $src, $addr", []>;
+}
+
+// i8 truncating store via Acc16 pointer.  Same shape as STAptr but
+// custom inserter wraps the actual STA in SEP/REP so the M-bit is 8
+// across the store and only one byte is written.  Without the wrap the
+// 16-bit STA would clobber the byte at ptr+1.  Two patterns: the
+// natural truncstorei8 from an i16 value (common with arg promotion),
+// and a true i8 store (Acc8) that arises from i8-typed IR.
+let usesCustomInserter = 1, hasSideEffects = 1, mayStore = 1,
+    Defs = [Y] in {
+def STBptr : W65816Pseudo<(outs), (ins Acc16:$val, Acc16:$ptr),
+                          "# STBptr $val, $ptr",
+                          [(truncstorei8 Acc16:$val, Acc16:$ptr)]>;
+}
+
+// Pointer access with constant offset.  `(load (add ptr, $off))` and
+// `(store val, (add ptr, $off))` come up for struct field access and
+// array indexing with small constant offsets.  Without these patterns,
+// the offset becomes an explicit ADC #imm that has to spill A and
+// recompute the pointer per access.  With them, we just load Y with
+// the offset in the inserter (Y is 16-bit so any i16 constant fits).
+let usesCustomInserter = 1, hasSideEffects = 1, mayLoad = 1,
+    Defs = [Y] in {
+def LDAptrOff : W65816Pseudo<(outs Acc16:$dst),
+                             (ins Acc16:$ptr, i16imm:$off),
+                             "# LDAptrOff $dst, $ptr, $off", []>;
+}
+let usesCustomInserter = 1, hasSideEffects = 1, mayStore = 1,
+    Defs = [Y] in {
+def STAptrOff : W65816Pseudo<(outs),
+                             (ins Acc16:$val, Acc16:$ptr, i16imm:$off),
+                             "# STAptrOff $val, $ptr, $off", []>;
+def STBptrOff : W65816Pseudo<(outs),
+                             (ins Acc16:$val, Acc16:$ptr, i16imm:$off),
+                             "# STBptrOff $val, $ptr, $off", []>;
+}
+def : Pat<(i16 (load (add Acc16:$ptr, (i16 imm:$off)))),
+          (LDAptrOff Acc16:$ptr, imm:$off)>;
+def : Pat<(store Acc16:$val, (add Acc16:$ptr, (i16 imm:$off))),
+          (STAptrOff Acc16:$val, Acc16:$ptr, imm:$off)>;
+def : Pat<(truncstorei8 Acc16:$val, (add Acc16:$ptr, (i16 imm:$off))),
+          (STBptrOff Acc16:$val, Acc16:$ptr, imm:$off)>;
+def : Pat<(store Acc8:$val, (add Acc16:$ptr, (i16 imm:$off))),
+          (STBptrOff (COPY_TO_REGCLASS Acc8:$val, Acc16),
+                     Acc16:$ptr, imm:$off)>;
+def : Pat<(store Acc8:$val, Acc16:$ptr),
+          (STBptr (COPY_TO_REGCLASS Acc8:$val, Acc16), Acc16:$ptr)>;
+
+// i8 load via Acc16 pointer producing a true i8 (Acc8) result.  Reuses
+// the existing zextloadi8 16-bit-LDA-and-mask path: load 2 bytes, mask
+// the high byte, then narrow to Acc8.  COPY_TO_REGCLASS to Acc8 is a
+// no-op at MC level (same physical A).  Reads one byte past the source;
+// fine for char-array iteration where the buffer is at least 2 bytes.
+def : Pat<(i8 (load Acc16:$ptr)),
+          (COPY_TO_REGCLASS (ANDi16imm (LDAptr Acc16:$ptr), 0xFF), Acc8)>;
+
+// Acc8-to-Acc16 type conversions.  Both Acc8 and Acc16 alias physical A,
+// so COPY_TO_REGCLASS is a no-op at MC level.  ZEXT additionally masks
+// the high byte (which holds B from before any prior SEP).  ANYEXT
+// leaves the high byte untouched since the consumer doesn't care.
+def : Pat<(i16 (anyext Acc8:$src)),
+          (COPY_TO_REGCLASS Acc8:$src, Acc16)>;
+def : Pat<(i16 (zext Acc8:$src)),
+          (ANDi16imm (COPY_TO_REGCLASS Acc8:$src, Acc16), 0xFF)>;
+def : Pat<(i8 (trunc Acc16:$src)),
+          (COPY_TO_REGCLASS Acc16:$src, Acc8)>;
+
+// Acc8 reg-reg arithmetic and bitwise ops, expanded through the Acc16
+// _RR pseudos.  Cheap to do because Acc8 and Acc16 alias the same
+// physical A — COPY_TO_REGCLASS is a no-op.  Only the low byte
+// matters; the high byte gets unrelated bits but is discarded by the
+// final narrow-back to Acc8.  This lets an i8 expression that wasn't
+// promoted by legalization (e.g. an i8 XOR feeding only an i8 store)
+// reuse the spill-and-OPfi inserter without needing dedicated Acc8
+// pseudos.
+multiclass Acc8RR<SDNode op, Instruction ri> {
+  def : Pat<(i8 (op Acc8:$a, Acc8:$b)),
+            (COPY_TO_REGCLASS
+                (ri (COPY_TO_REGCLASS Acc8:$a, Acc16),
+                    (COPY_TO_REGCLASS Acc8:$b, Acc16)),
+                Acc8)>;
+}
+defm : Acc8RR<add,  ADD_RR>;
+defm : Acc8RR<sub,  SUB_RR>;
+defm : Acc8RR<and,  AND_RR>;
+defm : Acc8RR<or,   ORA_RR>;
+defm : Acc8RR<xor,  EOR_RR>;
 
 // (memory inc/dec patterns moved below INC_Abs/DEC_Abs defs.)
 
@@ -727,6 +1205,11 @@ def CMP_StackRel : InstStackRel<0xC3, "cmp">;
 def AND_StackRel : InstStackRel<0x23, "and">;
 def ORA_StackRel : InstStackRel<0x03, "ora">;
 def EOR_StackRel : InstStackRel<0x43, "eor">;
+
+//---------------------------------------------------------------- Stack-ind-Y
+// Stack-relative indirect indexed-Y: deref a pointer spilled at S+off.
+def LDA_StackRelIndY : InstStackRelIndY<0xB3, "lda">;
+def STA_StackRelIndY : InstStackRelIndY<0x93, "sta">;
 
 //===----------------------------------------------------------------------===//
 // Branch patterns (placed after the Bxx defs).

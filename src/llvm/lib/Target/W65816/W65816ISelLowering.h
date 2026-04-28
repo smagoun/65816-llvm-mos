@@ -46,6 +46,10 @@ public:
 
   SDValue LowerOperation(SDValue Op, SelectionDAG &DAG) const override;
 
+  MachineBasicBlock *
+  EmitInstrWithCustomInserter(MachineInstr &MI,
+                              MachineBasicBlock *MBB) const override;
+
   // The 65816 has no alignment requirement on memory access — any
   // address is fine.  Telling LLVM this lets it emit single 16-bit
   // loads/stores even when the IR alignment is 1, instead of
@@ -59,10 +63,47 @@ public:
     return true;
   }
 
+  // Disable LLVM's magic-constant expansion of sdiv/srem by power-of-2.
+  // The default expansion generates BUILD_VECTOR (used as a "splat shifter"
+  // intermediate) which we can't lower; without an override, every sdiv/srem
+  // by a pow2 constant crashes ISel.  Returning the original node leaves it
+  // intact for the libcall lowering path (SDIV/SREM are LibCall in our
+  // ctor — see setOperationAction calls above).
+  SDValue BuildSDIVPow2(SDNode *N, const APInt &Divisor,
+                        SelectionDAG &DAG,
+                        SmallVectorImpl<SDNode *> &Created) const override {
+    return SDValue(N, 0);
+  }
+  SDValue BuildSREMPow2(SDNode *N, const APInt &Divisor,
+                        SelectionDAG &DAG,
+                        SmallVectorImpl<SDNode *> &Created) const override {
+    return SDValue(N, 0);
+  }
+
+  SDValue PerformDAGCombine(SDNode *N, DAGCombinerInfo &DCI) const override;
+
+  // Force i32 / i64 shifts through a libcall (__ashlsi3 / __lshrsi3 /
+  // __ashrsi3) instead of LLVM's default ExpandToParts strategy, which
+  // emits an SHL_PARTS node we have no pattern for.  ExpandToParts also
+  // produces a long select-based sequence; the libcall is both smaller
+  // and matches our existing libcall-based approach for i16 mul/div.
+  ShiftLegalizationStrategy
+  preferredShiftLegalizationStrategy(SelectionDAG &DAG, SDNode *N,
+                                     unsigned ExpansionFactor) const override {
+    if (N->getValueType(0).getSizeInBits() > 16)
+      return ShiftLegalizationStrategy::LowerToLibcall;
+    return TargetLowering::preferredShiftLegalizationStrategy(DAG, N,
+                                                              ExpansionFactor);
+  }
+
 private:
   SDValue LowerGlobalAddress(SDValue Op, SelectionDAG &DAG) const;
   SDValue LowerExternalSymbol(SDValue Op, SelectionDAG &DAG) const;
   SDValue LowerBR_CC(SDValue Op, SelectionDAG &DAG) const;
+  SDValue LowerSETCC(SDValue Op, SelectionDAG &DAG) const;
+  SDValue LowerSELECT_CC(SDValue Op, SelectionDAG &DAG) const;
+  SDValue LowerSignExtend(SDValue Op, SelectionDAG &DAG) const;
+  SDValue LowerShift(SDValue Op, SelectionDAG &DAG) const;
 };
 
 } // namespace llvm

@@ -46,6 +46,29 @@ public:
       int FrameIdx, const TargetRegisterClass *RC, Register VReg,
       unsigned SubReg = 0,
       MachineInstr::MIFlag Flags = MachineInstr::NoFlags) const override;
+
+  // Override the default rematerializability check to recognise LDAfi
+  // from a *fixed* (immutable) frame index — i.e. an arg slot — as
+  // trivially rematerializable.  Without this, the greedy allocator
+  // spills arg loads to a fresh local slot the moment A is needed for
+  // anything else, then reloads from the local slot at every use.
+  // With it, the allocator just re-emits `LDA arg_slot,S` at each use
+  // and the `STA local; LDA local; LDA local` cluster collapses to a
+  // single `LDA arg_slot,S`.  Spill-slot LDAfi (regular FI) is *not*
+  // rematerializable — that loads a computed value.
+  bool isReMaterializableImpl(const MachineInstr &MI) const override;
+
+  // Tell the framework which pseudos are direct stack-slot loads/stores.
+  // MachineCSE, machine-licm, and peephole-opt use these hooks to elide
+  // redundant store/load pairs and to hoist invariants.  Without them,
+  // patterns like `STAfi A, slot; LDAfi slot, A` (introduced by the
+  // greedy allocator's COPY-of-physreg expansion) survive into final
+  // asm as `sta x,s; lda x,s` no-op pairs.
+  Register isLoadFromStackSlot(const MachineInstr &MI,
+                               int &FrameIndex) const override;
+  Register isStoreToStackSlot(const MachineInstr &MI,
+                              int &FrameIndex) const override;
+
 };
 
 } // namespace llvm

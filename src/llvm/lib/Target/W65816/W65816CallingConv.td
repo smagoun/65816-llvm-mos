@@ -18,8 +18,10 @@
 def RetCC_W65816 : CallingConv<[
   // i8 values are returned in the 8-bit accumulator.
   CCIfType<[i8],  CCAssignToReg<[A]>>,
-  // i16 values are returned in the 16-bit accumulator (same physical reg).
-  CCIfType<[i16], CCAssignToReg<[A]>>
+  // i16 values are returned in A; for a split i32 (legalizer produces
+  // two i16 returns), the second slot lands in X.  LowerReturn /
+  // LowerCall hardcode the same A,X order — keep them in sync.
+  CCIfType<[i16], CCAssignToReg<[A, X]>>
 ]>;
 
 //===----------------------------------------------------------------------===//

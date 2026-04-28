@@ -258,6 +258,23 @@ class InstStackRel<bits<8> op, string mnem>
   let Inst{15-8} = off;
 }
 
+// Stack-relative indirect indexed-Y: `LDA (off,S),Y`.  Reads the 16-bit
+// pointer stored at S+off, adds Y, then loads from that address.  Used
+// to dereference pointers spilled to a stack scratch slot — the only
+// way the 65816 can deref a pointer not already in zero page.
+// isCodeGenOnly because the asm-parser doesn't accept `(d,S),Y` syntax
+// today; codegen builds these MIs directly.
+class InstStackRelIndY<bits<8> op, string mnem>
+    : W65816Inst<(outs), (ins addrDP:$off),
+                 !strconcat(mnem, "\t($off, s), y")> {
+  let Size = 2;
+  bits<8>  off;
+  bits<16> Inst;
+  let Inst{7-0}  = op;
+  let Inst{15-8} = off;
+  let isCodeGenOnly = 1;
+}
+
 class InstPCRel8<bits<8> op, string mnem>
     : W65816Inst<(outs), (ins pcrel8:$dest), !strconcat(mnem, "\t$dest")> {
   let Size = 2;

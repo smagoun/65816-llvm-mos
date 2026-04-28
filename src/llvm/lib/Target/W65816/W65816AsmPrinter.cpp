@@ -82,6 +82,13 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
   switch (MI->getOpcode()) {
   default:
     break;
+  case W65816::LDXi16imm: {
+    MCInst Ldx;
+    Ldx.setOpcode(W65816::LDX_Imm16);
+    Ldx.addOperand(lowerOperand(MI->getOperand(1), MCInstLowering));
+    EmitToStreamer(*OutStreamer, Ldx);
+    return;
+  }
   case W65816::LDAi16imm: {
     MCInst Lda;
     Lda.setOpcode(W65816::LDA_Imm16);
@@ -120,6 +127,18 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     Carry.setOpcode(IsSub ? W65816::SEC : W65816::CLC);
     EmitToStreamer(*OutStreamer, Carry);
 
+    MCInst Op;
+    Op.setOpcode(IsSub ? W65816::SBC_Imm16 : W65816::ADC_Imm16);
+    Op.addOperand(lowerOperand(MI->getOperand(2), MCInstLowering));
+    EmitToStreamer(*OutStreamer, Op);
+    return;
+  }
+  case W65816::ADCEi16imm:
+  case W65816::SBCEi16imm: {
+    // Chained ADC/SBC: no CLC/SEC prefix — the carry/borrow from the
+    // previous addc/adde/subc/sube is already in P.  See ADCi16imm
+    // comment in W65816InstrInfo.td.
+    bool IsSub = MI->getOpcode() == W65816::SBCEi16imm;
     MCInst Op;
     Op.setOpcode(IsSub ? W65816::SBC_Imm16 : W65816::ADC_Imm16);
     Op.addOperand(lowerOperand(MI->getOperand(2), MCInstLowering));
@@ -179,6 +198,16 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     Carry.setOpcode(IsSub ? W65816::SEC : W65816::CLC);
     EmitToStreamer(*OutStreamer, Carry);
 
+    MCInst Op;
+    Op.setOpcode(IsSub ? W65816::SBC_Abs : W65816::ADC_Abs);
+    Op.addOperand(lowerOperand(MI->getOperand(2), MCInstLowering));
+    EmitToStreamer(*OutStreamer, Op);
+    return;
+  }
+  case W65816::ADCEabs:
+  case W65816::SBCEabs: {
+    // Chained variant — no CLC/SEC prefix.
+    bool IsSub = MI->getOpcode() == W65816::SBCEabs;
     MCInst Op;
     Op.setOpcode(IsSub ? W65816::SBC_Abs : W65816::ADC_Abs);
     Op.addOperand(lowerOperand(MI->getOperand(2), MCInstLowering));
@@ -248,6 +277,18 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     EmitToStreamer(*OutStreamer, Jsl);
     return;
   }
+  case W65816::PUSH16: {
+    MCInst Pha;
+    Pha.setOpcode(W65816::PHA);
+    EmitToStreamer(*OutStreamer, Pha);
+    return;
+  }
+  case W65816::PUSH16X: {
+    MCInst Phx;
+    Phx.setOpcode(W65816::PHX);
+    EmitToStreamer(*OutStreamer, Phx);
+    return;
+  }
   case W65816::ASLA16: {
     MCInst Asl;
     Asl.setOpcode(W65816::ASL_A);
@@ -273,6 +314,12 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     MCInst asl;  asl.setOpcode(W65816::ASL_A); EmitToStreamer(*OutStreamer, asl);
     MCInst pla;  pla.setOpcode(W65816::PLA);  EmitToStreamer(*OutStreamer, pla);
     MCInst ror;  ror.setOpcode(W65816::ROR_A); EmitToStreamer(*OutStreamer, ror);
+    return;
+  }
+  case W65816::XBA16: {
+    MCInst Xba;
+    Xba.setOpcode(W65816::XBA);
+    EmitToStreamer(*OutStreamer, Xba);
     return;
   }
   case W65816::INA_PSEUDO: {
@@ -303,6 +350,112 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     MCInst Inc;
     Inc.setOpcode(W65816::INA);
     EmitToStreamer(*OutStreamer, Inc);
+    return;
+  }
+  case W65816::NEGC16: {
+    // (subc 0, x) — lo half of multi-precision negate.
+    // EOR #$FFFF; CLC; ADC #1.  C-out = 1 iff result = 0 (i.e. x was 0),
+    // matching SBC's "no borrow" convention.
+    MCInst Eor;
+    Eor.setOpcode(W65816::EOR_Imm16);
+    Eor.addOperand(MCOperand::createImm(0xFFFF));
+    EmitToStreamer(*OutStreamer, Eor);
+    MCInst Clc;
+    Clc.setOpcode(W65816::CLC);
+    EmitToStreamer(*OutStreamer, Clc);
+    MCInst Adc;
+    Adc.setOpcode(W65816::ADC_Imm16);
+    Adc.addOperand(MCOperand::createImm(1));
+    EmitToStreamer(*OutStreamer, Adc);
+    return;
+  }
+  case W65816::SRL15A: {
+    // ASL A; LDA #0; ROL A — extract bit 15 to bit 0.
+    MCInst Asl;
+    Asl.setOpcode(W65816::ASL_A);
+    EmitToStreamer(*OutStreamer, Asl);
+    MCInst Lda;
+    Lda.setOpcode(W65816::LDA_Imm16);
+    Lda.addOperand(MCOperand::createImm(0));
+    EmitToStreamer(*OutStreamer, Lda);
+    MCInst Rol;
+    Rol.setOpcode(W65816::ROL_A);
+    EmitToStreamer(*OutStreamer, Rol);
+    return;
+  }
+  case W65816::SHL15A: {
+    // LSR A; LDA #0; ROR A — move bit 0 to bit 15.
+    MCInst Lsr;
+    Lsr.setOpcode(W65816::LSR_A);
+    EmitToStreamer(*OutStreamer, Lsr);
+    MCInst Lda;
+    Lda.setOpcode(W65816::LDA_Imm16);
+    Lda.addOperand(MCOperand::createImm(0));
+    EmitToStreamer(*OutStreamer, Lda);
+    MCInst Ror;
+    Ror.setOpcode(W65816::ROR_A);
+    EmitToStreamer(*OutStreamer, Ror);
+    return;
+  }
+  case W65816::SRL8A: {
+    // XBA; AND #$00FF — high byte to low byte, zero high.
+    MCInst Xba;
+    Xba.setOpcode(W65816::XBA);
+    EmitToStreamer(*OutStreamer, Xba);
+    MCInst And;
+    And.setOpcode(W65816::AND_Imm16);
+    And.addOperand(MCOperand::createImm(0x00FF));
+    EmitToStreamer(*OutStreamer, And);
+    return;
+  }
+  case W65816::SHL8A: {
+    // XBA; AND #$FF00 — low byte to high byte, zero low.
+    MCInst Xba;
+    Xba.setOpcode(W65816::XBA);
+    EmitToStreamer(*OutStreamer, Xba);
+    MCInst And;
+    And.setOpcode(W65816::AND_Imm16);
+    And.addOperand(MCOperand::createImm(0xFF00));
+    EmitToStreamer(*OutStreamer, And);
+    return;
+  }
+  case W65816::SRA15A: {
+    // ASL A; LDA #0; ADC #-1; EOR #-1 — sign-fill from bit 15.
+    // ASL: C = bit 15 of input (the sign).
+    // LDA #0: A = 0, C unchanged.
+    // ADC #-1: A = 0 + (-1) + C = -1 + C.  If C=1 (neg): A = 0; if
+    //   C=0 (pos): A = -1.  Inverted from what we want.
+    // EOR #-1: flip bits — A = -1 (neg) or 0 (pos), correct.
+    MCInst Asl;
+    Asl.setOpcode(W65816::ASL_A);
+    EmitToStreamer(*OutStreamer, Asl);
+    MCInst Lda;
+    Lda.setOpcode(W65816::LDA_Imm16);
+    Lda.addOperand(MCOperand::createImm(0));
+    EmitToStreamer(*OutStreamer, Lda);
+    MCInst Adc;
+    Adc.setOpcode(W65816::ADC_Imm16);
+    Adc.addOperand(MCOperand::createImm(0xFFFF));
+    EmitToStreamer(*OutStreamer, Adc);
+    MCInst Eor;
+    Eor.setOpcode(W65816::EOR_Imm16);
+    Eor.addOperand(MCOperand::createImm(0xFFFF));
+    EmitToStreamer(*OutStreamer, Eor);
+    return;
+  }
+  case W65816::NEGE16: {
+    // (sube 0, x) — hi half of multi-precision negate.
+    // EOR #$FFFF; ADC #0.  Carry-in from the previous subc/sube is
+    // already in P; ADC #0 propagates it as ~x + C, which matches
+    // 0 - x - !C in two's complement.
+    MCInst Eor;
+    Eor.setOpcode(W65816::EOR_Imm16);
+    Eor.addOperand(MCOperand::createImm(0xFFFF));
+    EmitToStreamer(*OutStreamer, Eor);
+    MCInst Adc;
+    Adc.setOpcode(W65816::ADC_Imm16);
+    Adc.addOperand(MCOperand::createImm(0));
+    EmitToStreamer(*OutStreamer, Adc);
     return;
   }
   }

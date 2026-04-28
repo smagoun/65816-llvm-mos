@@ -39,6 +39,7 @@ LLVMInitializeW65816Target() {
   PassRegistry &PR = *PassRegistry::getPassRegistry();
   initializeW65816AsmPrinterPass(PR);
   initializeW65816DAGToDAGISelLegacyPass(PR);
+  initializeW65816StackSlotCleanupPass(PR);
 }
 
 static Reloc::Model getEffectiveRelocModel(std::optional<Reloc::Model> RM) {
@@ -74,12 +75,17 @@ public:
   }
 
   bool addInstSelector() override;
+  void addPostRegAlloc() override;
 };
 
 } // namespace
 
 TargetPassConfig *W65816TargetMachine::createPassConfig(PassManagerBase &PM) {
   return new W65816PassConfig(*this, PM);
+}
+
+void W65816PassConfig::addPostRegAlloc() {
+  addPass(createW65816StackSlotCleanup());
 }
 
 MachineFunctionInfo *W65816TargetMachine::createMachineFunctionInfo(

@@ -77,10 +77,46 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   case W65816::STAfi: NewOpc = W65816::STA_StackRel; break;
   case W65816::ADCfi: NewOpc = W65816::ADC_StackRel; NeedsCarryPrefix = true; break;
   case W65816::SBCfi: NewOpc = W65816::SBC_StackRel; NeedsCarryPrefix = true; IsSub = true; break;
+  // ADCEfi / SBCEfi are the chained-carry variants used as the hi half of a
+  // multi-precision split.  No CLC/SEC prefix — they read the carry left
+  // in P by the previous addc/adde/subc/sube.
+  case W65816::ADCEfi: NewOpc = W65816::ADC_StackRel; break;
+  case W65816::SBCEfi: NewOpc = W65816::SBC_StackRel; break;
   case W65816::ANDfi: NewOpc = W65816::AND_StackRel; break;
   case W65816::ORAfi: NewOpc = W65816::ORA_StackRel; break;
   case W65816::EORfi: NewOpc = W65816::EOR_StackRel; break;
   case W65816::CMPfi: NewOpc = W65816::CMP_StackRel; break;
+  case W65816::LDAfi_indY: NewOpc = W65816::LDA_StackRelIndY; break;
+  case W65816::STAfi_indY: NewOpc = W65816::STA_StackRelIndY; break;
+  case W65816::ADDframe: {
+    // LEA-equivalent: emit "TSC; CLC; ADC #disp" so A holds SP + disp,
+    // i.e. the address of the stack slot.  TSC has no carry side-effect
+    // (it just transfers SP into A), so the CLC + ADC is needed for a
+    // clean unsigned add.  Disp uses the same FrameOffset+ImmOffset+
+    // StackSize formula as the load/store cases.
+    int FI = MI.getOperand(FIOperandNum).getIndex();
+    int FrameOffset = MFI.getObjectOffset(FI);
+    int ImmOffset = MI.getOperand(FIOperandNum + 1).getImm();
+    int Disp = FrameOffset + ImmOffset + (int)MFI.getStackSize();
+    if (Disp < 0 || Disp > 0xFFFF)
+      report_fatal_error("W65816: frame offset out of i16 LEA range");
+    // TSC: A = SP (implicit def of A, use of SP).
+    BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(W65816::TSC))
+        .addReg(W65816::A, RegState::ImplicitDefine)
+        .addReg(W65816::SP, RegState::Implicit);
+    // CLC: clears C.  Models as P-def, P-use (preserves N/V/Z).
+    BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(W65816::CLC))
+        .addReg(W65816::P, RegState::ImplicitDefine);
+    // ADC #imm: reads A and P, writes A and P.
+    BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(W65816::ADC_Imm16))
+        .addImm(Disp)
+        .addReg(W65816::A, RegState::Implicit)
+        .addReg(W65816::A, RegState::ImplicitDefine)
+        .addReg(W65816::P, RegState::Implicit)
+        .addReg(W65816::P, RegState::ImplicitDefine);
+    MI.eraseFromParent();
+    return true;
+  }
   default:
     llvm_unreachable("W65816: unhandled instruction in eliminateFrameIndex");
   }
@@ -108,8 +144,49 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     BuildMI(*MI.getParent(), II, MI.getDebugLoc(),
             TII.get(IsSub ? W65816::SEC : W65816::CLC));
   }
-  BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(NewOpc))
-      .addImm(Offset);
+  // The MC instructions (LDA_StackRel, STA_StackRel, ADC_StackRel,
+  // ADC_Imm16, etc.) don't have explicit Defs/Uses on the accumulator
+  // because that's an implicit hardware semantic of every 65816
+  // arithmetic/load/store.  Without an explicit Def/Use, post-RA
+  // passes (Machine Copy Propagation in particular) miss that an ADC
+  // d,S between a TXA and a TAX redefines $a, and elide the TAX as
+  // "redundant" — corrupting the return value.  Add the implicit
+  // operands here so dataflow tracking is correct.  Match the
+  // original pseudo's read/write semantics: LDA defs A only; STA uses
+  // A only; ADC/SBC/AND/ORA/EOR/CMP read A and write A (CMP only
+  // sets flags, but it still uses A — modelling it as Use is
+  // sufficient since it doesn't change A).
+  auto Builder = BuildMI(*MI.getParent(), II, MI.getDebugLoc(),
+                         TII.get(NewOpc)).addImm(Offset);
+  switch (NewOpc) {
+  case W65816::LDA_StackRel:
+  case W65816::LDA_StackRelIndY:
+    Builder.addReg(W65816::A, RegState::ImplicitDefine);
+    break;
+  case W65816::STA_StackRel:
+  case W65816::STA_StackRelIndY:
+    Builder.addReg(W65816::A, RegState::Implicit);
+    break;
+  case W65816::ADC_StackRel:
+  case W65816::SBC_StackRel:
+    Builder.addReg(W65816::A, RegState::Implicit)
+           .addReg(W65816::A, RegState::ImplicitDefine)
+           .addReg(W65816::P, RegState::Implicit)
+           .addReg(W65816::P, RegState::ImplicitDefine);
+    break;
+  case W65816::AND_StackRel:
+  case W65816::ORA_StackRel:
+  case W65816::EOR_StackRel:
+    Builder.addReg(W65816::A, RegState::Implicit)
+           .addReg(W65816::A, RegState::ImplicitDefine);
+    break;
+  case W65816::CMP_StackRel:
+    Builder.addReg(W65816::A, RegState::Implicit)
+           .addReg(W65816::P, RegState::ImplicitDefine);
+    break;
+  default:
+    break;
+  }
   MI.eraseFromParent();
   return true;
 }

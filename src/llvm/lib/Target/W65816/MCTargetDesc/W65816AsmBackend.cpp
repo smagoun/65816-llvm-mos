@@ -66,6 +66,22 @@ public:
       return;
     }
 
+    // PCRel8 (Bxx / BRA) takes a signed 8-bit offset.  If the resolved
+    // displacement won't fit, the encoded byte is meaningless — the
+    // branch would land somewhere unintended.  Diagnose explicitly
+    // instead of silently truncating.
+    if (Fixup.getKind() == W65816::fixup_8_pcrel) {
+      int64_t Signed = static_cast<int64_t>(Value);
+      if (Signed < -128 || Signed > 127) {
+        getContext().reportError(
+            Fixup.getLoc(),
+            "branch target out of range for 8-bit PC-relative branch "
+            "(offset " + Twine(Signed) + " bytes); use a long branch (BRL) "
+            "or restructure the code");
+        return;  // don't patch — leave zero, error already issued
+      }
+    }
+
     // Little-endian patch.
     for (unsigned i = 0; i < Width; ++i) {
       Data[Offset + i] = static_cast<uint8_t>((Value >> (8 * i)) & 0xff);

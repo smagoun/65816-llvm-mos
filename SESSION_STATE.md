@@ -219,6 +219,152 @@ Design doc section 7 lists a 12-step implementation order. We are at:
       scheduling pass.** The prologue `REP #$30` is unconditional;
       the REP/SEP pass will remove it when redundant.
 
+### Where we actually got to (current state, 2026-04-27)
+
+The "open codegen gaps" list above is mostly resolved.  Status of the
+seven sub-items at line 192:
+
+1. **Multi-arg call lowering (caller side)** — done.  `LowerCall`
+   pushes args 1..N-1 right-to-left via `W65816ISD::PUSH`,
+   `ADJCALLSTACKUP` unwinds with `tsc;clc;adc #N;tcs`.
+2. **Frame-reserved scratch space** — done.  `emitPrologue` /
+   `emitEpilogue` use `tsc;sec;sbc #N;tcs` and the inverse.
+3. **Mixed-mode i8/i16** — partial.  Per-function mode based on IR
+   scan; full REP/SEP scheduling pass still TODO (Step 4).
+4. **Signed `(a - b)` overflow in compares** — handled for i8/i16
+   via the signed-CC promote-to-i16 path.  Still has the BMI/BPL
+   correctness caveat at INT16_MIN/MAX boundaries.
+5. **`mul var, var` and friends** — done via libcalls; runtime stubs
+   live in `runtime/src/libgcc.s` (__mulhi3, __mulsi3, __ashlhi3,
+   __ashrhi3, __lshrhi3, __ashlsi3, __ashrsi3, __lshrsi3, __udivhi3,
+   __divhi3, __umodhi3, __modhi3, __udivsi3, __divsi3, __umodsi3,
+   __modsi3).
+6. **SETCC and SELECT_CC i16** — done via custom inserter and the
+   `W65816cmp + W65816selectcc` SDNode pair.
+7. **Library functions** — done; see #5 above.
+
+### i32 (long) support — landed (2026-04-26..28)
+
+- Type legalization splits i32 into two i16 halves.
+- ABI: i32 first-arg lives in A:X (lo:hi), matching the return
+  ABI; subsequent i32 args go on stack 2 bytes per half.
+  `RetCC_W65816` assigns `[A, X]` for two i16 returns so
+  `__mulsi3` / `__divsi3` libcall returns work.
+- ADD/SUB use the native ADC carry chain via ISD::ADDC/ADDE/SUBC/
+  SUBE Legal: `ADCi16imm` etc. mark `Defs = [P]` and pattern-match
+  `addc`; new `ADCEi16imm` / `ADCEabs` / `ADCEfi` (and SBC/E
+  variants) mark `Uses = [P], Defs = [P]` for `adde`/`sube`.
+  `ADDE_RR` / `SUBE_RR` have the inserter equivalent for two-Acc16
+  chains (e.g. fib32's loop).  Net: an i32 add went from ~25 insns
+  (manual UADDO + SETCC + add-of-bool) to ~17 incl. prologue/epilogue,
+  with the core 8 being the optimal `clc;adc;sta;lda;adc;tax;lda;rtl`.
+- NEGC16 / NEGE16 lower `(subc/sube 0, x)` for i32 negate via the
+  ADD chain (`EOR #$FFFF; CLC; ADC #1` lo, `EOR #$FFFF; ADC #0` hi).
+- MUL/DIV/MOD/SHL/SHR/USHR all libcalled; preferredShift­Legalization­
+  Strategy returns `LowerToLibcall` for i32 to keep LLVM from emitting
+  SHL_PARTS we'd have no pattern for.
+- `BuildSDIVPow2` / `BuildSREMPow2` overrides return SDValue() to
+  block the magic-constant pow2 expansion that emits unsupported
+  BUILD_VECTOR.
+
+### Other recent work
+
+- `i1` `sext_inreg` lowered as `(sub 0, (and x, 1))`.
+- `i8` `sext_inreg` and `sextload-i8` go through the existing
+  branchless `((x & 0xFF) ^ 0x80) - 0x80` sequence (SEXTLOAD i8 set
+  to Expand, sext_inreg pattern added).
+- `extloadi8` from an `Acc16` register pointer maps to `LDAptr` (16-
+  bit load; consumer ignores high byte).
+- Bare `ISD::FrameIndex` selected as `ADDframe (FI, 0)` for
+  alloca'd-array address-of; `eliminateFrameIndex` expands ADDframe
+  into `tsc;clc;adc #disp` (LEA equivalent).
+- **Indirect calls** (function pointers): `LowerCall` redirects
+  through `__jsl_indir` in `runtime/src/libgcc.s` — caller stores
+  the dynamic target to global `__indirTarget` then JSLs the
+  trampoline, which does `JMP (__indirTarget)`.  Target's RTL pops
+  the original JSL frame and returns directly to the caller.
+  Single-bank only (JMP indirect is bank-local).
+- **Code-quality cleanup pass** (`W65816StackSlotCleanup`,
+  addPostRegAlloc):
+  - Removes redundant `LDAfi slot` after `STAfi reg, slot` when the
+    LDA's destination matches and nothing in between clobbers
+    either reg or slot.  Catches the regalloc spill+reload cycle
+    around COPY $a → vreg.
+  - Removes dead `STAfi reg, slot` when a subsequent `STAfi`
+    overwrites the same slot before any read, OR when the function
+    returns without reading the slot (catches result-spill-before-
+    return that the libcall return ABI makes redundant).
+  - Combined with `isReMaterializable` on LDAfi from fixed FIs, the
+    i32 add went from 17 → 11 instructions.
+- **i32 shift-by-1 inline** (task #59).  The type-legalizer's
+  SHL_PARTS / SRL_PARTS expansion of `i32 << 1` / `>> 1` emits a
+  `(srl x, 15)` or `(shl x, 15)` for the carry-cross-halves slot.
+  Previously routed through __lshrhi3 / __ashlhi3 libcalls.  Added
+  SRL15A pseudo (`ASL A; LDA #0; ROL A`, 3 bytes) and SHL15A
+  (`LSR A; LDA #0; ROR A`).  i32 shl-by-1 went 33 → 26 insns;
+  shr-by-1 29 → 23.
+- **i16 shift-by-8 inline** (task #60).  Same idea for `(srl x, 8)`
+  and `(shl x, 8)` — used by i32 shift-by-8 type-legalization.
+  XBA swaps the two bytes of A in 16-bit M; AND clears the half
+  we don't want.  4 bytes per shift.  i32 shl/shr-by-8 went
+  39/35 → 27/24 insns.
+- **PUSH16X for direct X-push** (task #61).  When LowerCall sees
+  an outgoing arg whose SDValue is `CopyFromReg` of a vreg that's
+  live-in from $x (i.e. the i32-first-arg-in-A:X hi half), emit
+  `phx` directly instead of `txa; pha` (which also requires
+  spilling $a to preserve it).  mul32 went 19 → 13 insns.
+- **Dead frame-slot trimming** (task #62).  Extended W65816Stack­
+  SlotCleanup to scan MIR for unreferenced (post-cleanup) local
+  frame indices and zero-size them so PrologueEpilogue trims the
+  prologue PHA/TSC reservation.  Combined with the spill cleanup,
+  shrinks frames in many functions by 2-4 bytes (one fewer
+  PHA + PLY pair).
+- **i32 first-arg in A:X (task #50)**.  When the first original
+  argument is i32 (LowerFormalArguments / LowerCall detect via
+  `Outs[0..1].OrigArgIndex == 0` on i16 halves), pass it lo:hi in
+  A:X — matching the i32 return ABI.  Saves one stack slot per
+  i32 arg.  Required updating libgcc.s helpers (`__mulsi3`,
+  `__udivsi3`, `__umodsi3`, `__divsi3`, `__modsi3`, `__ashlsi3`,
+  `__lshrsi3`, `__ashrsi3`, `__divmodsi_setup`) to read arg0_hi
+  from X (and shifted arg1 offsets).
+- **Implicit Defs/Uses on stack-rel MC instructions**: was a
+  pre-existing latent bug — `eliminateFrameIndex` strips the
+  implicit A/P def/use info when it converts ADCfi/STAfi/etc. to
+  the MC form (ADC d,S, STA d,S etc.).  Machine Copy Propagation
+  then sees stale dataflow and elides necessary TAX/TXA copies.
+  Fixed by re-attaching `RegState::Implicit` operands on each
+  expanded MC instruction in W65816RegisterInfo::eliminateFrame­
+  Index.  Without this, the i32-A:X ABI miscompiles return values
+  (TAX gets elided, X retains arg0_hi instead of result_hi).
+  The fix also benefits the existing single-A path; before it,
+  certain Machine Copy Propagation choices were unsafe but
+  happened not to trigger.  Now they're also safe.
+
+### Currently still pending
+
+- **REP/SEP scheduling pass** (Step 4) — per-function mode only;
+  mixed-mode functions don't work.
+- **Vararg functions** — `LowerFormalArguments` reports a fatal
+  error.
+- **i32 comparison** — uses SETCC+ADD-of-bool instead of a CMP+SBC
+  chain (analogous to the ADC chain we landed for add/sub).
+- **Regalloc** (#56) — heapify-style functions with 4+ live i16
+  values run out of A.
+
+### Smoke-test coverage (31 checks as of 2026-04-28)
+
+`scripts/smokeTest.sh` covers: target registration, llvm-mc encode/
+disassemble, end-to-end IR→ELF, multi-pattern function, single-arg
+call, 3-arg stack reads, pure-i8 SEP prologue, multi-branch SETCC,
+SELECT_CC, two-Acc16 spill, libcall emission (__mulhi3/__ashlhi3),
+pointer load/store, runtime/build.sh, real-world program,
+libcall-symbol coverage, signed/eq i8 compare, -O2 tiny C, i32 add
+end-to-end, i32 carry-chain shape (1 clc + 2 adc + 0 bcc), i32
+A:X first-arg ABI (1 txa), 32-bit fib loop (ADDE_RR inserter),
+__mulsi3 libcall, alloca'd-array LEA, signed-byte strcmp
+(sextload + sext_inreg + extload-via-ptr), indirect call via
+__jsl_indir trampoline, i32 shift-by-1 inline (no hi3 libcall).
+
 ## 3. What is installed and where
 
 All under `/home/scott/claude/llvm816/tools/`:
