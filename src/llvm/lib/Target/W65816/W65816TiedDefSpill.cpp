@@ -118,6 +118,11 @@ bool W65816TiedDefSpill::runOnMachineFunction(MachineFunction &MF) {
   // Only pre-RA: skip if vregs are already gone.
   if (!MF.getRegInfo().getNumVirtRegs())
     return false;
+  // At -O0/optnone, the spill+reload pattern this pass introduces
+  // doesn't get coalesced and ends up wasting frame space without
+  // helping greedy.  Same skip rationale as WidenAcc16.
+  if (MF.getFunction().hasOptNone())
+    return false;
 
   MachineRegisterInfo &MRI = MF.getRegInfo();
   const W65816Subtarget &STI = MF.getSubtarget<W65816Subtarget>();

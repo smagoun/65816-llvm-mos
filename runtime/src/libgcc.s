@@ -673,19 +673,30 @@ __divmodsi_setup:
 ; setup; signed variants flip signs around it.
 ; --------------------------------------------------------------------
 __divmoddi4_stash:
+	; Called via JSR from another libgcc helper that was itself
+	; called via JSL.  Stack layout inside this routine:
+	;   slot 1..2  = JSR return address (2 bytes, same-bank)
+	;   slot 3..5  = JSL return address (3 bytes, long)
+	;   slot 6..7  = first 16-bit stack arg (caller's first push)
+	;   slot 8..9  = second
+	;   ... etc.
+	; Earlier code read slots 4, 6, 8, 10, 12, 14 — which lands on
+	; the JSL ret address bytes, treating them as args.  Caught by
+	; `u64mul(0x12, 0x12)` returning the result at $E2 (mid-low)
+	; instead of $E0 (lo) plus 0x678-shaped garbage at $E6.
 	sta	0xe0			; a_lo_lo
 	stx	0xe2			; a_lo_hi
-	lda	0x4, s
-	sta	0xe4			; a_hi_lo
 	lda	0x6, s
-	sta	0xe6			; a_hi_hi
+	sta	0xe4			; a_hi_lo
 	lda	0x8, s
-	sta	0xe8			; b_lo_lo
+	sta	0xe6			; a_hi_hi
 	lda	0xa, s
-	sta	0xea			; b_lo_hi
+	sta	0xe8			; b_lo_lo
 	lda	0xc, s
-	sta	0xec			; b_hi_lo
+	sta	0xea			; b_lo_hi
 	lda	0xe, s
+	sta	0xec			; b_hi_lo
+	lda	0x10, s
 	sta	0xee			; b_hi_hi
 	rts
 
@@ -805,19 +816,28 @@ __muldi3:
 	; Loop 64 times on a's bits.
 	ldy	#0x40
 .Lmuldi_loop:
-	; Test bit 0 of a (= LSR a; C = old bit 0).
-	lda	0xe0
+	; Right-shift the 64-bit `a` by 1.  $E0=lo..$E6=hi (matches the
+	; stash + __retdi convention).  Must shift HI first (LSR loses
+	; bit 63 of $E6) so each ROR carries the previous half's bit 0
+	; INTO the top of the next-LOWER half — that's the actual
+	; right-shift direction in a $E0=lo layout.  After the chain,
+	; C = orig $E0_b0 = bit 0 of the 64-bit value, which drops out
+	; and is what we want to BCC on.  The earlier code shifted lo
+	; first which ran the shift in the WRONG direction (lo → hi)
+	; and tested $E6_b0 (bit 48) instead of bit 0 — every multiply
+	; involving bits 16+ came back garbage.
+	lda	0xe6
 	lsr	a
-	sta	0xe0
-	lda	0xe2
-	ror	a
-	sta	0xe2
+	sta	0xe6
 	lda	0xe4
 	ror	a
 	sta	0xe4
-	lda	0xe6
+	lda	0xe2
 	ror	a
-	sta	0xe6
+	sta	0xe2
+	lda	0xe0
+	ror	a
+	sta	0xe0
 	bcc	.Lmuldi_noadd
 	; Add b ($E8..$EE) to product ($F2..$F8).
 	clc

@@ -861,10 +861,17 @@ W65816TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
       Glue = V.getValue(2);
       InVals.push_back(V);
     } else {
-      // 4th half: load from DP $F0.
-      SDValue DPAddr = DAG.getConstant(0xF0, DL, MVT::i16);
-      SDValue V = DAG.getLoad(VT, DL, Chain, DPAddr, MachinePointerInfo());
+      // 4th half: read DP[$F0..$F1] via CopyFromReg(DPF0).  DPF0 is a
+      // pseudo-physreg modeled as JSLpseudo's implicit-def, so each
+      // call's CopyFromReg has Glue tied to the corresponding call —
+      // the SDAG combiner can't merge them and the scheduler can't
+      // reorder them past the next call.  copyPhysReg lowers DPF0 →
+      // A as `LDA $F0`.  Without this, plain `getLoad(0xF0)` was
+      // being CSE'd / reordered across i64-returning calls, causing
+      // `dmath = (a+b)*(a-b)` to return 4 instead of 16.
+      SDValue V = DAG.getCopyFromReg(Chain, DL, W65816::DPF0, VT, Glue);
       Chain = V.getValue(1);
+      Glue = V.getValue(2);
       InVals.push_back(V);
     }
   }
@@ -900,11 +907,17 @@ SDValue W65816TargetLowering::LowerReturn(
   SDValue Glue;
   SmallVector<SDValue, 8> RetOps(1, Chain);
 
-  // Outs[3] -> store to DP $F0 (only for i64 returns).  Done first so
-  // its computation can use A freely before A holds the low result.
+  // Outs[3] -> DP $F0 via CopyToReg(DPF0).  Using the DPF0 fake physreg
+  // (lowered to `STA $F0` by copyPhysReg) is critical: a generic
+  // ISD::STORE with addr=0xF0 lowered to `sta (d,s),y`, an indirect
+  // through the DBR, which silently misbehaved when DBR != 0.  STA dp
+  // uses D + dp directly and is unaffected by DBR.  Done first so its
+  // computation can use A freely before A holds the low result.  Glued
+  // to RET_GLUE via the RetOps Register entry below so DCE doesn't
+  // strip the COPY.
   if (Outs.size() >= 4) {
-    SDValue DPAddr = DAG.getConstant(0xF0, DL, MVT::i16);
-    Chain = DAG.getStore(Chain, DL, OutVals[3], DPAddr, MachinePointerInfo());
+    Chain = DAG.getCopyToReg(Chain, DL, W65816::DPF0, OutVals[3], Glue);
+    Glue = Chain.getValue(1);
   }
   // Outs[2] -> Y.
   if (Outs.size() >= 3) {
@@ -926,6 +939,8 @@ SDValue W65816TargetLowering::LowerReturn(
     RetOps.push_back(DAG.getRegister(W65816::X, Outs[1].VT));
   if (Outs.size() >= 3)
     RetOps.push_back(DAG.getRegister(W65816::Y, Outs[2].VT));
+  if (Outs.size() >= 4)
+    RetOps.push_back(DAG.getRegister(W65816::DPF0, Outs[3].VT));
 
   RetOps[0] = Chain;
   if (Glue.getNode())

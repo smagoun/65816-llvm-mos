@@ -83,21 +83,71 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
   switch (MI->getOpcode()) {
   default:
     break;
-  case W65816::ADJCALLSTACKDOWN:
+  case W65816::ADJCALLSTACKDOWN: {
+    // DOWN is a no-op in our scheme — the PUSH16 sequence in LowerCall
+    // already shifted SP incrementally as args were pushed.  Nothing
+    // to emit; PEI may or may not have processed it, either is fine.
+    return;
+  }
   case W65816::ADJCALLSTACKUP: {
-    // PEI's eliminateCallFramePseudoInstr removes these *only* when the
-    // function has frame work (StackSize > 0 or any FrameIndex use).
-    // Functions that just tail-call into a libcall (e.g. `int toInt(float
-    // x) { return (int)x; }` lowers to a single jsl __fixsfsi) have
-    // neither; PEI skips its call-frame phase and the pseudo survives
-    // to MC.  AsmStreamer renders the pseudo's "# ADJCALLSTACK..."
-    // string as a comment, but MCObjectStreamer asks the encoder to
-    // emit bytes — which fails ("Unsupported instruction MCInst 337").
-    // Dropping it here is correct: when amt is zero (the "no frame"
-    // path) the call sequence is a no-op anyway; when non-zero, PEI
-    // would have replaced it with PLA-loop / TSC-ADC sequence already.
-    // If we ever see a non-zero amount slip through, that's a real
-    // bug — emit nothing and trust the comment-stripped path.
+    // PEI's eliminateCallFramePseudoInstr handles UP whenever the
+    // function has any frame work (StackSize > 0 or any FI use).
+    // Frame-less functions — e.g. `unsigned short sqr(unsigned short
+    // x) { return x*x; }` lowers to PUSH16 + jsl __mulhi3 + RTL with
+    // no locals — get skipped by PEI's call-frame phase, leaving
+    // ADJCALLSTACKUP as a pseudo all the way to here.  Previously we
+    // silently dropped it, which left SP off by N bytes after the
+    // call and corrupted the caller's stack frame (caught by sqr(x)
+    // segfaulting MAME).  Emit the SP fixup ourselves: PLY*N/2 for
+    // small even N, otherwise the TAY/TSC-ADC/TYA bracket.
+    int N = MI->getOperand(0).getImm();
+    if (N == 0) return;
+    // A holds the callee's return value; preserve it.  Walk forward
+    // looking for X/Y uses (i64-return halves) — same logic as
+    // eliminateCallFramePseudoInstr.
+    bool YLive = false;
+    for (auto J = std::next(MI->getIterator()); J != MI->getParent()->end();
+         ++J) {
+      if (J->isCall()) break;
+      bool yDef = false;
+      for (const MachineOperand &MO : J->operands()) {
+        if (!MO.isReg()) continue;
+        if (MO.getReg() == W65816::Y) {
+          if (MO.isUse()) { YLive = true; break; }
+          if (MO.isDef()) yDef = true;
+        }
+      }
+      if (YLive || yDef) break;
+    }
+    if (YLive) {
+      // Route through DP $E0 to preserve both A and Y.
+      MCInst Sta; Sta.setOpcode(W65816::STA_DP);
+      Sta.addOperand(MCOperand::createImm(0xE0));
+      EmitToStreamer(*OutStreamer, Sta);
+      MCInst Tsc; Tsc.setOpcode(W65816::TSC); EmitToStreamer(*OutStreamer, Tsc);
+      MCInst Clc; Clc.setOpcode(W65816::CLC); EmitToStreamer(*OutStreamer, Clc);
+      MCInst Adc; Adc.setOpcode(W65816::ADC_Imm16);
+      Adc.addOperand(MCOperand::createImm(N));
+      EmitToStreamer(*OutStreamer, Adc);
+      MCInst Tcs; Tcs.setOpcode(W65816::TCS); EmitToStreamer(*OutStreamer, Tcs);
+      MCInst Lda; Lda.setOpcode(W65816::LDA_DP);
+      Lda.addOperand(MCOperand::createImm(0xE0));
+      EmitToStreamer(*OutStreamer, Lda);
+    } else if (N <= 14 && (N % 2) == 0) {
+      for (int i = 0; i < N / 2; ++i) {
+        MCInst Ply; Ply.setOpcode(W65816::PLY);
+        EmitToStreamer(*OutStreamer, Ply);
+      }
+    } else {
+      MCInst Tay; Tay.setOpcode(W65816::TAY); EmitToStreamer(*OutStreamer, Tay);
+      MCInst Tsc; Tsc.setOpcode(W65816::TSC); EmitToStreamer(*OutStreamer, Tsc);
+      MCInst Clc; Clc.setOpcode(W65816::CLC); EmitToStreamer(*OutStreamer, Clc);
+      MCInst Adc; Adc.setOpcode(W65816::ADC_Imm16);
+      Adc.addOperand(MCOperand::createImm(N));
+      EmitToStreamer(*OutStreamer, Adc);
+      MCInst Tcs; Tcs.setOpcode(W65816::TCS); EmitToStreamer(*OutStreamer, Tcs);
+      MCInst Tya; Tya.setOpcode(W65816::TYA); EmitToStreamer(*OutStreamer, Tya);
+    }
     return;
   }
   case W65816::LDXi16imm: {

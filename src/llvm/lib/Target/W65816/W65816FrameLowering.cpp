@@ -162,15 +162,39 @@ void W65816FrameLowering::emitEpilogue(MachineFunction &MF,
   // Insert before the terminator (the return).
   DebugLoc DL = MBBI != MBB.end() ? MBBI->getDebugLoc() : DebugLoc();
 
+  // Detect whether the return live-out includes Y or X — for i64 returns
+  // (Outs[0..2] -> A,X,Y), Y holds bits 32-47 and X holds bits 16-31, so
+  // any TAY/PLY/TAX in the SP-restore would corrupt the return value.
+  // The RTL terminator carries implicit-uses for every live-out return
+  // register; scan them to decide which scratch we can use safely.
+  bool YLive = false;
+  bool XLive = false;
+  if (MBBI != MBB.end() && MBBI->isReturn()) {
+    for (const MachineOperand &MO : MBBI->operands()) {
+      if (!MO.isReg() || !MO.isImplicit() || !MO.isUse()) continue;
+      if (MO.getReg() == W65816::Y) YLive = true;
+      else if (MO.getReg() == W65816::X) XLive = true;
+    }
+  }
+
   // VLA cleanup: restore entry SP from DP $F4 (saved in prologue).
   // This subsumes BOTH the static frame and any dynamic_stackalloc
   // bytes — we can skip the per-byte PLY/PLA loop entirely.  Preserve
-  // A through TAY/TYA since it holds the return value.
+  // A through TAY/TYA since it holds the return value.  For i64
+  // returns where Y is also live, route the save through DP $E0
+  // ($E0..$EF is libcall scratch — guaranteed dead by epilogue time).
   if (HasVLA) {
-    BuildMI(MBB, MBBI, DL, TII.get(W65816::TAY));
-    BuildMI(MBB, MBBI, DL, TII.get(W65816::LDA_DP)).addImm(0xF4);
-    BuildMI(MBB, MBBI, DL, TII.get(W65816::TCS));
-    BuildMI(MBB, MBBI, DL, TII.get(W65816::TYA));
+    if (YLive) {
+      BuildMI(MBB, MBBI, DL, TII.get(W65816::STA_DP)).addImm(0xE0);
+      BuildMI(MBB, MBBI, DL, TII.get(W65816::LDA_DP)).addImm(0xF4);
+      BuildMI(MBB, MBBI, DL, TII.get(W65816::TCS));
+      BuildMI(MBB, MBBI, DL, TII.get(W65816::LDA_DP)).addImm(0xE0);
+    } else {
+      BuildMI(MBB, MBBI, DL, TII.get(W65816::TAY));
+      BuildMI(MBB, MBBI, DL, TII.get(W65816::LDA_DP)).addImm(0xF4);
+      BuildMI(MBB, MBBI, DL, TII.get(W65816::TCS));
+      BuildMI(MBB, MBBI, DL, TII.get(W65816::TYA));
+    }
     return;
   }
 
@@ -182,9 +206,24 @@ void W65816FrameLowering::emitEpilogue(MachineFunction &MF,
   // N/2 PLY (pop into Y, discard); larger frames use
   // TAY/TSC/CLC/ADC #N/TCS/TYA.
   // Mirror the prologue threshold (see comment there).
-  if (StackSize <= 6 && (StackSize % 2) == 0) {
+  if (StackSize <= 6 && (StackSize % 2) == 0 && !YLive) {
+    // PLY clobbers Y, which is fine when Y isn't a return reg.
     for (uint64_t i = 0; i < StackSize / 2; ++i)
       BuildMI(MBB, MBBI, DL, TII.get(W65816::PLY));
+    return;
+  }
+  if (YLive) {
+    // Y is a return register (i64 / double).  Save A via DP $E0
+    // instead of TAY so Y survives.  4 cyc slower than TAY/TYA but
+    // correct.  X is allowed to be live too — none of these touch X.
+    BuildMI(MBB, MBBI, DL, TII.get(W65816::STA_DP)).addImm(0xE0);
+    BuildMI(MBB, MBBI, DL, TII.get(W65816::TSC));
+    BuildMI(MBB, MBBI, DL, TII.get(W65816::CLC));
+    BuildMI(MBB, MBBI, DL, TII.get(W65816::ADC_Imm16))
+        .addImm(StackSize);
+    BuildMI(MBB, MBBI, DL, TII.get(W65816::TCS));
+    BuildMI(MBB, MBBI, DL, TII.get(W65816::LDA_DP)).addImm(0xE0);
+    (void)XLive;
     return;
   }
   BuildMI(MBB, MBBI, DL, TII.get(W65816::TAY));
@@ -207,15 +246,56 @@ MachineBasicBlock::iterator W65816FrameLowering::eliminateCallFramePseudoInstr(
   // ADJCALLSTACKUP releases all the pushed bytes after a call.
   //
   // Critical: A holds the callee's return value here, so this MUST NOT
-  // clobber A.  The naive `tsc;clc;adc #N;tcs` does (TSC overwrites A),
-  // which silently corrupts every call's return value.  Same fix as the
-  // epilogue: small N via PLY (clobbers Y, preserves A); larger N via
-  // TAY/.../TYA bracket.
+  // clobber A.  PLY (small-N path) clobbers Y; TAY/.../TYA bracket
+  // (large-N path) also clobbers Y.  Both are fine for i8/i16/i32
+  // returns but DESTROY the return for i64/double (where X and Y hold
+  // mid halves).  Detect i64-return calls by walking back to the JSL
+  // and checking implicit-def $x/$y; in that case, save A via DP $E0
+  // (libcall scratch, dead by call-up time) so X and Y survive.
+  // Caught by `unsigned long long u64add(a,b)` through a noinline
+  // boundary returning Y = b_hi (the last popped) instead of the
+  // sum's mid-high.
   if (I->getOpcode() == W65816::ADJCALLSTACKUP) {
     int N = I->getOperand(0).getImm();
     if (N > 0) {
       DebugLoc DL = I->getDebugLoc();
-      if (N <= 14 && (N % 2) == 0) {
+      bool YLive = false;
+      bool XLive = false;
+      // Walk forward looking for COPY %vreg = $x / $y — LowerCall's
+      // pattern for materializing return halves.  JSLpseudo's tablegen
+      // declares only `Defs=[A]`, so implicit-defs of X/Y aren't on
+      // the call op itself.  We have to read what comes after.
+      // Stop at the next call (re-clobbers everything) or at any def
+      // of X/Y (cancels their post-call value).
+      bool Stopped = false;
+      for (auto J = std::next(I); J != MBB.end() && !Stopped; ++J) {
+        if (J->isCall()) break;
+        for (const MachineOperand &MO : J->operands()) {
+          if (!MO.isReg()) continue;
+          Register R = MO.getReg();
+          if (R == W65816::Y) {
+            if (MO.isUse()) YLive = true;
+            else if (MO.isDef() && !YLive) Stopped = true;
+          } else if (R == W65816::X) {
+            if (MO.isUse()) XLive = true;
+            else if (MO.isDef() && !XLive) Stopped = true;
+          }
+        }
+        if (YLive && XLive) break;
+      }
+      if (YLive) {
+        // i64 return: PLY would eat Y.  Route through DP $E0.  Worth
+        // ~4 cyc more than PLY*N/2 but correctness wins.  X is not
+        // touched by any of these insns either way, so XLive doesn't
+        // change anything here — track it for symmetry.
+        BuildMI(MBB, I, DL, TII.get(W65816::STA_DP)).addImm(0xE0);
+        BuildMI(MBB, I, DL, TII.get(W65816::TSC));
+        BuildMI(MBB, I, DL, TII.get(W65816::CLC));
+        BuildMI(MBB, I, DL, TII.get(W65816::ADC_Imm16)).addImm(N);
+        BuildMI(MBB, I, DL, TII.get(W65816::TCS));
+        BuildMI(MBB, I, DL, TII.get(W65816::LDA_DP)).addImm(0xE0);
+        (void)XLive;
+      } else if (N <= 14 && (N % 2) == 0) {
         for (int i = 0; i < N / 2; ++i)
           BuildMI(MBB, I, DL, TII.get(W65816::PLY));
       } else {

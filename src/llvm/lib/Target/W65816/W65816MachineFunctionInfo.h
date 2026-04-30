@@ -40,6 +40,7 @@ class W65816MachineFunctionInfo : public MachineFunctionInfo {
   /// STA8abs needs an SEP/REP wrap in M=0 to avoid a 2-byte store).
   bool UsesAcc8 = false;
 
+
 public:
   W65816MachineFunctionInfo() = default;
 

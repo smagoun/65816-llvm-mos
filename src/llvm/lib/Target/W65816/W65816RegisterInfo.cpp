@@ -73,7 +73,30 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   bool NeedsCarryPrefix = false;
   bool IsSub = false;
   switch (Opc) {
-  case W65816::LDAfi: NewOpc = W65816::LDA_StackRel; break;
+  case W65816::LDAfi: {
+    // LDAfi targets A.  If the regalloc parked the dest in X or Y
+    // (which can happen via Idx16 vreg coalescing), bridge through A
+    // by appending a TAX / TAY.
+    Register Dst = MI.getOperand(0).getReg();
+    int FI = MI.getOperand(FIOperandNum).getIndex();
+    int FrameOffset = MFI.getObjectOffset(FI);
+    int ImmOffset = MI.getOperand(FIOperandNum + 1).getImm();
+    int Offset = FrameOffset + ImmOffset + (int)MFI.getStackSize() + SPAdj;
+    if (FrameOffset < 0) Offset += 1;
+    if (Offset < 0 || Offset > 0xFF)
+      report_fatal_error("W65816: frame offset out of stack-relative range");
+    BuildMI(*MI.getParent(), II, MI.getDebugLoc(),
+            TII.get(W65816::LDA_StackRel))
+        .addImm(Offset)
+        .addReg(W65816::A, RegState::ImplicitDefine);
+    if (Dst == W65816::X) {
+      BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(W65816::TAX));
+    } else if (Dst == W65816::Y) {
+      BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(W65816::TAY));
+    }
+    MI.eraseFromParent();
+    return true;
+  }
   case W65816::STAfi: {
     // Wide16-source STAfi: if the source ended up in IMGn (DP-backed),
     // prepend LDA dp so the value reaches A before the actual store.
@@ -108,6 +131,12 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
       BuildMI(*MI.getParent(), II, MI.getDebugLoc(),
               TII.get(W65816::LDA_DP)).addImm(srcDP);
     }
+    // Note: STAfi with X or Y source is NOT supported here — adding a
+    // TXA/TYA pre-bracket would clobber A which a downstream STAfi $a
+    // may still need (the prologue stashes arg0_lo from A and arg0_ml
+    // from X via two adjacent STAfi, and putting A's STA *before* X's
+    // is the caller's responsibility).  storeRegToStackSlot already
+    // bridges X/Y → A for spills it generates.
     BuildMI(*MI.getParent(), II, MI.getDebugLoc(),
             TII.get(W65816::STA_StackRel))
         .addImm(Offset)

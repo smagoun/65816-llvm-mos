@@ -46,6 +46,7 @@
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstr.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/Support/raw_ostream.h"
 
 using namespace llvm;
 
@@ -100,7 +101,17 @@ static unsigned estimateDistance(MachineFunction &MF,
                                  const MachineInstr &Br,
                                  MachineBasicBlock *To) {
   const MachineBasicBlock *From = Br.getParent();
-  if (From == To) return 0;
+  // Self-loop branch: target is the start of From, branch is somewhere
+  // inside From.  Distance is the bytes from start of From to the
+  // branch instruction (i.e., everything before Br in From).
+  if (From == To) {
+    unsigned Bytes = 0;
+    for (const auto &MI : *From) {
+      if (&MI == &Br) break;
+      Bytes += TII->getInstSizeInBytes(MI);
+    }
+    return Bytes;
+  }
 
   // Two cases by layout direction:
   //   forward: bytes after Br in From, plus all of MBBs strictly
@@ -276,10 +287,29 @@ bool W65816BranchExpand::runOnMachineFunction(MachineFunction &MF) {
   // Step 2: iterate to fixed-point.  Each expansion adds 3 bytes
   // (bridge BRA), which may push another previously-OK branch over
   // the threshold.  Cap at MAX_ITERS to avoid pathological cases.
-  const unsigned EXPAND_DIST_THRESHOLD = 100;  // safe under +/-128
+  const unsigned EXPAND_DIST_THRESHOLD = 90;  // tighter margin under +/-128
   const unsigned MAX_ITERS = 10;
   for (unsigned iter = 0; iter < MAX_ITERS; ++iter) {
     bool Changed = false;
+
+    // Promote long BRA to BRL.  The assembler's BRA→BRL relaxation
+    // sometimes fails to fire when the target symbol resolves early
+    // in MC layout — the linker then sees a PCREL8 reloc that's out
+    // of range.  Force the BRL ourselves when the estimate exceeds
+    // the safe threshold; saves one byte if BRA would have fit, but
+    // beats a hard link error.
+    for (auto &MBB : MF) {
+      for (auto &MI : MBB.terminators()) {
+        if (MI.getOpcode() != W65816::BRA) continue;
+        if (MI.getNumOperands() < 1 || !MI.getOperand(0).isMBB()) continue;
+        MachineBasicBlock *Target = MI.getOperand(0).getMBB();
+        unsigned Dist = estimateDistance(MF, TII, MI, Target);
+        if (Dist > EXPAND_DIST_THRESHOLD) {
+          MI.setDesc(TII->get(W65816::BRL));
+          Changed = true;
+        }
+      }
+    }
 
     // Collect candidates.  After step 1, each MBB has at most one
     // conditional terminator, so we walk terminators().
@@ -337,6 +367,27 @@ bool W65816BranchExpand::runOnMachineFunction(MachineFunction &MF) {
       // fall-through marker after stays after.
       auto insertPt = MBB->getFirstTerminator();
       BuildMI(*MBB, insertPt, DL, TII->get(InvOpc)).addMBB(Skip);
+      // After the rewrite, MBB falls through to Bridge (which now sits
+      // immediately after MBB in layout).  Any unconditional BRA/BRL
+      // already at the end of MBB used to direct the fall-through to
+      // Skip — but with Bridge interposed, that BRA would skip past
+      // Bridge entirely and Bridge becomes unreachable.  Remove it.
+      // (Skip is still reachable via INV_Bxx; Target is reachable via
+      // fall-through-to-Bridge then BRL.)  Caught by vprintf crashing
+      // because dropDeadConditionalsToBRATarget then dropped the
+      // INV_Bxx as redundant with the leftover BRA Skip.
+      while (insertPt != MBB->end()) {
+        unsigned NextOpc = insertPt->getOpcode();
+        if (NextOpc == W65816::BRA || NextOpc == W65816::BRL) {
+          if (insertPt->getNumOperands() >= 1 &&
+              insertPt->getOperand(0).isMBB() &&
+              insertPt->getOperand(0).getMBB() == Skip) {
+            insertPt = insertPt->eraseFromParent();
+            continue;
+          }
+        }
+        ++insertPt;
+      }
 
       // Bridge: BRL Target.  Always emit the long form rather than
       // relying on the assembler to relax BRA→BRL — the relaxation

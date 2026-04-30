@@ -111,16 +111,25 @@ u64 __negdf2(u64 a) {
     return a ^ DSIGN_BIT;
 }
 
-u64 __muldf3(u64 a, u64 b) {
-    u64 sa, sb, ma, mb;
-    s16 ea, eb;
-    u16 ca = dclass(a, &sa, &ea, &ma);
-    u16 cb = dclass(b, &sb, &eb, &mb);
-    u64 sr = sa ^ sb;
-    if (ca == 0 || cb == 0) return sr;
-    // Truncated 64*64 → high-64 product via 32*32 partials.  We only
-    // need the upper bits of the 106-bit product because the mantissas
-    // are 53 bits each.
+// Carry the high 64 bits of a 128-bit product in `hi` and the low 64
+// in `lo`.  Carry bit indicates whether the leading bit was at 105
+// (caller must increment exponent).
+typedef struct {
+    u64 mantissa;
+    u16 carry;
+} MantCarryT;
+
+// 64x64 -> 128-bit product, returned as a packed u64 pair.  Returns
+// the high 64 bits in the high u64 of the .mantissa lane is not
+// possible — instead, we shift in-line and return the aligned mantissa
+// directly.  Splitting keeps register pressure low enough for greedy
+// regalloc on the single-A W65816.
+//
+// Inlinable on purpose: passing a pointer to a stack local across a
+// noinline boundary lowers to `sta (d,s),y` which uses DBR-relative
+// addressing — broken under DBR != 0 (e.g. after a bank switch).
+// Keeping these inline keeps the stores within the caller's frame.
+static inline u64 mulhi64Aligned(u64 ma, u64 mb, u16 *out_carry) {
     u32 alo = (u32)ma;
     u32 ahi = (u32)(ma >> 32);
     u32 blo = (u32)mb;
@@ -131,16 +140,26 @@ u64 __muldf3(u64 a, u64 b) {
     u64 hh = (u64)ahi * (u64)bhi;
     u64 mid = lh + hl + (ll >> 32);
     u64 prod_hi = hh + (mid >> 32);
-    s16 er = ea + eb;
-    while (prod_hi & ~(DMANT_LEAD | DMANT_MASK)) {
-        prod_hi >>= 1;
-        er++;
+    u64 prod_lo = (ll & 0xFFFFFFFFULL) | ((mid & 0xFFFFFFFFULL) << 32);
+    if (prod_hi & (1ULL << 41)) {
+        *out_carry = 1;
+        return (prod_hi << 11) | (prod_lo >> 53);
     }
-    while ((prod_hi & DMANT_LEAD) == 0 && prod_hi != 0) {
-        prod_hi <<= 1;
-        er--;
-    }
-    return dpack(sr, er, prod_hi);
+    *out_carry = 0;
+    return (prod_hi << 12) | (prod_lo >> 52);
+}
+
+u64 __muldf3(u64 a, u64 b) {
+    u64 sa, sb, ma, mb;
+    s16 ea, eb;
+    u16 ca = dclass(a, &sa, &ea, &ma);
+    u16 cb = dclass(b, &sb, &eb, &mb);
+    u64 sr = sa ^ sb;
+    if (ca == 0 || cb == 0) return sr;
+    u16 carry;
+    u64 mr = mulhi64Aligned(ma, mb, &carry);
+    s16 er = ea + eb + (s16)carry;
+    return dpack(sr, er, mr);
 }
 
 u64 __divdf3(u64 a, u64 b) {
@@ -151,25 +170,28 @@ u64 __divdf3(u64 a, u64 b) {
     u64 sr = sa ^ sb;
     if (ca == 0) return sr;
     if (cb == 0) return sr | DEXP_MASK;  // div-by-zero → inf
-    // Long division: shift a left by 11 to make room for quotient bits.
-    u64 q = 0;
-    u64 r = ma;
-    for (int i = 0; i < 53; i++) {
+    // Long division: handle the leading quotient bit explicitly (since
+    // we need to "consume" the dividend's leading 1 by subtracting),
+    // then generate 52 more fractional bits by shifting r left and
+    // testing.  The previous shift-and-test-only loop over-counted
+    // when r == mb after subtraction (e.g. 2.0/1.0 returned ~4.0).
+    s16 er = ea - eb;
+    // Normalize so the dividend is in [mb, 2*mb).  This ensures the
+    // leading quotient bit will land at position 52 below.
+    if (ma < mb) {
+        ma <<= 1;
+        er--;
+    }
+    // Handle the leading quotient bit explicitly.
+    u64 q = DMANT_LEAD;
+    u64 r = ma - mb;
+    // Compute 52 more fractional bits via standard shift-test-subtract.
+    for (int i = 51; i >= 0; i--) {
         r <<= 1;
-        q <<= 1;
         if (r >= mb) {
             r -= mb;
-            q |= 1;
+            q |= (1ULL << i);
         }
-    }
-    s16 er = ea - eb;
-    while (q & ~(DMANT_LEAD | DMANT_MASK)) {
-        q >>= 1;
-        er++;
-    }
-    while ((q & DMANT_LEAD) == 0 && q != 0) {
-        q <<= 1;
-        er--;
     }
     return dpack(sr, er, q);
 }

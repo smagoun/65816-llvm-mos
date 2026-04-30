@@ -23,8 +23,10 @@ asm() {
 cc() {
     local c="$1"
     local o="$OUT/$(basename "${c%.c}").o"
+    local extra=("${@:2}")
     echo "  CC  $(basename "$c")"
     "$CLANG" -target w65816 -O2 -ffunction-sections \
+        "${extra[@]}" \
         -I"$PROJECT_ROOT/runtime/include" \
         -c "$c" -o "$o"
 }
@@ -33,6 +35,9 @@ asm "$SRC/crt0.s"
 asm "$SRC/libgcc.s"
 cc  "$SRC/libc.c"
 cc  "$SRC/softFloat.c"
-cc  "$SRC/softDouble.c"
+# softDouble.c needs -regalloc=fast: __muldf3's 64x64 -> 128 mul +
+# inlined alignment shifts overflows the greedy allocator on the
+# single-A target.
+cc  "$SRC/softDouble.c" -mllvm -regalloc=fast
 
 echo "runtime built: $(ls -1 "$OUT"/*.o | wc -l) objects"

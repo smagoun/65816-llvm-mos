@@ -55,6 +55,15 @@ def IMG5 : W65816Reg<21, "img5">, DwarfRegNum<[21]>;
 def IMG6 : W65816Reg<22, "img6">, DwarfRegNum<[22]>;
 def IMG7 : W65816Reg<23, "img7">, DwarfRegNum<[23]>;
 
+// DPF0 — pseudo-physreg modeling the i16 storage at DP $F0..$F1.
+// Used as the carrier for the highest 16 bits of an i64/double
+// return.  JSLpseudo Defs DPF0 so the SDAG combiner / scheduler
+// can't merge or reorder reads of it across calls; we plumb the
+// 4th return half via CopyFromReg(DPF0) in LowerCall, which lowers
+// to `LDA $F0` via copyPhysReg.  Never allocated to a vreg —
+// always a transient bridge from DP[$F0] to A.
+def DPF0 : W65816Reg<24, "dpf0">, DwarfRegNum<[24]>;
+
 //===----------------------------------------------------------------------===//
 //  Register Classes
 //===----------------------------------------------------------------------===//
@@ -89,6 +98,13 @@ def Wide16 : RegisterClass<"W65816", [i16], 16,
                                 IMG4, IMG5, IMG6, IMG7)>;
 
 def PtrRegs : RegisterClass<"W65816", [i16], 16, (add SP)>;
+
+// Single-register class for DPF0, the i64-return high-half carrier.
+// Not allocatable — only used as a CopyFromReg source in LowerCall;
+// copyPhysReg lowers DPF0 → A by emitting `LDA $F0`.
+def DPF0Reg : RegisterClass<"W65816", [i16], 16, (add DPF0)> {
+  let isAllocatable = 0;
+}
 
 // Single-register class for the processor status register, used for condition
 // code modeling.  Not currently allocatable.

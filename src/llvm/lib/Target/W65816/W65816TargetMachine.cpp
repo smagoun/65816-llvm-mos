@@ -14,6 +14,7 @@
 #include "W65816.h"
 #include "W65816MachineFunctionInfo.h"
 #include "TargetInfo/W65816TargetInfo.h"
+#include "llvm/CodeGen/MachineCSE.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
@@ -82,16 +83,19 @@ public:
   void addPreRegAlloc() override;
   void addPostRegAlloc() override;
   void addPreEmitPass() override;
+  void addMachineSSAOptimization() override;
 
-  // W65816's only 16-bit ALU register is A.  We use fast regalloc by
-  // default — always succeeds, ~30-50% bigger code than greedy in
-  // pathological cases but correctness is paramount.  Greedy fails
-  // outright on functions with 4+ simultaneously live i16 vregs (heap
-  // sift etc.).  TiedDefSpill (pre-RA) handles the tied-def-multi-use
-  // hazard for the sub-pattern that's frequent enough to matter.
+  // W65816's only 16-bit ALU register is A.  Greedy at -O1+ produces
+  // tight code; at -O0 (where optnone disables coalescing/CSE), greedy
+  // leaves spurious COPY pseudos that lower to STA dp / LDA dp pairs
+  // around modify-in-place ops (e.g. INA), miscompiling a + 1.  Use
+  // fast regalloc when the target framework signals unoptimized.
+  // TiedDefSpill (pre-RA) handles the tied-def-multi-use hazard for
+  // the sub-pattern that's frequent enough to matter at -O1+.
   //
-  FunctionPass *createTargetRegisterAllocator(bool /*Optimized*/) override {
-    return createGreedyRegisterAllocator();
+  FunctionPass *createTargetRegisterAllocator(bool Optimized) override {
+    return Optimized ? createGreedyRegisterAllocator()
+                     : createFastRegisterAllocator();
   }
 };
 
@@ -99,6 +103,24 @@ public:
 
 TargetPassConfig *W65816TargetMachine::createPassConfig(PassManagerBase &PM) {
   return new W65816PassConfig(*this, PM);
+}
+
+void W65816PassConfig::addMachineSSAOptimization() {
+  // MachineCSE incorrectly eliminates "redundant" CMP instructions when
+  // it sees an earlier identical CMP elsewhere in the function — the
+  // P (status) flag is considered "available", but on this target P is
+  // clobbered by every intervening LDA/STA/ADC, so the surviving Bxx
+  // ends up dispatching on stale flags.  We don't model `Uses=[P]` on
+  // Bxx because doing so causes regalloc/layout shifts that uncovered
+  // a different latent bug in vprintf.  Disabling the pass entirely
+  // is the lower-cost workaround until the Bxx-Uses=[P] regression is
+  // root-caused.  Caught by `printf("%d", n)` returning 0.
+  //
+  // Other SSA opts (early-tailduplication, opt-phis, dead-mi-elim,
+  // licm, machine-sink, peephole-opt, etc.) still run by chaining
+  // through the default impl — we just skip MachineCSE.
+  disablePass(&MachineCSELegacyID);
+  TargetPassConfig::addMachineSSAOptimization();
 }
 
 void W65816PassConfig::addPreRegAlloc() {
@@ -125,7 +147,11 @@ void W65816PassConfig::addPreEmitPass() {
   addPass(createW65816SpillToX());
   // Rewrite negative-Y indirect-Y stack-rel ops.  Must run BEFORE
   // BranchExpand because the rewrite expands one instruction into
-  // several and shifts branch distances.
+  // several and shifts branch distances.  The pass internally checks
+  // X-liveness and saves/restores X via DP $E0 when SpillToX has
+  // a value parked there; without that check, the rewrite's TAX
+  // would clobber spill-bridged values (caught by `addOff(p,i) {
+  // p[i-1] += p[i]; }` returning p[i-1] + &p[i-1] instead of +b).
   addPass(createW65816NegYIndY());
   // Branch expansion runs after that so the BRA introduced for long
   // conditional branches gets seen by SepRepCleanup (which can

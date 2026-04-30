@@ -92,6 +92,44 @@ void W65816InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
     BuildMI(MBB, I, DL, get(W65816::STA_DP)).addImm(dstImg);
     return;
   }
+  // X → IMGn / IMGn → X: STX dp / LDX dp.  Avoids the A-bridge that
+  // TAX/TXA would impose; critical for i32-first-arg signatures
+  // (live-in $a + $x) where bridging X via A clobbers $a's value
+  // before it can be saved.  Caught by udivmod and iterative qsort.
+  if (dstImg >= 0 && SrcReg == W65816::X) {
+    BuildMI(MBB, I, DL, get(W65816::STX_DP)).addImm(dstImg);
+    return;
+  }
+  if (DestReg == W65816::X && srcImg >= 0) {
+    BuildMI(MBB, I, DL, get(W65816::LDX_DP)).addImm(srcImg);
+    return;
+  }
+  // Y → IMGn / IMGn → Y: STY dp / LDY dp — symmetric.
+  if (dstImg >= 0 && SrcReg == W65816::Y) {
+    BuildMI(MBB, I, DL, get(W65816::STY_DP)).addImm(dstImg);
+    return;
+  }
+  if (DestReg == W65816::Y && srcImg >= 0) {
+    BuildMI(MBB, I, DL, get(W65816::LDY_DP)).addImm(srcImg);
+    return;
+  }
+  // DPF0 → A: emit `LDA $F0`.  DPF0 is the pseudo-physreg carrier
+  // for an i64-returning call's high 16 bits; LowerCall builds a
+  // CopyFromReg(DPF0) glued to the call so the SDAG combiner /
+  // scheduler can't merge or reorder reads across calls.
+  if (DestReg == W65816::A && SrcReg == W65816::DPF0) {
+    BuildMI(MBB, I, DL, get(W65816::LDA_DP)).addImm(0xF0);
+    return;
+  }
+  // A → DPF0: emit `STA $F0`.  Used by LowerReturn for the i64 high
+  // half; using a true direct-page store is critical because plain
+  // ISD::STORE with addr=0xF0 was lowering to `(d,s),y` indirect via
+  // DBR — which silently broke under DBR != 0 (e.g. after a bank
+  // switch).  STA dp uses D + dp directly, ignoring DBR.
+  if (DestReg == W65816::DPF0 && SrcReg == W65816::A) {
+    BuildMI(MBB, I, DL, get(W65816::STA_DP)).addImm(0xF0);
+    return;
+  }
   llvm_unreachable("W65816: cross-class copyPhysReg not yet implemented");
 }
 
@@ -101,8 +139,14 @@ void W65816InstrInfo::storeRegToStackSlot(
     MachineInstr::MIFlag Flags) const {
   // STAfi gets eliminated by W65816RegisterInfo::eliminateFrameIndex into
   // a real STA d,S.  Source is implicit A; emit the pseudo with the FI
-  // and zero offset.
+  // and zero offset.  When regalloc hands us a spill from X or Y, bridge
+  // through A (TXA / TYA) — same rationale as loadRegFromStackSlot.
   DebugLoc DL = MI != MBB.end() ? MI->getDebugLoc() : DebugLoc();
+  if (SrcReg == W65816::X || SrcReg == W65816::Y) {
+    unsigned XferOp = (SrcReg == W65816::X) ? W65816::TXA : W65816::TYA;
+    BuildMI(MBB, MI, DL, get(XferOp));
+    SrcReg = W65816::A;
+  }
   BuildMI(MBB, MI, DL, get(W65816::STAfi))
       .addReg(SrcReg, getKillRegState(isKill))
       .addFrameIndex(FrameIdx)
@@ -115,9 +159,30 @@ void W65816InstrInfo::loadRegFromStackSlot(MachineBasicBlock &MBB,
                                            const TargetRegisterClass *RC,
                                            Register VReg, unsigned SubReg,
                                            MachineInstr::MIFlag Flags) const {
-  // Mirror image of storeRegToStackSlot: emit LDAfi, which the frame
-  // index pass turns into LDA d,S.
+  // LDAfi only knows how to put the value in A.  If regalloc asks for
+  // a spill into X or Y, we have to bridge through A: LDA d,S then
+  // TAX / TAY.  Without this, the MIR has `$x = LDAfi` but the asm
+  // printer emits just `LDA d,S` (which writes A, not X) — a silent
+  // miscompile that surfaced as i64 subtract chains using stale X
+  // values for the second word (caught by udivmod's `a - q*b` mod
+  // computation).
   DebugLoc DL = MI != MBB.end() ? MI->getDebugLoc() : DebugLoc();
+  if (DestReg == W65816::A) {
+    BuildMI(MBB, MI, DL, get(W65816::LDAfi), DestReg)
+        .addFrameIndex(FrameIdx)
+        .addImm(0);
+    return;
+  }
+  if (DestReg == W65816::X || DestReg == W65816::Y) {
+    // Load via A, then transfer.  A is implicitly clobbered.
+    BuildMI(MBB, MI, DL, get(W65816::LDAfi), W65816::A)
+        .addFrameIndex(FrameIdx)
+        .addImm(0);
+    unsigned XferOp = (DestReg == W65816::X) ? W65816::TAX : W65816::TAY;
+    BuildMI(MBB, MI, DL, get(XferOp));
+    return;
+  }
+  // Fallback: assume A path (covers Acc16 / Wide16 vregs by class).
   BuildMI(MBB, MI, DL, get(W65816::LDAfi), DestReg)
       .addFrameIndex(FrameIdx)
       .addImm(0);

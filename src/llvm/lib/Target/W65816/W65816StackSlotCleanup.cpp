@@ -1217,6 +1217,13 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
         }
         if (MI.isCall()) break;
         if (MI.modifiesRegister(W65816::Y, TRI)) break;
+        // killsRegister: an instruction with `implicit killed $y` USES Y
+        // and that's the LAST use — Y is dead after.  We must NOT treat
+        // a subsequent LDY_Imm16 #N as redundant after a kill, because
+        // the held value is conceptually gone.  Caught by `addOff(p,i)
+        // { p[i-1] += p[i]; }` where LDY -2 ; LDA_indY (kills Y) ; ... ;
+        // LDY -2 ; STA_indY needs the second LDY to reinitialize Y.
+        if (MI.killsRegister(W65816::Y, TRI)) break;
         if (MI.isInlineAsm() || MI.isBranch() || MI.isReturn()) break;
         ++It;
       }

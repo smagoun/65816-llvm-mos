@@ -119,6 +119,13 @@ static bool allUsesAcceptWide(Register VReg,
 
 bool W65816WidenAcc16::runOnMachineFunction(MachineFunction &MF) {
   if (!MF.getRegInfo().getNumVirtRegs()) return false;
+  // At -O0 / optnone, register coalescing doesn't run, so the COPY we
+  // insert to bridge Acc16 → Wide16 doesn't get folded; instead it
+  // forces wide16 spills through DP-mapped slots that collide and
+  // produce miscompiles around modify-in-place ops (lda dp; inc a;
+  // sta dp; lda dp reads pre-inc value).  The promotion is purely a
+  // performance optimization, so skip it for optnone functions.
+  if (MF.getFunction().hasOptNone()) return false;
   MachineRegisterInfo &MRI = MF.getRegInfo();
   const W65816Subtarget &STI = MF.getSubtarget<W65816Subtarget>();
   const W65816InstrInfo *TII = STI.getInstrInfo();

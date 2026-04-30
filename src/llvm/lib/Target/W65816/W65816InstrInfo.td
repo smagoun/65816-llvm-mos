@@ -70,6 +70,7 @@ def W65816pushx : SDNode<"W65816ISD::PUSH_X", SDTNone,
                          [SDNPHasChain, SDNPInGlue, SDNPOutGlue,
                           SDNPSideEffect, SDNPMayStore]>;
 
+
 // SELECT_CC: takes (TVal, FVal, CC) plus a glue value carrying the
 // flags from a preceding W65816cmp.  Lowered by EmitInstrWithCustomInserter
 // into a CMP (already in the BB) + Bxx + diamond CFG + PHI.
@@ -1356,10 +1357,18 @@ def : Pat<(store
 // function doesn't have to know how it was called to choose its
 // return instruction.  A pseudo bridges the i16 symbol operand
 // to JSL_Long's 24-bit operand class.
+// Defs include DPF0 — every i64-returning libcall clobbers DP[$F0]
+// (it's the carrier for the highest 16 bits of the return).  The
+// LowerCall side captures the pre-call DPF0 via CopyFromReg(DPF0)
+// glued to the call so the SDAG combiner / scheduler can't merge
+// or reorder reads across calls.  Without DPF0 in Defs, plain
+// `getLoad(0xF0)` was being CSE'd across calls, leading to
+// `dmath = (a+b)*(a-b)` returning 4 instead of 16.
 let isCall = 1, hasSideEffects = 0, mayLoad = 0, mayStore = 0,
-    Defs = [A] in {
+    Defs = [A, DPF0] in {
 def JSLpseudo : W65816Pseudo<(outs), (ins i16imm:$dst),
                              "# JSLpseudo $dst", []>;
 }
+
 def : Pat<(W65816call (i16 tglobaladdr:$dst)),  (JSLpseudo tglobaladdr:$dst)>;
 def : Pat<(W65816call (i16 texternalsym:$dst)), (JSLpseudo texternalsym:$dst)>;

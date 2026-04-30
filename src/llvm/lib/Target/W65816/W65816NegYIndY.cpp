@@ -89,6 +89,31 @@ bool W65816NegYIndY::runOnMachineFunction(MachineFunction &MF) {
           continue;
         unsigned Disp = MI.getOperand(0).getImm() & 0xFF;
         DebugLoc DL = MI.getDebugLoc();
+        // X-liveness check: SpillToX may have stashed a value in X
+        // that's used after this rewrite.  If so, save X to DP $E1
+        // (libcall scratch high half — $E0 is reserved for the A-save
+        // dance in eliminateCallFramePseudoInstr) and restore after.
+        // Walk forward from MI looking for an X use without a prior
+        // X def; if found, X is live and we must preserve it.
+        bool XLive = false;
+        for (auto Scan = std::next(MachineBasicBlock::iterator(&MI));
+             Scan != MBB.end(); ++Scan) {
+          if (Scan->isDebugInstr()) continue;
+          bool xDef = false;
+          for (const MachineOperand &MO : Scan->operands()) {
+            if (!MO.isReg()) continue;
+            if (MO.getReg() == W65816::X) {
+              if (MO.isUse()) { XLive = true; break; }
+              if (MO.isDef()) xDef = true;
+            }
+          }
+          if (XLive || xDef) break;
+        }
+        if (XLive) {
+          // Save X to DP $E2 (don't use $E0 — that's the A-preserve
+          // slot in call-frame teardown and may be live).
+          BuildMI(MBB, MI, DL, TII->get(W65816::STX_DP)).addImm(0xE2);
+        }
         if (IsLDA) {
           // LDA disp,S ; CLC ; ADC #neg ; TAX ; LDA $0000,X
           BuildMI(MBB, MI, DL, TII->get(W65816::LDA_StackRel))
@@ -126,6 +151,10 @@ bool W65816NegYIndY::runOnMachineFunction(MachineFunction &MF) {
           BuildMI(MBB, MI, DL, TII->get(W65816::STA_AbsX))
               .addImm(0)
               .addReg(W65816::A, RegState::Implicit);
+        }
+        if (XLive) {
+          // Restore X from DP $E2.
+          BuildMI(MBB, MI, DL, TII->get(W65816::LDX_DP)).addImm(0xE2);
         }
         // Erase original LDY and the (sr,s),Y op.
         if (LastLDY) { LastLDY->eraseFromParent(); LastLDY = nullptr; }

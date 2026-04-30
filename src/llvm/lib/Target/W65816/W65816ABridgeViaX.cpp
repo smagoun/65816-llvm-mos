@@ -131,6 +131,7 @@ static bool clobbersImg(const MachineInstr &MI,
 
 bool W65816ABridgeViaX::runOnMachineFunction(MachineFunction &MF) {
   if (!MF.getRegInfo().getNumVirtRegs()) return false;
+  if (MF.getFunction().hasOptNone()) return false;
   MachineRegisterInfo &MRI = MF.getRegInfo();
   const W65816Subtarget &STI = MF.getSubtarget<W65816Subtarget>();
   const W65816InstrInfo *TII = STI.getInstrInfo();

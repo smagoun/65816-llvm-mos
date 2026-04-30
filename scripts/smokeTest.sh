@@ -1104,7 +1104,10 @@ int toInt(double x) { return (int)x; }
 double fromInt(int n) { return (double)n; }
 EOF
     "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cDblFile" -o "$oDblFile"
-    "$CLANG" --target=w65816 -O2 -ffunction-sections \
+    # softDouble.c uses -regalloc=fast because __muldf3's 64x64 -> 128
+    # multiply with the inlined alignment shifts overflows the greedy
+    # allocator's spill heuristics on the single-A target.
+    "$CLANG" --target=w65816 -O2 -ffunction-sections -mllvm -regalloc=fast \
         -c "$PROJECT_ROOT/runtime/src/softDouble.c" -o "$oSdFile"
     "$PROJECT_ROOT/tools/link816" -o "$binDblFile" \
         --text-base 0x8000 --map "$mapDblFile" \
@@ -1281,7 +1284,7 @@ int main(void) {
 }
 EOF
     "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cDblMame" -o "$oDblMame"
-    "$CLANG" --target=w65816 -O2 -ffunction-sections \
+    "$CLANG" --target=w65816 -O2 -ffunction-sections -mllvm -regalloc=fast \
         -c "$PROJECT_ROOT/runtime/src/softDouble.c" -o "$oSdMame"
     "$PROJECT_ROOT/tools/link816" -o "$binDblMame" \
         --text-base 0x1000 \
@@ -1402,7 +1405,7 @@ EOF
             -c "$PROJECT_ROOT/runtime/src/libc.c" -o "$oLibcF"
         "$CLANG" --target=w65816 -O2 -ffunction-sections \
             -c "$PROJECT_ROOT/runtime/src/softFloat.c" -o "$oSfF"
-        "$CLANG" --target=w65816 -O2 -ffunction-sections \
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -mllvm -regalloc=fast \
             -c "$PROJECT_ROOT/runtime/src/softDouble.c" -o "$oSdF"
         oCrt0F="$(mktemp --suffix=.o)"
         "$PROJECT_ROOT/tools/llvm-mos-build/bin/llvm-mc" -arch=w65816 \
@@ -1708,9 +1711,10 @@ EOF
         fi
         rm -f "$cP2File" "$oP2File" "$binP2File"
 
-        # Bubble sort with the loop form that compiles correctly
-        # (i=1..n; inner j+1<n-i+1).  The other form `i<n-1; j<n-i-1`
-        # has an outstanding compiler bug (#65); use this canary form.
+        # Canonical bubble sort.  Both this form (`i < n-1; j < n-i-1`)
+        # and the alternate form work after the BranchExpand bridge
+        # fix.  Catches a regression in either BranchExpand or
+        # TiedDefSpill if the conditional flow gets miscompiled.
         log "check: MAME runs bubble sort [4,1,3,2] → [1,2,3,4]"
         cBsFile="$(mktemp --suffix=.c)"
         oBsFile="$(mktemp --suffix=.o)"
@@ -1721,8 +1725,8 @@ __attribute__((noinline)) void switchToBank2(void) {
 }
 unsigned short data[4] = { 4, 1, 3, 2 };
 __attribute__((noinline)) void bubbleSort(unsigned short *arr, unsigned short n) {
-    for (unsigned short i = 1; i < n; i++) {
-        for (unsigned short j = 0; j + 1 < n - i + 1; j++) {
+    for (unsigned short i = 0; i < n - 1; i++) {
+        for (unsigned short j = 0; j < n - i - 1; j++) {
             if (arr[j] > arr[j+1]) {
                 unsigned short t = arr[j];
                 arr[j] = arr[j+1];
@@ -1752,8 +1756,507 @@ EOF
                   0x025004=0003 0x025006=0004 >/dev/null 2>&1; then
             die "MAME: bubbleSort([4,1,3,2]) != [1,2,3,4]"
         fi
-        rm -f "$cBsFile" "$oBsFile" "$binBsFile" \
-              "$oLibcF" "$oSfF" "$oSdF" "$oCrt0F"
+        rm -f "$cBsFile" "$oBsFile" "$binBsFile"
+
+        # printf("ABCDE") returns 5.  Canary for the BranchExpand
+        # leftover-BRA-Skip bug: without removing the original BRA
+        # after rewriting Bxx to INV_Bxx, the inserted Bridge MBB
+        # becomes unreachable and the conditional flow is lost.  Also
+        # exercises vprintf's main loop end-to-end (no varargs).
+        log "check: MAME runs printf('ABCDE') → 5 (BranchExpand bridge regression)"
+        cPfFile="$(mktemp --suffix=.c)"
+        oPfFile="$(mktemp --suffix=.o)"
+        binPfFile="$(mktemp --suffix=.bin)"
+        cat > "$cPfFile" <<'EOF'
+#include <stdio.h>
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+int main(void) {
+    int r = printf("ABCDE");
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = (unsigned short)r;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections \
+            -I"$PROJECT_ROOT/runtime/include" -c "$cPfFile" -o "$oPfFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binPfFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oPfFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
+                  "$binPfFile" 0x025000 0005 >/dev/null 2>&1; then
+            die "MAME: printf('ABCDE') != 5 (BranchExpand bridge regression)"
+        fi
+        rm -f "$cPfFile" "$oPfFile" "$binPfFile"
+
+        # parse('BCDE') with switch-on-spec — used to fail to link with
+        # PCREL8-out-of-range because long unconditional BRA didn't
+        # auto-relax to BRL.  W65816BranchExpand now force-promotes
+        # long BRA to BRL.
+        log "check: MAME runs nested-loop+multiply f(4) → 120 (regalloc + BRA-relax)"
+        cFnFile="$(mktemp --suffix=.c)"
+        oFnFile="$(mktemp --suffix=.o)"
+        binFnFile="$(mktemp --suffix=.bin)"
+        cat > "$cFnFile" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((noinline)) unsigned short f(unsigned short n) {
+    unsigned short s = 0;
+    for (unsigned short i = 0; i < n; i++)
+        for (unsigned short j = 0; j < n; j++)
+            s += i*n+j;
+    return s;
+}
+int main(void) {
+    unsigned short r = f(4);
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = r;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cFnFile" -o "$oFnFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binFnFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oFnFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
+                  "$binFnFile" 0x025000 0078 >/dev/null 2>&1; then
+            die "MAME: f(4) != 120 (regalloc + BRA-relax regression)"
+        fi
+        rm -f "$cFnFile" "$oFnFile" "$binFnFile"
+
+        # u64add through a noinline boundary — exercises the
+        # ADJCALLSTACKUP teardown's STA $E0 / LDA $E0 path that
+        # preserves Y across the SP-restore.  The earlier PLY*N/2
+        # implementation clobbered Y, so any i64 return came back
+        # with the last popped arg in Y instead of the sum's mid-high.
+        # Recursive u64 factorial — exercises __muldi3 + i64 ABI through
+        # a recursive noinline boundary.  20! = 0x21c3_677c_82b4_0000.
+        # Used to come back as garbage because __divmoddi4_stash read
+        # caller args from slot 4 when it was actually JSR-called from
+        # __muldi3 (so slot 4 was the JSL ret address byte, not a_mh).
+        # dadd through a noinline boundary — exercises __adddf3 + the
+        # full i64-return ABI through a real call.  The earlier soft-
+        # double smoke test ran `c = 1.5 + 2.5` inline, which clang
+        # constant-folds to a literal 0x4010... bit pattern — never
+        # actually executed __adddf3.  This one calls a noinline
+        # `dadd` so the libcall and the i64 ABI run end-to-end.
+        # printf("%d", n) — used to crash MAME entirely because MachineCSE
+        # eliminated the `if (isLong)` re-test of *fmt as a "redundant"
+        # CMP (it had matched an earlier identical CMP), and the
+        # surviving BNE then read whatever leftover P-flag state happened
+        # to be in P from the last spec-dispatch CMP.  Backend now
+        # disables MachineCSE entirely.
+        log "check: MAME runs printf('%%d %%d', 42, 99) chain (MachineCSE disable)"
+        cPdFile="$(mktemp --suffix=.c)"
+        oPdFile="$(mktemp --suffix=.o)"
+        binPdFile="$(mktemp --suffix=.bin)"
+        cat > "$cPdFile" <<'EOF'
+#include <stdio.h>
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((noinline)) int give42(void) { return 42; }
+int main(void) {
+    // vprintf returns the increment count: 1 per format spec, 1 per
+    // non-spec char.  "Hi %d ok\n" → H,i,' ',%d,' ',o,k,'\n' = 8.
+    int n = printf("Hi %d ok\n", give42());
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = (unsigned short)n;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections \
+            -I"$PROJECT_ROOT/runtime/include" -c \
+            "$cPdFile" -o "$oPdFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binPdFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oPdFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binPdFile" 0x025000 0008 \
+                  >/dev/null 2>&1; then
+            die "MAME: printf('Hi %d ok\\n', 42) != 8 (vprintf isLong / MachineCSE)"
+        fi
+        rm -f "$cPdFile" "$oPdFile" "$binPdFile"
+
+        log "check: MAME runs noinline dadd(1.5,2.5) → 4.0 (__adddf3 + i64 ABI)"
+        cDdFile="$(mktemp --suffix=.c)"
+        oDdFile="$(mktemp --suffix=.o)"
+        binDdFile="$(mktemp --suffix=.bin)"
+        cat > "$cDdFile" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((noinline)) double dadd(double a, double b) { return a + b; }
+int main(void) {
+    union { double d; unsigned short w[4]; } u;
+    u.d = dadd(1.5, 2.5);
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = u.w[0];
+    *(volatile unsigned short *)0x5002 = u.w[1];
+    *(volatile unsigned short *)0x5004 = u.w[2];
+    *(volatile unsigned short *)0x5006 = u.w[3];
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cDdFile" -o "$oDdFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binDdFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oDdFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binDdFile" --check \
+                  0x025000=0000 0x025002=0000 0x025004=0000 0x025006=4010 \
+                  >/dev/null 2>&1; then
+            die "MAME: noinline dadd(1.5,2.5) != 4.0 (i64-ABI through libcall)"
+        fi
+        rm -f "$cDdFile" "$oDdFile" "$binDdFile"
+
+        log "check: MAME runs fact_u64(20) → 0x21c3677c82b40000 (__muldi3 stash slots)"
+        cFkFile="$(mktemp --suffix=.c)"
+        oFkFile="$(mktemp --suffix=.o)"
+        binFkFile="$(mktemp --suffix=.bin)"
+        cat > "$cFkFile" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((noinline)) unsigned long long fact_u64(unsigned int n) {
+    if (n <= 1) return 1ULL;
+    return (unsigned long long)n * fact_u64(n - 1);
+}
+int main(void) {
+    unsigned long long r = fact_u64(20);
+    union { unsigned long long u; unsigned short w[4]; } u;
+    u.u = r;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = u.w[0];
+    *(volatile unsigned short *)0x5002 = u.w[1];
+    *(volatile unsigned short *)0x5004 = u.w[2];
+    *(volatile unsigned short *)0x5006 = u.w[3];
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cFkFile" -o "$oFkFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binFkFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oFkFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binFkFile" --check \
+                  0x025000=0000 0x025002=82b4 0x025004=677c 0x025006=21c3 \
+                  >/dev/null 2>&1; then
+            die "MAME: fact_u64(20) returned wrong bits (__muldi3 / stash slots)"
+        fi
+        rm -f "$cFkFile" "$oFkFile" "$binFkFile"
+
+        log "check: MAME runs u64add(0x3FF8...,0x4004...) → 0x7FFC... (call-up Y-preserve)"
+        cU64File="$(mktemp --suffix=.c)"
+        oU64File="$(mktemp --suffix=.o)"
+        binU64File="$(mktemp --suffix=.bin)"
+        cat > "$cU64File" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((noinline)) unsigned long long u64add(unsigned long long a, unsigned long long b) {
+    return a + b;
+}
+int main(void) {
+    unsigned long long c = u64add(0x3FF8000000000000ULL, 0x4004000000000000ULL);
+    union { unsigned long long u; unsigned short w[4]; } u;
+    u.u = c;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = u.w[0];
+    *(volatile unsigned short *)0x5002 = u.w[1];
+    *(volatile unsigned short *)0x5004 = u.w[2];
+    *(volatile unsigned short *)0x5006 = u.w[3];
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cU64File" -o "$oU64File"
+        "$PROJECT_ROOT/tools/link816" -o "$binU64File" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oU64File" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binU64File" --check \
+                  0x025000=0000 0x025002=0000 0x025004=0000 0x025006=7ffc \
+                  >/dev/null 2>&1; then
+            die "MAME: u64add through noinline returned wrong middle halves (call-up Y-clobber)"
+        fi
+        rm -f "$cU64File" "$oU64File" "$binU64File"
+
+        log "check: MAME runs addOff(p,1) p[0]+=p[1] → 12 (StackSlotCleanup killed-Y respect)"
+        cAofFile="$(mktemp --suffix=.c)"
+        oAofFile="$(mktemp --suffix=.o)"
+        binAofFile="$(mktemp --suffix=.bin)"
+        cat > "$cAofFile" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((noinline)) short addOff(short *p, short i) {
+    short b = p[i];
+    p[i-1] = p[i-1] + b;
+    return p[i-1];
+}
+int main(void) {
+    short stk[2] = { 5, 7 };
+    short r = addOff(stk, 1);
+    short s0 = stk[0];
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = (unsigned short)r;
+    *(volatile unsigned short *)0x5002 = (unsigned short)s0;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cAofFile" -o "$oAofFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binAofFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oAofFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
+                  "$binAofFile" --check 0x025000=000c 0x025002=000c \
+                  >/dev/null 2>&1; then
+            die "MAME: addOff p[i-1]+=p[i] returned wrong store (NegYIndY/X-clobber or LDY-erase)"
+        fi
+        rm -f "$cAofFile" "$oAofFile" "$binAofFile"
+
+        log "check: MAME runs sqr(10) → 100 (frame-less ADJCALLSTACKUP must emit PLY)"
+        cSqrFile="$(mktemp --suffix=.c)"
+        oSqrFile="$(mktemp --suffix=.o)"
+        binSqrFile="$(mktemp --suffix=.bin)"
+        cat > "$cSqrFile" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((noinline)) unsigned short sqr(unsigned short x) { return x * x; }
+int main(void) {
+    unsigned short r = sqr(10);
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = r;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cSqrFile" -o "$oSqrFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binSqrFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oSqrFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
+                  "$binSqrFile" --check 0x025000=0064 >/dev/null 2>&1; then
+            die "MAME: sqr(10) crashed or != 100 (ADJCALLSTACKUP not emitting PLY for frame-less)"
+        fi
+        rm -f "$cSqrFile" "$oSqrFile" "$binSqrFile"
+
+        log "check: MAME runs ddiv(8.0,4.0) → 2.0 (__divdf3 algorithm fix)"
+        cDdvFile="$(mktemp --suffix=.c)"
+        oDdvFile="$(mktemp --suffix=.o)"
+        binDdvFile="$(mktemp --suffix=.bin)"
+        cat > "$cDdvFile" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((noinline)) double ddiv(double a, double b) { return a / b; }
+int main(void) {
+    union { double d; unsigned short w[4]; } u;
+    u.d = ddiv(8.0, 4.0);
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = u.w[0];
+    *(volatile unsigned short *)0x5002 = u.w[1];
+    *(volatile unsigned short *)0x5004 = u.w[2];
+    *(volatile unsigned short *)0x5006 = u.w[3];
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cDdvFile" -o "$oDdvFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binDdvFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oDdvFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
+                  "$binDdvFile" --check 0x025000=0000 0x025002=0000 \
+                  0x025004=0000 0x025006=4000 >/dev/null 2>&1; then
+            die "MAME: ddiv(8,4) != 2.0 (__divdf3 long-division bug)"
+        fi
+        rm -f "$cDdvFile" "$oDdvFile" "$binDdvFile"
+
+        log "check: MAME runs Newton-iter loop → high-half ~1.41 (BranchExpand self-loop BRA fix)"
+        cSqFile="$(mktemp --suffix=.c)"
+        oSqFile="$(mktemp --suffix=.o)"
+        binSqFile="$(mktemp --suffix=.bin)"
+        # 3-iter Newton-method sqrt with a counted for-loop (the loop-back
+        # BRA is a self-loop, which the BranchExpand distance estimator
+        # used to report as 0 bytes, so it never promoted to BRL even
+        # when the loop body grew well past +/-128 bytes).
+        cat > "$cSqFile" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((noinline)) double sqrt3(double x) {
+    double g = x * 0.5;
+    for (unsigned short i = 0; i < 3; i++)
+        g = (g + x / g) * 0.5;
+    return g;
+}
+int main(void) {
+    union { double d; unsigned short w[4]; } u;
+    u.d = sqrt3(2.0);
+    switchToBank2();
+    // Only the high half is precision-stable (low halves vary slightly
+    // due to truncation vs round-to-nearest in __divdf3).  Verify just
+    // the high half — that's enough to prove the self-loop BRA was
+    // promoted (the link would have failed otherwise) and __divdf3 is
+    // converging to the right magnitude.
+    *(volatile unsigned short *)0x5006 = u.w[3];
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cSqFile" -o "$oSqFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binSqFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oSqFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
+                  "$binSqFile" --check 0x025006=3ff6 >/dev/null 2>&1; then
+            die "MAME: sqrt3(2.0) high half wrong (self-loop BRA / __divdf3)"
+        fi
+        rm -f "$cSqFile" "$oSqFile" "$binSqFile"
+
+        log "check: MAME runs -O0 addOne(7) → 8 (lda-overwrite-immediate fix; fast regalloc)"
+        cO0File="$(mktemp --suffix=.c)"
+        oO0File="$(mktemp --suffix=.o)"
+        binO0File="$(mktemp --suffix=.bin)"
+        cat > "$cO0File" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+unsigned short addOne(unsigned short a) { return a + 1; }
+int main(void) {
+    unsigned short r = addOne(7);
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = r;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O0 -ffunction-sections -c \
+            "$cO0File" -o "$oO0File"
+        "$PROJECT_ROOT/tools/link816" -o "$binO0File" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oO0File" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
+                  "$binO0File" --check 0x025000=0008 >/dev/null 2>&1; then
+            die "MAME: -O0 addOne(7) != 8 (lda overwrite immediate / regalloc choice)"
+        fi
+        rm -f "$cO0File" "$oO0File" "$binO0File"
+
+        log "check: MAME runs bubble sort with mySwap helper [4,1,3,2] → [1,2,3,4] (greedy across helper-call)"
+        cBshFile="$(mktemp --suffix=.c)"
+        oBshFile="$(mktemp --suffix=.o)"
+        binBshFile="$(mktemp --suffix=.bin)"
+        cat > "$cBshFile" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+unsigned short bsdata[4] = { 4, 1, 3, 2 };
+__attribute__((noinline)) void mySwap(unsigned short *a, unsigned short *b) {
+    unsigned short t = *a; *a = *b; *b = t;
+}
+__attribute__((noinline)) void mySort(unsigned short *arr, unsigned short n) {
+    for (unsigned short i = 0; i < n - 1; i++)
+        for (unsigned short j = 0; j < n - i - 1; j++)
+            if (arr[j] > arr[j+1])
+                mySwap(&arr[j], &arr[j+1]);
+}
+int main(void) {
+    mySort(bsdata, 4);
+    unsigned short d0 = bsdata[0], d1 = bsdata[1], d2 = bsdata[2], d3 = bsdata[3];
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = d0;
+    *(volatile unsigned short *)0x5002 = d1;
+    *(volatile unsigned short *)0x5004 = d2;
+    *(volatile unsigned short *)0x5006 = d3;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cBshFile" -o "$oBshFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binBshFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oBshFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
+                  "$binBshFile" --check 0x025000=0001 0x025002=0002 \
+                  0x025004=0003 0x025006=0004 >/dev/null 2>&1; then
+            die "MAME: mySort with mySwap helper miscompiled (greedy regalloc across call)"
+        fi
+        rm -f "$cBshFile" "$oBshFile" "$binBshFile"
+
+        log "check: MAME runs dmul(8.0,2.0) AFTER bank-switch → 16.0 (DPF0 store + __muldf3)"
+        cDmFile="$(mktemp --suffix=.c)"
+        oDmFile="$(mktemp --suffix=.o)"
+        binDmFile="$(mktemp --suffix=.bin)"
+        cat > "$cDmFile" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((noinline)) double dmul(double a, double b) { return a * b; }
+int main(void) {
+    union { double d; unsigned short w[4]; } u;
+    switchToBank2();
+    u.d = dmul(8.0, 2.0);
+    *(volatile unsigned short *)0x5000 = u.w[0];
+    *(volatile unsigned short *)0x5002 = u.w[1];
+    *(volatile unsigned short *)0x5004 = u.w[2];
+    *(volatile unsigned short *)0x5006 = u.w[3];
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cDmFile" -o "$oDmFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binDmFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oDmFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binDmFile" --check \
+                  0x025000=0000 0x025002=0000 0x025004=0000 0x025006=4030 \
+                  >/dev/null 2>&1; then
+            die "MAME: dmul(8,2) under DBR=2 produced wrong bits (DPF0 store / __muldf3)"
+        fi
+        rm -f "$cDmFile" "$oDmFile" "$binDmFile"
+
+        log "check: MAME runs dmath = (a+b)*(a-b), 5,3 → 16.0 (chained libcall ABI)"
+        cDmaFile="$(mktemp --suffix=.c)"
+        oDmaFile="$(mktemp --suffix=.o)"
+        binDmaFile="$(mktemp --suffix=.bin)"
+        cat > "$cDmaFile" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((noinline)) double dadd(double a, double b) { return a + b; }
+__attribute__((noinline)) double dsub(double a, double b) { return a - b; }
+__attribute__((noinline)) double dmul(double a, double b) { return a * b; }
+__attribute__((noinline)) double dmath(double a, double b) {
+    return dmul(dadd(a, b), dsub(a, b));
+}
+int main(void) {
+    union { double d; unsigned short w[4]; } u;
+    u.d = dmath(5.0, 3.0);
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = u.w[0];
+    *(volatile unsigned short *)0x5002 = u.w[1];
+    *(volatile unsigned short *)0x5004 = u.w[2];
+    *(volatile unsigned short *)0x5006 = u.w[3];
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cDmaFile" -o "$oDmaFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binDmaFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oDmaFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binDmaFile" --check \
+                  0x025000=0000 0x025002=0000 0x025004=0000 0x025006=4030 \
+                  >/dev/null 2>&1; then
+            die "MAME: dmath(5,3) returned wrong high half (DP[\$F0] CSE across libcalls)"
+        fi
+        rm -f "$cDmaFile" "$oDmaFile" "$binDmaFile"
+
+        rm -f "$oLibcF" "$oSfF" "$oSdF" "$oCrt0F"
     else
         warn "MAME or apple2gs ROMs not installed; skipping end-to-end test"
     fi
