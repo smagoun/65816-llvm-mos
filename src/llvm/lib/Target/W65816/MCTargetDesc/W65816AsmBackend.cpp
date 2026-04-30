@@ -16,13 +16,18 @@
 #include "MCTargetDesc/W65816MCTargetDesc.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/MC/MCAsmBackend.h"
+#include "llvm/MC/MCAssembler.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCELFObjectWriter.h"
+#include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCObjectWriter.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/MCTargetOptions.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
+
+// W65816::BRA / W65816::BRL opcodes are exported by W65816MCTargetDesc.h
+// (which already includes the generated header).
 
 using namespace llvm;
 
@@ -119,6 +124,48 @@ public:
     for (uint64_t I = 0; I < Count; ++I)
       OS << char(0xEA);
     return true;
+  }
+
+  // ----------------------------------------------------------------
+  // Relaxation: BRA (signed-8 displacement) -> BRL (signed-16).  When
+  // the assembler determines that a forward/backward BRA's target lies
+  // beyond +/-128 bytes, it asks us first via mayNeedRelaxation /
+  // fixupNeedsRelaxation, then via relaxInstruction to materialise the
+  // longer form.  Both BRA (0x80 dd) and BRL (0x82 dd dd) have the
+  // same operand semantics (PC-relative) so the rewrite is just an
+  // opcode swap with the fixup kind upgraded from fixup_8_pcrel to
+  // fixup_16_pcrel.
+  //
+  // We do NOT relax conditional Bxx instructions yet: the 65816 has
+  // no long conditional branch, so the standard trick is to invert
+  // and span: `BNE l: ... -> BEQ skip; BRL l; skip:`.  That requires
+  // emitting two instructions in place of one and shifting all
+  // subsequent fixup offsets, which the layered MCAsmBackend API
+  // doesn't support cleanly.  A higher-level codegen pass (or a
+  // pre-emit MIR pass) is the right place for that.  Until then,
+  // out-of-range conditional branches still error out via the
+  // applyFixup diagnostic above.
+  bool mayNeedRelaxation(unsigned Opcode, ArrayRef<MCOperand> Operands,
+                         const MCSubtargetInfo &STI) const override {
+    return Opcode == W65816::BRA;
+  }
+
+  bool fixupNeedsRelaxationAdvanced(const MCFragment &F, const MCFixup &Fixup,
+                                    const MCValue &Target, uint64_t Value,
+                                    bool Resolved) const override {
+    if (Fixup.getKind() != W65816::fixup_8_pcrel)
+      return false;
+    int64_t Signed = static_cast<int64_t>(Value);
+    return Signed < -128 || Signed > 127;
+  }
+
+  void relaxInstruction(MCInst &Inst,
+                        const MCSubtargetInfo &STI) const override {
+    if (Inst.getOpcode() == W65816::BRA) {
+      Inst.setOpcode(W65816::BRL);
+      // Operand stays the same (the symbol/expression).  The encoder
+      // will pick the BRL encoding (3 bytes) and emit fixup_16_pcrel.
+    }
   }
 };
 

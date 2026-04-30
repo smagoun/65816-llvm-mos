@@ -30,6 +30,8 @@
 #include "W65816InstrInfo.h"
 #include "W65816Subtarget.h"
 #include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
@@ -76,6 +78,60 @@ static bool referencesFrameIndex(const MachineInstr &MI, int FI) {
     if (MO.isFI() && MO.getIndex() == FI)
       return true;
   return false;
+}
+
+// Sentinel for "no match" returned by matchAccSlotOp.  We can't use
+// -1 because FrameIndex numbers for *fixed* (caller-arg) slots are
+// negative — fixed-stack.0 is -1, fixed-stack.1 is -2, etc.  Earlier
+// passes that did `if (slot < 0) continue;` were silently bailing on
+// every legitimate fixed-slot LDA/STA, missing many cross-arg-slot
+// optimisation opportunities.
+static constexpr int NO_SLOT_MATCH = INT_MIN;
+
+// If MI matches `OP $a, FI, 0` where OP == ExpectedOpc, returns the slot
+// index (which may be negative for fixed-stack args); else NO_SLOT_MATCH.
+// Callers must compare against NO_SLOT_MATCH, NOT against `< 0`.
+static int matchAccSlotOp(const MachineInstr &MI, unsigned ExpectedOpc) {
+  if (MI.getOpcode() != ExpectedOpc ||
+      MI.getNumOperands() < 3 ||
+      !MI.getOperand(0).isReg() || MI.getOperand(0).getReg() != W65816::A ||
+      !MI.getOperand(1).isFI() ||
+      !MI.getOperand(2).isImm() || MI.getOperand(2).getImm() != 0)
+    return NO_SLOT_MATCH;
+  return MI.getOperand(1).getIndex();
+}
+
+// Returns true if Opc is a commutative *_fi pseudo (the load-fold form
+// where operand 2 is the FI).  ADD/AND/OR/EOR / ADCE all qualify; SBC
+// and CMP are non-commutative.
+static bool isCommutativeFiOp(unsigned Opc) {
+  return Opc == W65816::ADCfi || Opc == W65816::ADCEfi ||
+         Opc == W65816::ANDfi || Opc == W65816::ORAfi ||
+         Opc == W65816::EORfi;
+}
+
+// If MI is a commutative *_fi op of the canonical shape `OPfi $a (tied), slot, 0`
+// matching slot SlotB, returns true.  Used to recognise the OPfi at the
+// end of a *_RR inserter expansion.
+static bool matchCommutativeFiOpOnSlot(const MachineInstr &MI, int SlotB) {
+  if (!isCommutativeFiOp(MI.getOpcode()))
+    return false;
+  if (MI.getNumOperands() < 4 ||
+      !MI.getOperand(0).isReg() || MI.getOperand(0).getReg() != W65816::A ||
+      !MI.getOperand(2).isFI() || MI.getOperand(2).getIndex() != SlotB ||
+      !MI.getOperand(3).isImm() || MI.getOperand(3).getImm() != 0)
+    return false;
+  return true;
+}
+
+// Advance It past debug instructions; returns true if landed on a real
+// instruction in the block.  Templated because callers mix iterator and
+// instr_iterator depending on how they got here.
+template <class IterT>
+static bool advancePastDebug(MachineBasicBlock &MBB, IterT &It) {
+  while (It != MBB.end() && It->isDebugInstr())
+    ++It;
+  return It != MBB.end();
 }
 
 // Match `STAfi reg1, FI, 0; ... ; STAfi reg2, FI, 0` (kill via overwrite)
@@ -197,6 +253,819 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
   const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();
   bool Changed = false;
 
+  // Pass -4: redundant pointer respill.  Pattern that the LDAptrOff +
+  // STAptrOff inserter pair emits when the same pointer is used for
+  // both a load and a store within a loop body:
+  //
+  //   LDAfi slot_c        ; reload p from its slot (slot_c = p's home)
+  //   STAfi slot_A        ; spill p to slot_A (for the indirect Y-load)
+  //   ... LDA (slot_A,Y) ; INC ...
+  //   LDAfi slot_c        ; reload p again (same source!)
+  //   STAfi slot_B        ; spill p to slot_B (for the indirect Y-store)
+  //   ...; STA (slot_B),Y
+  //
+  // M[slot_A] and M[slot_B] both hold p — equal.  We can redirect any
+  // later use of slot_B to slot_A and drop the LDA+STA pair.  The
+  // saving is 2 insns per affected indirect-pair (4 cycles).  Only
+  // safe if slot_A wasn't written in between (it isn't — no STAfi to
+  // slot_A appears in the loop) and the second LDA reloads from the
+  // SAME source slot_c.
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 8> Ldas;
+    for (MachineInstr &MI : MBB)
+      if (MI.getOpcode() == W65816::LDAfi)
+        Ldas.push_back(&MI);
+    SmallPtrSet<MachineInstr *, 8> Erased;
+    for (MachineInstr *Lda1 : Ldas) {
+      if (Erased.count(Lda1)) continue;
+      int SlotC = matchAccSlotOp(*Lda1, W65816::LDAfi);
+      if (SlotC == NO_SLOT_MATCH) continue;
+      auto It = std::next(Lda1->getIterator());
+      if (!advancePastDebug(MBB, It)) continue;
+      // Step 2: STAfi slotA.
+      int SlotA = matchAccSlotOp(*It, W65816::STAfi);
+      if (SlotA == NO_SLOT_MATCH || SlotA == SlotC) continue;
+      // Walk forward looking for LDAfi slotC again, with no STAfi
+      // slotA / slotC in between.
+      auto Walker = std::next(It);
+      MachineInstr *Lda2 = nullptr;
+      while (Walker != MBB.end()) {
+        MachineInstr &MI = *Walker;
+        if (MI.isDebugInstr()) { ++Walker; continue; }
+        if (MI.isCall() || MI.isInlineAsm() || MI.isBranch() ||
+            MI.isReturn())
+          break;
+        // STA to slotA or slotC: M might no longer hold the same value.
+        if (MI.getOpcode() == W65816::STAfi &&
+            MI.getNumOperands() >= 2 && MI.getOperand(1).isFI()) {
+          int Slot = MI.getOperand(1).getIndex();
+          if (Slot == SlotA || Slot == SlotC) break;
+        }
+        // Found another LDA from slotC?
+        if (matchAccSlotOp(MI, W65816::LDAfi) == SlotC) {
+          Lda2 = &MI;
+          break;
+        }
+        ++Walker;
+      }
+      if (!Lda2) continue;
+      auto It2 = std::next(Lda2->getIterator());
+      if (!advancePastDebug(MBB, It2)) continue;
+      // Step 4: STAfi slotB.
+      int SlotB = matchAccSlotOp(*It2, W65816::STAfi);
+      if (SlotB == NO_SLOT_MATCH || SlotB == SlotA || SlotB == SlotC) continue;
+      MachineInstr &Sta2 = *It2;
+      // Walk further to find the indirect use (LDAfi_indY / STAfi_indY)
+      // referencing slotB.  Bail on STA to slotA before then.
+      auto It3 = std::next(Sta2.getIterator());
+      bool Rewrote = false;
+      while (It3 != MBB.end()) {
+        MachineInstr &MI = *It3;
+        if (MI.isDebugInstr()) { ++It3; continue; }
+        if (MI.isCall() || MI.isBranch() || MI.isReturn() ||
+            MI.isInlineAsm())
+          break;
+        // Slot A or C overwritten — bail.
+        if (MI.getOpcode() == W65816::STAfi &&
+            MI.getNumOperands() >= 2 && MI.getOperand(1).isFI()) {
+          int Slot = MI.getOperand(1).getIndex();
+          if (Slot == SlotA || Slot == SlotC) break;
+        }
+        // Indirect-Y operand: operand 1 (load) or 1 (store) holds
+        // the FI pointer slot.  Match LDAfi_indY/STAfi_indY using
+        // slotB and rewrite to slotA.
+        if (MI.getOpcode() == W65816::LDAfi_indY ||
+            MI.getOpcode() == W65816::STAfi_indY) {
+          // Operand layout: LDAfi_indY (outs Acc16:$dst) (ins memfi:$p);
+          // STAfi_indY (outs) (ins Acc16:$src, memfi:$p).  memfi is
+          // (FI, imm-offset).  Find the FI operand.
+          for (unsigned i = 0; i < MI.getNumOperands(); ++i) {
+            if (MI.getOperand(i).isFI() &&
+                MI.getOperand(i).getIndex() == SlotB) {
+              MI.getOperand(i).setIndex(SlotA);
+              Rewrote = true;
+              break;
+            }
+          }
+          // Stop after first indirect-Y rewrite — Lda2/Sta2 elimination
+          // still needs Pass 2 (dead store).
+          if (Rewrote) break;
+        }
+        ++It3;
+      }
+      if (Rewrote) {
+        // Mark Lda2 as erased so the outer worklist iteration skips
+        // it (it's an LDAfi and was added to Ldas).  Sta2 isn't in
+        // any worklist so erasing it directly is safe.
+        Erased.insert(Lda2);
+        Lda2->eraseFromParent();
+        Sta2.eraseFromParent();
+        Changed = true;
+      }
+    }
+  }
+
+  // Pass -4b: redundant pair of consecutive STAfi.  Pattern:
+  //
+  //   STAfi $a, slotA, 0
+  //   STAfi $a, slotB, 0     ; same value, different slot
+  //   ... use slotB as indirect-Y address ...
+  //
+  // Both STAs spill $a's current value, so M[slotA] == M[slotB].  We
+  // can rewrite later indirect-Y uses of slotB to slotA and drop the
+  // second STA.  Pattern shows up when an i32 pointer is loaded via
+  // two indirect-Y reads (offsets 0 and 2); the inserter spills the
+  // pointer twice (once per access).
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 8> Stas;
+    for (MachineInstr &MI : MBB)
+      if (MI.getOpcode() == W65816::STAfi)
+        Stas.push_back(&MI);
+    SmallPtrSet<MachineInstr *, 8> Erased;
+    for (MachineInstr *Sta1 : Stas) {
+      if (Erased.count(Sta1)) continue;
+      int SlotA = matchAccSlotOp(*Sta1, W65816::STAfi);
+      if (SlotA == NO_SLOT_MATCH) continue;
+      auto It = std::next(Sta1->getIterator());
+      if (!advancePastDebug(MBB, It)) continue;
+      // Step 2: another STAfi $a, slotB.
+      int SlotB = matchAccSlotOp(*It, W65816::STAfi);
+      if (SlotB == NO_SLOT_MATCH || SlotB == SlotA) continue;
+      MachineInstr &Sta2 = *It;
+      // Walk forward redirecting EVERY slotB reference to slotA, until
+      // we hit a write to slotA (kills the equivalence) or a slotB write
+      // (re-binds slotB to a new value).  Bail on calls/branches/asm.
+      // Track whether we rewrote anything; if so, drop Sta2.
+      auto It2 = std::next(Sta2.getIterator());
+      bool Rewrote = false;
+      while (It2 != MBB.end()) {
+        MachineInstr &MI = *It2;
+        if (MI.isDebugInstr()) { ++It2; continue; }
+        if (MI.isCall() || MI.isBranch() || MI.isReturn() ||
+            MI.isInlineAsm()) break;
+        // STA to slotA changes M[slotA]; M[slotA] no longer equals
+        // M[slotB] — bail (any further slotB ref reads the unchanged
+        // M[slotB], which is now distinct).
+        if (MI.getOpcode() == W65816::STAfi &&
+            MI.getNumOperands() >= 2 && MI.getOperand(1).isFI() &&
+            MI.getOperand(1).getIndex() == SlotA)
+          break;
+        // STA to slotB rebinds slotB; subsequent reads of slotB read
+        // the new value, not slotA.  Stop here — the redirects we've
+        // done so far are still valid (they read the pre-write value).
+        bool StaToB = (MI.getOpcode() == W65816::STAfi ||
+                       MI.getOpcode() == W65816::STA8fi) &&
+                      MI.getNumOperands() >= 2 && MI.getOperand(1).isFI() &&
+                      MI.getOperand(1).getIndex() == SlotB;
+        if (StaToB) break;
+        // Any *fi op or indirect-Y referencing slotB → redirect.
+        if (MI.getOpcode() == W65816::LDAfi_indY ||
+            MI.getOpcode() == W65816::STAfi_indY ||
+            MI.getOpcode() == W65816::LDAfi ||
+            MI.getOpcode() == W65816::ADCfi ||
+            MI.getOpcode() == W65816::ADCEfi ||
+            MI.getOpcode() == W65816::SBCfi ||
+            MI.getOpcode() == W65816::SBCEfi ||
+            MI.getOpcode() == W65816::ANDfi ||
+            MI.getOpcode() == W65816::ORAfi ||
+            MI.getOpcode() == W65816::EORfi ||
+            MI.getOpcode() == W65816::CMPfi) {
+          for (unsigned i = 0; i < MI.getNumOperands(); ++i) {
+            if (MI.getOperand(i).isFI() &&
+                MI.getOperand(i).getIndex() == SlotB) {
+              MI.getOperand(i).setIndex(SlotA);
+              Rewrote = true;
+              break;
+            }
+          }
+        }
+        ++It2;
+      }
+      // Drop Sta2 only if slotB has no remaining references anywhere
+      // in the function — otherwise we'd break a use we couldn't see.
+      // (Sta1 stays; SlotA still has the value, and Sta1 is its def.)
+      if (Rewrote) {
+        bool SlotBStillUsed = false;
+        for (MachineBasicBlock &MBBO : MF) {
+          for (MachineInstr &MIO : MBBO) {
+            if (&MIO == &Sta2) continue;
+            for (const MachineOperand &MO : MIO.operands()) {
+              if (MO.isFI() && MO.getIndex() == SlotB) {
+                SlotBStillUsed = true; break;
+              }
+            }
+            if (SlotBStillUsed) break;
+          }
+          if (SlotBStillUsed) break;
+        }
+        if (!SlotBStillUsed) {
+          Erased.insert(&Sta2);
+          Sta2.eraseFromParent();
+        }
+        Changed = true;
+      }
+    }
+  }
+
+  // Pass -4c: redundant single pointer respill.  Pattern:
+  //
+  //   LDAfi $a, slotC, 0    ; A = M[slotC] (slotC is "p")
+  //   STAfi $a, slotB, 0    ; slotB = M[slotC] = "p"
+  //   ... non-A-clobbering, no STA to slotC ...
+  //   LDAfi_indY/STAfi_indY ..., slotB, 0
+  //
+  // M[slotB] just mirrors M[slotC], so the indirect-Y access can read
+  // slotC directly.  After the rewrite, if slotB has no remaining uses
+  // in the MBB, the LDA+STA respill is dead and we erase both.  This is
+  // the loop-counter / pointer-iteration shape that Pass -4 (the
+  // double-respill variant) doesn't catch when only one indirect-Y
+  // happens before the pointer increment.
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 8> Ldas;
+    for (MachineInstr &MI : MBB)
+      if (MI.getOpcode() == W65816::LDAfi)
+        Ldas.push_back(&MI);
+    SmallPtrSet<MachineInstr *, 8> Erased;
+    for (MachineInstr *Lda : Ldas) {
+      if (Erased.count(Lda)) continue;
+      int SlotC = matchAccSlotOp(*Lda, W65816::LDAfi);
+      if (SlotC == NO_SLOT_MATCH) continue;
+      auto It = std::next(Lda->getIterator());
+      if (!advancePastDebug(MBB, It)) continue;
+      int SlotB = matchAccSlotOp(*It, W65816::STAfi);
+      if (SlotB == NO_SLOT_MATCH || SlotB == SlotC) continue;
+      MachineInstr &Sta = *It;
+      // Walk forward through the MBB collecting all indirect-Y uses of
+      // slotB (LDAfi_indY / STAfi_indY referencing it as the pointer
+      // operand).  Bail if we see any *other* reference to slotB (a
+      // direct LDAfi/STAfi/etc.) — that means the slot has uses other
+      // than as an indirect-Y pointer and we can't safely rewrite all
+      // of them.  Also bail on STA to slotC (kills the equivalence).
+      SmallVector<MachineInstr *, 4> IndYUses;
+      bool OtherUse = false;
+      auto It2 = std::next(Sta.getIterator());
+      while (It2 != MBB.end()) {
+        MachineInstr &MI = *It2;
+        if (MI.isDebugInstr()) { ++It2; continue; }
+        if (MI.isCall() || MI.isBranch() || MI.isReturn() ||
+            MI.isInlineAsm()) break;
+        if (MI.getOpcode() == W65816::STAfi &&
+            MI.getNumOperands() >= 2 && MI.getOperand(1).isFI() &&
+            MI.getOperand(1).getIndex() == SlotC)
+          break;
+        bool IsIndY = (MI.getOpcode() == W65816::LDAfi_indY ||
+                       MI.getOpcode() == W65816::STAfi_indY);
+        bool RefsSlotB = false;
+        for (unsigned i = 0; i < MI.getNumOperands(); ++i) {
+          if (MI.getOperand(i).isFI() &&
+              MI.getOperand(i).getIndex() == SlotB) {
+            RefsSlotB = true;
+            break;
+          }
+        }
+        if (RefsSlotB) {
+          if (IsIndY)
+            IndYUses.push_back(&MI);
+          else
+            { OtherUse = true; break; }
+        }
+        ++It2;
+      }
+      if (OtherUse || IndYUses.empty()) continue;
+      // After IndYUses, scan rest of MBB for any further reference to
+      // slotB; if none, all uses of slotB are in our IndYUses list and
+      // we can safely redirect them all + erase the LDA+STA.
+      auto LastIt = std::next(IndYUses.back()->getIterator());
+      bool LaterUse = false;
+      for (auto It3 = LastIt; It3 != MBB.end(); ++It3) {
+        for (const MachineOperand &MO : It3->operands()) {
+          if (MO.isFI() && MO.getIndex() == SlotB) { LaterUse = true; break; }
+        }
+        if (LaterUse) break;
+      }
+      if (LaterUse) continue;
+      // Apply rewrites: redirect every IndY use of slotB → slotC.
+      for (MachineInstr *IndY : IndYUses) {
+        for (unsigned i = 0; i < IndY->getNumOperands(); ++i) {
+          if (IndY->getOperand(i).isFI() &&
+              IndY->getOperand(i).getIndex() == SlotB) {
+            IndY->getOperand(i).setIndex(SlotC);
+            break;
+          }
+        }
+      }
+      Erased.insert(Lda);
+      Lda->eraseFromParent();
+      Sta.eraseFromParent();
+      Changed = true;
+    }
+  }
+
+  // Pass -3: hoist `LDX #imm` (constant materialisation into the X
+  // register) out from between a flag-defining op and the consuming
+  // Bxx.  LDX physically updates N and Z, but our pseudo lacks
+  // `Defs = [P]` so the scheduler can place it in the test window.
+  // SAFE because:
+  //   - LDX writes X; CMP/ORA/etc. read A.  Hoisting can't change
+  //     what the CMP sees.
+  //   - The LDX's source is an immediate — no operand dependency.
+  //   - Moving LDX before the CMP just means CMP overwrites the
+  //     flags LDX set, which is what we want.
+  // Only LDX-style — `LDA #imm` is NOT safe because CMP reads A and
+  // the hoist would change A's value.  Tracked in
+  // memory/project_known_issue_lda_flags.md.
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 4> Branches;
+    for (MachineInstr &MI : MBB) {
+      unsigned Opc = MI.getOpcode();
+      if (Opc == W65816::BEQ || Opc == W65816::BNE ||
+          Opc == W65816::BMI || Opc == W65816::BPL)
+        Branches.push_back(&MI);
+    }
+    for (MachineInstr *Br : Branches) {
+      SmallVector<MachineInstr *, 4> ToHoist;
+      MachineInstr *Test = nullptr;
+      for (auto It = std::prev(Br->getIterator()); ; --It) {
+        MachineInstr &MI = *It;
+        if (MI.isDebugInstr()) {
+          if (It == MBB.begin()) break;
+          continue;
+        }
+        // STA preserves flags (the MC variants STA_StackRel /
+        // STA_StackRelIndY only appear post-PEI and are listed here
+        // defensively; pre-PEI we see STAfi / STAfi_indY / STA8fi
+        // pseudos).  STA8fi expands to SEP/STA/REP, which preserves
+        // N/Z (only M is touched).
+        if (MI.getOpcode() == W65816::STA_StackRel ||
+            MI.getOpcode() == W65816::STA_StackRelIndY ||
+            MI.getOpcode() == W65816::STAfi ||
+            MI.getOpcode() == W65816::STAfi_indY ||
+            MI.getOpcode() == W65816::STA8fi) {
+          if (It == MBB.begin()) break;
+          continue;
+        }
+        // LDX #imm: candidate to hoist.
+        if (MI.getOpcode() == W65816::LDXi16imm &&
+            MI.getNumOperands() >= 2 && MI.getOperand(1).isImm()) {
+          ToHoist.push_back(&MI);
+          if (It == MBB.begin()) break;
+          continue;
+        }
+        // First "real" instruction we hit walking back is the flag-
+        // defining test (CMP, ORA, etc.) — stop here.
+        Test = &MI;
+        break;
+      }
+      if (!Test || ToHoist.empty()) continue;
+      for (auto *MI : ToHoist) {
+        MI->removeFromParent();
+        MBB.insert(Test->getIterator(), MI);
+        Changed = true;
+      }
+    }
+  }
+
+  // Pass -2.5: BR_CC flag-corruption mitigation via PHP/PLP.  When a
+  // flag-test (CMP/ORA/etc.) is followed by P-corrupting ops (LDA/LDX
+  // /AND/etc.) and then a flag-testing branch (Bxx), the branch ends
+  // up testing the corrupting op's N/Z instead of the test's.  This is
+  // a real correctness bug — `while (n > 0)` always exits on first
+  // iteration; `eq_test(0)` returns 0; etc.  Wrap the corrupting span
+  // with PHP (push flags) / PLP (pop flags), preserving the test's
+  // flags across the corruption.  Costs 2 bytes / 8 cycles per
+  // affected pattern, but it's the difference between buggy and
+  // correct code.  The 4-block SELECT_CC inserter handles its case
+  // structurally; this catches the BR_CC paths the inserter can't
+  // touch.  Only inserts when:
+  //   - The branch tests N or Z (BEQ/BNE/BMI/BPL); BCC/BCS test C
+  //     and LDA doesn't touch C, so they're not affected.
+  //   - There's at least one P-corrupting instruction between the
+  //     flag-defining test and the Bxx.
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 4> Branches;
+    for (MachineInstr &MI : MBB) {
+      unsigned Opc = MI.getOpcode();
+      if (Opc == W65816::BEQ || Opc == W65816::BNE ||
+          Opc == W65816::BMI || Opc == W65816::BPL)
+        Branches.push_back(&MI);
+    }
+    auto isFlagPreserving = [](unsigned Opc) {
+      return Opc == W65816::STA_StackRel ||
+             Opc == W65816::STA_StackRelIndY ||
+             Opc == W65816::STAfi ||
+             Opc == W65816::STAfi_indY ||
+             Opc == W65816::STA8fi ||
+             Opc == W65816::STA_DP ||
+             Opc == W65816::STA_Abs ||
+             Opc == W65816::STA_Long ||
+             Opc == W65816::STX_DP ||
+             Opc == W65816::STX_Abs ||
+             Opc == W65816::STY_DP ||
+             Opc == W65816::STY_Abs;
+    };
+    auto isFlagDefining = [](const MachineInstr &MI) {
+      // Anything that physically writes A, X, Y, or P updates N/Z (or
+      // P-bits for CMP).  We treat any non-store, non-stack-mgmt op
+      // that's not a branch as flag-defining.  STA family preserves;
+      // PHA/PLY don't touch flags either; everything else might.
+      unsigned Opc = MI.getOpcode();
+      switch (Opc) {
+      case W65816::PHA: case W65816::PHX: case W65816::PHY:
+      case W65816::PHP: case W65816::PHB: case W65816::PHD:
+      case W65816::PHK:
+      case W65816::TCS: case W65816::TXS:
+      case W65816::TCD:
+      case W65816::JSLpseudo: case W65816::JSL_Long:
+      case W65816::JSR_Abs:
+      case W65816::JMP_Abs:
+      case W65816::BRA:
+      case W65816::RTL: case W65816::RTS:
+      case W65816::REP: case W65816::SEP:
+      case W65816::CLC: case W65816::SEC:
+      case W65816::CLV: case W65816::CLI: case W65816::SEI:
+      case W65816::CLD: case W65816::SED:
+        return false;
+      default:
+        return !MI.isBranch() && !MI.isReturn();
+      }
+    };
+    auto isLdaLike = [](unsigned Opc) {
+      // Pure load / register-transfer instructions: only side effect on
+      // flags is N/Z from the loaded/transferred value.  Never a "test"
+      // — they just move data.  Treated as corruption when between the
+      // real test and a flag-using branch.
+      return Opc == W65816::LDAi16imm ||
+             Opc == W65816::LDAi8imm  ||
+             Opc == W65816::LDXi16imm ||
+             Opc == W65816::LDA_StackRel ||
+             Opc == W65816::LDA_StackRelIndY ||
+             Opc == W65816::LDA_DP ||
+             Opc == W65816::LDA_Abs ||
+             Opc == W65816::LDA_Long ||
+             Opc == W65816::LDA_Imm16 || Opc == W65816::LDA_Imm8 ||
+             Opc == W65816::LDX_Imm16 || Opc == W65816::LDX_Imm8 ||
+             Opc == W65816::LDX_DP || Opc == W65816::LDX_Abs ||
+             Opc == W65816::LDY_Imm16 || Opc == W65816::LDY_Imm8 ||
+             Opc == W65816::LDY_DP || Opc == W65816::LDY_Abs ||
+             // Pseudo wrappers that lower to LDA #imm.
+             Opc == W65816::LDAfi ||
+             Opc == W65816::LDAfi_indY ||
+             // Register transfers — TAX/TXA/TAY/TYA/TXY/TYX update N/Z
+             // based on the transferred value.  They're "data movement"
+             // not "comparison"; treat as corruption so the wrap pass
+             // walks past them to the real test.  Without this, a loop
+             // like `for (i...) { ...; t = X; ... }` ends up testing
+             // (t != 0) instead of (i != 0) and runs forever.
+             Opc == W65816::TAX || Opc == W65816::TXA ||
+             Opc == W65816::TAY || Opc == W65816::TYA ||
+             Opc == W65816::TXY || Opc == W65816::TYX;
+    };
+    auto isStackRel = [](unsigned Opc) {
+      // Stack-relative ops read/write at S+disp.  PHP decrements S by 1,
+      // so any STA/LDA d,S between PHP and PLP would land at the wrong
+      // address (off by 1).  We must keep these OUTSIDE the wrap.
+      // Includes both the post-lowered MC opcodes (LDA_StackRel etc.)
+      // AND the pseudo *fi opcodes (LDAfi etc.) — eliminateFrameIndex
+      // hasn't run yet when the wrap pass executes, so it's the pseudos
+      // that are actually in the IR.
+      return Opc == W65816::STA_StackRel ||
+             Opc == W65816::STA_StackRelIndY ||
+             Opc == W65816::LDA_StackRel ||
+             Opc == W65816::LDA_StackRelIndY ||
+             Opc == W65816::ADC_StackRel ||
+             Opc == W65816::SBC_StackRel ||
+             Opc == W65816::AND_StackRel ||
+             Opc == W65816::ORA_StackRel ||
+             Opc == W65816::EOR_StackRel ||
+             Opc == W65816::CMP_StackRel ||
+             Opc == W65816::LDAfi ||
+             Opc == W65816::LDAfi_indY ||
+             Opc == W65816::STAfi ||
+             Opc == W65816::STAfi_indY ||
+             Opc == W65816::STA8fi ||
+             Opc == W65816::ADCfi ||
+             Opc == W65816::ADCEfi ||
+             Opc == W65816::SBCfi ||
+             Opc == W65816::SBCEfi ||
+             Opc == W65816::ANDfi ||
+             Opc == W65816::ORAfi ||
+             Opc == W65816::EORfi ||
+             Opc == W65816::CMPfi ||
+             Opc == W65816::ADDframe;
+    };
+    for (MachineInstr *Br : Branches) {
+      // Walk back from Br looking for the pattern:
+      //     <test>; (mix of preserving + corrupting ops); Br
+      // where <test> is a flag-defining op (CMP/ORA/AND/ADC/...) and
+      // there's at least one corrupting (LDA-like / TXA-like) op between
+      // <test> and Br.  Wrap the corrupting region with PHP/PLP so Br
+      // sees <test>'s flags.
+      //
+      // Wrap boundaries:
+      //   PHP goes just before the FIRST corrupting op (not just after
+      //   Test) so any preserving stack-rel STAs before the first
+      //   corruption stay outside the wrap and use the un-decremented S.
+      //   PLP goes just after the LAST corrupting op for the same
+      //   reason — preserving stack-rel STAs that follow stay outside.
+      //   This is critical: PHP changes S by 1, so a `sta 1,s` inside
+      //   the wrap writes at the same address PHP just saved P to,
+      //   corrupting the saved flags.  Caught by an iterative fib loop
+      //   that ran forever because PLP loaded a corrupt P value.
+      MachineInstr *Test = nullptr;
+      MachineInstr *FirstCorrupt = nullptr;
+      MachineInstr *LastCorrupt = nullptr;
+      for (auto It = std::prev(Br->getIterator()); ; --It) {
+        MachineInstr &MI = *It;
+        if (!MI.isDebugInstr()) {
+          if (isFlagPreserving(MI.getOpcode())) {
+            // skip
+          } else if (isLdaLike(MI.getOpcode())) {
+            if (!LastCorrupt) LastCorrupt = &MI;
+            FirstCorrupt = &MI;
+          } else if (isFlagDefining(MI)) {
+            Test = &MI;
+            break;
+          } else {
+            // Opaque (call, unrelated terminator) — stop.
+            break;
+          }
+        }
+        if (It == MBB.begin()) break;
+      }
+      if (!Test || !FirstCorrupt) continue;
+      // Stack-relative ops inside the wrap need their displacements
+      // bumped by +1 to compensate for PHP's S decrement.  Without
+      // this, `lda 5,s` between PHP and PLP reads at (orig_S-1)+5
+      // = orig_S+4, one byte too low.  The pseudo *fi ops carry an
+      // ImmOffset operand that gets folded into the final disp by
+      // eliminateFrameIndex; bumping ImmOffset by 1 produces the
+      // right post-lowered disp.  For already-lowered MC ops
+      // (LDA_StackRel etc), bump the disp operand directly.
+      const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
+      DebugLoc DL = Test->getDebugLoc();
+      BuildMI(MBB, FirstCorrupt->getIterator(), DL, TII->get(W65816::PHP));
+      for (auto It = FirstCorrupt->getIterator();
+           It != std::next(LastCorrupt->getIterator()); ++It) {
+        if (It->isDebugInstr() || !isStackRel(It->getOpcode())) continue;
+        // Pseudo *fi ops: operand layout is (def, FI, ImmOffset, ...).
+        // Bump the Imm at index 2.  MC StackRel ops: operand 0 is the
+        // disp Imm (set by eliminateFrameIndex); bump that.
+        unsigned Opc = It->getOpcode();
+        bool IsPseudo = Opc == W65816::LDAfi || Opc == W65816::LDAfi_indY ||
+                        Opc == W65816::STAfi || Opc == W65816::STAfi_indY ||
+                        Opc == W65816::STA8fi ||
+                        Opc == W65816::ADCfi || Opc == W65816::ADCEfi ||
+                        Opc == W65816::SBCfi || Opc == W65816::SBCEfi ||
+                        Opc == W65816::ANDfi || Opc == W65816::ORAfi ||
+                        Opc == W65816::EORfi || Opc == W65816::CMPfi ||
+                        Opc == W65816::ADDframe;
+        unsigned ImmIdx = IsPseudo ? 2 : 0;
+        if (ImmIdx < It->getNumOperands() && It->getOperand(ImmIdx).isImm()) {
+          int64_t v = It->getOperand(ImmIdx).getImm();
+          It->getOperand(ImmIdx).setImm(v + 1);
+        }
+      }
+      BuildMI(MBB, std::next(LastCorrupt->getIterator()), DL,
+              TII->get(W65816::PLP));
+      Changed = true;
+    }
+  }
+
+  // Pass -2c: relaxed mem-to-mem copy elimination across arbitrary
+  // instructions.  Pattern:
+  //
+  //   LDAfi $a, slotA, 0   ; A = M[slotA]
+  //   STAfi $a, slotB, 0   ; M[slotB] = M[slotA]
+  //   ... arbitrary instructions, possibly including JSL, ALU, etc.,
+  //       as long as nothing writes slotA or slotB ...
+  //   OPfi $a, slotB, 0    ; reads M[slotB]
+  //
+  // Rewrite OPfi to read slotA and drop the LDA-STA pair if slotB has
+  // no other uses anywhere in the function.  Catches the "loop-carry"
+  // shape in `for (i = 0; i < n; i++) sum += ...` where each iteration
+  // re-spills sum to a separate adc-input slot.  Pass -2 (the strict
+  // adjacent variant) doesn't catch this because of the JSL / ALU
+  // ops between Sta and the OPfi.
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 8> Ldas;
+    for (MachineInstr &MI : MBB)
+      if (MI.getOpcode() == W65816::LDAfi)
+        Ldas.push_back(&MI);
+    SmallPtrSet<MachineInstr *, 8> Erased;
+    for (MachineInstr *Lda : Ldas) {
+      if (Erased.count(Lda)) continue;
+      int SlotA = matchAccSlotOp(*Lda, W65816::LDAfi);
+      if (SlotA == NO_SLOT_MATCH) continue;
+      auto It = std::next(Lda->getIterator());
+      if (!advancePastDebug(MBB, It)) continue;
+      int SlotB = matchAccSlotOp(*It, W65816::STAfi);
+      if (SlotB == NO_SLOT_MATCH || SlotB == SlotA) continue;
+      MachineInstr &Sta = *It;
+      // Walk forward.  Find the FIRST *fi op whose pointer-FI operand
+      // is slotB and rewrite it.  We allow calls in between — local
+      // (non-fixed) slots are below-S and not reachable by the callee
+      // (the callee's stack-rel offsets are above its own SP).  Fixed
+      // slots are also unreachable for the same reason.  Bail on
+      // branches, asm, returns; on STAs writing slotA or slotB.
+      auto It2 = std::next(Sta.getIterator());
+      MachineInstr *OpfiTarget = nullptr;
+      unsigned RewriteIdx = 0;
+      while (It2 != MBB.end()) {
+        MachineInstr &MI = *It2;
+        if (MI.isDebugInstr()) { ++It2; continue; }
+        if (MI.isInlineAsm() || MI.isBranch() || MI.isReturn()) break;
+        bool StaToA = (MI.getOpcode() == W65816::STAfi ||
+                       MI.getOpcode() == W65816::STA8fi) &&
+                      MI.getNumOperands() >= 2 && MI.getOperand(1).isFI() &&
+                      MI.getOperand(1).getIndex() == SlotA;
+        if (StaToA) break;
+        bool StaToB = (MI.getOpcode() == W65816::STAfi ||
+                       MI.getOpcode() == W65816::STA8fi) &&
+                      MI.getNumOperands() >= 2 && MI.getOperand(1).isFI() &&
+                      MI.getOperand(1).getIndex() == SlotB;
+        if (StaToB) break;
+        unsigned Opc = MI.getOpcode();
+        bool IsOpFi = (Opc == W65816::ADCfi || Opc == W65816::ADCEfi ||
+                       Opc == W65816::SBCfi || Opc == W65816::SBCEfi ||
+                       Opc == W65816::ANDfi || Opc == W65816::ORAfi ||
+                       Opc == W65816::EORfi || Opc == W65816::CMPfi);
+        if (IsOpFi) {
+          unsigned FiIdx = (Opc == W65816::CMPfi) ? 1 : 2;
+          if (MI.getNumOperands() >= FiIdx + 2 &&
+              MI.getOperand(FiIdx).isFI() &&
+              MI.getOperand(FiIdx).getIndex() == SlotB &&
+              MI.getOperand(FiIdx + 1).isImm() &&
+              MI.getOperand(FiIdx + 1).getImm() == 0) {
+            OpfiTarget = &MI;
+            RewriteIdx = FiIdx;
+            break;
+          }
+        }
+        ++It2;
+      }
+      if (!OpfiTarget) continue;
+      // Verify slotB has no OTHER references in this function (besides
+      // Sta and OpfiTarget).  If it does, we can't safely drop Sta.
+      bool OtherUse = false;
+      for (MachineBasicBlock &MBBO : MF) {
+        for (MachineInstr &MIO : MBBO) {
+          if (&MIO == &Sta || &MIO == OpfiTarget) continue;
+          for (const MachineOperand &MO : MIO.operands()) {
+            if (MO.isFI() && MO.getIndex() == SlotB) { OtherUse = true; break; }
+          }
+          if (OtherUse) break;
+        }
+        if (OtherUse) break;
+      }
+      if (OtherUse) continue;
+      // Apply rewrite.
+      OpfiTarget->getOperand(RewriteIdx).setIndex(SlotA);
+      Erased.insert(Lda);
+      Lda->eraseFromParent();
+      Sta.eraseFromParent();
+      Changed = true;
+    }
+  }
+
+  // Pass -2: collapse `LDAfi slotA; STAfi slotB; LDAfi slotC; OPfi slotB`
+  // to `LDAfi slotC; OPfi slotA`.  This is the "memory-to-memory copy
+  // through A" pattern the inserter + regalloc emit when both operands
+  // of OR_RR/AND_RR/EOR_RR/CMP_RR are already-spilled vregs.  We're not
+  // using OP commutativity here — after `STAfi $a, slotB` we have
+  // M[slotB] == M[slotA], so reading slotA in place of slotB is a
+  // value-identity rewrite that's safe even for non-commutative OPs
+  // (CMP, SBC).  slotA must not be written between the STAfi we erase
+  // and the OPfi we rewrite — the only intervening instruction is the
+  // single LDAfi in step 3, which doesn't write any slot.
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 4> Worklist;
+    for (MachineInstr &MI : MBB)
+      if (MI.getOpcode() == W65816::LDAfi)
+        Worklist.push_back(&MI);
+    for (MachineInstr *Lda1 : Worklist) {
+      // Step 1: LDAfi $a, slotA.
+      int SlotA = matchAccSlotOp(*Lda1, W65816::LDAfi);
+      if (SlotA == NO_SLOT_MATCH) continue;
+
+      auto It = std::next(Lda1->getIterator());
+      if (!advancePastDebug(MBB, It)) continue;
+
+      // Step 2: STAfi $a, slotB.
+      int SlotB = matchAccSlotOp(*It, W65816::STAfi);
+      if (SlotB == NO_SLOT_MATCH || SlotA == SlotB) continue;
+      MachineInstr &Sta = *It;
+      ++It;
+      if (!advancePastDebug(MBB, It)) continue;
+
+      // Step 3: LDAfi $a, slotC (loading the OPfi's tied input).
+      int SlotC = matchAccSlotOp(*It, W65816::LDAfi);
+      if (SlotC == NO_SLOT_MATCH || SlotC == SlotB) continue;
+      ++It;
+      if (!advancePastDebug(MBB, It)) continue;
+
+      // Step 4: OPfi $a (tied), slotB — accept any *_fi op whose 2nd
+      // operand is the FI we want to redirect.  Commutative ops always
+      // match.  CMPfi / SBCfi are non-commutative but the rewrite still
+      // preserves the comparison since M[slotA] == M[slotB] here.
+      MachineInstr &Op = *It;
+      unsigned Opc = Op.getOpcode();
+      bool IsFiOp = isCommutativeFiOp(Opc) ||
+                    Opc == W65816::CMPfi ||
+                    Opc == W65816::SBCfi ||
+                    Opc == W65816::SBCEfi;
+      if (!IsFiOp) continue;
+      // Operand layout: CMPfi has (outs), (ins Acc16:$lhs, memfi:$addr)
+      // → operand 0 = $lhs, operand 1+2 = memfi.  All other *fi ops
+      // are (outs Acc16:$dst), (ins Acc16:$src, memfi) → operand 0 =
+      // $dst, 1 = $src, 2+3 = memfi.  Pick the right FI operand index.
+      unsigned FiIdx = (Opc == W65816::CMPfi) ? 1 : 2;
+      if (Op.getNumOperands() < FiIdx + 2 ||
+          !Op.getOperand(0).isReg() || Op.getOperand(0).getReg() != W65816::A ||
+          !Op.getOperand(FiIdx).isFI() ||
+          Op.getOperand(FiIdx).getIndex() != SlotB ||
+          !Op.getOperand(FiIdx + 1).isImm() ||
+          Op.getOperand(FiIdx + 1).getImm() != 0)
+        continue;
+
+      // Rewrite OP to use slotA, drop Lda1+Sta.
+      Op.getOperand(FiIdx).setIndex(SlotA);
+      Lda1->eraseFromParent();
+      Sta.eraseFromParent();
+      Changed = true;
+    }
+  }
+
+  // Pass -1: redundant double-spill in *_RR custom-inserter expansions.
+  // The OR_RR / AND_RR / EOR_RR / ADC[E]fi / SBC[E]fi inserter spills
+  // its Src2 to a fresh slot so the OPfi can load-fold from there.
+  // When Src2 came from $x (an i32-first-arg-in-A:X hi half) and Src1
+  // came from $a, the regalloc winds up emitting:
+  //
+  //   STAfi $a, slot_a    ; regalloc-allocated spill of $a (Src1)
+  //   COPY $a = $x        ; TXA — reuse $a for Src2
+  //   STAfi $a, slot_b    ; inserter-allocated spill of Src2 (now in $a)
+  //   LDAfi $a, slot_a    ; reload Src1 (the tied input of OPfi)
+  //   OPfi $a (tied), slot_b
+  //
+  // Slot_a holds the original Src1 value; slot_b holds Src2's value.
+  // OPfi reads slot_b but Src1 is already in $a — so semantically
+  // we could use slot_a (which already holds Src1's spilled value)
+  // by swapping which operand the OPfi load-folds:
+  //
+  //   STAfi $a, slot_a
+  //   COPY $a = $x
+  //   OPfi $a (tied), slot_a    ; uses slot_a; OP is commutative
+  //
+  // Saves: the STAfi to slot_b and the LDAfi from slot_a.  Only
+  // valid for *commutative* ops (ADD/AND/OR/EOR — and ADCE/ADCfi
+  // since carry semantics are the same regardless of operand order).
+  // SBC/CMP/SUB are non-commutative; skip them.
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 4> Worklist;
+    for (MachineInstr &MI : MBB)
+      if (MI.getOpcode() == W65816::STAfi)
+        Worklist.push_back(&MI);
+    for (MachineInstr *Sta1 : Worklist) {
+      // Step 1: STAfi $a, slot_a (the regalloc-allocated spill of Src1).
+      int SlotA = matchAccSlotOp(*Sta1, W65816::STAfi);
+      if (SlotA == NO_SLOT_MATCH) continue;
+
+      auto It = std::next(Sta1->getIterator());
+      if (!advancePastDebug(MBB, It)) continue;
+
+      // Step 2: COPY $a = <something> (TXA, etc.).
+      MachineInstr &Copy = *It;
+      if (!Copy.isCopy() || Copy.getOperand(0).getReg() != W65816::A)
+        continue;
+      ++It;
+      if (!advancePastDebug(MBB, It)) continue;
+
+      // Step 3: STAfi $a, slot_b (inserter-allocated spill of Src2).
+      int SlotB = matchAccSlotOp(*It, W65816::STAfi);
+      if (SlotB == NO_SLOT_MATCH || SlotA == SlotB) continue;
+      MachineInstr &Sta2 = *It;
+      ++It;
+      if (!advancePastDebug(MBB, It)) continue;
+
+      // Step 4: LDAfi $a, slot_a (reload Src1).
+      int SlotL = matchAccSlotOp(*It, W65816::LDAfi);
+      if (SlotL != SlotA) continue;
+      MachineInstr &Lda = *It;
+      ++It;
+      if (!advancePastDebug(MBB, It)) continue;
+
+      // Step 5: OPfi $a tied, slot_b — must be commutative.
+      MachineInstr &Op = *It;
+      if (!matchCommutativeFiOpOnSlot(Op, SlotB)) continue;
+
+      // Rewrite Op to use slot_a instead of slot_b, erase Sta2 + Lda.
+      Op.getOperand(2).setIndex(SlotA);
+      Sta2.eraseFromParent();
+      Lda.eraseFromParent();
+      Changed = true;
+    }
+  }
+
   // Pass 0: rewrite `LDAi16imm $a, imm` immediately followed by
   // `COPY $x = $a` (with no intervening A clobber) into
   // `LDXi16imm $x, imm`.  Run BEFORE the spill/reload cleanups so
@@ -251,6 +1120,333 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
         Changed = true;
   }
 
+  // Pass 1b: redundant reload of the same slot.  Pattern:
+  //   LDAfi $a, slotX, 0
+  //   STAfi $a, slotY, 0    ; STA preserves A and doesn't touch slotX
+  //   ... (any non-A-defining, non-slotX-storing instructions)
+  //   LDAfi $a, slotX, 0    ; <-- redundant: A still holds slotX's value
+  // Walk forward from each LDAfi looking for a matching second LDAfi
+  // with no intervening A-def or slotX-store.  Drops the second LDAfi.
+  // This catches the fib-loop pattern where the regalloc emits
+  // LDA X; STA Y; LDA X; ADC Z (the second LDA is dead).
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 8> Loads;
+    for (MachineInstr &MI : MBB)
+      if (MI.getOpcode() == W65816::LDAfi)
+        Loads.push_back(&MI);
+    for (MachineInstr *LdaMI : Loads) {
+      int SlotX = matchAccSlotOp(*LdaMI, W65816::LDAfi);
+      if (SlotX == NO_SLOT_MATCH) continue;
+      auto It = std::next(LdaMI->getIterator());
+      while (It != MBB.end()) {
+        MachineInstr &MI = *It;
+        if (MI.isDebugInstr()) { ++It; continue; }
+        // Found another LDAfi $a from the same slot.  LDA sets N/Z;
+        // dropping it could leave a stale N/Z visible to a following
+        // branch.  Only drop if the immediately-following instruction
+        // overwrites N/Z (CMP, ADC, AND, ORA, EOR, BIT, etc. — anything
+        // that defines P).  In practice the second LDA is followed by
+        // a CLC+ADC or similar arithmetic, so this almost always fires.
+        if (matchAccSlotOp(MI, W65816::LDAfi) == SlotX) {
+          auto NextIt = std::next(It);
+          while (NextIt != MBB.end() && NextIt->isDebugInstr()) ++NextIt;
+          // If we can't see a follower or the follower is a flag-using
+          // branch, leave the LDA alone.
+          if (NextIt == MBB.end() || NextIt->isBranch())
+            break;
+          MI.eraseFromParent();
+          Changed = true;
+          break;
+        }
+        // Calls clobber A.
+        if (MI.isCall()) break;
+        // Anything that writes A invalidates our held value.
+        if (MI.modifiesRegister(W65816::A, TRI)) break;
+        // STAfi to slotX would change M[slotX] — bail.
+        if (MI.getOpcode() == W65816::STAfi &&
+            MI.getNumOperands() >= 2 && MI.getOperand(1).isFI() &&
+            MI.getOperand(1).getIndex() == SlotX)
+          break;
+        // Inline asm / branch boundaries.
+        if (MI.isInlineAsm() || MI.isBranch() || MI.isReturn())
+          break;
+        ++It;
+      }
+    }
+  }
+
+  // Pass 1d: redundant `LDY_Imm16 #N` (Y already holds N).  The
+  // LDAptrOff/STAptrOff inserters each emit an `LDY #0` (or `LDY #off`)
+  // before their indirect access; back-to-back load-then-store of the
+  // same pointer ends up with two `LDY #0` in a row.  Drop the second
+  // when nothing in between writes Y.  Like Pass 1b, bail if the
+  // following instruction is a branch (Y's flag side-effects matter
+  // for branches that test N/Z).
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 8> Ldys;
+    for (MachineInstr &MI : MBB)
+      if (MI.getOpcode() == W65816::LDY_Imm16)
+        Ldys.push_back(&MI);
+    SmallPtrSet<MachineInstr *, 8> ErasedY;
+    for (MachineInstr *Ldy : Ldys) {
+      if (ErasedY.count(Ldy)) continue;
+      if (Ldy->getNumOperands() < 1 || !Ldy->getOperand(0).isImm())
+        continue;
+      int64_t Imm = Ldy->getOperand(0).getImm();
+      // Walk forward erasing every subsequent matching LDY_Imm16 #Imm
+      // until something invalidates the held Y value (call, Y-def, asm,
+      // branch).  Multiple LDYs in a row collapse on the first source.
+      auto It = std::next(Ldy->getIterator());
+      while (It != MBB.end()) {
+        MachineInstr &MI = *It;
+        if (MI.isDebugInstr()) { ++It; continue; }
+        if (MI.getOpcode() == W65816::LDY_Imm16 &&
+            MI.getNumOperands() >= 1 && MI.getOperand(0).isImm() &&
+            MI.getOperand(0).getImm() == Imm) {
+          // Bail on branch follower (flag-sensitive — LDY sets N/Z).
+          auto NextIt = std::next(It);
+          while (NextIt != MBB.end() && NextIt->isDebugInstr()) ++NextIt;
+          if (NextIt == MBB.end() || NextIt->isBranch()) break;
+          // Erase and continue walking — there may be more dups.
+          auto Erased_It = It;
+          ++It;
+          ErasedY.insert(&*Erased_It);
+          Erased_It->eraseFromParent();
+          Changed = true;
+          continue;
+        }
+        if (MI.isCall()) break;
+        if (MI.modifiesRegister(W65816::Y, TRI)) break;
+        if (MI.isInlineAsm() || MI.isBranch() || MI.isReturn()) break;
+        ++It;
+      }
+    }
+  }
+
+  // Pass 1c: drop redundant `CMPi16imm $a, 0` that follows an op which
+  // already set N/Z based on $a's new value (ORA/AND/EOR/ADC/SBC/LDA/...
+  // anything that defines $a).  Pattern is emitted by the i32-equals-0
+  // path (i32 (lo|hi) == 0): the OR sets Z, then the SETCC compares
+  // against 0.  The second compare is provably redundant because $a
+  // hasn't changed since the previous flag-defining op.
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 8> Cmps;
+    for (MachineInstr &MI : MBB)
+      if (MI.getOpcode() == W65816::CMPi16imm)
+        Cmps.push_back(&MI);
+    for (MachineInstr *Cmp : Cmps) {
+      // Shape: CMPi16imm $a, 0.
+      if (Cmp->getNumOperands() < 2 ||
+          !Cmp->getOperand(0).isReg() ||
+          Cmp->getOperand(0).getReg() != W65816::A ||
+          !Cmp->getOperand(1).isImm() ||
+          Cmp->getOperand(1).getImm() != 0)
+        continue;
+      // Walk back across debug ops to find the immediately-prior real
+      // instruction.  If it modifies $a (i.e. it's an A-defining op
+      // that ALSO sets N/Z — true for every A-write op on the 65816
+      // except the no-op TSC variants), the CMP is redundant.
+      auto PrevIt = Cmp->getIterator();
+      bool Found = false;
+      while (PrevIt != MBB.begin()) {
+        --PrevIt;
+        if (PrevIt->isDebugInstr()) continue;
+        // Stores don't change $a — skip and keep walking back.  This
+        // pass runs pre-PEI, so the skip-list uses the *pseudo* opcodes
+        // (STAfi / STAfi_indY / STA8fi); their post-PEI MC counterparts
+        // never appear here.  STA8fi flips M via SEP/REP (Defs=[P]) but
+        // doesn't touch A or N/Z, so it's transparent for this CMP.
+        if (PrevIt->getOpcode() == W65816::STAfi ||
+            PrevIt->getOpcode() == W65816::STAfi_indY ||
+            PrevIt->getOpcode() == W65816::STA8fi)
+          continue;
+        Found = PrevIt->modifiesRegister(W65816::A, TRI);
+        break;
+      }
+      if (Found) {
+        Cmp->eraseFromParent();
+        Changed = true;
+      }
+    }
+  }
+
+  // Pass 1e: redundant `ANDi16imm $a, $a, 0xFF`.  An i8 value zero-
+  // extended to i16 has high byte = 0; subsequent AND #$FF is a no-op
+  // and just adds a 3-byte instruction.  This pattern is emitted twice
+  // by the (zextload-then-spill-twice) shape in *cmp helpers — see
+  // memcmp_local in the smoke-tests.  Drop the second AND when:
+  //   - first AND was `ANDi16imm $a, $a, 0xFF`
+  //   - no A-defining op between them (STAfi, CMP*, etc. are fine)
+  //   - second AND is also `ANDi16imm $a, $a, 0xFF`
+  // Flag-safe: both ANDs set N=0, Z=(A==0); after the first, the second
+  // produces identical flags, so dropping it leaves any following Bxx
+  // with the same N/Z values.
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 8> Ands;
+    for (MachineInstr &MI : MBB)
+      if (MI.getOpcode() == W65816::ANDi16imm &&
+          MI.getNumOperands() >= 3 && MI.getOperand(2).isImm() &&
+          MI.getOperand(2).getImm() == 0xFF)
+        Ands.push_back(&MI);
+    SmallPtrSet<MachineInstr *, 8> Erased;
+    for (MachineInstr *And : Ands) {
+      if (Erased.count(And)) continue;
+      auto It = std::next(And->getIterator());
+      while (It != MBB.end()) {
+        MachineInstr &MI = *It;
+        if (MI.isDebugInstr()) { ++It; continue; }
+        // Match: another `AND #$FF` with A unchanged.
+        if (MI.getOpcode() == W65816::ANDi16imm &&
+            MI.getNumOperands() >= 3 && MI.getOperand(2).isImm() &&
+            MI.getOperand(2).getImm() == 0xFF) {
+          Erased.insert(&MI);
+          MI.eraseFromParent();
+          Changed = true;
+          break;
+        }
+        if (MI.isCall() || MI.isInlineAsm() || MI.isBranch() ||
+            MI.isReturn()) break;
+        if (MI.modifiesRegister(W65816::A, TRI)) break;
+        ++It;
+      }
+    }
+  }
+
+  // Pass 1g: redundant AND #$FF after reload of a masked slot.  Pattern:
+  //
+  //   ANDi16imm $a, $a, 0xFF       ; A := A & 0xFF (high byte = 0)
+  //   STAfi     $a, slotN, 0       ; M[slotN] = A — slot's high byte is 0
+  //   ...                           ; no STAfi to slotN, no A defs
+  //   LDAfi     $a, slotN, 0       ; A := M[slotN] — high byte still 0
+  //   ANDi16imm $a, $a, 0xFF       ; <-- redundant: A's high byte is 0
+  //
+  // Drop the second AND.  Pass 1e (back-to-back AND #FF) bails on any
+  // A-defining op in between, so it can't see across the LDA reload.
+  // This pass is the "through-memory" complement.  Found in find_byte
+  // and other char-iteration loops where the regalloc emits an extra
+  // mask-then-spill-then-reload-then-mask cycle around the comparison.
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 8> FirstAnds;
+    for (MachineInstr &MI : MBB)
+      if (MI.getOpcode() == W65816::ANDi16imm &&
+          MI.getNumOperands() >= 3 && MI.getOperand(2).isImm() &&
+          MI.getOperand(2).getImm() == 0xFF)
+        FirstAnds.push_back(&MI);
+    SmallPtrSet<MachineInstr *, 8> Erased;
+    for (MachineInstr *And1 : FirstAnds) {
+      if (Erased.count(And1)) continue;
+      auto It = std::next(And1->getIterator());
+      if (!advancePastDebug(MBB, It)) continue;
+      // Step 2: STAfi $a, slotN.
+      int SlotN = matchAccSlotOp(*It, W65816::STAfi);
+      if (SlotN == NO_SLOT_MATCH) continue;
+      // Step 3: walk forward looking for LDAfi from slotN.  We allow
+      // arbitrary A modifications in between because the LDAfi reload
+      // re-establishes A as the masked value (M[slotN] still has high
+      // byte = 0 from the And1+Sta we just saw).  We ONLY need slotN
+      // itself to be unchanged.  Bail on calls (callee can clobber any
+      // local slot indirectly), branches/returns/asm.
+      auto It2 = std::next(It);
+      MachineInstr *Lda = nullptr;
+      while (It2 != MBB.end()) {
+        MachineInstr &MI = *It2;
+        if (MI.isDebugInstr()) { ++It2; continue; }
+        if (MI.isCall() || MI.isInlineAsm() || MI.isBranch() ||
+            MI.isReturn()) break;
+        if (MI.getOpcode() == W65816::STAfi &&
+            MI.getNumOperands() >= 2 && MI.getOperand(1).isFI() &&
+            MI.getOperand(1).getIndex() == SlotN)
+          break;
+        if (matchAccSlotOp(MI, W65816::LDAfi) == SlotN) {
+          Lda = &MI;
+          break;
+        }
+        ++It2;
+      }
+      if (!Lda) continue;
+      // Step 4: must be followed by `ANDi16imm $a, $a, 0xFF`.
+      auto It3 = std::next(Lda->getIterator());
+      if (!advancePastDebug(MBB, It3)) continue;
+      if (It3->getOpcode() != W65816::ANDi16imm ||
+          It3->getNumOperands() < 3 || !It3->getOperand(2).isImm() ||
+          It3->getOperand(2).getImm() != 0xFF)
+        continue;
+      MachineInstr &And2 = *It3;
+      Erased.insert(&And2);
+      And2.eraseFromParent();
+      Changed = true;
+    }
+  }
+
+  // Pass 2a: function-wide dead-slot stores.  If a *local* (non-fixed)
+  // FrameIndex is never read anywhere in the function (no LDAfi from
+  // it, no *fi op consuming it, no indirect-Y use of it as a pointer
+  // slot), then every STAfi/STA8fi that writes to it is dead.  This
+  // catches the cross-MBB pattern Pass 2 misses (Pass 2 walks within a
+  // single MBB and bails on branches).
+  //
+  // Conservative: read = any opcode whose listed write-operands don't
+  // include this FI.  We approximate by treating the operand at the
+  // STAfi/STA8fi's "addr" position (op 1, the FI; op 2, the imm offset)
+  // as the *only* write.  Every other reference is treated as a read.
+  {
+    MachineFrameInfo &MFI = MF.getFrameInfo();
+    DenseMap<int, unsigned> Reads;
+    DenseMap<int, unsigned> Writes;
+    SmallVector<MachineInstr *, 32> Stores;
+    for (MachineBasicBlock &MBB : MF) {
+      for (MachineInstr &MI : MBB) {
+        bool IsStaFi = (MI.getOpcode() == W65816::STAfi ||
+                        MI.getOpcode() == W65816::STA8fi);
+        for (unsigned i = 0; i < MI.getNumOperands(); ++i) {
+          const MachineOperand &MO = MI.getOperand(i);
+          if (!MO.isFI()) continue;
+          int FI = MO.getIndex();
+          if (MFI.isFixedObjectIndex(FI)) continue;
+          // For STAfi/STA8fi, the FI operand at i==1 is the *write*
+          // target; everything else is a read of this FI.
+          if (IsStaFi && i == 1)
+            Writes[FI]++;
+          else
+            Reads[FI]++;
+        }
+        if (IsStaFi)
+          Stores.push_back(&MI);
+      }
+    }
+    for (MachineInstr *Sta : Stores) {
+      if (Sta->getNumOperands() < 2 || !Sta->getOperand(1).isFI()) continue;
+      int FI = Sta->getOperand(1).getIndex();
+      if (Reads.count(FI) == 0 && Writes[FI] >= 1) {
+        Sta->eraseFromParent();
+        Changed = true;
+      }
+    }
+  }
+
+  // Pass 1f: drop adjacent PHP/PLP pairs.  Pass -2.5 inserts PHP/PLP
+  // around LDA-style ops to protect a CMP's flags from being clobbered
+  // by the LDA before the consuming branch.  Pass 1 (load-after-store
+  // elimination) sometimes deletes the LDA *between* the wrap because
+  // it's a redundant reload — the spilled value is already in A.  After
+  // that deletion, PHP and PLP are back-to-back with nothing between,
+  // and the pair is a no-op.  Drop both.
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 8> Phps;
+    for (MachineInstr &MI : MBB)
+      if (MI.getOpcode() == W65816::PHP)
+        Phps.push_back(&MI);
+    for (MachineInstr *Php : Phps) {
+      auto It = std::next(Php->getIterator());
+      while (It != MBB.end() && It->isDebugInstr()) ++It;
+      if (It == MBB.end() || It->getOpcode() != W65816::PLP) continue;
+      MachineInstr *Plp = &*It;
+      Php->eraseFromParent();
+      Plp->eraseFromParent();
+      Changed = true;
+    }
+  }
+
   // Pass 2: dead stores (STAfi to slot followed by another STAfi to
   // the same slot with no intervening read).  This catches the
   // arg0_lo "preserve" spill that the regalloc emits even though the
@@ -263,53 +1459,6 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
     for (MachineInstr *StaMI : Stores)
       if (tryEliminateDeadStore(MBB, *StaMI))
         Changed = true;
-  }
-
-  // Pass 2.5: deleted (logic moved to Pass 0 above).
-  // `COPY $x = $a` (with no intervening A use/def) into
-  // `LDXi16imm $x, imm`, removing the A clobber.  Without this, the
-  // regalloc materialises i16 constants via Acc16 (LDAi16imm) even
-  // when the only consumer is CopyToReg($x), forcing a TAX round-trip
-  // and (often) a spill+reload of A's previous value.  Common case:
-  // the high half of `(zext i16 to i32)` returns, where hi = 0.
-  for (MachineBasicBlock &MBB : MF) {
-    SmallVector<MachineInstr *, 4> Worklist;
-    for (MachineInstr &MI : MBB)
-      if (MI.getOpcode() == W65816::LDAi16imm)
-        Worklist.push_back(&MI);
-    for (MachineInstr *Lda : Worklist) {
-      // The LDA's def must be $a (post-RA) and the next instruction
-      // must be a COPY $x = $a.
-      if (Lda->getNumOperands() < 2 || !Lda->getOperand(0).isReg() ||
-          Lda->getOperand(0).getReg() != W65816::A)
-        continue;
-      auto It = std::next(Lda->getIterator());
-      // Skip debug instructions.
-      while (It != MBB.end() && It->isDebugInstr())
-        ++It;
-      if (It == MBB.end())
-        continue;
-      MachineInstr &Next = *It;
-      if (!Next.isCopy())
-        continue;
-      Register DstReg = Next.getOperand(0).getReg();
-      Register SrcReg = Next.getOperand(1).getReg();
-      if (DstReg != W65816::X || SrcReg != W65816::A)
-        continue;
-      // Replace LDAi16imm with LDXi16imm and erase the COPY.
-      const MachineOperand &ImmMO = Lda->getOperand(1);
-      const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
-      MachineInstrBuilder Mib =
-          BuildMI(MBB, Lda->getIterator(), Lda->getDebugLoc(),
-                  TII->get(W65816::LDXi16imm), W65816::X);
-      if (ImmMO.isImm())
-        Mib.addImm(ImmMO.getImm());
-      else
-        Mib.add(ImmMO);
-      Lda->eraseFromParent();
-      Next.eraseFromParent();
-      Changed = true;
-    }
   }
 
   // Pass 3: zero-size unused local frame objects so the

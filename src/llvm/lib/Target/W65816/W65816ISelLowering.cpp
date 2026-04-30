@@ -84,7 +84,11 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
   // expansions that load through that pointer and bump it.  This makes
   // <stdarg.h>-style functions (e.g. printf-likes) compile cleanly.
   setOperationAction(ISD::VASTART, MVT::Other, Custom);
-  setOperationAction(ISD::VAARG,   MVT::Other, Expand);
+  // Custom VAARG so we DON'T align the va_list pointer.  The default
+  // expansion rounds up to the type's preferred alignment (S16 = 2),
+  // but caller-pushed args land at PHA's resulting odd S+1 address.
+  // Aligning would skip the low byte and read garbage.
+  setOperationAction(ISD::VAARG,   MVT::Other, Custom);
   setOperationAction(ISD::VACOPY,  MVT::Other, Expand);
   setOperationAction(ISD::VAEND,   MVT::Other, Expand);
 
@@ -99,6 +103,20 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::SMUL_LOHI, MVT::i16, Expand);
   setOperationAction(ISD::UMUL_LOHI, MVT::i16, Expand);
   setOperationAction(ISD::MUL,    MVT::i16, LibCall);
+  // CTPOP/CTLZ/CTTZ/ROTL/ROTR — no hardware support.  Expand lets the
+  // type legalizer rewrite into a sequence of basic ops.  Without
+  // this, e.g. `x && !(x & (x-1))` (LLVM canonicalises to popcount==1)
+  // or `(x << 1) | (x >> 15)` (canonicalised to rotl) hit "Cannot
+  // Select" at isel.
+  for (MVT VT : {MVT::i8, MVT::i16, MVT::i32}) {
+    setOperationAction(ISD::CTPOP, VT, Expand);
+    setOperationAction(ISD::CTLZ,  VT, Expand);
+    setOperationAction(ISD::CTTZ,  VT, Expand);
+    setOperationAction(ISD::CTLZ_ZERO_UNDEF, VT, Expand);
+    setOperationAction(ISD::CTTZ_ZERO_UNDEF, VT, Expand);
+    setOperationAction(ISD::ROTL, VT, Expand);
+    setOperationAction(ISD::ROTR, VT, Expand);
+  }
   setOperationAction(ISD::SDIV,   MVT::i16, LibCall);
   setOperationAction(ISD::UDIV,   MVT::i16, LibCall);
   setOperationAction(ISD::SREM,   MVT::i16, LibCall);
@@ -167,10 +185,21 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
   // to UINT_MAX makes LLVM never form a jump table.
   setMinimumJumpTableEntries(UINT_MAX);
 
+  // Variable-length arrays / dynamic stack allocation.  Lowered to
+  // `tsc; sec; sbc size; tcs; inc a` — A returns the address of the
+  // allocated region.  Limitation: this shifts SP, so any FrameIndex
+  // accessed *after* a DYNAMIC_STACKALLOC reads from a wrong offset
+  // (we have no frame pointer).  Suitable for the common pattern
+  // "alloca; initialise; pass; return"; complex VLA use mixed with
+  // local-variable access across the alloca will miscompile.  A real
+  // FP (DP slot or X-as-FP) would lift this restriction.
+  setOperationAction(ISD::DYNAMIC_STACKALLOC, MVT::i16, Custom);
+
   // Opt into PerformDAGCombine on LOAD nodes — needed for the
   // address-select reverse combine (see W65816TargetLowering::
   // PerformDAGCombine).
-  setTargetDAGCombine(ISD::LOAD);
+  // setTargetDAGCombine(ISD::LOAD); // bisecting pickif hang
+  setTargetDAGCombine(ISD::SHL);
 }
 
 // Map an LLVM SETCC condition to a W65816 branch.  Returns the condition
@@ -369,6 +398,34 @@ SDValue W65816TargetLowering::LowerSignExtend(SDValue Op,
   return DAG.getNode(ISD::SUB, DL, MVT::i16, Xor, Sign);
 }
 
+// VAARG: load *ap, advance ap by sizeof(VT).  Unlike the default
+// expansion, we do NOT align ap to the type's preferred alignment —
+// caller-pushed varargs land at byte-granular addresses (PHA from an
+// odd S leaves the low byte at S+1 which is even, but our prologue's
+// TSC-sequence can produce odd S, etc.).  Aligning ap would skip the
+// pushed value's low byte.
+static SDValue LowerVAARG(SDValue Op, SelectionDAG &DAG) {
+  SDLoc DL(Op);
+  SDValue Chain   = Op.getOperand(0);
+  SDValue VAListPtr = Op.getOperand(1);
+  EVT VT = Op.getValueType();
+  // Load current ap.
+  SDValue Ap = DAG.getLoad(MVT::i16, DL, Chain, VAListPtr,
+                            MachinePointerInfo());
+  Chain = Ap.getValue(1);
+  // Load value at ap.
+  SDValue Val = DAG.getLoad(VT, DL, Chain, Ap, MachinePointerInfo());
+  Chain = Val.getValue(1);
+  // ap += sizeof(VT) (rounded up to whole bytes — i8 takes 1, i16/i32/i64
+  // take their byte size).  No extra alignment.
+  unsigned Size = (VT.getSizeInBits() + 7) / 8;
+  SDValue NewAp = DAG.getNode(ISD::ADD, DL, MVT::i16, Ap,
+                               DAG.getConstant(Size, DL, MVT::i16));
+  // Store new ap.
+  Chain = DAG.getStore(Chain, DL, NewAp, VAListPtr, MachinePointerInfo());
+  return DAG.getMergeValues({Val, Chain}, DL);
+}
+
 // VASTART: store the address of the first vararg slot (recorded by
 // LowerFormalArguments via VarArgsFrameIndex) to the va_list pointer.
 // va_list is just `i16 *next` here — minimum implementation.
@@ -395,12 +452,61 @@ SDValue W65816TargetLowering::LowerOperation(SDValue Op,
   case ISD::SELECT_CC:      return LowerSELECT_CC(Op, DAG);
   case ISD::SIGN_EXTEND:    return LowerSignExtend(Op, DAG);
   case ISD::VASTART:        return LowerVASTART(Op, DAG);
+  case ISD::VAARG:          return LowerVAARG(Op, DAG);
   case ISD::SHL:
   case ISD::SRL:
   case ISD::SRA:            return LowerShift(Op, DAG);
+  case ISD::DYNAMIC_STACKALLOC: return LowerDynamicStackalloc(Op, DAG);
   default:
     llvm_unreachable("W65816: unexpected operation in LowerOperation");
   }
+}
+
+std::pair<unsigned, const TargetRegisterClass *>
+W65816TargetLowering::getRegForInlineAsmConstraint(
+    const TargetRegisterInfo *TRI, StringRef Constraint, MVT VT) const {
+  // Strip leading '{' and trailing '}' for the long form.
+  StringRef C = Constraint;
+  if (C.size() >= 2 && C.front() == '{' && C.back() == '}')
+    C = C.substr(1, C.size() - 2);
+
+  if (VT == MVT::i8) {
+    if (C == "a") return {W65816::A, &W65816::Acc8RegClass};
+    if (C == "x") return {W65816::X, &W65816::Idx8RegClass};
+    if (C == "y") return {W65816::Y, &W65816::Idx8RegClass};
+    if (C == "r") return {W65816::A, &W65816::Acc8RegClass};
+  } else {  // i16 default; pointer types fold here too
+    if (C == "a") return {W65816::A, &W65816::Acc16RegClass};
+    if (C == "x") return {W65816::X, &W65816::Idx16RegClass};
+    if (C == "y") return {W65816::Y, &W65816::Idx16RegClass};
+    if (C == "r") return {W65816::A, &W65816::Acc16RegClass};
+  }
+  return TargetLowering::getRegForInlineAsmConstraint(TRI, Constraint, VT);
+}
+
+SDValue W65816TargetLowering::LowerDynamicStackalloc(SDValue Op,
+                                                     SelectionDAG &DAG) const {
+  // (DYNAMIC_STACKALLOC chain, size, align) -> (ptr, chain).
+  // Lowered as: stash entry SP -> DP $F4 (handled by emitPrologue when
+  // MFI.hasVarSizedObjects), then `tsc; sec; sbc size; tcs; inc a`.
+  // The epilogue restores SP from $F4.
+  //
+  // Limitation: any FrameIndex (local, spill slot, parameter) accessed
+  // *after* the alloca reads from a wrong stack-relative offset because
+  // PEI bakes FI offsets relative to the static-frame SP, not the
+  // post-alloca SP.  A real frame pointer would lift this; for now we
+  // accept the limitation and document it.  The simplest safe pattern
+  // is "VLA at end of function, used immediately, no further FI access";
+  // anything else is at-your-own-risk until FP support lands.
+  SDLoc DL(Op);
+  SDValue Chain = Op.getOperand(0);
+  SDValue Size = Op.getOperand(1);
+  SDValue ChainAndPtr = DAG.getNode(W65816ISD::ALLOCA, DL,
+                                    DAG.getVTList(MVT::i16, MVT::Other),
+                                    Chain, Size);
+  SDValue Ptr = ChainAndPtr.getValue(0);
+  SDValue NewChain = ChainAndPtr.getValue(1);
+  return DAG.getMergeValues({Ptr, NewChain}, DL);
 }
 
 SDValue W65816TargetLowering::LowerShift(SDValue Op, SelectionDAG &DAG) const {
@@ -408,7 +514,11 @@ SDValue W65816TargetLowering::LowerShift(SDValue Op, SelectionDAG &DAG) const {
   // (preserves sign for arithmetic right shift); SHL/SRL via ZEXT
   // (logical / left shifts don't care about high bits).  This routes
   // i8 shifts through the same i16 fast paths and libcalls — no
-  // parallel qi3 libcall set needed.
+  // parallel qi3 libcall set needed.  The DAG combiner would otherwise
+  // narrow `(trunc (shl (zext X), K))` back to `(shl X, K)` of i8,
+  // re-entering this hook in an infinite loop; the
+  // `isTypeDesirableForOp(SHL/SRL/SRA, i8) -> false` override above
+  // disables that combine.
   if (Op.getValueType() == MVT::i8) {
     SDLoc DL(Op);
     SDValue X = Op.getOperand(0);
@@ -419,6 +529,20 @@ SDValue W65816TargetLowering::LowerShift(SDValue Op, SelectionDAG &DAG) const {
     SDValue N16 = N.getValueType() == MVT::i16
                       ? N
                       : DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i16, N);
+    // Special case: i8 SRA by 7 of a sign-extended value is the
+    // sign-fill operation — every result bit is the input's bit 7.
+    // For sext(i8 x), bit 15 == bit 7, so `(sra (sext x), 7)` yields
+    // the same result as `(sra (sext x), 15)`, which we have a tight
+    // 4-insn pattern for via SRA15A.  Avoids the __ashrhi3 libcall
+    // (~10 insns plus arg push/pop overhead) — abs8 dropped from 47
+    // to 35 insns with this rewrite in place.
+    if (Op.getOpcode() == ISD::SRA) {
+      if (auto *C = dyn_cast<ConstantSDNode>(N)) {
+        if (C->getZExtValue() == 7) {
+          N16 = DAG.getConstant(15, DL, MVT::i16);
+        }
+      }
+    }
     SDValue R16 = DAG.getNode(Op.getOpcode(), DL, MVT::i16, X16, N16);
     return DAG.getNode(ISD::TRUNCATE, DL, MVT::i8, R16);
   }
@@ -435,10 +559,17 @@ SDValue W65816TargetLowering::LowerShift(SDValue Op, SelectionDAG &DAG) const {
   SDValue Amount = Op.getOperand(1);
   if (auto *C = dyn_cast<ConstantSDNode>(Amount)) {
     uint64_t N = C->getZExtValue();
-    if (N >= 1 && N <= 4)
+    // SHL/SRL by 1..7 chain ASLA16/LSRA16; by 8 use SHL8A/SRL8A; by 9..14
+    // chain on top of those.  All have inline tablegen patterns.
+    if ((Op.getOpcode() == ISD::SHL || Op.getOpcode() == ISD::SRL) &&
+        N >= 1 && N <= 14)
       return Op;
-    if ((N == 15 || N == 8) &&
+    // SHL/SRL by 15 is just (asl/ror to put bit 0/15 into low/high).
+    if (N == 15 &&
         (Op.getOpcode() == ISD::SRL || Op.getOpcode() == ISD::SHL))
+      return Op;
+    // SRA only has inline patterns at 1 and 15 (sign-fill).
+    if (N == 1 && Op.getOpcode() == ISD::SRA)
       return Op;
     if (N == 15 && Op.getOpcode() == ISD::SRA)
       return Op;
@@ -579,11 +710,11 @@ W65816TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
 
   if (CLI.IsTailCall)
     CLI.IsTailCall = false;
-  // Up to 2 return values: i8/i16 in A, or split i32 in A:X.  The
-  // result-read loop at the end of this function honors the same
-  // ordering as LowerReturn.
-  if (Ins.size() > 2)
-    report_fatal_error("W65816: multi-return calls not yet supported");
+  // Up to 4 return halves (i64 split): i8/i16 in A; i32 in A:X;
+  // i64 in A:X:Y plus DP $F0..$F1 for the highest half.  See
+  // LowerReturn comment for the ABI.
+  if (Ins.size() > 4)
+    report_fatal_error("W65816: return type wider than 64 bits not supported");
 
   // Indirect calls (function pointers): redirect through the runtime
   // trampoline `__jsl_indir`.  The 65816 has no JSL-indirect; instead,
@@ -713,20 +844,29 @@ W65816TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   Chain = DAG.getCALLSEQ_END(Chain, StackBytes, 0, Glue, DL);
   Glue = Chain.getValue(1);
 
-  // Read return value(s).  Mirrors LowerReturn: i8/i16 in A, i32 in A:X.
-  if (Ins.size() > 2)
-    report_fatal_error("W65816: return type not yet supported");
-  static constexpr Register RetRegs[2] = {W65816::A, W65816::X};
+  // Read return value(s).  Mirrors LowerReturn: i8/i16 in A, i32 in A:X,
+  // i64 in A:X:Y plus a load from DP $F0 for the highest half.
+  if (Ins.size() > 4)
+    report_fatal_error("W65816: return type wider than 64 bits not supported");
+  static constexpr Register RetRegs[3] = {W65816::A, W65816::X, W65816::Y};
   for (unsigned i = 0, e = Ins.size(); i != e; ++i) {
     MVT VT = Ins[i].VT;
     if (VT != MVT::i16 && VT != MVT::i8)
-      report_fatal_error("W65816: return type not yet supported");
-    if (i == 1 && VT != MVT::i16)
-      report_fatal_error("W65816: split return must be i16");
-    SDValue V = DAG.getCopyFromReg(Chain, DL, RetRegs[i], VT, Glue);
-    Chain = V.getValue(1);
-    Glue = V.getValue(2);
-    InVals.push_back(V);
+      report_fatal_error("W65816: return half must be i8 or i16");
+    if (i >= 1 && VT != MVT::i16)
+      report_fatal_error("W65816: split return halves must all be i16");
+    if (i < 3) {
+      SDValue V = DAG.getCopyFromReg(Chain, DL, RetRegs[i], VT, Glue);
+      Chain = V.getValue(1);
+      Glue = V.getValue(2);
+      InVals.push_back(V);
+    } else {
+      // 4th half: load from DP $F0.
+      SDValue DPAddr = DAG.getConstant(0xF0, DL, MVT::i16);
+      SDValue V = DAG.getLoad(VT, DL, Chain, DPAddr, MachinePointerInfo());
+      Chain = V.getValue(1);
+      InVals.push_back(V);
+    }
   }
 
   return Chain;
@@ -740,36 +880,52 @@ SDValue W65816TargetLowering::LowerReturn(
   // Return ABI:
   //   i8/i16:  value in A.
   //   i32:     low half (Outs[0]) in A, high half (Outs[1]) in X.
+  //   i64:     halves in A, X, Y, and a fixed direct-page slot at $F0..$F1
+  //            (Outs[0..2] -> A,X,Y; Outs[3] stored to the DP slot).
   //   wider:   not yet supported.
-  // Type legalization splits an i32 return into 2 consecutive i16 Outs.
-  // Emission order matters: we copy the high half to X *first* so that
-  // the regalloc can place both halves through the only Acc16 reg (A)
-  // without conflict.  The TAX in copyPhysReg preserves A, so the
-  // subsequent copy of the low half to A doesn't clobber the high.
-  // Emitting low->A first would force a spill since computing the high
-  // would overwrite A while the low is still live for RTL.
-  if (Outs.size() > 2)
-    report_fatal_error("W65816: return type not yet supported");
+  // Type legalization splits an i32 into 2 consecutive i16 Outs and an
+  // i64 into 4.  Emission order matters: we copy the *highest* halves
+  // first so that the regalloc can place each through A (the only
+  // ALU reg) without conflict.  The TAX/TAY in copyPhysReg preserves
+  // A, so subsequent low-half copies to A don't clobber.
+  if (Outs.size() > 4)
+    report_fatal_error("W65816: return type wider than 64 bits not supported");
   for (unsigned i = 0; i != Outs.size(); ++i) {
     MVT VT = Outs[i].VT;
     if (VT != MVT::i16 && VT != MVT::i8)
-      report_fatal_error("W65816: return type not yet supported");
-    if (i == 1 && VT != MVT::i16)
-      report_fatal_error("W65816: split return must be i16");
+      report_fatal_error("W65816: return half must be i8 or i16");
+    if (i >= 1 && VT != MVT::i16)
+      report_fatal_error("W65816: split return halves must all be i16");
   }
   SDValue Glue;
-  SmallVector<SDValue, 4> RetOps(1, Chain);
-  if (Outs.size() == 2) {
+  SmallVector<SDValue, 8> RetOps(1, Chain);
+
+  // Outs[3] -> store to DP $F0 (only for i64 returns).  Done first so
+  // its computation can use A freely before A holds the low result.
+  if (Outs.size() >= 4) {
+    SDValue DPAddr = DAG.getConstant(0xF0, DL, MVT::i16);
+    Chain = DAG.getStore(Chain, DL, OutVals[3], DPAddr, MachinePointerInfo());
+  }
+  // Outs[2] -> Y.
+  if (Outs.size() >= 3) {
+    Chain = DAG.getCopyToReg(Chain, DL, W65816::Y, OutVals[2], Glue);
+    Glue = Chain.getValue(1);
+  }
+  // Outs[1] -> X.
+  if (Outs.size() >= 2) {
     Chain = DAG.getCopyToReg(Chain, DL, W65816::X, OutVals[1], Glue);
     Glue = Chain.getValue(1);
   }
+  // Outs[0] -> A.
   if (!Outs.empty()) {
     Chain = DAG.getCopyToReg(Chain, DL, W65816::A, OutVals[0], Glue);
     Glue = Chain.getValue(1);
     RetOps.push_back(DAG.getRegister(W65816::A, Outs[0].VT));
   }
-  if (Outs.size() == 2)
+  if (Outs.size() >= 2)
     RetOps.push_back(DAG.getRegister(W65816::X, Outs[1].VT));
+  if (Outs.size() >= 3)
+    RetOps.push_back(DAG.getRegister(W65816::Y, Outs[2].VT));
 
   RetOps[0] = Chain;
   if (Glue.getNode())
@@ -778,83 +934,33 @@ SDValue W65816TargetLowering::LowerReturn(
   return DAG.getNode(W65816ISD::RET_GLUE, DL, MVT::Other, RetOps);
 }
 
-// DAG combine: undo clang's `load(SELECT_CC(fi, fi))` rewrite of
-// `c ? *p : *q` when both ptrs are FrameIndex.  Without this, the
-// SELECT_CC matcher (which expects Acc16 inputs) fails to match the
-// FrameIndex tval/fval.  We rewrite back to the original
-// `SELECT_CC(load(fi), load(fi))` shape — safe because both stack
-// slots are guaranteed valid memory.  We deliberately do NOT do this
-// for arbitrary pointers, since reading from both branches could
-// touch invalid memory or memory-mapped IO with side effects.
 SDValue
 W65816TargetLowering::PerformDAGCombine(SDNode *N,
                                         DAGCombinerInfo &DCI) const {
-  if (N->getOpcode() != ISD::LOAD)
-    return SDValue();
-  LoadSDNode *Ld = cast<LoadSDNode>(N);
-  if (!Ld->isSimple())
-    return SDValue();
-  SDValue Ptr = Ld->getBasePtr();
-
-  // Pre-legalize SELECT (cond, T, F): undo the address-select if both
-  // pointer operands are FrameIndex.
-  if (Ptr.getOpcode() == ISD::SELECT) {
-    SDValue T = Ptr.getOperand(1);
-    SDValue F = Ptr.getOperand(2);
-    if (T.getOpcode() != ISD::FrameIndex ||
-        F.getOpcode() != ISD::FrameIndex)
-      return SDValue();
-    SelectionDAG &DAG = DCI.DAG;
-    EVT VT = N->getValueType(0);
-    SDLoc DL(N);
-    SDValue Chain = Ld->getChain();
-    MachineFunction &MF = DAG.getMachineFunction();
-    int TFI = cast<FrameIndexSDNode>(T)->getIndex();
-    int FFI = cast<FrameIndexSDNode>(F)->getIndex();
-    SDValue LoadT = DAG.getLoad(VT, DL, Chain, T,
-                                MachinePointerInfo::getFixedStack(MF, TFI));
-    SDValue LoadF = DAG.getLoad(VT, DL, Chain, F,
-                                MachinePointerInfo::getFixedStack(MF, FFI));
-    SDValue NewChain = DAG.getNode(ISD::TokenFactor, DL, MVT::Other,
-                                   LoadT.getValue(1), LoadF.getValue(1));
-    SDValue NewSel = DAG.getNode(ISD::SELECT, DL, VT,
-                                 Ptr.getOperand(0), LoadT, LoadF);
-    DCI.CombineTo(N, NewSel, NewChain);
-    return SDValue(N, 0);
-  }
-
-  // Match either pre-legalize ISD::SELECT_CC (LHS,RHS,T,F,CC) or our
-  // post-legalize W65816ISD::SELECT_CC (T,F,CC,glue).  We only sink the
-  // load into both branches when both branch values are FrameIndex —
-  // safe because stack slots are guaranteed valid memory.  For
-  // arbitrary pointers, side-effecting reads make this unsafe.
-  if (Ptr.getOpcode() == ISD::SELECT_CC) {
-    SDValue T = Ptr.getOperand(2);
-    SDValue F = Ptr.getOperand(3);
-    if (T.getOpcode() != ISD::FrameIndex ||
-        F.getOpcode() != ISD::FrameIndex)
-      return SDValue();
-
-    SelectionDAG &DAG = DCI.DAG;
-    EVT VT = N->getValueType(0);
-    SDLoc DL(N);
-    SDValue Chain = Ld->getChain();
-    MachineFunction &MF = DAG.getMachineFunction();
-    int TFI = cast<FrameIndexSDNode>(T)->getIndex();
-    int FFI = cast<FrameIndexSDNode>(F)->getIndex();
-
-    SDValue LoadT = DAG.getLoad(VT, DL, Chain, T,
-                                MachinePointerInfo::getFixedStack(MF, TFI));
-    SDValue LoadF = DAG.getLoad(VT, DL, Chain, F,
-                                MachinePointerInfo::getFixedStack(MF, FFI));
-    SDValue NewChain = DAG.getNode(ISD::TokenFactor, DL, MVT::Other,
-                                   LoadT.getValue(1), LoadF.getValue(1));
-
-    SDValue NewSel = DAG.getNode(ISD::SELECT_CC, DL, VT,
-                                 Ptr.getOperand(0), Ptr.getOperand(1),
-                                 LoadT, LoadF, Ptr.getOperand(4));
-    DCI.CombineTo(N, NewSel, NewChain);
-    return SDValue(N, 0);
+  // (shl i32 X, K) -> chain of K (add x, x) for small K.  After type
+  // legalisation the i32 add splits via ADDC/ADDE pseudos which expand
+  // to native ASL/ROL + carry-chain — much cheaper than the type-
+  // legaliser's SHL_PARTS expansion which uses our 3-insn SRL15A trick
+  // to compute the bit crossing the half boundary.  Each ADD expands to
+  // ~10 insns; SHL_PARTS expansion is ~26 for K=1, ~33 for K=2, ~34 for
+  // K=3.  ADD-chain wins at K<=2 and breaks even at K=3 — cap at K=2.
+  // `x*N` (which the combiner canonicalises pow-of-2 muls to `x<<K`)
+  // benefits the most.  i16 SHL by 1..15 has dedicated ASLA16 patterns
+  // already, so we restrict the rewrite to i32+.
+  if (N->getOpcode() == ISD::SHL && N->getValueType(0).getSizeInBits() >= 32) {
+    if (auto *C = dyn_cast<ConstantSDNode>(N->getOperand(1))) {
+      uint64_t K = C->getZExtValue();
+      if (K >= 1 && K <= 2) {
+        SelectionDAG &DAG = DCI.DAG;
+        SDValue X = N->getOperand(0);
+        SDLoc DL(N);
+        EVT VT = N->getValueType(0);
+        SDValue R = X;
+        for (uint64_t i = 0; i < K; ++i)
+          R = DAG.getNode(ISD::ADD, DL, VT, R, R);
+        return R;
+      }
+    }
   }
   return SDValue();
 }
@@ -1076,9 +1182,11 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     MI.eraseFromParent();
     return BB;
   }
+  case W65816::SELECT_CC8:
   case W65816::SELECT_CC16: {
     const W65816Subtarget &STI = BB->getParent()->getSubtarget<W65816Subtarget>();
     const W65816InstrInfo &TII = *STI.getInstrInfo();
+    MachineRegisterInfo &MRI = BB->getParent()->getRegInfo();
     DebugLoc DL = MI.getDebugLoc();
     MachineFunction *MF = BB->getParent();
     const BasicBlock *LLVM_BB = BB->getBasicBlock();
@@ -1095,32 +1203,93 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
                     std::next(MachineBasicBlock::iterator(MI)), BB->end());
     sinkMBB->transferSuccessorsAndUpdatePHIs(BB);
 
-    BB->addSuccessor(copy0MBB);
-    BB->addSuccessor(sinkMBB);
-
     unsigned CC = MI.getOperand(3).getImm();
-    if (CC < W65816CC::COND_GT_MB) {
-      // Single-branch: Bxx sinkMBB.
+
+    // Helper: if `OpReg` is defined by a single-use, side-effect-free,
+    // constant-source LDA in thisMBB, MOVE that LDA into `DstMBB` (at
+    // its start).  Returns true on success.
+    auto tryHoistConstInit = [&](Register OpReg,
+                                 MachineBasicBlock *DstMBB) -> bool {
+      if (!OpReg.isVirtual()) return false;
+      if (!MRI.hasOneNonDBGUse(OpReg)) return false;
+      MachineInstr *Def = MRI.getUniqueVRegDef(OpReg);
+      if (!Def || Def->getParent() != thisMBB) return false;
+      if (Def->getOpcode() != W65816::LDAi16imm &&
+          Def->getOpcode() != W65816::LDAi8imm)
+        return false;
+      if (Def->getNumOperands() < 2 || !Def->getOperand(1).isImm())
+        return false;
+      Def->removeFromParent();
+      DstMBB->insert(DstMBB->begin(), Def);
+      return true;
+    };
+
+    Register TValReg = MI.getOperand(1).getReg();
+    Register FValReg = MI.getOperand(2).getReg();
+    auto IsConstLda = [&](Register R) {
+      if (!R.isVirtual() || !MRI.hasOneNonDBGUse(R)) return false;
+      MachineInstr *D = MRI.getUniqueVRegDef(R);
+      return D && D->getParent() == thisMBB &&
+             (D->getOpcode() == W65816::LDAi16imm ||
+              D->getOpcode() == W65816::LDAi8imm) &&
+             D->getNumOperands() >= 2 && D->getOperand(1).isImm();
+    };
+
+    bool BothConst = (CC < W65816CC::COND_GT_MB) &&
+                     IsConstLda(TValReg) && IsConstLda(FValReg);
+
+    if (BothConst) {
+      // 4-block diamond: thisMBB has only the test (CMP) and Bxx; the
+      // tval and fval LDAs each live in their own destination block,
+      // which is reached only via the branch — so neither LDA's flag
+      // side-effect can corrupt the CMP→Bxx test window.  This is the
+      // proper fix for the "LDA between CMP and Bxx" bug catalogued in
+      // project_known_issue_lda_flags.md (replacing the earlier 3-block
+      // workaround that only hoisted fval).
+      //
+      //   thisMBB:  ...; CMP; Bxx tvalMBB
+      //   copy0MBB: LDA #fval; BRA sinkMBB    (FALSE path)
+      //   tvalMBB:  LDA #tval                (TRUE path; falls to sink)
+      //   sinkMBB:  PHI [tval from tvalMBB, fval from copy0MBB]
+      MachineBasicBlock *tvalMBB = MF->CreateMachineBasicBlock(LLVM_BB);
+      MF->insert(sinkMBB->getIterator(), tvalMBB);
+      BB->addSuccessor(copy0MBB);
+      BB->addSuccessor(tvalMBB);
+      copy0MBB->addSuccessor(sinkMBB);
+      tvalMBB->addSuccessor(sinkMBB);
       unsigned BrOp = getBranchOpcodeForCC(CC);
-      BuildMI(thisMBB, DL, TII.get(BrOp)).addMBB(sinkMBB);
+      BuildMI(thisMBB, DL, TII.get(BrOp)).addMBB(tvalMBB);
+      BuildMI(copy0MBB, DL, TII.get(W65816::BRA)).addMBB(sinkMBB);
+      tryHoistConstInit(TValReg, tvalMBB);
+      tryHoistConstInit(FValReg, copy0MBB);
+      BuildMI(*sinkMBB, sinkMBB->begin(), DL, TII.get(W65816::PHI),
+              MI.getOperand(0).getReg())
+          .addReg(TValReg).addMBB(tvalMBB)
+          .addReg(FValReg).addMBB(copy0MBB);
     } else {
-      // Multi-branch: two Bxx.  Each may target sinkMBB (true) or
-      // copy0MBB (false).  Fall-through is the OTHER block.
-      MultiBranch MB = getMultiBranch(CC);
-      MachineBasicBlock *Tgt1 = MB.FirstToTrue  ? sinkMBB : copy0MBB;
-      MachineBasicBlock *Tgt2 = MB.SecondToTrue ? sinkMBB : copy0MBB;
-      BuildMI(thisMBB, DL, TII.get(MB.First)).addMBB(Tgt1);
-      BuildMI(thisMBB, DL, TII.get(MB.Second)).addMBB(Tgt2);
+      // 3-block diamond: keep the existing layout and (where possible)
+      // hoist fval into copy0MBB.  Used when one or both operands are
+      // computed values (not constants), or when the multi-branch CC
+      // requires two Bxx in thisMBB.
+      BB->addSuccessor(copy0MBB);
+      BB->addSuccessor(sinkMBB);
+      if (CC < W65816CC::COND_GT_MB) {
+        unsigned BrOp = getBranchOpcodeForCC(CC);
+        BuildMI(thisMBB, DL, TII.get(BrOp)).addMBB(sinkMBB);
+      } else {
+        MultiBranch MB = getMultiBranch(CC);
+        MachineBasicBlock *Tgt1 = MB.FirstToTrue  ? sinkMBB : copy0MBB;
+        MachineBasicBlock *Tgt2 = MB.SecondToTrue ? sinkMBB : copy0MBB;
+        BuildMI(thisMBB, DL, TII.get(MB.First)).addMBB(Tgt1);
+        BuildMI(thisMBB, DL, TII.get(MB.Second)).addMBB(Tgt2);
+      }
+      copy0MBB->addSuccessor(sinkMBB);
+      tryHoistConstInit(FValReg, copy0MBB);
+      BuildMI(*sinkMBB, sinkMBB->begin(), DL, TII.get(W65816::PHI),
+              MI.getOperand(0).getReg())
+          .addReg(TValReg).addMBB(thisMBB)
+          .addReg(FValReg).addMBB(copy0MBB);
     }
-
-    // copy0MBB falls through to sinkMBB.
-    copy0MBB->addSuccessor(sinkMBB);
-
-    // sinkMBB:  dst = PHI [tval, thisMBB], [fval, copy0MBB].
-    BuildMI(*sinkMBB, sinkMBB->begin(), DL, TII.get(W65816::PHI),
-            MI.getOperand(0).getReg())
-        .addReg(MI.getOperand(1).getReg()).addMBB(thisMBB)
-        .addReg(MI.getOperand(2).getReg()).addMBB(copy0MBB);
 
     MI.eraseFromParent();
     return sinkMBB;

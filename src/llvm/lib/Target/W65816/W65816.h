@@ -59,9 +59,60 @@ FunctionPass *createW65816ISelDag(W65816TargetMachine &TM,
 // W65816StackSlotCleanup.cpp.
 FunctionPass *createW65816StackSlotCleanup();
 
+// Post-PEI cleanup: coalesces adjacent SEP/REP toggles emitted by
+// STA8fi expansions when two i8 stores sit back-to-back.  Each STA8fi
+// emits SEP/STA/REP; consecutive expansions produce REP/SEP toggles
+// that cancel.  See W65816SepRepCleanup.cpp.
+FunctionPass *createW65816SepRepCleanup();
+
+// Pre-emit pass: expands long conditional branches into the
+// `INVERTED_Bxx skip ; BRA target ; skip:` pattern when the byte
+// distance to the target exceeds the +/-128 reach of an 8-bit-PCREL
+// branch.  The unconditional BRA is then auto-relaxed to BRL by
+// the assembler when its target is also far.  See W65816BranchExpand.cpp.
+FunctionPass *createW65816BranchExpand();
+
+// Pre-RA pass: when a tied-def Acc16 instruction has a source vreg
+// whose value is also used after the consumer, fast regalloc fails
+// to preserve it (the tied physreg gets overwritten).  We insert
+// explicit STAfi/LDAfi spill+reload around the consumer to fix this.
+// See W65816TiedDefSpill.cpp.
+FunctionPass *createW65816TiedDefSpill();
+
+// Pre-RA pass: same trigger as TiedDefSpill, but bridges via X/Y
+// (Idx16) instead of stack when the post-consumer range is free of
+// X/Y clobbers.  Saves 6 cycles + 2 bytes per bridge versus the stack
+// route.  See W65816ABridgeViaX.cpp.
+FunctionPass *createW65816ABridgeViaX();
+
+// Pre-RA pass: promote Acc16 vregs (= {A}) to Wide16 (= {A, IMG0..7}).
+// Lets greedy regalloc spread i16 pressure across A and the DP-backed
+// imaginaries.  See W65816WidenAcc16.cpp.
+FunctionPass *createW65816WidenAcc16();
+
+// Post-RA peephole: replace STAfi/LDAfi spill pairs (5+5 cyc) with
+// TAX/TXA bridges (2+2 cyc) when X is dead during the spill window.
+// Targets fast-regalloc's habit of spilling A unnecessarily; the
+// 3x speedup is the biggest single per-iteration win we can get
+// without switching to a smarter allocator.  See W65816SpillToX.cpp.
+FunctionPass *createW65816SpillToX();
+
+// Pre-emit peephole: rewrite `LDY #neg ; (LDA|STA) (sr,S),Y` to
+// pre-add the offset to the pointer with Y=0.  The 65816 spec for
+// (sr,S),Y is a 24-bit add (DBR | (mem16(sr+S) + Y)) MOD $1000000,
+// so signed-negative Y crosses bank boundaries.  See W65816NegYIndY.cpp.
+FunctionPass *createW65816NegYIndY();
+
 void initializeW65816AsmPrinterPass(PassRegistry &);
 void initializeW65816DAGToDAGISelLegacyPass(PassRegistry &);
 void initializeW65816StackSlotCleanupPass(PassRegistry &);
+void initializeW65816SepRepCleanupPass(PassRegistry &);
+void initializeW65816BranchExpandPass(PassRegistry &);
+void initializeW65816TiedDefSpillPass(PassRegistry &);
+void initializeW65816ABridgeViaXPass(PassRegistry &);
+void initializeW65816WidenAcc16Pass(PassRegistry &);
+void initializeW65816SpillToXPass(PassRegistry &);
+void initializeW65816NegYIndYPass(PassRegistry &);
 
 } // namespace llvm
 

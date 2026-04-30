@@ -36,6 +36,20 @@ public:
                            RegScavenger *RS = nullptr) const override;
 
   Register getFrameRegister(const MachineFunction &MF) const override;
+
+  // Use the FORWARD frame-index elimination pass.  The default
+  // backward pass treats the entire call sequence as if SP were
+  // already shifted by the full ADJCALLSTACKDOWN amount, which is
+  // wrong for our scheme: ADJCALLSTACKDOWN is a no-op and PUSH16
+  // shifts SP incrementally.  The forward pass tracks SPAdj per-MI
+  // (driven by W65816InstrInfo::getSPAdjust), so a STAfi BEFORE any
+  // PUSH16 in the sequence sees SPAdj=0 and writes to the actual
+  // local slot, while a LDAfi AFTER a PUSH16 sees SPAdj=2 and
+  // accounts for the shift.  Without this override, eval(a*b+c)
+  // and similar functions silently corrupt the caller's return
+  // address by writing to a "local" that's actually beyond the
+  // reserved frame.
+  bool eliminateFrameIndicesBackwards() const override { return false; }
 };
 
 } // namespace llvm

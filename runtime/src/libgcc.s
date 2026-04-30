@@ -638,3 +638,543 @@ __divmodsi_setup:
 	sta	0xe6
 .Lsetsi_b_pos:
 	rts
+
+; ====================================================================
+; i64 (long long) helpers.
+;
+; Calling convention (i64 first arg is split via i32-first-arg path):
+;   A   = arg0_lo[0..15]    (lowest word)
+;   X   = arg0_lo[16..31]
+;   4,S = arg0_hi[0..15]
+;   6,S = arg0_hi[16..31]   (highest word)
+;   For binary ops (mul/div/mod), arg1 follows on the stack:
+;   8,S = arg1_lo[0..15]
+;   10,S = arg1_lo[16..31]
+;   12,S = arg1_hi[0..15]
+;   14,S = arg1_hi[16..31]
+;   For shift ops, the count occupies a single i16 at 8,S.
+;
+; Return ABI (matches LowerReturn for i64):
+;   A   = result_lo[0..15]
+;   X   = result_lo[16..31]
+;   Y   = result_hi[0..15]
+;   DP $F0..$F1 = result_hi[16..31]
+;
+; Scratch DP layout (per-libcall, no overlap between concurrent calls):
+;   $E0..$E7 = a (8 bytes; 4 16-bit words)
+;   $E8..$EF = b OR product (8 bytes)
+;
+; All routines run with REP #$30 (M=0, X=0).
+; ====================================================================
+
+; --------------------------------------------------------------------
+; __divmoddi4_stash — common entry point.  Stashes a -> $E0..$E7,
+; b -> $E8..$EF.  Used by __udivdi3 / __umoddi3 / __divdi3 / __moddi3
+; setup; signed variants flip signs around it.
+; --------------------------------------------------------------------
+__divmoddi4_stash:
+	sta	0xe0			; a_lo_lo
+	stx	0xe2			; a_lo_hi
+	lda	0x4, s
+	sta	0xe4			; a_hi_lo
+	lda	0x6, s
+	sta	0xe6			; a_hi_hi
+	lda	0x8, s
+	sta	0xe8			; b_lo_lo
+	lda	0xa, s
+	sta	0xea			; b_lo_hi
+	lda	0xc, s
+	sta	0xec			; b_hi_lo
+	lda	0xe, s
+	sta	0xee			; b_hi_hi
+	rts
+
+; --------------------------------------------------------------------
+; Helper: pack the result at $E0..$E7 into the i64 return ABI.
+; Trashes A, Y.  Caller falls through to RTL.
+; --------------------------------------------------------------------
+__retdi:
+	lda	0xe6
+	sta	0xf0
+	lda	0xe4
+	tay
+	lda	0xe2
+	tax
+	lda	0xe0
+	rtl
+
+; --------------------------------------------------------------------
+; __ashldi3 — i64 left shift by n.  Per-bit loop.  Y holds count.
+; --------------------------------------------------------------------
+	.globl __ashldi3
+__ashldi3:
+	sta	0xe0
+	stx	0xe2
+	lda	0x4, s
+	sta	0xe4
+	lda	0x6, s
+	sta	0xe6
+	lda	0x8, s
+	tay				; Y = count
+.Lashldi_loop:
+	cpy	#0x0
+	beq	.Lashldi_done
+	asl	0xe0
+	rol	0xe2
+	rol	0xe4
+	rol	0xe6
+	dey
+	bra	.Lashldi_loop
+.Lashldi_done:
+	brl	__retdi
+
+; --------------------------------------------------------------------
+; __lshrdi3 — i64 logical right shift.  LSR top word, ROR rest.
+; --------------------------------------------------------------------
+	.globl __lshrdi3
+__lshrdi3:
+	sta	0xe0
+	stx	0xe2
+	lda	0x4, s
+	sta	0xe4
+	lda	0x6, s
+	sta	0xe6
+	lda	0x8, s
+	tay
+.Llshrdi_loop:
+	cpy	#0x0
+	beq	.Llshrdi_done
+	lsr	0xe6
+	ror	0xe4
+	ror	0xe2
+	ror	0xe0
+	dey
+	bra	.Llshrdi_loop
+.Llshrdi_done:
+	brl	__retdi
+
+; --------------------------------------------------------------------
+; __ashrdi3 — i64 arithmetic right shift.  Same as lshrdi3 but the top
+; bit replicates: sign-extend by ASL/ROR which would clear; instead
+; take a copy of the sign and OR it back, OR use cmp/sbc trick — use
+; the standard idiom: capture sign before LSR via "asl; ror" so C is
+; preserved.  Simpler: copy bit 15 of $E7 into C before each shift.
+; --------------------------------------------------------------------
+	.globl __ashrdi3
+__ashrdi3:
+	sta	0xe0
+	stx	0xe2
+	lda	0x4, s
+	sta	0xe4
+	lda	0x6, s
+	sta	0xe6
+	lda	0x8, s
+	tay
+.Lashrdi_loop:
+	cpy	#0x0
+	beq	.Lashrdi_done
+	; "ASL $E6" sets C from bit 15 (the sign), then we ROR $E6 back.
+	; Net effect on $E6: arithmetic right shift by 1 (sign preserved).
+	; The carry chain into $E4..$E0 is the new bit 15.
+	lda	0xe6
+	asl	a			; C = sign bit; A = (sign<<1) | rest
+	ror	0xe6			; $E6: (sign << 15) | ($E6 >> 1)
+	ror	0xe4
+	ror	0xe2
+	ror	0xe0
+	dey
+	bra	.Lashrdi_loop
+.Lashrdi_done:
+	brl	__retdi
+
+; --------------------------------------------------------------------
+; __muldi3 — i64 multiply (low 64 bits of 64x64 product).
+; Shift-and-add over a (64 bits).  Product accumulates at $F2..$F9
+; (above the return DP slot, scratch).  Need a fresh 8-byte product
+; slot since $E0..$EF holds operands.
+; --------------------------------------------------------------------
+	.globl __muldi3
+__muldi3:
+	jsr	__divmoddi4_stash
+	; Clear product P0..P3 at $F2..$F8.
+	lda	#0x0
+	sta	0xf2
+	sta	0xf4
+	sta	0xf6
+	sta	0xf8
+	; Loop 64 times on a's bits.
+	ldy	#0x40
+.Lmuldi_loop:
+	; Test bit 0 of a (= LSR a; C = old bit 0).
+	lda	0xe0
+	lsr	a
+	sta	0xe0
+	lda	0xe2
+	ror	a
+	sta	0xe2
+	lda	0xe4
+	ror	a
+	sta	0xe4
+	lda	0xe6
+	ror	a
+	sta	0xe6
+	bcc	.Lmuldi_noadd
+	; Add b ($E8..$EE) to product ($F2..$F8).
+	clc
+	lda	0xf2
+	adc	0xe8
+	sta	0xf2
+	lda	0xf4
+	adc	0xea
+	sta	0xf4
+	lda	0xf6
+	adc	0xec
+	sta	0xf6
+	lda	0xf8
+	adc	0xee
+	sta	0xf8
+.Lmuldi_noadd:
+	; Shift b left by 1 (so each iteration uses next bit position).
+	asl	0xe8
+	rol	0xea
+	rol	0xec
+	rol	0xee
+	dey
+	bne	.Lmuldi_loop
+	; Move product into return slots ($E0..$E7) and tail-call __retdi.
+	lda	0xf2
+	sta	0xe0
+	lda	0xf4
+	sta	0xe2
+	lda	0xf6
+	sta	0xe4
+	lda	0xf8
+	sta	0xe6
+	brl	__retdi
+
+; --------------------------------------------------------------------
+; __ucmpdi2 — unsigned i64 compare.  Returns 0 if a<b, 1 if a==b,
+; 2 if a>b (libgcc convention).  We emit i16 result in A (with the
+; high bytes don't-care).
+; --------------------------------------------------------------------
+	.globl __ucmpdi2
+__ucmpdi2:
+	; Compare from MSB downwards.  Stash a/b first so we have a stable
+	; layout.
+	jsr	__divmoddi4_stash
+	; Compare $E6 vs $EE (a_hi_hi vs b_hi_hi).
+	lda	0xe6
+	cmp	0xee
+	bne	.Lucmpdi_decided
+	lda	0xe4
+	cmp	0xec
+	bne	.Lucmpdi_decided
+	lda	0xe2
+	cmp	0xea
+	bne	.Lucmpdi_decided
+	lda	0xe0
+	cmp	0xe8
+	bne	.Lucmpdi_decided
+	; Equal.
+	lda	#0x1
+	rtl
+.Lucmpdi_decided:
+	; Carry clear  -> a < b -> return 0.
+	; Carry set, Z clear -> a > b -> return 2.
+	bcc	.Lucmpdi_lt
+	lda	#0x2
+	rtl
+.Lucmpdi_lt:
+	lda	#0x0
+	rtl
+
+; --------------------------------------------------------------------
+; __cmpdi2 — signed i64 compare.  Same {0,1,2} return convention.
+; Implemented by flipping the high-word sign bits before doing an
+; unsigned compare ($N XOR $8000 swaps the signed-int order to
+; unsigned-int order).
+; --------------------------------------------------------------------
+	.globl __cmpdi2
+__cmpdi2:
+	jsr	__divmoddi4_stash
+	lda	0xe6
+	eor	#0x8000
+	sta	0xe6
+	lda	0xee
+	eor	#0x8000
+	sta	0xee
+	; Unsigned compare on the rewritten values.
+	lda	0xe6
+	cmp	0xee
+	bne	.Lcmpdi_decided
+	lda	0xe4
+	cmp	0xec
+	bne	.Lcmpdi_decided
+	lda	0xe2
+	cmp	0xea
+	bne	.Lcmpdi_decided
+	lda	0xe0
+	cmp	0xe8
+	bne	.Lcmpdi_decided
+	lda	#0x1
+	rtl
+.Lcmpdi_decided:
+	bcc	.Lcmpdi_lt
+	lda	#0x2
+	rtl
+.Lcmpdi_lt:
+	lda	#0x0
+	rtl
+
+; --------------------------------------------------------------------
+; __udivdi3 / __umoddi3 — unsigned 64-bit divide / modulo.  Restoring
+; division: shift dividend left into a remainder register, conditionally
+; subtract the divisor.  The two libcalls share the core; quotient
+; lands at $E0..$E7, remainder at $F2..$F8.  Each entry sets a flag in
+; X to select which to return.
+; --------------------------------------------------------------------
+	.globl __udivdi3
+__udivdi3:
+	jsr	__divmoddi4_stash
+	jsr	__udivmoddi_core
+	brl	__retdi
+
+	.globl __umoddi3
+__umoddi3:
+	jsr	__divmoddi4_stash
+	jsr	__udivmoddi_core
+	; Move remainder ($F2..$F8) -> $E0..$E7 for return.
+	lda	0xf2
+	sta	0xe0
+	lda	0xf4
+	sta	0xe2
+	lda	0xf6
+	sta	0xe4
+	lda	0xf8
+	sta	0xe6
+	brl	__retdi
+
+; Core: dividend at $E0..$E6, divisor at $E8..$EE.
+; Output: quotient at $E0..$E6, remainder at $F2..$F8.
+__udivmoddi_core:
+	; Clear remainder $F2..$F8.
+	lda	#0x0
+	sta	0xf2
+	sta	0xf4
+	sta	0xf6
+	sta	0xf8
+	ldy	#0x40
+.Ludivmoddi_loop:
+	; Shift left: dividend (becomes quotient) and remainder together
+	; as a 128-bit register.  bit shifted out of dividend top -> remainder LSB.
+	asl	0xe0
+	rol	0xe2
+	rol	0xe4
+	rol	0xe6
+	rol	0xf2
+	rol	0xf4
+	rol	0xf6
+	rol	0xf8
+	; Try remainder - divisor.  If no borrow, accept and set quotient bit.
+	sec
+	lda	0xf2
+	sbc	0xe8
+	sta	0xfa			; tentative subtract result at $FA..$
+	lda	0xf4
+	sbc	0xea
+	sta	0xfc
+	lda	0xf6
+	sbc	0xec
+	sta	0xfe
+	lda	0xf8
+	sbc	0xee
+	; A holds new high word.  C = !borrow.
+	bcc	.Ludivmoddi_skip
+	; Accept: remainder = remainder - divisor, quotient bit 0 = 1.
+	sta	0xf8
+	lda	0xfe
+	sta	0xf6
+	lda	0xfc
+	sta	0xf4
+	lda	0xfa
+	sta	0xf2
+	; Set bit 0 of dividend (which we shifted left, so position is open).
+	lda	0xe0
+	ora	#0x1
+	sta	0xe0
+.Ludivmoddi_skip:
+	dey
+	bne	.Ludivmoddi_loop
+	rts
+
+; --------------------------------------------------------------------
+; __divdi3 / __moddi3 — signed 64-bit divide / modulo.  Take absolute
+; values, run the unsigned core, fix up the sign.
+;   div: sign(quotient) = sign(a) XOR sign(b)
+;   mod: sign(remainder) = sign(a)
+; --------------------------------------------------------------------
+	.globl __divdi3
+__divdi3:
+	jsr	__divmoddi4_stash
+	; Track signs: bit 15 of $E6 (a) and $EE (b).  Save XOR in a temp.
+	lda	0xe6
+	eor	0xee
+	and	#0x8000
+	sta	0xfa			; sign of quotient at $FA
+	; Abs(a)
+	jsr	__absdi_a
+	; Abs(b)
+	jsr	__absdi_b
+	jsr	__udivmoddi_core
+	; Fix quotient sign: if $FA != 0, negate $E0..$E6.
+	lda	0xfa
+	beq	.Ldivdi_pos
+	jsr	__negdi_a
+.Ldivdi_pos:
+	brl	__retdi
+
+	.globl __moddi3
+__moddi3:
+	jsr	__divmoddi4_stash
+	; Mod sign = sign of a.
+	lda	0xe6
+	and	#0x8000
+	sta	0xfa
+	jsr	__absdi_a
+	jsr	__absdi_b
+	jsr	__udivmoddi_core
+	; Move remainder to $E0..$E6.
+	lda	0xf2
+	sta	0xe0
+	lda	0xf4
+	sta	0xe2
+	lda	0xf6
+	sta	0xe4
+	lda	0xf8
+	sta	0xe6
+	; Apply sign.
+	lda	0xfa
+	beq	.Lmoddi_pos
+	jsr	__negdi_a
+.Lmoddi_pos:
+	brl	__retdi
+
+; --- subroutines used by signed div/mod ---
+
+; __absdi_a: if $E6 has sign bit set, negate $E0..$E6.
+__absdi_a:
+	lda	0xe6
+	bpl	.Labsdi_a_done
+	jsr	__negdi_a
+.Labsdi_a_done:
+	rts
+
+; __absdi_b: if $EE has sign bit set, negate $E8..$EE.
+__absdi_b:
+	lda	0xee
+	bpl	.Labsdi_b_done
+	jsr	__negdi_b
+.Labsdi_b_done:
+	rts
+
+; __negdi_a: 2's complement negate $E0..$E6.
+__negdi_a:
+	sec
+	lda	#0x0
+	sbc	0xe0
+	sta	0xe0
+	lda	#0x0
+	sbc	0xe2
+	sta	0xe2
+	lda	#0x0
+	sbc	0xe4
+	sta	0xe4
+	lda	#0x0
+	sbc	0xe6
+	sta	0xe6
+	rts
+
+; __negdi_b: 2's complement negate $E8..$EE.
+__negdi_b:
+	sec
+	lda	#0x0
+	sbc	0xe8
+	sta	0xe8
+	lda	#0x0
+	sbc	0xea
+	sta	0xea
+	lda	#0x0
+	sbc	0xec
+	sta	0xec
+	lda	#0x0
+	sbc	0xee
+	sta	0xee
+	rts
+
+; --------------------------------------------------------------------
+; setjmp(jmp_buf env) - save calling environment, return 0
+; longjmp(jmp_buf env, int val) - restore environment, return val (or 1 if val == 0)
+;
+; jmp_buf layout (8 bytes):
+;   [0..1]  = caller's stack pointer (SP+3 at entry to setjmp)
+;   [2..3]  = return address PC lo:hi (16 bits)
+;   [4]     = return address bank (1 byte)
+;   [5..6]  = direct page register (DP)
+;   [7]     = reserved / padding
+;
+; Caller-save convention: longjmp doesn't restore X / Y / A — caller's
+; setjmp returned 0 with all-callee-savable regs already preserved by
+; setjmp's caller.
+; --------------------------------------------------------------------
+	.globl setjmp
+setjmp:
+	sta	0xe0		; jmp_buf addr -> DP scratch
+	tsc			; A = current SP
+	clc
+	adc	#0x3		; A = caller's SP (undo JSL push)
+	ldy	#0
+	sta	(0xe0), y	; env[0..1] = caller SP
+	lda	0x1, s		; A = retaddr lo:hi
+	ldy	#2
+	sta	(0xe0), y	; env[2..3] = retaddr lo:hi
+	sep	#0x20
+	lda	0x3, s		; A_lo = bank
+	ldy	#4
+	sta	(0xe0), y	; env[4] = bank
+	rep	#0x20
+	tdc			; A = DP
+	ldy	#5
+	sta	(0xe0), y	; env[5..6] = DP
+	lda	#0		; setjmp returns 0
+	rtl
+
+	.globl longjmp
+longjmp:
+	sta	0xe0		; jmp_buf addr -> DP scratch
+	lda	0x4, s		; A = val (2nd arg, on stack)
+	sta	0xe2		; save val
+	; Restore SP: env[0..1] - 3 (so the upcoming PHAs land at the right slots).
+	ldy	#0
+	lda	(0xe0), y	; A = saved SP
+	sec
+	sbc	#0x3
+	tcs			; SP = saved_SP - 3
+	; Push retaddr: bank, then 16-bit lo:hi.  RTL pulls lo, hi, bank.
+	sep	#0x20
+	ldy	#4
+	lda	(0xe0), y	; bank
+	pha
+	rep	#0x20
+	ldy	#2
+	lda	(0xe0), y	; lo:hi
+	pha
+	; Restore DP.
+	ldy	#5
+	lda	(0xe0), y
+	tcd
+	; Compute return value: val if nonzero, else 1.
+	lda	0xe2
+	bne	.Llj_done
+	lda	#1
+.Llj_done:
+	rtl

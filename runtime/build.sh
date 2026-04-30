@@ -1,18 +1,38 @@
 #!/usr/bin/env bash
-# Assemble the W65816 runtime library to runtime/libgcc.o.
-# Run after editing runtime/src/*.s.
+# Build the entire W65816 runtime — assemble *.s, compile *.c.
+# Run after editing anything under runtime/src/.
 
 set -euo pipefail
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LLVM_MC="$PROJECT_ROOT/tools/llvm-mos-build/bin/llvm-mc"
+CLANG="$PROJECT_ROOT/tools/llvm-mos-build/bin/clang"
 
-[ -x "$LLVM_MC" ] || {
-    echo "llvm-mc not found at $LLVM_MC" >&2
-    exit 1
+[ -x "$LLVM_MC" ] || { echo "llvm-mc not found at $LLVM_MC" >&2; exit 1; }
+[ -x "$CLANG" ]   || { echo "clang not found at $CLANG" >&2; exit 1; }
+
+SRC="$PROJECT_ROOT/runtime/src"
+OUT="$PROJECT_ROOT/runtime"
+
+asm() {
+    local s="$1"
+    local o="$OUT/$(basename "${s%.s}").o"
+    echo "  AS  $(basename "$s")"
+    "$LLVM_MC" -arch=w65816 -filetype=obj "$s" -o "$o"
 }
 
-"$LLVM_MC" -arch=w65816 -filetype=obj \
-    "$PROJECT_ROOT/runtime/src/libgcc.s" \
-    -o "$PROJECT_ROOT/runtime/libgcc.o"
+cc() {
+    local c="$1"
+    local o="$OUT/$(basename "${c%.c}").o"
+    echo "  CC  $(basename "$c")"
+    "$CLANG" -target w65816 -O2 -ffunction-sections \
+        -I"$PROJECT_ROOT/runtime/include" \
+        -c "$c" -o "$o"
+}
 
-echo "built runtime/libgcc.o"
+asm "$SRC/crt0.s"
+asm "$SRC/libgcc.s"
+cc  "$SRC/libc.c"
+cc  "$SRC/softFloat.c"
+cc  "$SRC/softDouble.c"
+
+echo "runtime built: $(ls -1 "$OUT"/*.o | wc -l) objects"

@@ -74,7 +74,47 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   bool IsSub = false;
   switch (Opc) {
   case W65816::LDAfi: NewOpc = W65816::LDA_StackRel; break;
-  case W65816::STAfi: NewOpc = W65816::STA_StackRel; break;
+  case W65816::STAfi: {
+    // Wide16-source STAfi: if the source ended up in IMGn (DP-backed),
+    // prepend LDA dp so the value reaches A before the actual store.
+    int FI = MI.getOperand(FIOperandNum).getIndex();
+    int FrameOffset = MFI.getObjectOffset(FI);
+    int ImmOffset = MI.getOperand(FIOperandNum + 1).getImm();
+    // +1 skew for locals: the 65816 SP points to next-FREE byte (empty
+    // descending), but LLVM PEI assigns FrameOffset assuming SP points
+    // to the first-USED byte (full descending).  Without the +1, slot 0
+    // ends up at S+0 — exactly where the next JSL writes its return
+    // address bank.  Args have positive FrameOffset (caller pushed them
+    // at S+1..S+N already, the JSL push naturally puts them at S+4+N
+    // in callee), so they don't need the skew.
+    int Offset = FrameOffset + ImmOffset + (int)MFI.getStackSize() + SPAdj;
+    if (FrameOffset < 0) Offset += 1;
+    if (Offset < 0 || Offset > 0xFF)
+      report_fatal_error("W65816: frame offset out of stack-relative range");
+    Register Src = MI.getOperand(0).getReg();
+    int srcDP = -1;
+    switch (Src) {
+    case W65816::IMG0: srcDP = 0xD0; break;
+    case W65816::IMG1: srcDP = 0xD2; break;
+    case W65816::IMG2: srcDP = 0xD4; break;
+    case W65816::IMG3: srcDP = 0xD6; break;
+    case W65816::IMG4: srcDP = 0xD8; break;
+    case W65816::IMG5: srcDP = 0xDA; break;
+    case W65816::IMG6: srcDP = 0xDC; break;
+    case W65816::IMG7: srcDP = 0xDE; break;
+    default: break;
+    }
+    if (srcDP >= 0) {
+      BuildMI(*MI.getParent(), II, MI.getDebugLoc(),
+              TII.get(W65816::LDA_DP)).addImm(srcDP);
+    }
+    BuildMI(*MI.getParent(), II, MI.getDebugLoc(),
+            TII.get(W65816::STA_StackRel))
+        .addImm(Offset)
+        .addReg(W65816::A, RegState::Implicit);
+    MI.eraseFromParent();
+    return true;
+  }
   case W65816::ADCfi: NewOpc = W65816::ADC_StackRel; NeedsCarryPrefix = true; break;
   case W65816::SBCfi: NewOpc = W65816::SBC_StackRel; NeedsCarryPrefix = true; IsSub = true; break;
   // ADCEfi / SBCEfi are the chained-carry variants used as the hi half of a
@@ -88,6 +128,31 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   case W65816::CMPfi: NewOpc = W65816::CMP_StackRel; break;
   case W65816::LDAfi_indY: NewOpc = W65816::LDA_StackRelIndY; break;
   case W65816::STAfi_indY: NewOpc = W65816::STA_StackRelIndY; break;
+  case W65816::STA8fi: {
+    // i8 truncating store via stack-rel.  Wrap the store in
+    // SEP #$20 / STA d,S / REP #$20 so only one byte is written.  We
+    // assume entry M=0 (16-bit accumulator) per the function prologue;
+    // restoring REP #$20 after the STA preserves that invariant.
+    int FI = MI.getOperand(FIOperandNum).getIndex();
+    int FrameOffset = MFI.getObjectOffset(FI);
+    int ImmOffset = MI.getOperand(FIOperandNum + 1).getImm();
+    int Offset = FrameOffset + ImmOffset + (int)MFI.getStackSize() + SPAdj;
+    if (FrameOffset < 0) Offset += 1;  // empty-descending SP skew (see STAfi)
+    if (Offset < 0 || Offset > 0xFF)
+      report_fatal_error("W65816: frame offset out of stack-relative range");
+    BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(W65816::SEP))
+        .addImm(0x20)
+        .addReg(W65816::P, RegState::ImplicitDefine);
+    BuildMI(*MI.getParent(), II, MI.getDebugLoc(),
+            TII.get(W65816::STA_StackRel))
+        .addImm(Offset)
+        .addReg(W65816::A, RegState::Implicit);
+    BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(W65816::REP))
+        .addImm(0x20)
+        .addReg(W65816::P, RegState::ImplicitDefine);
+    MI.eraseFromParent();
+    return true;
+  }
   case W65816::ADDframe: {
     // LEA-equivalent: emit "TSC; CLC; ADC #disp" so A holds SP + disp,
     // i.e. the address of the stack slot.  TSC has no carry side-effect
@@ -97,7 +162,8 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     int FI = MI.getOperand(FIOperandNum).getIndex();
     int FrameOffset = MFI.getObjectOffset(FI);
     int ImmOffset = MI.getOperand(FIOperandNum + 1).getImm();
-    int Disp = FrameOffset + ImmOffset + (int)MFI.getStackSize();
+    int Disp = FrameOffset + ImmOffset + (int)MFI.getStackSize() + SPAdj;
+    if (FrameOffset < 0) Disp += 1;  // empty-descending SP skew (see STAfi)
     if (Disp < 0 || Disp > 0xFFFF)
       report_fatal_error("W65816: frame offset out of i16 LEA range");
     // TSC: A = SP (implicit def of A, use of SP).
@@ -128,16 +194,29 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   // WDC stack-relative addressing: `LDA disp,S` computes effective
   // address S + disp.  Both fixed objects (args) and local objects
   // are stored at addresses relative to entry-SP; my prologue has
-  // shifted S down by StackSize.  So:
+  // shifted S down by StackSize.  Plus, between ADJCALLSTACKDOWN and
+  // ADJCALLSTACKUP, PUSH16/PHA shifts SP further by SPAdj.  So:
   //   address = entry_S + FrameOffset
-  //   S       = entry_S - StackSize
+  //   S       = entry_S - StackSize - SPAdj
   //   disp    = address - S
-  //           = FrameOffset + StackSize
-  int Offset = FrameOffset + ImmOffset + (int)MFI.getStackSize();
+  //           = FrameOffset + StackSize + SPAdj
+  // PLUS a +1 skew for locals: the 65816 SP is empty-descending (points
+  // to next-FREE byte), but LLVM PEI assigns FrameOffset assuming SP is
+  // full-descending (points to first-USED byte).  Without +1, slot 0
+  // ends up at S+0 — clobbered by the next JSL retaddr push.  Args have
+  // positive FrameOffset and don't need the skew.
+  int Offset = FrameOffset + ImmOffset + (int)MFI.getStackSize() + SPAdj;
+  if (FrameOffset < 0) Offset += 1;
 
   if (Offset < 0 || Offset > 0xFF) {
     report_fatal_error("W65816: frame offset out of stack-relative range");
   }
+
+  // (Prologue-PHA fold reverted — it was correct in isolation but
+  // surfaced a separate compile-time hazard via the DAG combiner on
+  // shift-by-1 i8.  Saved 1 op per affected function but at the cost
+  // of huge compile slowdowns.  Re-enable once the DAG combiner
+  // interaction is understood.)
 
   // Emit the carry-prep instruction first if the operation needs it.
   if (NeedsCarryPrefix) {

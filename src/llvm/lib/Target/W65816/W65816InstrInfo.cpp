@@ -30,6 +30,22 @@ W65816InstrInfo::W65816InstrInfo(const W65816Subtarget &STI)
                          W65816::ADJCALLSTACKUP),
       RI() {}
 
+// Maps IMGn to its DP address ($D0..$DE in steps of 2).  Returns -1 if
+// the reg isn't an IMG.
+static int imgDPAddr(Register R) {
+  switch (R) {
+  case W65816::IMG0: return 0xD0;
+  case W65816::IMG1: return 0xD2;
+  case W65816::IMG2: return 0xD4;
+  case W65816::IMG3: return 0xD6;
+  case W65816::IMG4: return 0xD8;
+  case W65816::IMG5: return 0xDA;
+  case W65816::IMG6: return 0xDC;
+  case W65816::IMG7: return 0xDE;
+  default: return -1;
+  }
+}
+
 void W65816InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
                                   MachineBasicBlock::iterator I,
                                   const DebugLoc &DL, Register DestReg,
@@ -55,6 +71,25 @@ void W65816InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   }
   if (DestReg == W65816::A && SrcReg == W65816::Y) {
     BuildMI(MBB, I, DL, get(W65816::TYA));
+    return;
+  }
+  // A → IMGn / IMGn → A: STA dp / LDA dp.  IMGn is DP-backed at fixed
+  // addresses $D0..$DE — see imgDPAddr above.
+  int srcImg = imgDPAddr(SrcReg);
+  int dstImg = imgDPAddr(DestReg);
+  if (DestReg == W65816::A && srcImg >= 0) {
+    BuildMI(MBB, I, DL, get(W65816::LDA_DP)).addImm(srcImg);
+    return;
+  }
+  if (dstImg >= 0 && SrcReg == W65816::A) {
+    BuildMI(MBB, I, DL, get(W65816::STA_DP)).addImm(dstImg);
+    return;
+  }
+  // IMGn → IMGm: route through A.  Caller is responsible for ensuring
+  // A is dead at this program point (regalloc usually arranges this).
+  if (srcImg >= 0 && dstImg >= 0) {
+    BuildMI(MBB, I, DL, get(W65816::LDA_DP)).addImm(srcImg);
+    BuildMI(MBB, I, DL, get(W65816::STA_DP)).addImm(dstImg);
     return;
   }
   llvm_unreachable("W65816: cross-class copyPhysReg not yet implemented");
@@ -133,4 +168,95 @@ bool W65816InstrInfo::isReMaterializableImpl(const MachineInstr &MI) const {
     return false;
   const MachineFrameInfo &MFI = MI.getMF()->getFrameInfo();
   return MFI.isFixedObjectIndex(FIOp.getIndex());
+}
+
+int W65816InstrInfo::getSPAdjust(const MachineInstr &MI) const {
+  unsigned Opc = MI.getOpcode();
+  // ADJCALLSTACKDOWN returns 0 (we don't pre-shift SP — PUSH16 does
+  // it incrementally).  ADJCALLSTACKUP returns -N where N is the
+  // first immediate (= total pushed bytes); this counterbalances
+  // the +2 contributions accumulated from each PUSH16 so SPAdj
+  // returns to 0 at the end of the call sequence.
+  if (Opc == W65816::ADJCALLSTACKDOWN)
+    return 0;
+  if (Opc == W65816::ADJCALLSTACKUP) {
+    // The immediate is the byte count.
+    if (MI.getNumOperands() > 0 && MI.getOperand(0).isImm())
+      return -static_cast<int>(MI.getOperand(0).getImm());
+    return 0;
+  }
+  if (Opc == W65816::PUSH16 || Opc == W65816::PUSH16X)
+    return 2;
+  return TargetInstrInfo::getSPAdjust(MI);
+}
+
+unsigned W65816InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
+  // Meta-instructions emit nothing — PHI nodes get eliminated, COPY
+  // gets lowered to TXA/TYA/TAY/TAX or LDA/STA, KILL/IMPLICIT_DEF/
+  // BUNDLE/CFI_INSTRUCTION/DBG_VALUE leave no bytes.  For COPY we
+  // could be more precise (1 or 2 bytes depending on transfer) but
+  // returning 0 is fine: the size estimate just needs to be a lower
+  // bound for the BranchExpand pass's distance estimate.
+  if (MI.isMetaInstruction()) return 0;
+
+  unsigned Opc = MI.getOpcode();
+
+  // ADJCALLSTACKDOWN / ADJCALLSTACKUP get expanded to PLA loops or
+  // TSC/CLC/ADC/TCS bracket; estimate ~8 bytes worst case.
+  if (Opc == W65816::ADJCALLSTACKDOWN || Opc == W65816::ADJCALLSTACKUP)
+    return 8;
+
+  // Pseudo expansions handled by AsmPrinter that emit multiple
+  // bytes need explicit estimates; a missing case underestimates
+  // and risks branch-range errors.  Rough byte counts below mirror
+  // each pseudo's expansion in W65816AsmPrinter::emitInstruction.
+  switch (Opc) {
+  // i8 immediate ops wrap with SEP/REP: SEP(2) + op(2) + REP(2) = 6.
+  case W65816::LDAi8imm:
+  case W65816::ADCi8imm:
+  case W65816::SBCi8imm:
+  case W65816::ANDi8imm:
+  case W65816::ORAi8imm:
+  case W65816::EORi8imm:
+  case W65816::CMPi8imm:
+    return 6 + (Opc == W65816::ADCi8imm || Opc == W65816::SBCi8imm ? 1 : 0);
+  // i8 abs load wraps: SEP(2) + LDA_Abs(3) + REP(2) = 7.
+  case W65816::LDA8abs:
+    return 7;
+  // i8 abs store wraps: SEP(2) + STA_Abs(3) + REP(2) = 7.
+  case W65816::STA8abs:
+    return 7;
+  // STA8fi: SEP(2) + STA d,S(2) + REP(2) = 6 (PEI expansion).
+  case W65816::STA8fi:
+    return 6;
+  // i16 ADC/SBC pseudos prepend CLC/SEC: 1 + 3 = 4 bytes.
+  case W65816::ADCi16imm:
+  case W65816::SBCi16imm:
+  case W65816::ADCabs:
+  case W65816::SBCabs:
+    return 4;
+  // ADDframe: TSC + CLC + ADC #imm = 1 + 1 + 3 = 5.
+  case W65816::ADDframe:
+    return 5;
+  // ALLOCAfi: STA dp + TSC + SEC + SBC dp + TCS + INC A = 2+1+1+2+1+1 = 8.
+  case W65816::ALLOCAfi:
+    return 8;
+  // PUSH16 / PUSH16X: PHA / PHX = 1 byte.
+  case W65816::PUSH16:
+  case W65816::PUSH16X:
+    return 1;
+  // JSLpseudo: jsl is 4 bytes.
+  case W65816::JSLpseudo:
+    return 4;
+  default:
+    break;
+  }
+
+  // Real (non-pseudo) instruction: tablegen-defined Size.
+  unsigned Size = MI.getDesc().getSize();
+  if (Size != 0) return Size;
+
+  // Fallback for any pseudo we forgot to enumerate: 4 bytes is a
+  // pessimistic-but-safe upper bound on most W65816 instructions.
+  return 4;
 }

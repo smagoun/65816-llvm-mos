@@ -13,7 +13,7 @@
 
 set -euo pipefail
 
-ulimit -v $((4 * 1024 * 1024))   # 4 GB virtual memory
+ulimit -v $((10 * 1024 * 1024))  # 10 GB virtual memory
 ulimit -t 90                     # 90 CPU-seconds
 
 if [ $# -lt 1 ]; then

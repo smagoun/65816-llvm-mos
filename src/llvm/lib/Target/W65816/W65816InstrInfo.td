@@ -79,6 +79,14 @@ def SDT_W65816SelectCC : SDTypeProfile<1, 3, [SDTCisSameAs<0, 1>,
 def W65816selectcc : SDNode<"W65816ISD::SELECT_CC", SDT_W65816SelectCC,
                             [SDNPInGlue]>;
 
+// Dynamic stack allocation: takes (chain, size:i16) and returns
+// (ptr:i16, chain).  Lowers to TSC; SEC; SBC size; TCS; INC A in
+// AsmPrinter.  See LowerDynamicStackalloc.
+def SDT_W65816Alloca : SDTypeProfile<1, 1, [SDTCisVT<0, i16>,
+                                            SDTCisVT<1, i16>]>;
+def W65816alloca : SDNode<"W65816ISD::ALLOCA", SDT_W65816Alloca,
+                          [SDNPHasChain, SDNPSideEffect]>;
+
 //===----------------------------------------------------------------------===//
 // Pseudo Instructions
 //===----------------------------------------------------------------------===//
@@ -106,6 +114,17 @@ let isReMaterializable = 1, hasSideEffects = 0,
 def ADDframe : W65816Pseudo<(outs Acc16:$dst),
                             (ins i16imm:$base, i16imm:$offset),
                             "# ADDframe PSEUDO", []>;
+
+// VLA / dynamic_stackalloc: takes a 16-bit byte count in A, returns
+// the address of the allocated region in A.  Expanded at AsmPrinter
+// time to: TSC; SEC; SBC count; TCS; INC A.  Has side effects
+// (changes SP).  Both $dst and $size are tied to A; explicit
+// Defs/Uses on SP keep regalloc honest about the side effect.
+let Defs = [SP], Uses = [SP], hasSideEffects = 1,
+    Constraints = "$size = $dst" in
+def ALLOCAfi : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$size),
+                            "# ALLOCAfi $dst, $size",
+                            [(set Acc16:$dst, (W65816alloca Acc16:$size))]>;
 
 // The retglue node lowers directly to RTL (see Returns section below).
 // No separate RET pseudo — the real MC instruction handles the pattern.
@@ -139,6 +158,18 @@ def SELECT_CC16 : W65816Pseudo<(outs Acc16:$dst),
                                      (W65816selectcc Acc16:$tval,
                                                      Acc16:$fval,
                                                      timm:$cc))]>;
+// i8 mirror.  Without this, `c ? a : b` patterns where the result is
+// i8 (e.g. `unsigned char to_lower(char c)`) fail isel with "Cannot
+// Select" — pre-existing bug.  EmitInstrWithCustomInserter handles
+// both the i8 and i16 forms identically; the only difference is the
+// register class on the operands.
+def SELECT_CC8  : W65816Pseudo<(outs Acc8:$dst),
+                               (ins Acc8:$tval, Acc8:$fval, i8imm:$cc),
+                               "# SELECT_CC8 $dst, $tval, $fval, $cc",
+                               [(set Acc8:$dst,
+                                     (W65816selectcc Acc8:$tval,
+                                                     Acc8:$fval,
+                                                     timm:$cc))]>;
 }
 
 //===----------------------------------------------------------------------===//
@@ -151,15 +182,19 @@ def SELECT_CC16 : W65816Pseudo<(outs Acc16:$dst),
 // pseudo here to its real MC counterpart.
 //===----------------------------------------------------------------------===//
 
+// NOTE: LDA / LDX physically update N and Z, but we deliberately do
+// NOT model that with `Defs = [P]`.  Adding `Defs = [P]` lets the
+// scheduler legally place an LDA between CMP and Bxx (P just gets
+// re-defined; the latest def is what Bxx tests) — same flag-corruption
+// bug, different mechanism.  The proper fix is the 4-block SELECT_CC
+// inserter (landed) for SETCC patterns and a similar BR_CC stub-block
+// pass (still TODO) for `while`/`for`/`if-goto` tests — see
+// memory/project_known_issue_lda_flags.md.
 let isAsCheapAsAMove = 1, isReMaterializable = 1,
     hasSideEffects = 0, mayLoad = 0, mayStore = 0 in {
 def LDAi16imm : W65816Pseudo<(outs Acc16:$dst), (ins i16imm:$imm),
                              "# LDAi16imm $dst, $imm",
                              [(set Acc16:$dst, (i16 imm:$imm))]>;
-// Materialise an i16 constant directly in X (Idx16).  Useful when the
-// constant's only consumer is `CopyToReg($x)` — saves an LDA+TAX
-// round-trip (and the A-clobber that round-trip implies).  Common for
-// the high half of `(zext i16 to i32)` returns, where hi=const-zero.
 let isReMaterializable = 1, isAsCheapAsAMove = 1, hasSideEffects = 0,
     mayLoad = 0, mayStore = 0 in
 def LDXi16imm : W65816Pseudo<(outs Idx16:$dst), (ins i16imm:$imm),
@@ -405,6 +440,25 @@ def : Pat<(srl Acc16:$src, (i16 3)),
 def : Pat<(srl Acc16:$src, (i16 4)),
           (LSRA16 (LSRA16 (LSRA16 (LSRA16 Acc16:$src))))>;
 
+// Shift counts 5..7 — chained single-bit shifts.  Earlier these were
+// withheld because the DAG combiner narrowed `(trunc (shl (zext X), N))`
+// back to `(shl X, N)` on i8 and re-entered LowerShift in a loop; the
+// `isTypeDesirableForOp(SHL/SRL/SRA, i8) -> false` override in
+// W65816TargetLowering now blocks that combine, so the patterns are
+// safe.  Cheaper than __ashlhi3/__lshrhi3 for these counts.
+def : Pat<(shl Acc16:$src, (i16 5)),
+          (ASLA16 (ASLA16 (ASLA16 (ASLA16 (ASLA16 Acc16:$src)))))>;
+def : Pat<(shl Acc16:$src, (i16 6)),
+          (ASLA16 (ASLA16 (ASLA16 (ASLA16 (ASLA16 (ASLA16 Acc16:$src))))))>;
+def : Pat<(shl Acc16:$src, (i16 7)),
+          (ASLA16 (ASLA16 (ASLA16 (ASLA16 (ASLA16 (ASLA16 (ASLA16 Acc16:$src)))))))>;
+def : Pat<(srl Acc16:$src, (i16 5)),
+          (LSRA16 (LSRA16 (LSRA16 (LSRA16 (LSRA16 Acc16:$src)))))>;
+def : Pat<(srl Acc16:$src, (i16 6)),
+          (LSRA16 (LSRA16 (LSRA16 (LSRA16 (LSRA16 (LSRA16 Acc16:$src))))))>;
+def : Pat<(srl Acc16:$src, (i16 7)),
+          (LSRA16 (LSRA16 (LSRA16 (LSRA16 (LSRA16 (LSRA16 (LSRA16 Acc16:$src)))))))>;
+
 // Increment / decrement of A by 1.  Match `(add x, 1)` and `(add x, -1)`
 // (LLVM canonicalises sub-by-1 to add-by-(-1)).
 let Constraints = "$src = $dst",
@@ -431,6 +485,13 @@ let Constraints = "$src = $dst",
 def NEGA16 : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$src),
                           "# NEGA16 $dst, $src",
                           [(set Acc16:$dst, (sub (i16 0), Acc16:$src))]>;
+// i8 mirror.  Without this the codegen falls into the generic SBC
+// path: `LDA #0; SEC; SBC slot` plus 8-bit M-mode prologue and
+// PHA/PLA bracketing — ~12 insns for `-x`.  NEGA8 expands to
+// `EOR #$FF; INA` (2 insns in 8-bit M).
+def NEGA8  : W65816Pseudo<(outs Acc8:$dst), (ins Acc8:$src),
+                          "# NEGA8 $dst, $src",
+                          [(set Acc8:$dst, (sub (i8 0), Acc8:$src))]>;
 }
 
 // Multi-precision negation: lo + hi halves of `-x` where x is i32.
@@ -535,6 +596,35 @@ def SHL8A : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$src),
                          "# SHL8A $dst, $src",
                          [(set Acc16:$dst, (shl Acc16:$src, (i16 8)))]>;
 }
+
+// Shift counts 9..14: SHL builds on SHL8A (XBA + low-byte mask) and chains
+// 1..6 ASLs after it; SRL mirrors via SRL8A + LSRA chains.  The
+// isTypeDesirableForOp override prevents the i8-shift combine loop that
+// kept these out of tablegen earlier.
+def : Pat<(shl Acc16:$src, (i16 9)),
+          (ASLA16 (SHL8A Acc16:$src))>;
+def : Pat<(shl Acc16:$src, (i16 10)),
+          (ASLA16 (ASLA16 (SHL8A Acc16:$src)))>;
+def : Pat<(shl Acc16:$src, (i16 11)),
+          (ASLA16 (ASLA16 (ASLA16 (SHL8A Acc16:$src))))>;
+def : Pat<(shl Acc16:$src, (i16 12)),
+          (ASLA16 (ASLA16 (ASLA16 (ASLA16 (SHL8A Acc16:$src)))))>;
+def : Pat<(shl Acc16:$src, (i16 13)),
+          (ASLA16 (ASLA16 (ASLA16 (ASLA16 (ASLA16 (SHL8A Acc16:$src))))))>;
+def : Pat<(shl Acc16:$src, (i16 14)),
+          (ASLA16 (ASLA16 (ASLA16 (ASLA16 (ASLA16 (ASLA16 (SHL8A Acc16:$src)))))))>;
+def : Pat<(srl Acc16:$src, (i16 9)),
+          (LSRA16 (SRL8A Acc16:$src))>;
+def : Pat<(srl Acc16:$src, (i16 10)),
+          (LSRA16 (LSRA16 (SRL8A Acc16:$src)))>;
+def : Pat<(srl Acc16:$src, (i16 11)),
+          (LSRA16 (LSRA16 (LSRA16 (SRL8A Acc16:$src))))>;
+def : Pat<(srl Acc16:$src, (i16 12)),
+          (LSRA16 (LSRA16 (LSRA16 (LSRA16 (SRL8A Acc16:$src)))))>;
+def : Pat<(srl Acc16:$src, (i16 13)),
+          (LSRA16 (LSRA16 (LSRA16 (LSRA16 (LSRA16 (SRL8A Acc16:$src))))))>;
+def : Pat<(srl Acc16:$src, (i16 14)),
+          (LSRA16 (LSRA16 (LSRA16 (LSRA16 (LSRA16 (LSRA16 (SRL8A Acc16:$src)))))))>;
 // (sra x, 15): sign-fill — yields $0000 if x is non-negative, $FFFF
 // if negative.  Used by i32 sext-from-i16 type-legalization for the
 // hi half (avoids the __ashrhi3 libcall path).  Sequence:
@@ -585,10 +675,23 @@ let mayLoad = 1, hasSideEffects = 0, mayStore = 0,
 def LDAfi : W65816Pseudo<(outs Acc16:$dst), (ins memfi:$addr),
                          "# LDAfi $dst, $addr", []>;
 }
-let mayStore = 1, hasSideEffects = 0, mayLoad = 0 in {
+// STAfi accepts Wide16 src so greedy can park the value in IMGn instead
+// of A.  When src is in IMGn, eliminateFrameIndex prepends a LDA dp;
+// hence Defs = [A] (the IMG case clobbers A).
+let mayStore = 1, hasSideEffects = 0, mayLoad = 0, Defs = [A] in {
 def STAfi : W65816Pseudo<(outs),
-                         (ins Acc16:$src, memfi:$addr),
+                         (ins Wide16:$src, memfi:$addr),
                          "# STAfi $src, $addr", []>;
+}
+// i8 truncating store to a FrameIndex slot.  eliminateFrameIndex wraps
+// it in SEP #$20 / STA d,S / REP #$20 so only one byte is written.
+// Without the wrap, a 16-bit STA writes the byte at slot+1 too, which
+// corrupts the next stack slot (or return address for the last slot of
+// an alloca).  Defs P because SEP/REP modify the M bit.
+let mayStore = 1, hasSideEffects = 1, mayLoad = 0, Defs = [P] in {
+def STA8fi : W65816Pseudo<(outs),
+                          (ins Acc16:$src, memfi:$addr),
+                          "# STA8fi $src, $addr", []>;
 }
 
 // ComplexPattern bridging FrameIndex SDValues to memfi.  See
@@ -600,14 +703,13 @@ def : Pat<(i16 (load addr_fi:$addr)),
 def : Pat<(store Acc16:$src, addr_fi:$addr),
           (STAfi Acc16:$src, addr_fi:$addr)>;
 
-// i8 access to a FrameIndex slot.  The slots holding i8 values are
-// allocated as 2 bytes (CC_W65816 promotes i8 args to i16; spills also
-// align), so reading 2 bytes is safe even for an i8 value — we just
-// narrow to Acc8.  Extending loads mask the high byte (zext) or leave
-// it (anyext).  Truncating store writes the full i16 (overwrites the
-// 2-byte slot's high byte with whatever sits in A's high byte; safe
-// since the slot holds an i8 and no other consumer reads that high
-// byte).
+// i8 access to a FrameIndex slot.  Loads read 2 bytes via 16-bit LDA
+// — the high byte is harmless (extending loads mask or sign-extend it,
+// narrowing loads narrow back to Acc8 / discard).  Stores must write
+// only one byte: i8 alloca arrays pack adjacent slots one byte apart,
+// and a 16-bit STA at the last slot of the array would corrupt the
+// return address.  Truncating stores route through STA8fi which wraps
+// the STA in SEP #$20 / REP #$20.
 def : Pat<(i8 (load addr_fi:$addr)),
           (COPY_TO_REGCLASS (LDAfi addr_fi:$addr), Acc8)>;
 def : Pat<(i16 (zextloadi8 addr_fi:$addr)),
@@ -615,9 +717,9 @@ def : Pat<(i16 (zextloadi8 addr_fi:$addr)),
 def : Pat<(i16 (extloadi8 addr_fi:$addr)),
           (LDAfi addr_fi:$addr)>;
 def : Pat<(store Acc8:$src, addr_fi:$addr),
-          (STAfi (COPY_TO_REGCLASS Acc8:$src, Acc16), addr_fi:$addr)>;
+          (STA8fi (COPY_TO_REGCLASS Acc8:$src, Acc16), addr_fi:$addr)>;
 def : Pat<(truncstorei8 Acc16:$src, addr_fi:$addr),
-          (STAfi Acc16:$src, addr_fi:$addr)>;
+          (STA8fi Acc16:$src, addr_fi:$addr)>;
 
 // Frame-index folding into ADC / SBC / AND / ORA / EOR / CMP.  Same
 // shape as the *abs variants but the second operand is a stack slot.
@@ -975,8 +1077,8 @@ def STP : InstImplied<0xDB, "stp">;
 // AsmParser has no way to know the current M/X bits, so it always
 // reaches for the _Imm16 form.  Codegen can still select _Imm8
 // explicitly once we have 8-bit patterns.
-def LDA_Imm8  : InstImm8<0xA9, "lda">  { let MHigh = 1; let DecoderNamespace = "W65816MHigh"; let isCodeGenOnly = 1; }
-def LDA_Imm16 : InstImm16<0xA9, "lda"> { let MLow  = 1; }
+def LDA_Imm8  : InstImm8<0xA9, "lda">  { let MHigh = 1; let DecoderNamespace = "W65816MHigh"; let isCodeGenOnly = 1; let Defs = [A]; }
+def LDA_Imm16 : InstImm16<0xA9, "lda"> { let MLow  = 1;                                                              let Defs = [A]; }
 def LDA_DP    : InstDP<0xA5, "lda">;
 def LDA_Abs   : InstAbs<0xAD, "lda">;
 def LDA_Long  : InstAbsLong<0xAF, "lda">;
@@ -993,8 +1095,8 @@ def STA_AbsX : InstAbsX<0x9D, "sta">;
 def STA_AbsY : InstAbsY<0x99, "sta">;
 
 //---------------------------------------------------------------- LDX (load X)
-def LDX_Imm8  : InstImm8<0xA2, "ldx">  { let XHigh = 1; let DecoderNamespace = "W65816XHigh"; let isCodeGenOnly = 1; }
-def LDX_Imm16 : InstImm16<0xA2, "ldx"> { let XLow  = 1; }
+def LDX_Imm8  : InstImm8<0xA2, "ldx">  { let XHigh = 1; let DecoderNamespace = "W65816XHigh"; let isCodeGenOnly = 1; let Defs = [X]; }
+def LDX_Imm16 : InstImm16<0xA2, "ldx"> { let XLow  = 1;                                                              let Defs = [X]; }
 def LDX_DP    : InstDP<0xA6, "ldx">;
 def LDX_Abs   : InstAbs<0xAE, "ldx">;
 def LDX_DPY   : InstDPY<0xB6, "ldx">;
@@ -1006,8 +1108,8 @@ def STX_Abs : InstAbs<0x8E, "stx">;
 def STX_DPY : InstDPY<0x96, "stx">;
 
 //---------------------------------------------------------------- LDY (load Y)
-def LDY_Imm8  : InstImm8<0xA0, "ldy">  { let XHigh = 1; let DecoderNamespace = "W65816XHigh"; let isCodeGenOnly = 1; }
-def LDY_Imm16 : InstImm16<0xA0, "ldy"> { let XLow  = 1; }
+def LDY_Imm8  : InstImm8<0xA0, "ldy">  { let XHigh = 1; let DecoderNamespace = "W65816XHigh"; let isCodeGenOnly = 1; let Defs = [Y]; }
+def LDY_Imm16 : InstImm16<0xA0, "ldy"> { let XLow  = 1;                                                              let Defs = [Y]; }
 def LDY_DP    : InstDP<0xA4, "ldy">;
 def LDY_Abs   : InstAbs<0xAC, "ldy">;
 def LDY_DPX   : InstDPX<0xB4, "ldy">;
@@ -1109,14 +1211,18 @@ def ROR_DP  : InstDP<0x66, "ror">;
 def ROR_Abs : InstAbs<0x6E, "ror">;
 
 //---------------------------------------------------------------- Transfers
-def TAX : InstImplied<0xAA, "tax"> { let mayLoad = 0; let mayStore = 0; }
-def TAY : InstImplied<0xA8, "tay"> { let mayLoad = 0; let mayStore = 0; }
-def TXA : InstImplied<0x8A, "txa"> { let mayLoad = 0; let mayStore = 0; }
-def TYA : InstImplied<0x98, "tya"> { let mayLoad = 0; let mayStore = 0; }
-def TXY : InstImplied<0x9B, "txy"> { let mayLoad = 0; let mayStore = 0; }
-def TYX : InstImplied<0xBB, "tyx"> { let mayLoad = 0; let mayStore = 0; }
-def TXS : InstImplied<0x9A, "txs"> { let mayLoad = 0; let mayStore = 0; }
-def TSX : InstImplied<0xBA, "tsx"> { let mayLoad = 0; let mayStore = 0; }
+// Defs/Uses metadata is critical: without it, machine-cp doesn't see
+// that TAX (etc.) reads the source register, and may delete a `$a =
+// COPY $x` immediately preceding it as a "dead store" — corrupting
+// the data flow.  See feedback_w65816_implied_ops.md for the canary.
+def TAX : InstImplied<0xAA, "tax"> { let mayLoad = 0; let mayStore = 0; let Defs = [X]; let Uses = [A]; }
+def TAY : InstImplied<0xA8, "tay"> { let mayLoad = 0; let mayStore = 0; let Defs = [Y]; let Uses = [A]; }
+def TXA : InstImplied<0x8A, "txa"> { let mayLoad = 0; let mayStore = 0; let Defs = [A]; let Uses = [X]; }
+def TYA : InstImplied<0x98, "tya"> { let mayLoad = 0; let mayStore = 0; let Defs = [A]; let Uses = [Y]; }
+def TXY : InstImplied<0x9B, "txy"> { let mayLoad = 0; let mayStore = 0; let Defs = [Y]; let Uses = [X]; }
+def TYX : InstImplied<0xBB, "tyx"> { let mayLoad = 0; let mayStore = 0; let Defs = [X]; let Uses = [Y]; }
+def TXS : InstImplied<0x9A, "txs"> { let mayLoad = 0; let mayStore = 0; let Defs = [SP]; let Uses = [X]; }
+def TSX : InstImplied<0xBA, "tsx"> { let mayLoad = 0; let mayStore = 0; let Defs = [X]; let Uses = [SP]; }
 def TCD : InstImplied<0x5B, "tcd"> { let mayLoad = 0; let mayStore = 0; }
 def TDC : InstImplied<0x7B, "tdc"> { let mayLoad = 0; let mayStore = 0; }
 def TCS : InstImplied<0x1B, "tcs"> { let mayLoad = 0; let mayStore = 0; }

@@ -82,6 +82,33 @@ public:
 
   SDValue PerformDAGCombine(SDNode *N, DAGCombinerInfo &DCI) const override;
 
+  // Inline-asm register constraints.  Supports:
+  //   "a" / "{a}"  — accumulator (A) — Acc16 (or Acc8 for i8 type)
+  //   "x" / "{x}"  — index X — Idx16 (or Idx8)
+  //   "y" / "{y}"  — index Y — Idx16 (or Idx8)
+  //   "r"          — any allocatable register — Acc16 by default
+  // Letting users name A/X/Y opens up direct toolbox-call sequences,
+  // hand-written math kernels, and any other place where the back-end
+  // doesn't already know to use a particular reg.
+  std::pair<unsigned, const TargetRegisterClass *>
+  getRegForInlineAsmConstraint(const TargetRegisterInfo *TRI,
+                               StringRef Constraint,
+                               MVT VT) const override;
+
+  // Classify single-letter constraints 'a','x','y' as register-class
+  // constraints so SelectionDAGBuilder routes them to the resolver
+  // above rather than reporting "unknown asm constraint."
+  ConstraintType getConstraintType(StringRef Constraint) const override {
+    if (Constraint.size() == 1) {
+      switch (Constraint[0]) {
+        case 'a': case 'x': case 'y': case 'r':
+          return C_RegisterClass;
+        default: break;
+      }
+    }
+    return TargetLowering::getConstraintType(Constraint);
+  }
+
   // Force i32 / i64 shifts through a libcall (__ashlsi3 / __lshrsi3 /
   // __ashrsi3) instead of LLVM's default ExpandToParts strategy, which
   // emits an SHL_PARTS node we have no pattern for.  ExpandToParts also
@@ -96,6 +123,30 @@ public:
                                                               ExpansionFactor);
   }
 
+  // i16 MUL goes through __mulhi3 libcall.  Tell the DAG combiner that
+  // decomposing a constant multiply into shifts and adds is profitable:
+  // a libcall is ~12 instructions, while `(mul x, 3)` -> `(add x, (shl
+  // x, 1))` is 5.  i32 stays libcall — the per-half shift+add+chain
+  // expansion comes out larger than the __mulsi3 call.
+  bool decomposeMulByConstant(LLVMContext &Context, EVT VT,
+                              SDValue C) const override {
+    return VT == MVT::i16;
+  }
+
+  // The DAG combiner has a transform `(trunc (shl X, K)) -> (shl (trunc X), K)`
+  // gated on `isTypeDesirableForOp(SHL, NarrowVT)`.  Our LowerShift expands
+  // i8 SHL/SRL/SRA to `(trunc (shift (zext X), K))`; the combiner then
+  // narrows it back to `(shift X, K)` of i8, which re-enters LowerShift —
+  // an infinite loop that hangs `unsigned char x << 1` at -O1/-O2.
+  // Return false for shifts on i8 to disable that narrowing combine and
+  // keep the operation in i16 once we've widened it.
+  bool isTypeDesirableForOp(unsigned Opc, EVT VT) const override {
+    if (VT == MVT::i8 &&
+        (Opc == ISD::SHL || Opc == ISD::SRL || Opc == ISD::SRA))
+      return false;
+    return TargetLowering::isTypeDesirableForOp(Opc, VT);
+  }
+
 private:
   SDValue LowerGlobalAddress(SDValue Op, SelectionDAG &DAG) const;
   SDValue LowerExternalSymbol(SDValue Op, SelectionDAG &DAG) const;
@@ -104,6 +155,7 @@ private:
   SDValue LowerSELECT_CC(SDValue Op, SelectionDAG &DAG) const;
   SDValue LowerSignExtend(SDValue Op, SelectionDAG &DAG) const;
   SDValue LowerShift(SDValue Op, SelectionDAG &DAG) const;
+  SDValue LowerDynamicStackalloc(SDValue Op, SelectionDAG &DAG) const;
 };
 
 } // namespace llvm

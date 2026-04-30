@@ -69,6 +69,31 @@ public:
   Register isStoreToStackSlot(const MachineInstr &MI,
                               int &FrameIndex) const override;
 
+  // Byte-accurate size of an instruction (or an upper bound for
+  // pseudos that AsmPrinter expands to multiple MC instructions).
+  // Used by W65816BranchExpand to compute branch distances precisely
+  // enough to decide when to lengthen a conditional branch.  Real
+  // instructions with a Size set in tablegen get that value;
+  // pseudos that emit nothing (PHI, COPY, ADJCALLSTACKDOWN/UP,
+  // KILL, IMPLICIT_DEF, REG_SEQUENCE, BUNDLE, etc.) report 0 bytes;
+  // codegen pseudos with Size==0 in tablegen but a non-trivial
+  // AsmPrinter expansion get an upper-bound estimate.
+  unsigned getInstSizeInBytes(const MachineInstr &MI) const override;
+
+  // PEI uses this to track the running SP shift inside a call
+  // sequence and pass it to eliminateFrameIndex as SPAdj.  Our
+  // ADJCALLSTACKDOWN does NOT physically shift SP — the PUSH16/PUSH16X
+  // pseudos do that incrementally as args get pushed.  Override the
+  // default so PEI knows: ADJCALLSTACKDOWN/UP contribute 0 (no SP
+  // shift), PUSH16/PUSH16X contribute +2 each (one byte-pair pushed).
+  // Without this override, PEI applies the full ADJCALLSTACKDOWN
+  // amount as SPAdj at the very *start* of the call sequence,
+  // producing FI offsets that pretend SP has already shifted — and
+  // any STAfi/LDAfi to a *local* before the actual PUSH16 happens
+  // ends up writing past the locals into the caller's stack
+  // (corrupting the return address, observed for `int eval(int a,
+  // int b, int c) { return a*b + c; }` under fast regalloc).
+  int getSPAdjust(const MachineInstr &MI) const override;
 };
 
 } // namespace llvm

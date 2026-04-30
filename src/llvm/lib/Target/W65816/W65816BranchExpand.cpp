@@ -1,0 +1,378 @@
+//===-- W65816BranchExpand.cpp - Long conditional branch expansion --------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Lengthens conditional branches that target an MBB further than +/-128
+// bytes away.  The 65816 has BRL (signed-16, ±32K) for unconditional
+// branches but no long *conditional* branch, so we expand
+//
+//     Bxx Target              -->     INV_Bxx Skip
+//     fall-through Skip               BRA     Target
+//                                 Skip:
+//                                     fall-through
+//
+// The unconditional BRA is later auto-relaxed to BRL by W65816AsmBackend
+// when its displacement exceeds 8 bits (in the same way that an
+// assembler-time `bra label` to a label > 127 bytes away gets promoted).
+//
+// Algorithm:
+//
+//   1.  Pre-split: any MBB that has more than one conditional terminator
+//       (the multi-branch SELECT_CC pattern emits two Bxx in one MBB)
+//       is sliced after every conditional Bxx that isn't the LAST one.
+//       After this, each MBB has at most one conditional terminator,
+//       which my expansion logic can handle cleanly.
+//
+//   2.  Iterate to fixed-point.  In each iteration, recompute byte
+//       distances (using TII::getInstSizeInBytes for accuracy) and
+//       expand every conditional whose target is more than
+//       EXPAND_DIST_THRESHOLD bytes away.  Each expansion adds 3 bytes
+//       (the Bridge MBB's BRA), which can push another inner branch
+//       over the threshold; iterate until no further expansions.
+//
+// Runs at addPreEmitPass, after PEI so all FrameIndex references and
+// pseudo expansions have stable byte sizes.
+//
+//===----------------------------------------------------------------------===//
+
+#include "W65816.h"
+#include "W65816InstrInfo.h"
+#include "W65816Subtarget.h"
+#include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineFunctionPass.h"
+#include "llvm/CodeGen/MachineInstr.h"
+#include "llvm/CodeGen/MachineInstrBuilder.h"
+
+using namespace llvm;
+
+#define DEBUG_TYPE "w65816-branch-expand"
+
+namespace {
+
+class W65816BranchExpand : public MachineFunctionPass {
+public:
+  static char ID;
+  W65816BranchExpand() : MachineFunctionPass(ID) {}
+  StringRef getPassName() const override {
+    return "W65816 conditional branch expansion";
+  }
+  bool runOnMachineFunction(MachineFunction &MF) override;
+};
+
+} // namespace
+
+char W65816BranchExpand::ID = 0;
+
+INITIALIZE_PASS(W65816BranchExpand, DEBUG_TYPE,
+                "W65816 conditional branch expansion", false, false)
+
+FunctionPass *llvm::createW65816BranchExpand() {
+  return new W65816BranchExpand();
+}
+
+// Map a conditional branch opcode to its inverted form.  Returns 0 if
+// not a recognised conditional Bxx.
+static unsigned invertedConditional(unsigned Opc) {
+  switch (Opc) {
+  case W65816::BEQ: return W65816::BNE;
+  case W65816::BNE: return W65816::BEQ;
+  case W65816::BCC: return W65816::BCS;
+  case W65816::BCS: return W65816::BCC;
+  case W65816::BMI: return W65816::BPL;
+  case W65816::BPL: return W65816::BMI;
+  case W65816::BVC: return W65816::BVS;
+  case W65816::BVS: return W65816::BVC;
+  default: return 0;
+  }
+}
+
+// Byte-accurate distance estimate from a specific branch instruction
+// to its target MBB.  Starts counting at the BRANCH (not at the MBB
+// start) and stops at the target MBB's start.  This matters because a
+// branch at the END of a large MBB has a tiny actual distance to the
+// next-laid-out MBB even though the MBB itself is huge.
+static unsigned estimateDistance(MachineFunction &MF,
+                                 const TargetInstrInfo *TII,
+                                 const MachineInstr &Br,
+                                 MachineBasicBlock *To) {
+  const MachineBasicBlock *From = Br.getParent();
+  if (From == To) return 0;
+
+  // Two cases by layout direction:
+  //   forward: bytes after Br in From, plus all of MBBs strictly
+  //            between, plus 0 (branch lands at To's start).
+  //   backward: bytes before Br in From, plus all of MBBs strictly
+  //             between, plus all of To.
+  int FromIdx = -1, ToIdx = -1, Idx = 0;
+  for (auto &MBB : MF) {
+    if (&MBB == From) FromIdx = Idx;
+    if (&MBB == To)   ToIdx   = Idx;
+    Idx++;
+  }
+  if (FromIdx < 0 || ToIdx < 0) return 1000;  // unknown — assume far
+
+  unsigned Bytes = 0;
+  if (ToIdx > FromIdx) {
+    // Forward: count from Br to end of From, then between, then 0.
+    bool past = false;
+    for (const auto &MI : *From) {
+      if (&MI == &Br) past = true;
+      if (past) Bytes += TII->getInstSizeInBytes(MI);
+    }
+    Idx = 0;
+    for (auto &MBB : MF) {
+      if (Idx > FromIdx && Idx < ToIdx)
+        for (const auto &MI : MBB) Bytes += TII->getInstSizeInBytes(MI);
+      Idx++;
+    }
+  } else {
+    // Backward: count Br's preceding bytes in From, plus between, plus all of To.
+    for (const auto &MI : *From) {
+      if (&MI == &Br) break;
+      Bytes += TII->getInstSizeInBytes(MI);
+    }
+    Idx = 0;
+    for (auto &MBB : MF) {
+      if (Idx > ToIdx && Idx < FromIdx)
+        for (const auto &MI : MBB) Bytes += TII->getInstSizeInBytes(MI);
+      if (Idx == ToIdx)
+        for (const auto &MI : MBB) Bytes += TII->getInstSizeInBytes(MI);
+      Idx++;
+    }
+  }
+  return Bytes;
+}
+
+// Step 1 — pre-split: any MBB with > 1 conditional terminator gets
+// sliced after each non-final conditional, so every MBB ends up with
+// at most one conditional terminator.  Returns true if any MBB was
+// split.
+static bool splitMultiBranchMBBs(MachineFunction &MF,
+                                 const TargetInstrInfo *TII) {
+  bool Changed = false;
+  // Snapshot MBBs first (we mutate the list during iteration).
+  SmallVector<MachineBasicBlock *, 16> MBBs;
+  for (auto &MBB : MF) MBBs.push_back(&MBB);
+
+  for (MachineBasicBlock *MBB : MBBs) {
+    // Find the first conditional terminator that has another
+    // conditional terminator after it.  Slice MBB right after it.
+    bool Sliced = true;
+    while (Sliced) {
+      Sliced = false;
+      // Walk terminators forward.
+      auto firstTerm = MBB->getFirstTerminator();
+      MachineBasicBlock::iterator splitAfter = MBB->end();
+      MachineBasicBlock::iterator firstCond  = MBB->end();
+      for (auto it = firstTerm; it != MBB->end(); ++it) {
+        if (invertedConditional(it->getOpcode()) != 0) {
+          if (firstCond == MBB->end()) {
+            firstCond = it;
+          } else {
+            splitAfter = firstCond;  // split AFTER this earlier conditional
+            break;
+          }
+        }
+      }
+      if (splitAfter == MBB->end()) break;
+
+      // Create new MBB; transfer everything after splitAfter to it.
+      auto *NewMBB = MF.CreateMachineBasicBlock(MBB->getBasicBlock());
+      MF.insert(std::next(MBB->getIterator()), NewMBB);
+      // Move instructions [splitAfter+1 .. end) to NewMBB.
+      auto moveStart = std::next(splitAfter);
+      NewMBB->splice(NewMBB->end(), MBB, moveStart, MBB->end());
+      // Transfer successors that aren't the splitAfter's target.
+      MachineBasicBlock *splitTgt = nullptr;
+      if (splitAfter->getNumOperands() >= 1 &&
+          splitAfter->getOperand(0).isMBB())
+        splitTgt = splitAfter->getOperand(0).getMBB();
+      // All of MBB's existing successors that aren't splitTgt move to
+      // NewMBB.  splitTgt stays as MBB's own successor (the conditional
+      // branch target).  EXCEPTION: if any branch instruction we moved
+      // into NewMBB *also* targets splitTgt (the multi-branch SELECT_CC
+      // case where both Bxx point at the same MBB), splitTgt must also
+      // be a successor of NewMBB.
+      SmallVector<MachineBasicBlock *, 4> OldSuccs(MBB->successors().begin(),
+                                                    MBB->successors().end());
+      for (auto *S : OldSuccs) {
+        if (S == splitTgt) continue;
+        MBB->removeSuccessor(S);
+        NewMBB->addSuccessor(S);
+      }
+      // Walk NewMBB's instructions; for each MBB-operand reference,
+      // ensure that target is a NewMBB successor.
+      for (auto &MI : *NewMBB) {
+        for (unsigned i = 0; i < MI.getNumOperands(); ++i) {
+          const auto &OP = MI.getOperand(i);
+          if (!OP.isMBB()) continue;
+          auto *RefMBB = OP.getMBB();
+          if (!NewMBB->isSuccessor(RefMBB))
+            NewMBB->addSuccessor(RefMBB);
+        }
+      }
+      // MBB falls through to NewMBB now.
+      MBB->addSuccessor(NewMBB);
+      // The splitAfter conditional already targets splitTgt (still in
+      // MBB->successors()).  Done — process the same MBB again to
+      // see if another split is needed (multi-multi-branch case).
+      Changed = true;
+      Sliced = true;
+      (void)TII;  // unused for now
+    }
+  }
+  return Changed;
+}
+
+// Drop conditional branches whose target matches the unconditional
+// branch immediately following them (both edges go to the same MBB,
+// so the conditional is dead).  This pattern survives upstream cleanup
+// when the branches were emitted by the W65816 SELECT_CC inserter or
+// by codegenprepare on an `br i1 %c, label %X, label %X` IR shape.
+// Returns true if any MI was deleted.
+static bool dropDeadConditionalsToBRATarget(MachineFunction &MF) {
+  bool Changed = false;
+  for (auto &MBB : MF) {
+    auto T = MBB.getFirstTerminator();
+    while (T != MBB.end()) {
+      auto Next = std::next(T);
+      if (Next == MBB.end()) break;
+      unsigned CondOpc = T->getOpcode();
+      if (invertedConditional(CondOpc) == 0) { ++T; continue; }
+      unsigned UncondOpc = Next->getOpcode();
+      if (UncondOpc != W65816::BRA && UncondOpc != W65816::BRL) {
+        ++T; continue;
+      }
+      if (T->getNumOperands() < 1 || !T->getOperand(0).isMBB()) { ++T; continue; }
+      if (Next->getNumOperands() < 1 || !Next->getOperand(0).isMBB()) { ++T; continue; }
+      if (T->getOperand(0).getMBB() != Next->getOperand(0).getMBB()) { ++T; continue; }
+      // Conditional and unconditional target the same MBB.  Drop the
+      // conditional; the unconditional already covers both edges.
+      auto Erase = T++;
+      Erase->eraseFromParent();
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+
+bool W65816BranchExpand::runOnMachineFunction(MachineFunction &MF) {
+  const auto &STI = MF.getSubtarget<W65816Subtarget>();
+  const auto *TII = STI.getInstrInfo();
+  bool AnyChanged = false;
+
+  // Step 0: drop dead conditionals (Bxx X immediately followed by BRA X
+  // — both edges to the same MBB).  Cheap and removes false-positive
+  // candidates from the distance-based expansion below.
+  AnyChanged |= dropDeadConditionalsToBRATarget(MF);
+
+  // Step 1: split multi-conditional-terminator MBBs.
+  AnyChanged |= splitMultiBranchMBBs(MF, TII);
+
+  // Step 2: iterate to fixed-point.  Each expansion adds 3 bytes
+  // (bridge BRA), which may push another previously-OK branch over
+  // the threshold.  Cap at MAX_ITERS to avoid pathological cases.
+  const unsigned EXPAND_DIST_THRESHOLD = 100;  // safe under +/-128
+  const unsigned MAX_ITERS = 10;
+  for (unsigned iter = 0; iter < MAX_ITERS; ++iter) {
+    bool Changed = false;
+
+    // Collect candidates.  After step 1, each MBB has at most one
+    // conditional terminator, so we walk terminators().
+    SmallVector<std::pair<MachineBasicBlock *, MachineInstr *>, 8> Candidates;
+    for (auto &MBB : MF) {
+      for (auto &MI : MBB.terminators()) {
+        unsigned Opc = MI.getOpcode();
+        if (invertedConditional(Opc) == 0) continue;
+        if (MI.getNumOperands() < 1 || !MI.getOperand(0).isMBB()) continue;
+        MachineBasicBlock *Target = MI.getOperand(0).getMBB();
+        unsigned Dist = estimateDistance(MF, TII, MI, Target);
+        if (Dist > EXPAND_DIST_THRESHOLD)
+          Candidates.emplace_back(&MBB, &MI);
+      }
+    }
+
+    for (auto [MBB, BrMI] : Candidates) {
+      unsigned Opc = BrMI->getOpcode();
+      unsigned InvOpc = invertedConditional(Opc);
+      MachineBasicBlock *Target = BrMI->getOperand(0).getMBB();
+      DebugLoc DL = BrMI->getDebugLoc();
+
+      // Layout transformation:
+      //   MBB:    ... ; Bxx Target ; (fall-through Skip)
+      // Becomes:
+      //   MBB:    ... ; INV_Bxx Skip
+      //   Bridge:       BRA Target
+      //   Skip:   (= original MBB's fall-through successor)
+      //
+      // After splitMultiBranchMBBs, MBB has ONE conditional terminator
+      // (BrMI) and at most one unconditional terminator after it (which
+      // we leave alone — it's the fall-through-or-explicit branch).
+      // MBB's successors are {Target, Skip} where Skip is whichever
+      // is not Target.
+      MachineBasicBlock *Skip = nullptr;
+      for (auto *S : MBB->successors()) {
+        if (S != Target) { Skip = S; break; }
+      }
+      if (!Skip) continue;  // function-end conditional — rare; skip
+
+      // Create Bridge MBB.
+      MachineBasicBlock *Bridge =
+          MF.CreateMachineBasicBlock(MBB->getBasicBlock());
+      MF.insert(std::next(MBB->getIterator()), Bridge);
+
+      // Replace successor edges: MBB used to have {Target, Skip}; now
+      // it has {Bridge, Skip}.  Bridge has {Target}.
+      MBB->removeSuccessor(Target);
+      MBB->addSuccessor(Bridge);
+      Bridge->addSuccessor(Target);
+
+      // Erase original Bxx, emit inverted Bxx targeting Skip.
+      BrMI->eraseFromParent();
+      // Insert at MBB's terminator position so any unconditional
+      // fall-through marker after stays after.
+      auto insertPt = MBB->getFirstTerminator();
+      BuildMI(*MBB, insertPt, DL, TII->get(InvOpc)).addMBB(Skip);
+
+      // Bridge: BRL Target.  Always emit the long form rather than
+      // relying on the assembler to relax BRA→BRL — the relaxation
+      // path is fragile in mixed-fragment scenarios (MC layout
+      // doesn't always re-evaluate after layout shifts) and we'd
+      // rather pay 1 extra byte per long branch than risk a silent
+      // PCREL8 fixup that can't be resolved at link time.
+      BuildMI(Bridge, DL, TII->get(W65816::BRL)).addMBB(Target);
+
+      Changed = true;
+    }
+    AnyChanged = AnyChanged || Changed;
+    if (!Changed) break;
+  }
+
+  // Step 3: re-run the dead-conditional sweep.  Expansion introduces
+  // `INV_Bxx Skip ; BRA Target` pairs; when the original codegen
+  // already had `BRA Skip` after the (now-erased) Bxx, those collapse
+  // into `INV_Bxx X ; BRA X` — the conditional is dead.
+  AnyChanged |= dropDeadConditionalsToBRATarget(MF);
+
+  // Step 4: drop trailing `BRA next_MBB` / `BRL next_MBB` when the
+  // target is the immediately-following layout MBB.  Block-placement
+  // sometimes leaves these as explicit branches even though
+  // fall-through suffices.  Saves 3 bytes / 3 cycles each.
+  for (auto MBBIt = MF.begin(); MBBIt != MF.end(); ++MBBIt) {
+    auto NextMBB = std::next(MBBIt);
+    if (NextMBB == MF.end()) continue;
+    auto Last = MBBIt->getLastNonDebugInstr();
+    if (Last == MBBIt->end()) continue;
+    unsigned Op = Last->getOpcode();
+    if (Op != W65816::BRA && Op != W65816::BRL) continue;
+    if (Last->getNumOperands() < 1 || !Last->getOperand(0).isMBB()) continue;
+    if (Last->getOperand(0).getMBB() != &*NextMBB) continue;
+    Last->eraseFromParent();
+    AnyChanged = true;
+  }
+  return AnyChanged;
+}

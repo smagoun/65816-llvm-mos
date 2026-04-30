@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "MCTargetDesc/W65816InstPrinter.h"
+#include "W65816MachineFunctionInfo.h"
 #include "W65816MCInstLower.h"
 #include "W65816TargetMachine.h"
 #include "TargetInfo/W65816TargetInfo.h"
@@ -82,6 +83,23 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
   switch (MI->getOpcode()) {
   default:
     break;
+  case W65816::ADJCALLSTACKDOWN:
+  case W65816::ADJCALLSTACKUP: {
+    // PEI's eliminateCallFramePseudoInstr removes these *only* when the
+    // function has frame work (StackSize > 0 or any FrameIndex use).
+    // Functions that just tail-call into a libcall (e.g. `int toInt(float
+    // x) { return (int)x; }` lowers to a single jsl __fixsfsi) have
+    // neither; PEI skips its call-frame phase and the pseudo survives
+    // to MC.  AsmStreamer renders the pseudo's "# ADJCALLSTACK..."
+    // string as a comment, but MCObjectStreamer asks the encoder to
+    // emit bytes — which fails ("Unsupported instruction MCInst 337").
+    // Dropping it here is correct: when amt is zero (the "no frame"
+    // path) the call sequence is a no-op anyway; when non-zero, PEI
+    // would have replaced it with PLA-loop / TSC-ADC sequence already.
+    // If we ever see a non-zero amount slip through, that's a real
+    // bug — emit nothing and trust the comment-stripped path.
+    return;
+  }
   case W65816::LDXi16imm: {
     MCInst Ldx;
     Ldx.setOpcode(W65816::LDX_Imm16);
@@ -97,11 +115,20 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     return;
   }
   case W65816::LDAi8imm: {
+    // i8 immediate — requires M=1 so the CPU reads only 1 immediate
+    // byte.  The function runs in M=0 (prologue convention), so wrap
+    // with SEP/REP.  Adjacent i8 ops collapse via W65816SepRepCleanup.
+    MCInst Sep; Sep.setOpcode(W65816::SEP);
+    Sep.addOperand(MCOperand::createImm(0x20));
+    EmitToStreamer(*OutStreamer, Sep);
     MCInst Lda;
     Lda.setOpcode(W65816::LDA_Imm8);
     int64_t Val = MI->getOperand(1).getImm() & 0xFF;
     Lda.addOperand(MCOperand::createImm(Val));
     EmitToStreamer(*OutStreamer, Lda);
+    MCInst Rep; Rep.setOpcode(W65816::REP);
+    Rep.addOperand(MCOperand::createImm(0x20));
+    EmitToStreamer(*OutStreamer, Rep);
     return;
   }
   case W65816::LDAabs: {
@@ -148,6 +175,10 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
   case W65816::ADCi8imm:
   case W65816::SBCi8imm: {
     bool IsSub = MI->getOpcode() == W65816::SBCi8imm;
+    // SEP/REP wrap (see LDAi8imm comment).
+    MCInst Sep; Sep.setOpcode(W65816::SEP);
+    Sep.addOperand(MCOperand::createImm(0x20));
+    EmitToStreamer(*OutStreamer, Sep);
     MCInst Carry;
     Carry.setOpcode(IsSub ? W65816::SEC : W65816::CLC);
     EmitToStreamer(*OutStreamer, Carry);
@@ -156,6 +187,9 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     int64_t Val = MI->getOperand(2).getImm() & 0xFF;
     Op.addOperand(MCOperand::createImm(Val));
     EmitToStreamer(*OutStreamer, Op);
+    MCInst Rep; Rep.setOpcode(W65816::REP);
+    Rep.addOperand(MCOperand::createImm(0x20));
+    EmitToStreamer(*OutStreamer, Rep);
     return;
   }
   case W65816::ANDi8imm:
@@ -174,21 +208,55 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     // encoder only takes the low byte anyway.
     int64_t Val = MI->getOperand(2).getImm() & 0xFF;
     Op.addOperand(MCOperand::createImm(Val));
+    // SEP/REP wrap (see LDAi8imm comment).
+    MCInst Sep; Sep.setOpcode(W65816::SEP);
+    Sep.addOperand(MCOperand::createImm(0x20));
+    EmitToStreamer(*OutStreamer, Sep);
     EmitToStreamer(*OutStreamer, Op);
+    MCInst Rep; Rep.setOpcode(W65816::REP);
+    Rep.addOperand(MCOperand::createImm(0x20));
+    EmitToStreamer(*OutStreamer, Rep);
     return;
   }
   case W65816::LDA8abs: {
+    // i8 absolute load — same byte sequence as LDA_Abs in M=0, but
+    // semantically loads 1 byte not 2.  Need M=1 wrap so we don't
+    // also pull in the byte at addr+1 (often another global, which is
+    // harmless to read but corrupts A_hi for any consumer that cares).
+    MCInst Sep; Sep.setOpcode(W65816::SEP);
+    Sep.addOperand(MCOperand::createImm(0x20));
+    EmitToStreamer(*OutStreamer, Sep);
     MCInst Lda;
     Lda.setOpcode(W65816::LDA_Abs);
     Lda.addOperand(lowerOperand(MI->getOperand(1), MCInstLowering));
     EmitToStreamer(*OutStreamer, Lda);
+    MCInst Rep; Rep.setOpcode(W65816::REP);
+    Rep.addOperand(MCOperand::createImm(0x20));
+    EmitToStreamer(*OutStreamer, Rep);
     return;
   }
   case W65816::STA8abs: {
+    // STA_Abs is 16-bit when M=0, 8-bit when M=1.  Pure-i8 functions
+    // run with M=1 and a bare STA is correct.  M=0 functions need an
+    // SEP/REP wrap so the STA stores only one byte — without it, the
+    // store clobbers the byte at addr+1 (potentially another global).
+    bool UsesAcc8 = MI->getMF()
+                        ->getInfo<W65816MachineFunctionInfo>()
+                        ->getUsesAcc8();
+    if (!UsesAcc8) {
+      MCInst Sep; Sep.setOpcode(W65816::SEP);
+      Sep.addOperand(MCOperand::createImm(0x20));
+      EmitToStreamer(*OutStreamer, Sep);
+    }
     MCInst Sta;
     Sta.setOpcode(W65816::STA_Abs);
     Sta.addOperand(lowerOperand(MI->getOperand(1), MCInstLowering));
     EmitToStreamer(*OutStreamer, Sta);
+    if (!UsesAcc8) {
+      MCInst Rep; Rep.setOpcode(W65816::REP);
+      Rep.addOperand(MCOperand::createImm(0x20));
+      EmitToStreamer(*OutStreamer, Rep);
+    }
     return;
   }
   case W65816::ADCabs:
@@ -224,11 +292,19 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     return;
   }
   case W65816::CMPi8imm: {
+    // i8 immediate compare — needs M=1 so the CPU only reads 1 byte
+    // for the immediate.  See LDAi8imm comment for the wrap rationale.
+    MCInst Sep; Sep.setOpcode(W65816::SEP);
+    Sep.addOperand(MCOperand::createImm(0x20));
+    EmitToStreamer(*OutStreamer, Sep);
     MCInst Cmp;
     Cmp.setOpcode(W65816::CMP_Imm8);
     int64_t Val = MI->getOperand(1).getImm() & 0xFF;
     Cmp.addOperand(MCOperand::createImm(Val));
     EmitToStreamer(*OutStreamer, Cmp);
+    MCInst Rep; Rep.setOpcode(W65816::REP);
+    Rep.addOperand(MCOperand::createImm(0x20));
+    EmitToStreamer(*OutStreamer, Rep);
     return;
   }
   case W65816::CMPabs: {
@@ -281,6 +357,28 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     MCInst Pha;
     Pha.setOpcode(W65816::PHA);
     EmitToStreamer(*OutStreamer, Pha);
+    return;
+  }
+  case W65816::ALLOCAfi: {
+    // VLA / dynamic_stackalloc: A holds size on entry; on exit A holds
+    // pointer to the allocated region.
+    //   TSC                ; A = SP
+    //   SEC                ; clear borrow
+    //   SBC size  (in $E0) ; A = SP - size
+    //   TCS                ; SP = A
+    //   INC A              ; A = SP + 1, the lowest byte of the region
+    // Size is in A on entry — but we need A=SP after TSC, so first
+    // stash the size to DP scratch.
+    MCInst Sta1; Sta1.setOpcode(W65816::STA_DP);
+    Sta1.addOperand(MCOperand::createImm(0xE0));
+    EmitToStreamer(*OutStreamer, Sta1);
+    MCInst Tsc; Tsc.setOpcode(W65816::TSC); EmitToStreamer(*OutStreamer, Tsc);
+    MCInst Sec; Sec.setOpcode(W65816::SEC); EmitToStreamer(*OutStreamer, Sec);
+    MCInst Sbc; Sbc.setOpcode(W65816::SBC_DP);
+    Sbc.addOperand(MCOperand::createImm(0xE0));
+    EmitToStreamer(*OutStreamer, Sbc);
+    MCInst Tcs; Tcs.setOpcode(W65816::TCS); EmitToStreamer(*OutStreamer, Tcs);
+    MCInst Ina; Ina.setOpcode(W65816::INA); EmitToStreamer(*OutStreamer, Ina);
     return;
   }
   case W65816::PUSH16X: {
@@ -346,6 +444,19 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     MCInst Eor;
     Eor.setOpcode(W65816::EOR_Imm16);
     Eor.addOperand(MCOperand::createImm(0xFFFF));
+    EmitToStreamer(*OutStreamer, Eor);
+    MCInst Inc;
+    Inc.setOpcode(W65816::INA);
+    EmitToStreamer(*OutStreamer, Inc);
+    return;
+  }
+  case W65816::NEGA8: {
+    // EOR #$FF; INC A — same idea as NEGA16 but in 8-bit M.
+    // The function context is already 8-bit M when an i8-only path
+    // is selected, so no SEP/REP wrap is needed here.
+    MCInst Eor;
+    Eor.setOpcode(W65816::EOR_Imm8);
+    Eor.addOperand(MCOperand::createImm(0xFF));
     EmitToStreamer(*OutStreamer, Eor);
     MCInst Inc;
     Inc.setOpcode(W65816::INA);

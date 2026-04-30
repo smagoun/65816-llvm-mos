@@ -69,7 +69,22 @@ public:
 
   bool validateAsmConstraint(const char *&Name,
                              TargetInfo::ConstraintInfo &info) const override {
-    return false;
+    // Single-char constraints for the W65816's three real registers.
+    // 'a' / 'x' / 'y' are direct register-class constraints; 'r'
+    // means any allocatable register (we route to A by default).
+    // The backend's getRegForInlineAsmConstraint resolves these to
+    // physical registers.  Without listing them here, clang's frontend
+    // rejects `=a` etc. before the backend ever sees them.
+    switch (*Name) {
+      case 'a':
+      case 'x':
+      case 'y':
+      case 'r':
+        info.setAllowsRegister();
+        return true;
+      default:
+        return false;
+    }
   }
 
   std::string_view getClobbers() const override { return ""; }

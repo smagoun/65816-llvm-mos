@@ -14,56 +14,19 @@
 
 #include "W65816FrameLowering.h"
 #include "W65816InstrInfo.h"
+#include "W65816MachineFunctionInfo.h"
 #include "W65816Subtarget.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
-#include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
-#include "llvm/IR/GlobalValue.h"
-#include "llvm/IR/InstrTypes.h"
-#include "llvm/IR/Instructions.h"
 #include "llvm/Support/ErrorHandling.h"
 
 using namespace llvm;
 
-// "Wide" = needs to live in a 16-bit register at some point during the
-// function body.  i8 and i1 are fine in 8-bit M.  Pointer operands that
-// are constant addresses (globals, externs) are fine too — they're
-// immediate operands of LDA/STA, not values held in A.  A non-constant
-// pointer (function arg, computed value) does need to sit in A as 16
-// bits for stack-relative-indirect addressing.
-static bool isWideTyForMode(Type *T, const llvm::Value *V) {
-  if (!T || T->isVoidTy()) return false;
-  if (T->isIntegerTy(8) || T->isIntegerTy(1)) return false;
-  if (T->isPointerTy() && V && (isa<GlobalValue>(V) || isa<Constant>(V)))
-    return false;
-  return true;
-}
-
-// Some IR ops, even when their visible types are all i8, lower to
-// sequences that need 16-bit M during execution: signed compares (via
-// SEXT to i16 + cmp), variable shifts (libcall via i16-promoted args),
-// constant shifts > 4 (also routed through i16 via LowerShift), and
-// any sext of an i8 (synthesized as a SELECT_CC with i16 mask ops).
-// Detect those here so the prologue picks 16-bit M up front.
-static bool instrLowersToWide(const Instruction &I) {
-  if (auto *Cmp = dyn_cast<ICmpInst>(&I)) {
-    if (Cmp->isSigned() &&
-        Cmp->getOperand(0)->getType()->isIntegerTy(8))
-      return true;
-  }
-  if (isa<SExtInst>(&I) &&
-      I.getOperand(0)->getType()->isIntegerTy(8))
-    return true;
-  unsigned Op = I.getOpcode();
-  if ((Op == Instruction::Shl || Op == Instruction::LShr ||
-       Op == Instruction::AShr) &&
-      I.getType()->isIntegerTy(8))
-    return true;
-  return false;
-}
+// (The pure-i8-detection helpers were removed when the prologue went
+// to "always 16-bit M".  See emitPrologue comment.)
 
 W65816FrameLowering::W65816FrameLowering(const W65816Subtarget &STI)
     : TargetFrameLowering(TargetFrameLowering::StackGrowsDown, Align(1), 0,
@@ -79,7 +42,18 @@ bool W65816FrameLowering::hasFPImpl(const MachineFunction &MF) const {
 }
 
 bool W65816FrameLowering::hasReservedCallFrame(const MachineFunction &MF) const {
-  return !MF.getFrameInfo().hasVarSizedObjects();
+  // Returning false is required for correctness: LowerCall pushes
+  // outgoing args via PUSH16 (PHA), which incrementally shifts SP
+  // between ADJCALLSTACKDOWN and ADJCALLSTACKUP.  With a reserved
+  // call frame, PEI assumes SP is stable across calls and bakes
+  // FrameOffset+StackSize into LDA_StackRel.  Then any FI access
+  // that the scheduler interleaves with pushed args (e.g. loading
+  // a *later* arg from the caller's frame to push it) reads from
+  // the wrong offset — silently miscompiling 2+ arg libcalls.
+  // hasReservedCallFrame=false makes PEI add the DOWN-amount to
+  // FI offsets between ADJCALLSTACKDOWN and ADJCALLSTACKUP,
+  // recovering correctness.
+  return false;
 }
 
 void W65816FrameLowering::emitPrologue(MachineFunction &MF,
@@ -95,41 +69,22 @@ void W65816FrameLowering::emitPrologue(MachineFunction &MF,
   MachineBasicBlock::iterator MBBI = MBB.begin();
   DebugLoc DL;
 
-  // Heuristic: choose 8-bit M (REP #$10 + SEP #$20) only for "pure-i8"
-  // functions — those whose signature and body use no type wider than
-  // i8 (no i16 ops, no pointers).  Any wider type forces 16-bit M
-  // (REP #$30) since pointer dereferences and stack-relative addressing
-  // need M=1 to load/store 16 bits at a time.  In 16-bit M functions,
-  // individual i8 ops are wrapped with SEP/REP at the pseudo level.
-  // A future REP/SEP scheduling pass (design doc 3.3) will replace
-  // this whole-function decision with a per-region one.
-  const Function &F = MF.getFunction();
-  bool HasWide = isWideTyForMode(F.getReturnType(), nullptr);
-  for (const Argument &Arg : F.args()) {
-    if (isWideTyForMode(Arg.getType(), &Arg)) { HasWide = true; break; }
-  }
-  if (!HasWide) {
-    for (const BasicBlock &BB : F) {
-      if (HasWide) break;
-      for (const Instruction &I : BB) {
-        if (isWideTyForMode(I.getType(), &I)) { HasWide = true; break; }
-        if (instrLowersToWide(I)) { HasWide = true; break; }
-        for (const Value *Op : I.operands()) {
-          if (isWideTyForMode(Op->getType(), Op)) { HasWide = true; break; }
-        }
-        if (HasWide) break;
-      }
-    }
-  }
-  bool UsesAcc8 = !HasWide;
+  // Always enter in 16-bit M+X (REP #$30).  Per-instruction i8 ops wrap
+  // themselves with SEP #$20 / REP #$20 in their AsmPrinter expansion;
+  // W65816SepRepCleanup coalesces adjacent toggles so back-to-back i8
+  // ops collapse into a single SEP/REP region (recovering the byte-
+  // heavy "pure-i8" prologue's efficiency without its hazards).
+  //
+  // The earlier "pure-i8" heuristic (REP #$10 + SEP #$20 prologue) was
+  // a silent miscompile: late-stage i8→i16 sign extension and any other
+  // i16 op the back-end emits *without* a wrap — `and #$ff`, `eor #$80`,
+  // `adc #$ff80`, etc. — would assemble as 3-byte i16 immediates but
+  // execute in M=1 where the CPU only reads the low byte.  The next
+  // immediate byte then becomes the next opcode (often $00 = BRK).
+  // Caught by tracing inc_g for `char inc_g(void) { g++; return g; }`.
   (void)MRI;
-
-  if (UsesAcc8) {
-    BuildMI(MBB, MBBI, DL, TII.get(W65816::REP)).addImm(0x10);
-    BuildMI(MBB, MBBI, DL, TII.get(W65816::SEP)).addImm(0x20);
-  } else {
-    BuildMI(MBB, MBBI, DL, TII.get(W65816::REP)).addImm(0x30);
-  }
+  MF.getInfo<W65816MachineFunctionInfo>()->setUsesAcc8(false);
+  BuildMI(MBB, MBBI, DL, TII.get(W65816::REP)).addImm(0x30);
 
   // Reserve stack space for locals/spills.
   //
@@ -152,18 +107,35 @@ void W65816FrameLowering::emitPrologue(MachineFunction &MF,
   // and corrupt it (was a latent silent crash for 8-bit M functions
   // that needed any spilling).
   uint64_t StackSize = MF.getFrameInfo().getStackSize();
+  bool HasVLA = MF.getFrameInfo().hasVarSizedObjects();
+
+  // For VLA functions, save entry SP to DP $F4..$F5 BEFORE any frame
+  // allocation so the epilogue can restore it directly (undoing both
+  // the static frame and any dynamic_stackalloc bytes).  $F4 is the
+  // saved-SP slot; $F0..$F1 is reserved for i64 return high-half;
+  // $E0..$EF is libcall scratch.  TAY around the TSC preserves A
+  // (which holds arg0).
+  if (HasVLA) {
+    BuildMI(MBB, MBBI, DL, TII.get(W65816::TAY));    // save A
+    BuildMI(MBB, MBBI, DL, TII.get(W65816::TSC));    // A = SP
+    BuildMI(MBB, MBBI, DL, TII.get(W65816::STA_DP)).addImm(0xF4);
+    BuildMI(MBB, MBBI, DL, TII.get(W65816::TYA));    // restore A
+  }
+
   if (StackSize > 0) {
-    if (UsesAcc8) {
-      // 8-bit M: 1 PHA per byte.  Preserves A.
-      for (uint64_t i = 0; i < StackSize; ++i)
-        BuildMI(MBB, MBBI, DL, TII.get(W65816::PHA));
-    } else if (StackSize <= 14 && (StackSize % 2) == 0) {
-      // 16-bit M, small frame: N/2 PHAs.  Preserves A.
+    // Cycle math: each PHA is 4 cyc; the TSC-sequence (TAY+TSC+SEC+
+    // SBC+TCS+TYA) is 13 cyc total.  N PHAs win on cycles when 4*N <= 13,
+    // i.e. up to 3 PHAs (6-byte frame).  At N=4 (8 bytes): 16 cyc PHAs vs
+    // 13 cyc TSC-seq → TSC wins.  Threshold at 6 bytes for speed.
+    // (Bytes: N PHAs cost N bytes; TSC-seq costs 8 bytes.  We're
+    // optimizing for speed per the project directive.)
+    if (StackSize <= 6 && (StackSize % 2) == 0) {
+      // Small frame: N/2 PHAs.  Preserves A.
       for (uint64_t i = 0; i < StackSize / 2; ++i)
         BuildMI(MBB, MBBI, DL, TII.get(W65816::PHA));
     } else {
-      // 16-bit M, larger frame: TAY/TSC/.../TYA bracket.  Preserves A
-      // via Y as a temp.
+      // Larger frame: TAY/TSC/.../TYA bracket.  Preserves A via Y as a
+      // temp.
       BuildMI(MBB, MBBI, DL, TII.get(W65816::TAY));
       BuildMI(MBB, MBBI, DL, TII.get(W65816::TSC));
       BuildMI(MBB, MBBI, DL, TII.get(W65816::SEC));
@@ -180,7 +152,8 @@ void W65816FrameLowering::emitEpilogue(MachineFunction &MF,
   // Mirror image of the prologue: release any reserved frame bytes
   // before the RTL.
   uint64_t StackSize = MF.getFrameInfo().getStackSize();
-  if (StackSize == 0)
+  bool HasVLA = MF.getFrameInfo().hasVarSizedObjects();
+  if (StackSize == 0 && !HasVLA)
     return;
 
   const W65816Subtarget &STI = MF.getSubtarget<W65816Subtarget>();
@@ -189,46 +162,27 @@ void W65816FrameLowering::emitEpilogue(MachineFunction &MF,
   // Insert before the terminator (the return).
   DebugLoc DL = MBBI != MBB.end() ? MBBI->getDebugLoc() : DebugLoc();
 
-  // Mirror the prologue's pure-i8 detection: skip the 16-bit stack
-  // adjustment only if the function ran in 8-bit M (no wide types
-  // anywhere).
-  const Function &F = MF.getFunction();
-  bool HasWide = isWideTyForMode(F.getReturnType(), nullptr);
-  if (!HasWide) {
-    for (const Argument &Arg : F.args()) {
-      if (isWideTyForMode(Arg.getType(), &Arg)) { HasWide = true; break; }
-    }
-  }
-  if (!HasWide) {
-    for (const BasicBlock &BB : F) {
-      if (HasWide) break;
-      for (const Instruction &I : BB) {
-        if (isWideTyForMode(I.getType(), &I)) { HasWide = true; break; }
-        if (instrLowersToWide(I)) { HasWide = true; break; }
-        for (const Value *Op : I.operands()) {
-          if (isWideTyForMode(Op->getType(), Op)) { HasWide = true; break; }
-        }
-        if (HasWide) break;
-      }
-    }
-  }
-  // 8-bit M epilogue.  Save A in Y(low) via TAY, pop N bytes via N
-  // PLAs (each pops 1 byte in 8-bit M), restore A via TYA.  Y is
-  // caller-saved by our ABI so we can use it freely.  Total cost:
-  // N + 2 bytes per epilogue.
-  if (!HasWide) {
-    BuildMI(MBB, MBBI, DL, TII.get(W65816::TAY));   // save A in Y
-    for (uint64_t i = 0; i < StackSize; ++i)
-      BuildMI(MBB, MBBI, DL, TII.get(W65816::PLA)); // pop frame bytes
-    BuildMI(MBB, MBBI, DL, TII.get(W65816::TYA));   // restore A from Y
+  // VLA cleanup: restore entry SP from DP $F4 (saved in prologue).
+  // This subsumes BOTH the static frame and any dynamic_stackalloc
+  // bytes — we can skip the per-byte PLY/PLA loop entirely.  Preserve
+  // A through TAY/TYA since it holds the return value.
+  if (HasVLA) {
+    BuildMI(MBB, MBBI, DL, TII.get(W65816::TAY));
+    BuildMI(MBB, MBBI, DL, TII.get(W65816::LDA_DP)).addImm(0xF4);
+    BuildMI(MBB, MBBI, DL, TII.get(W65816::TCS));
+    BuildMI(MBB, MBBI, DL, TII.get(W65816::TYA));
     return;
   }
+
+  // Prologue is always 16-bit M now (see emitPrologue).  No 8-bit
+  // epilogue branch needed.
 
   // 16-bit M epilogue.  Mirror the prologue: A holds the return value
   // at this point and MUST be preserved.  Small frames release via
   // N/2 PLY (pop into Y, discard); larger frames use
   // TAY/TSC/CLC/ADC #N/TCS/TYA.
-  if (StackSize <= 14 && (StackSize % 2) == 0) {
+  // Mirror the prologue threshold (see comment there).
+  if (StackSize <= 6 && (StackSize % 2) == 0) {
     for (uint64_t i = 0; i < StackSize / 2; ++i)
       BuildMI(MBB, MBBI, DL, TII.get(W65816::PLY));
     return;

@@ -34,6 +34,12 @@ class W65816MachineFunctionInfo : public MachineFunctionInfo {
   /// Virtual register holding the struct-return pointer for sret returns.
   Register SRetReturnReg;
 
+  /// True iff the function's prologue chose 8-bit M (SEP #$20).  Pure-i8
+  /// functions run with M=1; everything else runs with M=0.  AsmPrinter
+  /// reads this when expanding pseudos whose width depends on M (e.g.
+  /// STA8abs needs an SEP/REP wrap in M=0 to avoid a 2-byte store).
+  bool UsesAcc8 = false;
+
 public:
   W65816MachineFunctionInfo() = default;
 
@@ -56,6 +62,9 @@ public:
 
   int getVarArgsFrameIndex() const { return VarArgsFrameIndex; }
   void setVarArgsFrameIndex(int Index) { VarArgsFrameIndex = Index; }
+
+  bool getUsesAcc8() const { return UsesAcc8; }
+  void setUsesAcc8(bool V) { UsesAcc8 = V; }
 };
 
 } // namespace llvm

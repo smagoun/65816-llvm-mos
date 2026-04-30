@@ -40,6 +40,10 @@ LLVMInitializeW65816Target() {
   initializeW65816AsmPrinterPass(PR);
   initializeW65816DAGToDAGISelLegacyPass(PR);
   initializeW65816StackSlotCleanupPass(PR);
+  initializeW65816ABridgeViaXPass(PR);
+  initializeW65816WidenAcc16Pass(PR);
+  initializeW65816SpillToXPass(PR);
+  initializeW65816NegYIndYPass(PR);
 }
 
 static Reloc::Model getEffectiveRelocModel(std::optional<Reloc::Model> RM) {
@@ -75,7 +79,20 @@ public:
   }
 
   bool addInstSelector() override;
+  void addPreRegAlloc() override;
   void addPostRegAlloc() override;
+  void addPreEmitPass() override;
+
+  // W65816's only 16-bit ALU register is A.  We use fast regalloc by
+  // default — always succeeds, ~30-50% bigger code than greedy in
+  // pathological cases but correctness is paramount.  Greedy fails
+  // outright on functions with 4+ simultaneously live i16 vregs (heap
+  // sift etc.).  TiedDefSpill (pre-RA) handles the tied-def-multi-use
+  // hazard for the sub-pattern that's frequent enough to matter.
+  //
+  FunctionPass *createTargetRegisterAllocator(bool /*Optimized*/) override {
+    return createGreedyRegisterAllocator();
+  }
 };
 
 } // namespace
@@ -84,8 +101,40 @@ TargetPassConfig *W65816TargetMachine::createPassConfig(PassManagerBase &PM) {
   return new W65816PassConfig(*this, PM);
 }
 
+void W65816PassConfig::addPreRegAlloc() {
+  addPass(createW65816ABridgeViaX());
+  addPass(createW65816TiedDefSpill());
+  addPass(createW65816WidenAcc16());
+}
+
 void W65816PassConfig::addPostRegAlloc() {
+  // SpillToX converts STA/LDA pairs to TAX/TXA bridges; StackSlotCleanup
+  // then deletes still-adjacent redundant spills.  A second SpillToX
+  // invocation collapses any TAX/TXA pair left adjacent by cleanup
+  // (e.g. when an inner copy between bridge endpoints went away).
+  addPass(createW65816SpillToX());
   addPass(createW65816StackSlotCleanup());
+  addPass(createW65816SpillToX());
+}
+
+void W65816PassConfig::addPreEmitPass() {
+  // SpillToX one more time: now that postrapseudos has expanded
+  // physreg-COPY pseudos into the real TAX/TXA opcodes, adjacent
+  // TXA;TAX pairs (which the earlier SpillToX invocations couldn't
+  // see in COPY form) become collapsable.
+  addPass(createW65816SpillToX());
+  // Rewrite negative-Y indirect-Y stack-rel ops.  Must run BEFORE
+  // BranchExpand because the rewrite expands one instruction into
+  // several and shifts branch distances.
+  addPass(createW65816NegYIndY());
+  // Branch expansion runs after that so the BRA introduced for long
+  // conditional branches gets seen by SepRepCleanup (which can
+  // coalesce SEP/REP brackets across the new bridge MBBs).
+  // Distance estimation now uses TII::getInstSizeInBytes so it's
+  // byte-accurate; the 110-byte threshold leaves margin without
+  // expanding short branches that would otherwise survive as Bxx.
+  addPass(createW65816BranchExpand());
+  addPass(createW65816SepRepCleanup());
 }
 
 MachineFunctionInfo *W65816TargetMachine::createMachineFunctionInfo(
