@@ -2018,6 +2018,49 @@ EOF
         fi
         rm -f "$cAofFile" "$oAofFile" "$binAofFile"
 
+        log "check: MAME runs udivmod(0x123...DEF, 0x10000, &m) → q=0x12345_6789AB m=0xCDEF (#69)"
+        cUdmFile="$(mktemp --suffix=.c)"
+        oUdmFile="$(mktemp --suffix=.o)"
+        binUdmFile="$(mktemp --suffix=.bin)"
+        cat > "$cUdmFile" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+typedef unsigned long long u64;
+__attribute__((noinline)) u64 udivmod(u64 a, u64 b, u64 *out_mod) {
+    *out_mod = a % b;
+    return a / b;
+}
+int main(void) {
+    u64 m;
+    u64 q = udivmod(0x123456789ABCDEFULL, 0x10000ULL, &m);
+    union { u64 u; unsigned short w[4]; } qu, mu;
+    qu.u = q; mu.u = m;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = qu.w[0];
+    *(volatile unsigned short *)0x5002 = qu.w[1];
+    *(volatile unsigned short *)0x5004 = qu.w[2];
+    *(volatile unsigned short *)0x5006 = qu.w[3];
+    *(volatile unsigned short *)0x5008 = mu.w[0];
+    *(volatile unsigned short *)0x500a = mu.w[1];
+    *(volatile unsigned short *)0x500c = mu.w[2];
+    *(volatile unsigned short *)0x500e = mu.w[3];
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cUdmFile" -o "$oUdmFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binUdmFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oUdmFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binUdmFile" --check \
+                  0x025000=89ab 0x025002=4567 0x025004=0123 0x025006=0000 \
+                  0x025008=cdef 0x02500a=0000 0x02500c=0000 0x02500e=0000 \
+                  >/dev/null 2>&1; then
+            die "MAME: udivmod(...) wrong mod (i64-first-arg X-spill bug)"
+        fi
+        rm -f "$cUdmFile" "$oUdmFile" "$binUdmFile"
+
         log "check: MAME runs sqr(10) → 100 (frame-less ADJCALLSTACKUP must emit PLY)"
         cSqrFile="$(mktemp --suffix=.c)"
         oSqrFile="$(mktemp --suffix=.o)"
@@ -2285,6 +2328,29 @@ EOF
     # Linker exports the synthetic __bss_start / __bss_end / etc.
     # symbols so crt0 can do BSS init and runtime malloc finds the
     # heap top.
+    log "check: link816 --debug-out emits a DWARF sidecar (#51)"
+    cDbgFile="$(mktemp --suffix=.c)"
+    oDbgFile="$(mktemp --suffix=.o)"
+    binDbgFile="$(mktemp --suffix=.bin)"
+    dbgOutFile="$(mktemp --suffix=.dbg)"
+    cat > "$cDbgFile" <<'EOF'
+int add(int a, int b) { return a + b; }
+int main(void) { return add(3, 4); }
+EOF
+    "$CLANG" --target=w65816 -O2 -g -ffunction-sections -c "$cDbgFile" -o "$oDbgFile"
+    "$PROJECT_ROOT/tools/link816" -o "$binDbgFile" --debug-out "$dbgOutFile" \
+        --text-base 0x1000 "$oDbgFile" "$oLibgccFile" 2>/dev/null
+    if ! head -1 "$dbgOutFile" | grep -q "DWARF sidecar"; then
+        die "link816 --debug-out: sidecar missing header"
+    fi
+    if ! grep -q "SEC \.debug_info" "$dbgOutFile"; then
+        die "link816 --debug-out: sidecar missing .debug_info section"
+    fi
+    if ! grep -q "SEC \.debug_line" "$dbgOutFile"; then
+        die "link816 --debug-out: sidecar missing .debug_line section"
+    fi
+    rm -f "$cDbgFile" "$oDbgFile" "$binDbgFile" "$dbgOutFile"
+
     log "check: link816 emits __bss_start, __bss_end, __heap_start"
     cBssFile="$(mktemp --suffix=.c)"
     oBssFile="$(mktemp --suffix=.o)"

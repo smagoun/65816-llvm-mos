@@ -65,30 +65,28 @@ which runs correctly under MAME (apple2gs).
 
 ## In flight (build-system level)
 
-- **DWARF sidecar emission in link816** (#51): The link should produce
-  a separate sidecar file with line-number / variable-location info
-  that an IDE or post-mortem dumper can consume. Skeleton not yet
-  written; deferred until other correctness work is done.
+- **DWARF sidecar — minimal version landed** (#51): `link816 --debug-out
+  FILE` collects every `.debug_*` section from the input objects and
+  writes them to a sidecar with section headers. Addresses are still
+  object-file-local (no relocation processing). A consumer that wants
+  source-mapped final-image addresses must re-run reloc against the
+  text/rodata bases, or use offsets within their object scope. Future
+  work: apply text/rodata relocations to `.debug_info` / `.debug_line`
+  so addresses match the final image, and emit a TOC the consumer
+  can index by source file or function.
 
 ## Known issues / workarounds
 
-- **Greedy register allocator mis-orders spills** in two patterns
-  (#69, #70):
-  1. Functions where both `$a` and `$x` are live-in (i64-first-arg
-     with a stack-output pointer, e.g. `udivmod(i64, i64, ptr)`).
-     The TAX bridging `$x` to A clobbers `$a`'s value before the
-     second STA can save it.
-  2. Iterative quicksort with `if/else` recursion choice: complex
-     live-ranges across two `swap()` calls produce wrong arg values.
-
-  Both reproduce only at `-O1`/`-O2` with greedy. Workaround:
-  `-mllvm -regalloc=fast` for the affected translation unit.
-  `softDouble.c` already requires this flag for `__muldf3` (build.sh
-  applies it automatically).
-
-  Real fix is a pre-RA pass that pre-spills critical pointer
-  arguments to memory, or a targeted fix in greedy's spill-ordering
-  heuristic. Material work; deferred.
+- **Greedy register allocator mis-orders spills** in iterative
+  quicksort with `if/else` recursion choice (#70). Complex live
+  ranges across two `swap()` calls produce wrong pointer args.
+  Reproduces only at `-O1`/`-O2` with greedy. Workaround:
+  `-mllvm -regalloc=fast` for the affected translation unit, or
+  rewrite the qsort with explicit recursion guards instead of the
+  iterative tail-elim form. `softDouble.c` already uses this
+  flag for `__muldf3` (build.sh applies it automatically). Real
+  fix is either a pre-RA pass that explicitly spills loop-carried
+  pointer args or a targeted greedy heuristic patch.
 
 - **(d,s),y / (sr,s),y addressing wraps the bank** when Y is
   negative as 16-bit unsigned. Worked around by `W65816NegYIndY`
@@ -115,7 +113,10 @@ which runs correctly under MAME (apple2gs).
   several test cases. Acceptable today (Newton iterations still
   converge); revisit when an exact-match test suite lands.
 
-- **DWARF sidecar** (#51) for source-level debugging.
+- **DWARF sidecar with relocations applied** — current (#51) version
+  is raw section pass-through; addresses are object-file-local. A
+  real source-level debugger needs the linker to apply text/rodata
+  relocations to `.debug_info` / `.debug_line` first.
 
 - **More of the C standard library**: `<math.h>` transcendental
   functions (sin, cos, exp, log, pow), `<string.h>` beyond what's

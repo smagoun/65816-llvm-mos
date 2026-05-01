@@ -638,6 +638,17 @@ SDValue W65816TargetLowering::LowerFormalArguments(
   bool I32FirstArg =
       Ins.size() >= 2 && Ins[0].VT == MVT::i16 && Ins[1].VT == MVT::i16 &&
       Ins[0].OrigArgIndex == 0 && Ins[1].OrigArgIndex == 0;
+  // True iff the FIRST original arg spans 4 i16s (i.e., is i64).  Used
+  // below to choose the Img16-via-STX_DP X-arg path for i64 callees,
+  // which dodges greedy's TXA-bridge-clobbers-A spill bug.  i32-first
+  // doesn't get the same treatment because the change pessimizes
+  // simple functions like `int add32(int a, int b) { return a+b; }`
+  // where greedy's regular A:X handling is fine.
+  bool I64FirstArg =
+      Ins.size() >= 4 && Ins[0].VT == MVT::i16 && Ins[1].VT == MVT::i16 &&
+      Ins[2].VT == MVT::i16 && Ins[3].VT == MVT::i16 &&
+      Ins[0].OrigArgIndex == 0 && Ins[1].OrigArgIndex == 0 &&
+      Ins[2].OrigArgIndex == 0 && Ins[3].OrigArgIndex == 0;
 
   unsigned ArgIdx = 0;
   // Stack offset is measured from S+1 (the WDC convention) and grows
@@ -655,8 +666,16 @@ SDValue W65816TargetLowering::LowerFormalArguments(
       MRI.addLiveIn(W65816::A, VReg);
       InVals.push_back(DAG.getCopyFromReg(Chain, DL, VReg, VT));
     } else if (ArgIdx == 1 && I32FirstArg) {
-      // i32 first-arg hi half: in X.
-      Register VReg = MRI.createVirtualRegister(&W65816::Idx16RegClass);
+      // First-arg hi half (or arg0_ml for i64-first-arg): in X.
+      // For i64-first-arg signatures (4 i16s with OrigArgIndex 0), use
+      // Img16 so greedy parks the value in an IMG slot via STX_DP,
+      // dodging the TXA-bridge-clobbers-A spill bug.  i32-first stays
+      // on the original Idx16 path because the change pessimizes
+      // simple cases (verified: vprintf's writeULong/__udivsi3 chain
+      // crashes if i32-first is also rerouted).  Caught by udivmod.
+      const TargetRegisterClass *RC = I64FirstArg ? &W65816::Img16RegClass
+                                                  : &W65816::Idx16RegClass;
+      Register VReg = MRI.createVirtualRegister(RC);
       MRI.addLiveIn(W65816::X, VReg);
       InVals.push_back(DAG.getCopyFromReg(Chain, DL, VReg, MVT::i16));
     } else {

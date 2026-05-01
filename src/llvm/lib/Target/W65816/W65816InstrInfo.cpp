@@ -92,25 +92,16 @@ void W65816InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
     BuildMI(MBB, I, DL, get(W65816::STA_DP)).addImm(dstImg);
     return;
   }
-  // X → IMGn / IMGn → X: STX dp / LDX dp.  Avoids the A-bridge that
-  // TAX/TXA would impose; critical for i32-first-arg signatures
-  // (live-in $a + $x) where bridging X via A clobbers $a's value
-  // before it can be saved.  Caught by udivmod and iterative qsort.
+  // X → IMGn / IMGn → X: STX dp / LDX dp.  Used by the i64-first-arg
+  // entry COPY (LowerFormalArguments routes arg0_ml through Img16 to
+  // dodge the TXA-bridge-clobbers-A spill bug for udivmod-shaped
+  // signatures).
   if (dstImg >= 0 && SrcReg == W65816::X) {
     BuildMI(MBB, I, DL, get(W65816::STX_DP)).addImm(dstImg);
     return;
   }
   if (DestReg == W65816::X && srcImg >= 0) {
     BuildMI(MBB, I, DL, get(W65816::LDX_DP)).addImm(srcImg);
-    return;
-  }
-  // Y → IMGn / IMGn → Y: STY dp / LDY dp — symmetric.
-  if (dstImg >= 0 && SrcReg == W65816::Y) {
-    BuildMI(MBB, I, DL, get(W65816::STY_DP)).addImm(dstImg);
-    return;
-  }
-  if (DestReg == W65816::Y && srcImg >= 0) {
-    BuildMI(MBB, I, DL, get(W65816::LDY_DP)).addImm(srcImg);
     return;
   }
   // DPF0 → A: emit `LDA $F0`.  DPF0 is the pseudo-physreg carrier

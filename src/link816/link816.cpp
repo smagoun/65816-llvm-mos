@@ -708,9 +708,53 @@ static uint32_t parseInt(const std::string &s) {
 static void usage(const char *argv0) {
     std::fprintf(stderr,
         "usage: %s -o <output> [--text-base ADDR] [--rodata-base ADDR]\n"
-        "           [--bss-base ADDR] [--map FILE] <input.o> ...\n",
+        "           [--bss-base ADDR] [--map FILE] [--debug-out FILE]\n"
+        "           <input.o> ...\n",
         argv0);
     std::exit(2);
+}
+
+// ---------------------------------------------------------------- DWARF
+// Sidecar emission.  Walks each input object and concatenates every
+// section whose name starts with `.debug_`.  Each section is prefixed
+// by a small ASCII-readable header line:
+//
+//     ; OBJ <objname> SEC <sectionname> SIZE <bytes>
+//
+// followed by the raw section bytes.  Address-bearing sections
+// (.debug_info, .debug_line, .debug_aranges, .debug_loc, etc.) are
+// written WITHOUT relocation processing — addresses are object-file-
+// local, not final-image-local.  A consumer that wants source-mapped
+// addresses needs to either (a) re-run reloc against the linked
+// section bases, or (b) use the relative offsets within their object
+// scope.  Better than nothing for a single-TU debug session.
+static void writeDebugSidecar(
+    const std::string &path,
+    const std::vector<std::unique_ptr<InputObject>> &objs) {
+    std::ofstream f(path, std::ios::binary);
+    if (!f) die("cannot open '" + path + "' for writing");
+    f << "; llvm816 link816 DWARF sidecar v0\n";
+    f << "; Object-file-local addresses; not relocated to final image.\n";
+    size_t total = 0;
+    size_t kept = 0;
+    for (const auto &objPtr : objs) {
+        const InputObject &obj = *objPtr;
+        for (const Section &sec : obj.sections) {
+            if (sec.name.rfind(".debug_", 0) != 0) continue;
+            if (sec.size == 0) continue;
+            f << "; OBJ " << obj.path << " SEC " << sec.name
+              << " SIZE " << sec.size << "\n";
+            f.write(reinterpret_cast<const char *>(obj.raw.data()
+                                                  + sec.fileOffset),
+                    sec.size);
+            f << "\n";
+            total += sec.size;
+            kept++;
+        }
+    }
+    std::fprintf(stderr,
+        "debug sidecar: %zu sections, %zu bytes -> %s\n",
+        kept, total, path.c_str());
 }
 
 } // anonymous namespace
@@ -718,6 +762,7 @@ static void usage(const char *argv0) {
 int main(int argc, char **argv) {
     std::string outPath;
     std::string mapPath;
+    std::string debugOutPath;
     Linker linker;
 
     int i = 1;
@@ -738,6 +783,9 @@ int main(int argc, char **argv) {
         } else if (a == "--map") {
             if (++i >= argc) usage(argv[0]);
             mapPath = argv[i++];
+        } else if (a == "--debug-out") {
+            if (++i >= argc) usage(argv[0]);
+            debugOutPath = argv[i++];
         } else if (a == "-h" || a == "--help") {
             usage(argv[0]);
         } else if (!a.empty() && a[0] == '-') {
@@ -757,6 +805,7 @@ int main(int argc, char **argv) {
     f.write(reinterpret_cast<const char *>(image.data()), image.size());
 
     if (!mapPath.empty()) linker.writeMap(mapPath);
+    if (!debugOutPath.empty()) writeDebugSidecar(debugOutPath, linker.objs);
 
     std::fprintf(stderr,
         "linked: text=[0x%04x+%u] rodata=[0x%04x+%u] bss=[0x%04x+%u] "
