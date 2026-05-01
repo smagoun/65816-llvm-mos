@@ -85,8 +85,30 @@ which runs correctly under MAME (apple2gs).
 
 ## In flight
 
-Nothing tracked is open.  Runtime now exposes a ~complete C99
-subset: sprintf/snprintf with correct %.Nf precision, qsort/bsearch,
+Two open bugs tracked:
+
+1. **#107 — strtok / qsort -O1+ miscompile.** Same backend bug
+   class.  Continuation-call paths return NULL / produce wrong
+   sort order.  Probes show local stack slots silently change
+   mid-function with no visible STA on the executed path.  Bisected:
+   appears at `llc -O1` already (not just `clang -O1`).  Stack
+   frame at -O1 is 0x1e bytes vs 0x28 at -O0 — slot reuse is
+   happening, and at least one slot reuse aliases two values whose
+   lifetimes actually overlap.  Not a single named opt pass —
+   `llc -O1 -opt-bisect-limit=0 -disable-ssc -regalloc=fast` still
+   miscompiles.  Fix needs LLVM-level work (stack frame logic
+   investigation).  Workarounds in place:
+   - `runtime/src/strtok.c` built at `-O0`.
+   - `__attribute__((noinline,optnone))` on iterative qsort, RPN
+     `runAll`, and expression-parser `runAll`.
+
+The W65816 backend assembler now supports all common indirect
+addressing modes (`(dp)`, `(dp),Y`, `(dp,X)`, `(d,s),Y`,
+`[dp]`, `[dp],Y`, and `JMP (abs)`).  All `.byte` opcode hacks in
+the runtime have been removed in favour of the mnemonics.  The
+disassembler decodes them too.
+
+Runtime now exposes a ~complete C99 subset: sprintf/snprintf with correct %.Nf precision, qsort/bsearch,
 the full string.h family (strcat/strncat/strpbrk/strspn/strcspn/
 strtok/strtok_r), math.h with the eleven common transcendentals
 (sqrt/pow/sin/cos/exp/log/atan/atan2/asin/acos/sinh/cosh/tanh),
@@ -108,8 +130,12 @@ subs, muls, divs, and 3-deep operand stacks all work.
 **setjmp / longjmp** (smoke #88) now work end-to-end: setjmp saves
 SP / 24-bit ret addr / DP, longjmp restores them and returns the
 val argument as setjmp's "second return".  Required two fixes:
-(a) the assembler misencoded `sta (dp), y` as absolute,Y instead of
-DP-indirect-Y — switched to raw `.byte 0x91, 0xe0`; (b) added
+(a) the W65816 assembler had no instruction definition for
+`(dp)` / `(dp), y` / `(dp, x)` indirect addressing modes, so the
+mnemonic forms silently fell through to absolute-,Y opcodes —
+fixed in `src/llvm/lib/Target/W65816/W65816InstrFormats.td` +
+`W65816InstrInfo.td` + `AsmParser/W65816AsmParser.cpp` (the runtime
+.byte hacks have been replaced with mnemonics); (b) added
 `__attribute__((returns_twice))` to the setjmp declaration so the
 optimizer doesn't constant-fold post-setjmp env reads to 0.
 
@@ -119,6 +145,11 @@ end-to-end — exercises uint32_t shifts, XORs, char-by-char loops.
 **Brainfuck interpreter** (smoke #90) executes a small bf program
 and verifies the output bytes — exercises loop bracket matching,
 pointer math (data pointer), branching on cell value.
+
+**Recursive-descent expression parser** (smoke #92) evaluates
+"3+4", "2*3+4", "2+3*4", "(3+4)*5", "100/4-5*2+1" with proper
+operator precedence and parentheses — exercises mutual recursion,
+char-by-char tokenization, and integer arithmetic in concert.
 
 The **DWARF sidecar** (`link816 --debug-out FILE`) now applies
 text/rodata/bss/init_array relocations to every `.debug_*` section

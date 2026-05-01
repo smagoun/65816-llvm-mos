@@ -1086,6 +1086,11 @@ def LDA_Long  : InstAbsLong<0xAF, "lda">;
 def LDA_DPX   : InstDPX<0xB5, "lda">;
 def LDA_AbsX  : InstAbsX<0xBD, "lda">;
 def LDA_AbsY  : InstAbsY<0xB9, "lda">;
+def LDA_DPInd  : InstDPInd <0xB2, "lda">;
+def LDA_DPIndY : InstDPIndY<0xB1, "lda">;
+def LDA_DPIndX : InstDPIndX<0xA1, "lda">;
+def LDA_DPIndLong  : InstDPIndLong <0xA7, "lda">;
+def LDA_DPIndLongY : InstDPIndLongY<0xB7, "lda">;
 
 //---------------------------------------------------------------- STA (store A)
 def STA_DP   : InstDP<0x85, "sta">;
@@ -1094,6 +1099,11 @@ def STA_Long : InstAbsLong<0x8F, "sta">;
 def STA_DPX  : InstDPX<0x95, "sta">;
 def STA_AbsX : InstAbsX<0x9D, "sta">;
 def STA_AbsY : InstAbsY<0x99, "sta">;
+def STA_DPInd  : InstDPInd <0x92, "sta">;
+def STA_DPIndY : InstDPIndY<0x91, "sta">;
+def STA_DPIndX : InstDPIndX<0x81, "sta">;
+def STA_DPIndLong  : InstDPIndLong <0x87, "sta">;
+def STA_DPIndLongY : InstDPIndLongY<0x97, "sta">;
 
 //---------------------------------------------------------------- LDX (load X)
 def LDX_Imm8  : InstImm8<0xA2, "ldx">  { let XHigh = 1; let DecoderNamespace = "W65816XHigh"; let isCodeGenOnly = 1; let Defs = [X]; }
@@ -1261,8 +1271,9 @@ def BVC : InstPCRel8<0x50, "bvc">;
 let isBranch = 1, isTerminator = 1, isBarrier = 1, mayLoad = 0, mayStore = 0 in {
 def BRA : InstPCRel8<0x80, "bra">;
 def BRL : InstPCRel16<0x82, "brl">;
-def JMP_Abs  : InstAbs<0x4C, "jmp">;
-def JML_Long : InstAbsLong<0x5C, "jml">;
+def JMP_Abs    : InstAbs<0x4C, "jmp">;
+def JMP_AbsInd : InstAbsInd<0x6C, "jmp">;
+def JML_Long   : InstAbsLong<0x5C, "jml">;
 }
 
 //---------------------------------------------------------------- Calls

@@ -246,6 +246,82 @@ class InstDPY<bits<8> op, string mnem>
   let Inst{15-8} = addr;
 }
 
+// DP indirect addressing modes (parens around the DP byte mean
+// "the 16-bit pointer at $00:dp+0..1, used to form the effective
+// address").  Without these, the asm parser falls through to the
+// absolute opcode and silently corrupts memory at $00:dp.
+//
+// `(dp)`     reads/writes through the pointer at DP+offset.       0x92/0xb2
+// `(dp), y`  same, then adds Y to form the data address.          0x91/0xb1
+// `(dp, x)`  adds X to dp first, then dereferences.               0x81/0xa1
+class InstDPInd<bits<8> op, string mnem>
+    : W65816Inst<(outs), (ins addrDP:$addr),
+                 !strconcat(mnem, "\t($addr )")> {
+  let Size = 2;
+  bits<8>  addr;
+  bits<16> Inst;
+  let Inst{7-0}  = op;
+  let Inst{15-8} = addr;
+}
+
+class InstDPIndY<bits<8> op, string mnem>
+    : W65816Inst<(outs), (ins addrDP:$addr),
+                 !strconcat(mnem, "\t($addr ), y")> {
+  let Size = 2;
+  bits<8>  addr;
+  bits<16> Inst;
+  let Inst{7-0}  = op;
+  let Inst{15-8} = addr;
+}
+
+class InstDPIndX<bits<8> op, string mnem>
+    : W65816Inst<(outs), (ins addrDP:$addr),
+                 !strconcat(mnem, "\t($addr , x)")> {
+  let Size = 2;
+  bits<8>  addr;
+  bits<16> Inst;
+  let Inst{7-0}  = op;
+  let Inst{15-8} = addr;
+}
+
+// Absolute indirect: `JMP (addr)` (opcode 0x6C).  Reads a 16-bit
+// pointer from absolute address `addr` and jumps there (bank-local).
+// Used by the indirect-call trampoline in crt0/libgcc to dispatch
+// through a function-pointer slot.
+class InstAbsInd<bits<8> op, string mnem>
+    : W65816Inst<(outs), (ins addrAbs:$addr),
+                 !strconcat(mnem, "\t($addr )")> {
+  let Size = 3;
+  bits<16> addr;
+  bits<24> Inst;
+  let Inst{7-0}   = op;
+  let Inst{23-8}  = addr;
+}
+
+// DP indirect long: `[dp]` reads a 24-bit pointer at DP+offset and
+// uses it to form the data address (bank-crossing).  `[dp], y` adds
+// Y to that 24-bit pointer.  Only available with square-bracket
+// syntax — round parens are reserved for 16-bit indirection.
+class InstDPIndLong<bits<8> op, string mnem>
+    : W65816Inst<(outs), (ins addrDP:$addr),
+                 !strconcat(mnem, "\t[$addr ]")> {
+  let Size = 2;
+  bits<8>  addr;
+  bits<16> Inst;
+  let Inst{7-0}  = op;
+  let Inst{15-8} = addr;
+}
+
+class InstDPIndLongY<bits<8> op, string mnem>
+    : W65816Inst<(outs), (ins addrDP:$addr),
+                 !strconcat(mnem, "\t[$addr ], y")> {
+  let Size = 2;
+  bits<8>  addr;
+  bits<16> Inst;
+  let Inst{7-0}  = op;
+  let Inst{15-8} = addr;
+}
+
 // Stack-relative addressing.  Operand is an unsigned 8-bit offset added
 // to S; reads / writes the byte (or word, in 16-bit M mode) at that
 // stack address.  Shares the addrDP operand class for parsing.
@@ -262,8 +338,6 @@ class InstStackRel<bits<8> op, string mnem>
 // pointer stored at S+off, adds Y, then loads from that address.  Used
 // to dereference pointers spilled to a stack scratch slot — the only
 // way the 65816 can deref a pointer not already in zero page.
-// isCodeGenOnly because the asm-parser doesn't accept `(d,S),Y` syntax
-// today; codegen builds these MIs directly.
 class InstStackRelIndY<bits<8> op, string mnem>
     : W65816Inst<(outs), (ins addrDP:$off),
                  !strconcat(mnem, "\t($off, s), y")> {
@@ -272,7 +346,6 @@ class InstStackRelIndY<bits<8> op, string mnem>
   bits<16> Inst;
   let Inst{7-0}  = op;
   let Inst{15-8} = off;
-  let isCodeGenOnly = 1;
 }
 
 class InstPCRel8<bits<8> op, string mnem>

@@ -1155,6 +1155,26 @@ EOF
     fi
     rm -f "$cSjFile" "$oSjFile" "$binSjFile" "$mapSjFile"
 
+    # Regression guard for #91: setjmp/longjmp use raw .byte for the
+    # (dp),Y opcodes because llvm-mc misencodes the mnemonic forms.
+    # If someone reverts the .byte hack the asm reverts to absolute,Y
+    # and setjmp silently writes to $00:E0 instead of through env —
+    # caught at link time only by mom-and-dad luck.  Disassemble
+    # libgcc.o and verify the setjmp body contains opcode 0x91 (the
+    # real DP-indirect-Y) and NOT 0x99 (absolute,Y) at minimum once.
+    log "check: libgcc.o setjmp uses (dp),Y opcode 0x91 not absolute,Y 0x99 (#91)"
+    # llvm-objdump can't decode 0x91 (the disasm calls it <unknown>) so
+    # we check the raw byte stream of libgcc.o instead.  The setjmp
+    # body must contain the byte pair 91 e0 (= STA ($E0),Y).
+    if ! xxd -p -c 99999 "$oLibgccFile" | tr -d '\n' | grep -q '91e0'; then
+        die "libgcc.o missing raw 91 e0 byte pair (STA (\$E0),Y) — #91 regressed"
+    fi
+    # And it must NOT contain `99 e0 00` (= STA \$00E0,Y absolute,Y) in
+    # libgcc — that's the misencoding the .byte hack works around.
+    if xxd -p -c 99999 "$oLibgccFile" | tr -d '\n' | grep -q '99e000'; then
+        die "libgcc.o contains 99 e0 00 (STA \$00E0,Y absolute) — assembler reverted to bad mnemonic (#91)"
+    fi
+
     # Static constructors: linker collects .init_array sections and
     # emits __init_array_start / __init_array_end synthetic symbols.
     # crt0 walks them via __jsl_indir.  This check verifies the
@@ -1417,8 +1437,7 @@ EOF
             -c "$PROJECT_ROOT/runtime/src/qsort.c" -o "$oQsortF"
         "$CLANG" --target=w65816 -O2 -ffunction-sections \
             -c "$PROJECT_ROOT/runtime/src/extras.c" -o "$oExtrasF"
-        # strtok.c needs -O0 (#84 mitigation).
-        "$CLANG" --target=w65816 -O0 -ffunction-sections \
+        "$CLANG" --target=w65816 -O2 -ffunction-sections \
             -c "$PROJECT_ROOT/runtime/src/strtok.c" -o "$oStrtokF"
         "$CLANG" --target=w65816 -O2 -ffunction-sections \
             -c "$PROJECT_ROOT/runtime/src/math.c" -o "$oMathF"
@@ -2677,6 +2696,87 @@ EOF
             die "MAME: brainfuck 'AB' output != 0x4241 (#90)"
         fi
         rm -f "$cBfFile" "$oBfFile" "$binBfFile"
+
+        log "check: MAME runs recursive-descent expression parser '(3+4)*5' (#92)"
+        cExprFile="$(mktemp --suffix=.c)"
+        oExprFile="$(mktemp --suffix=.o)"
+        binExprFile="$(mktemp --suffix=.bin)"
+        cat > "$cExprFile" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+static const char *g_p;
+static long parseExpr(void);
+static long parseFactor(void) {
+    while (*g_p == ' ') g_p++;
+    if (*g_p == '(') {
+        g_p++;
+        long v = parseExpr();
+        while (*g_p == ' ') g_p++;
+        if (*g_p == ')') g_p++;
+        return v;
+    }
+    long n = 0;
+    while (*g_p >= '0' && *g_p <= '9') { n = n*10 + (*g_p-'0'); g_p++; }
+    return n;
+}
+static long parseTerm(void) {
+    long v = parseFactor();
+    for (;;) {
+        while (*g_p == ' ') g_p++;
+        char c = *g_p;
+        if (c != '*' && c != '/') return v;
+        g_p++;
+        long r = parseFactor();
+        if (c == '*') v = v * r; else v = (r != 0) ? v / r : 0;
+    }
+}
+static long parseExpr(void) {
+    long v = parseTerm();
+    for (;;) {
+        while (*g_p == ' ') g_p++;
+        char c = *g_p;
+        if (c != '+' && c != '-') return v;
+        g_p++;
+        long r = parseTerm();
+        if (c == '+') v = v + r; else v = v - r;
+    }
+}
+__attribute__((noinline,optnone))
+static long evalExpr(const char *s) { g_p = s; return parseExpr(); }
+static long g_r1, g_r2, g_r3, g_r4, g_r5;
+__attribute__((noinline,optnone))
+static void runAll(void) {
+    g_r1 = evalExpr("3 + 4");
+    g_r2 = evalExpr("2 * 3 + 4");
+    g_r3 = evalExpr("2 + 3 * 4");
+    g_r4 = evalExpr("(3 + 4) * 5");
+    g_r5 = evalExpr("100 / 4 - 5 * 2 + 1");
+}
+int main(void) {
+    runAll();
+    unsigned short ok = 0;
+    if (g_r1 == 7)   ok |= 0x01;
+    if (g_r2 == 10)  ok |= 0x02;
+    if (g_r3 == 14)  ok |= 0x04;
+    if (g_r4 == 35)  ok |= 0x08;
+    if (g_r5 == 16)  ok |= 0x10;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cExprFile" -o "$oExprFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binExprFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oQsortF" \
+            "$oExtrasF" "$oStrtokF" "$oMathF" "$oSfF" "$oSdF" \
+            "$oLibgccFile" "$oExprFile" >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binExprFile" --check \
+                  0x025000=001f >/dev/null 2>&1; then
+            die "MAME: expression parser bitmap != 0x1f (#92)"
+        fi
+        rm -f "$cExprFile" "$oExprFile" "$binExprFile"
 
         log "check: MAME runs sqrt/pow + sin/cos/exp/log + strpbrk/spn/cspn (#81 + #82 + #83)"
         cTrFile="$(mktemp --suffix=.c)"

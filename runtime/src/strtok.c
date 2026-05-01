@@ -1,12 +1,27 @@
 // strtok / strtok_r — kept in their own translation unit so it can
 // be built at -O0.  At -O2 (the default for everything else in
-// runtime/build.sh) the W65816 backend miscompiles the str==NULL
-// continuation path: the second call returns NULL even though the
-// save pointer is correctly populated by the first call.  Per-function
-// optnone wasn't enough; the whole TU has to drop to -O0.
+// runtime/build.sh) the W65816 backend miscompiles this code: the
+// second `strtok(NULL, ...)` call returns NULL even though the save
+// pointer is correctly populated by the first call.
 //
-// Same as the optnone-on-qsort workaround for #70 — a known LLVM-mos
-// fragility on this backend that we route around for now.
+// Investigation (#107):
+//
+// - Bisected to "appears at -O1 already, not -O2 specific".
+// - NOT a single named optimization pass — `-O1 -mllvm -opt-bisect-limit=0`
+//   (disable all named passes) still miscompiles, so it's something
+//   gated only on `OptimizationLevel > None` in the codegen pipeline.
+// - NOT inlining-related — `-O2 -fno-inline` still fails.
+// - NOT regalloc-related — `-O2 -mllvm -regalloc=fast` still fails.
+// - Tried 5 source-level rewrites (global ternary, explicit if/else,
+//   strtok_r wrapper, hand-rolled inner loops without inSet helper,
+//   unsigned-char throughout, combined-skip-walk single-loop with
+//   `tok` sentinel).  Each shifts the bug to a slightly different
+//   surface — the combined-loop form fixed the str==NULL second-call
+//   path but broke consecutive-delim skipping with an off-by-one.
+//
+// The simplest reliable fix is to compile this TU at -O0 — see
+// runtime/build.sh.  Same as the optnone-on-qsort workaround for #70:
+// a known LLVM-mos backend fragility that we route around for now.
 
 static char *gStrtokSave;
 

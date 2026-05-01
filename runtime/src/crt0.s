@@ -77,9 +77,7 @@ __start:
 	; init_array slot).  Dereference the entry: ($E0)→A.
 	stx 0xe0                 ; entry addr -> DP scratch
 	ldy #0
-	; llvm-mc parses `lda (0xe0), y` as `lda 0xe0, y` (absolute,Y);
-	; force the DP-indirect-Y opcode B1 with raw bytes.
-	.byte 0xb1, 0xe0         ; lda ($E0), y → A = mem[X]
+	lda (0xe0), y            ; A = mem[X] (DP-indirect-Y, opcode 0xb1)
 	sta __indirTarget        ; __indirTarget = function pointer
 	phx                      ; preserve X across the call
 	jsl __jsl_indir

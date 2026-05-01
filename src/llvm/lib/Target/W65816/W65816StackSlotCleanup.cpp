@@ -318,7 +318,7 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
       // Walk further to find the indirect use (LDAfi_indY / STAfi_indY)
       // referencing slotB.  Bail on STA to slotA before then.
       auto It3 = std::next(Sta2.getIterator());
-      bool Rewrote = false;
+      MachineInstr *IndYTarget = nullptr;
       while (It3 != MBB.end()) {
         MachineInstr &MI = *It3;
         if (MI.isDebugInstr()) { ++It3; continue; }
@@ -333,35 +333,56 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
         }
         // Indirect-Y operand: operand 1 (load) or 1 (store) holds
         // the FI pointer slot.  Match LDAfi_indY/STAfi_indY using
-        // slotB and rewrite to slotA.
+        // slotB.
         if (MI.getOpcode() == W65816::LDAfi_indY ||
             MI.getOpcode() == W65816::STAfi_indY) {
-          // Operand layout: LDAfi_indY (outs Acc16:$dst) (ins memfi:$p);
-          // STAfi_indY (outs) (ins Acc16:$src, memfi:$p).  memfi is
-          // (FI, imm-offset).  Find the FI operand.
           for (unsigned i = 0; i < MI.getNumOperands(); ++i) {
             if (MI.getOperand(i).isFI() &&
                 MI.getOperand(i).getIndex() == SlotB) {
-              MI.getOperand(i).setIndex(SlotA);
-              Rewrote = true;
+              IndYTarget = &MI;
               break;
             }
           }
-          // Stop after first indirect-Y rewrite — Lda2/Sta2 elimination
-          // still needs Pass 2 (dead store).
-          if (Rewrote) break;
+          if (IndYTarget) break;
         }
         ++It3;
       }
-      if (Rewrote) {
-        // Mark Lda2 as erased so the outer worklist iteration skips
-        // it (it's an LDAfi and was added to Ldas).  Sta2 isn't in
-        // any worklist so erasing it directly is safe.
-        Erased.insert(Lda2);
-        Lda2->eraseFromParent();
-        Sta2.eraseFromParent();
-        Changed = true;
+      if (!IndYTarget) continue;
+      // Function-wide safety check: slotB must have NO other refs
+      // besides Sta2 (which we erase) and IndYTarget (which we
+      // rewrite).  Cross-MBB reads of slotB would otherwise see
+      // stale / uninitialized values after Sta2 is gone.  Same fix
+      // class as Pass -4c (#107).
+      bool OtherUse = false;
+      for (MachineBasicBlock &MBBO : MF) {
+        for (MachineInstr &MIO : MBBO) {
+          if (&MIO == &Sta2 || &MIO == IndYTarget) continue;
+          for (const MachineOperand &MO : MIO.operands()) {
+            if (MO.isFI() && MO.getIndex() == SlotB) {
+              OtherUse = true;
+              break;
+            }
+          }
+          if (OtherUse) break;
+        }
+        if (OtherUse) break;
       }
+      if (OtherUse) continue;
+      // Apply rewrite: IndYTarget's slotB → slotA.
+      for (unsigned i = 0; i < IndYTarget->getNumOperands(); ++i) {
+        if (IndYTarget->getOperand(i).isFI() &&
+            IndYTarget->getOperand(i).getIndex() == SlotB) {
+          IndYTarget->getOperand(i).setIndex(SlotA);
+          break;
+        }
+      }
+      // Mark Lda2 as erased so the outer worklist iteration skips
+      // it (it's an LDAfi and was added to Ldas).  Sta2 isn't in
+      // any worklist so erasing it directly is safe.
+      Erased.insert(Lda2);
+      Lda2->eraseFromParent();
+      Sta2.eraseFromParent();
+      Changed = true;
     }
   }
 
@@ -544,6 +565,27 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
         if (LaterUse) break;
       }
       if (LaterUse) continue;
+      // Function-wide safety check: slotB must have NO references in
+      // any OTHER basic block.  We're erasing the only init store
+      // (Sta); a cross-MBB reload of slotB would expect that init.
+      // Caught by strtok_r (#107) where greedy spilled an in-place
+      // INA into a slot that bb.3 also initialized; killing the
+      // bb.3 init left bb.10 reading garbage.
+      bool CrossMBBUse = false;
+      for (MachineBasicBlock &MBBO : MF) {
+        if (&MBBO == &MBB) continue;
+        for (MachineInstr &MIO : MBBO) {
+          for (const MachineOperand &MO : MIO.operands()) {
+            if (MO.isFI() && MO.getIndex() == SlotB) {
+              CrossMBBUse = true;
+              break;
+            }
+          }
+          if (CrossMBBUse) break;
+        }
+        if (CrossMBBUse) break;
+      }
+      if (CrossMBBUse) continue;
       // Apply rewrites: redirect every IndY use of slotB → slotC.
       for (MachineInstr *IndY : IndYUses) {
         for (unsigned i = 0; i < IndY->getNumOperands(); ++i) {

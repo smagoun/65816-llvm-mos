@@ -38,12 +38,7 @@ cc  "$SRC/strtol.c"
 cc  "$SRC/snprintf.c"
 cc  "$SRC/qsort.c"
 cc  "$SRC/extras.c"
-# strtok.c needs -O0: at -O2 the backend miscompiles the str==NULL
-# continuation path so subsequent strtok(NULL, ...) calls return NULL
-# even with the save pointer correctly populated (#84).  Compiling
-# the whole TU at -O0 routes around it (per-function optnone wasn't
-# enough).
-cc  "$SRC/strtok.c"  -O0
+cc  "$SRC/strtok.c"
 cc  "$SRC/math.c"
 cc  "$SRC/softFloat.c"
 # softDouble.c needs -regalloc=fast: __muldf3's 64x64 -> 128 mul +

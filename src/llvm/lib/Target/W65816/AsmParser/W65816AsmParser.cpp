@@ -399,9 +399,85 @@ bool W65816AsmParser::parseInstruction(ParseInstructionInfo &Info,
     return false;
   }
 
-  // Parse the first real operand (immediate or address expression).
-  if (parseOperand(Operands))
-    return true;
+  // Indirect addressing modes: `(addr)`, `(addr), y`, `(addr, x)`,
+  // `(addr, s), y`.  We must intercept the leading `(` here — if it
+  // were left to parseExpression it would be treated as expression
+  // grouping and the parens would be silently eaten, producing an
+  // absolute-mode opcode (caught silently with setjmp/longjmp #88).
+  if (getLexer().is(AsmToken::LParen)) {
+    SMLoc LParenLoc = getLexer().getTok().getLoc();
+    Operands.push_back(W65816Operand::createToken("(", LParenLoc));
+    Parser.Lex(); // eat '('
+
+    // Parse the inner address expression.
+    SMLoc AddrStart = getLexer().getLoc();
+    const MCExpr *Val;
+    if (Parser.parseExpression(Val))
+      return Error(LParenLoc, "expected address expression after '('");
+    SMLoc AddrEnd = getLexer().getLoc();
+    Operands.push_back(W65816Operand::createAddr(Val, AddrStart, AddrEnd));
+
+    // Now we expect either:
+    //   `, x )`           — DP indexed indirect    e.g. lda (dp, x)
+    //   `, s ) , y`       — stack-rel indirect Y   e.g. lda (4, s), y
+    //   `)` then optional `, y`  — DP indirect / DP indirect Y
+    if (getLexer().is(AsmToken::Comma)) {
+      Parser.Lex(); // eat comma inside parens
+      if (!getLexer().is(AsmToken::Identifier))
+        return Error(getLexer().getLoc(), "expected 'x' or 's' after ','");
+      StringRef Ident = getLexer().getTok().getIdentifier();
+      SMLoc IdentLoc = getLexer().getTok().getLoc();
+      bool isX = Ident.equals_insensitive("x");
+      bool isS = Ident.equals_insensitive("s");
+      if (!isX && !isS)
+        return Error(IdentLoc, "expected 'x' or 's'");
+      Parser.Lex(); // eat x / s
+      if (!getLexer().is(AsmToken::RParen))
+        return Error(getLexer().getLoc(), "expected ')'");
+      Parser.Lex(); // eat ')'
+      // The matcher expects a SINGLE combined token for the inside-paren
+      // index — `x)` for DP-indexed-X and `s)` for stack-rel-indirect-Y
+      // (per the asm strings `($addr , x)` and `($off, s), y` which
+      // tablegen tokenizes with `x)` / `s)` as one MCK token because
+      // there's no whitespace between them).  Pushing `x` + `)` as
+      // separate operands fails matching with "invalid operand".
+      Operands.push_back(W65816Operand::createToken(isX ? "x)" : "s)",
+                                                    IdentLoc));
+    } else {
+      // Plain `(addr)` — close the parens and fall through to the
+      // optional `, y` handling below.
+      if (!getLexer().is(AsmToken::RParen))
+        return Error(getLexer().getLoc(), "expected ')'");
+      SMLoc RParenLoc = getLexer().getTok().getLoc();
+      Operands.push_back(W65816Operand::createToken(")", RParenLoc));
+      Parser.Lex(); // eat ')'
+    }
+    // Fall through to the trailing-suffix loop (handles `, y` after
+    // the closing paren).
+  } else if (getLexer().is(AsmToken::LBrac)) {
+    // Long-indirect addressing: `[dp]` or `[dp], y`.
+    SMLoc LBracLoc = getLexer().getTok().getLoc();
+    Operands.push_back(W65816Operand::createToken("[", LBracLoc));
+    Parser.Lex(); // eat '['
+
+    SMLoc AddrStart = getLexer().getLoc();
+    const MCExpr *Val;
+    if (Parser.parseExpression(Val))
+      return Error(LBracLoc, "expected address expression after '['");
+    SMLoc AddrEnd = getLexer().getLoc();
+    Operands.push_back(W65816Operand::createAddr(Val, AddrStart, AddrEnd));
+
+    if (!getLexer().is(AsmToken::RBrac))
+      return Error(getLexer().getLoc(), "expected ']'");
+    SMLoc RBracLoc = getLexer().getTok().getLoc();
+    Operands.push_back(W65816Operand::createToken("]", RBracLoc));
+    Parser.Lex(); // eat ']'
+    // Trailing-suffix loop will pick up `, y` if present.
+  } else {
+    // Parse the first real operand (immediate or address expression).
+    if (parseOperand(Operands))
+      return true;
+  }
 
   // Handle trailing ", x" / ", y" / ", <expr>" (block-move second operand).
   while (getLexer().is(AsmToken::Comma)) {
