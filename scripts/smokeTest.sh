@@ -1400,12 +1400,24 @@ EOF
             "$cFactFile" -o "$oFactFile"
         oLibcF="$(mktemp --suffix=.o)"
         oStrtolF="$(mktemp --suffix=.o)"
+        oSnprintfF="$(mktemp --suffix=.o)"
+        oQsortF="$(mktemp --suffix=.o)"
+        oExtrasF="$(mktemp --suffix=.o)"
+        oMathF="$(mktemp --suffix=.o)"
         oSfF="$(mktemp --suffix=.o)"
         oSdF="$(mktemp --suffix=.o)"
         "$CLANG" --target=w65816 -O2 -ffunction-sections \
             -c "$PROJECT_ROOT/runtime/src/libc.c" -o "$oLibcF"
         "$CLANG" --target=w65816 -O2 -ffunction-sections \
             -c "$PROJECT_ROOT/runtime/src/strtol.c" -o "$oStrtolF"
+        "$CLANG" --target=w65816 -O2 -ffunction-sections \
+            -c "$PROJECT_ROOT/runtime/src/snprintf.c" -o "$oSnprintfF"
+        "$CLANG" --target=w65816 -O2 -ffunction-sections \
+            -c "$PROJECT_ROOT/runtime/src/qsort.c" -o "$oQsortF"
+        "$CLANG" --target=w65816 -O2 -ffunction-sections \
+            -c "$PROJECT_ROOT/runtime/src/extras.c" -o "$oExtrasF"
+        "$CLANG" --target=w65816 -O2 -ffunction-sections \
+            -c "$PROJECT_ROOT/runtime/src/math.c" -o "$oMathF"
         "$CLANG" --target=w65816 -O2 -ffunction-sections \
             -c "$PROJECT_ROOT/runtime/src/softFloat.c" -o "$oSfF"
         "$CLANG" --target=w65816 -O2 -ffunction-sections -mllvm -regalloc=fast \
@@ -2120,6 +2132,153 @@ EOF
         fi
         rm -f "$cStFile" "$oStFile" "$binStFile"
 
+        log "check: MAME runs sprintf/snprintf format coverage (#76)"
+        cSpFile="$(mktemp --suffix=.c)"
+        oSpFile="$(mktemp --suffix=.o)"
+        binSpFile="$(mktemp --suffix=.bin)"
+        cat > "$cSpFile" <<'EOF'
+extern int sprintf(char *buf, const char *fmt, ...);
+extern int snprintf(char *buf, unsigned int n, const char *fmt, ...);
+extern int strcmp(const char *a, const char *b);
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+static int eq(const char *a, const char *b) { return strcmp(a, b) == 0; }
+int main(void) {
+    char buf[32];
+    unsigned char ok = 0;
+    int r = sprintf(buf, "ok-%d", 7);
+    if (r == 4 && eq(buf, "ok-7"))                       ok |= 0x01;
+    r = sprintf(buf, "n=%d s=%s", -42, "hi");
+    if (r == 10 && eq(buf, "n=-42 s=hi"))                ok |= 0x02;
+    r = sprintf(buf, "%04x %lu", 0xC, (unsigned long)123456);
+    if (r == 11 && eq(buf, "000c 123456"))               ok |= 0x04;
+    r = snprintf(buf, 6, "abcdefghij");
+    if (r == 10 && eq(buf, "abcde"))                     ok |= 0x08;
+    r = sprintf(buf, "%.0f", 42.0);
+    if (r == 2 && eq(buf, "42"))                         ok |= 0x10;
+    r = sprintf(buf, "[%c%c%%]", 'A', 'B');
+    if (r == 5 && eq(buf, "[AB%]"))                      ok |= 0x20;
+    switchToBank2();
+    *(volatile unsigned char *)0x5000 = ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cSpFile" -o "$oSpFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binSpFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oSfF" "$oSdF" \
+            "$oLibgccFile" "$oSpFile" >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binSpFile" --check \
+                  0x025000=003f >/dev/null 2>&1; then
+            die "MAME: sprintf/snprintf format-coverage bitmap != 0x3f"
+        fi
+        rm -f "$cSpFile" "$oSpFile" "$binSpFile"
+
+        log "check: MAME runs qsort([3,1,4,1,5]) + bsearch (#77)"
+        cQbFile="$(mktemp --suffix=.c)"
+        oQbFile="$(mktemp --suffix=.o)"
+        binQbFile="$(mktemp --suffix=.bin)"
+        cat > "$cQbFile" <<'EOF'
+extern void qsort(void *, unsigned int, unsigned int,
+                  int (*)(const void *, const void *));
+extern void *bsearch(const void *, const void *, unsigned int, unsigned int,
+                     int (*)(const void *, const void *));
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+static int cmpInt(const void *a, const void *b) {
+    int x = *(const int *)a, y = *(const int *)b;
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+int main(void) {
+    int arr[5] = {3, 1, 4, 1, 5};
+    qsort(arr, 5, sizeof(int), cmpInt);
+    int key = 4;
+    int *hit = (int *)bsearch(&key, arr, 5, sizeof(int), cmpInt);
+    int idx = hit ? (int)(hit - arr) : -1;
+    int miss = 99;
+    int *m = (int *)bsearch(&miss, arr, 5, sizeof(int), cmpInt);
+    short missIdx = m ? 0 : -1;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = (unsigned short)arr[0];
+    *(volatile unsigned short *)0x5002 = (unsigned short)arr[1];
+    *(volatile unsigned short *)0x5004 = (unsigned short)arr[2];
+    *(volatile unsigned short *)0x5006 = (unsigned short)arr[3];
+    *(volatile unsigned short *)0x5008 = (unsigned short)arr[4];
+    *(volatile unsigned short *)0x500a = (unsigned short)idx;
+    *(volatile unsigned short *)0x500c = (unsigned short)missIdx;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cQbFile" -o "$oQbFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binQbFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oQsortF" \
+            "$oSfF" "$oSdF" "$oLibgccFile" "$oQbFile" >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binQbFile" --check \
+                  0x025000=0001 0x025002=0001 0x025004=0003 \
+                  0x025006=0004 0x025008=0005 \
+                  0x02500a=0003 0x02500c=ffff >/dev/null 2>&1; then
+            die "MAME: qsort/bsearch wrong"
+        fi
+        rm -f "$cQbFile" "$oQbFile" "$binQbFile"
+
+        log "check: MAME runs strcat/atol/llabs + math fabs/floor/ceil/copysign (#78 + #79)"
+        cExFile="$(mktemp --suffix=.c)"
+        oExFile="$(mktemp --suffix=.o)"
+        binExFile="$(mktemp --suffix=.bin)"
+        cat > "$cExFile" <<'EOF'
+extern char *strcat(char *, const char *);
+extern char *strncat(char *, const char *, unsigned int);
+extern int strcmp(const char *, const char *);
+extern long atol(const char *);
+extern long long llabs(long long);
+extern double fabs(double);
+extern double floor(double);
+extern double ceil(double);
+extern double copysign(double, double);
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+static int eq(const char *a, const char *b) { return strcmp(a, b) == 0; }
+static int dEq(double a, double b) {
+    unsigned long long x, y;
+    __builtin_memcpy(&x, &a, sizeof(x));
+    __builtin_memcpy(&y, &b, sizeof(y));
+    return x == y;
+}
+int main(void) {
+    char buf[16];
+    unsigned char ok = 0;
+    buf[0] = 0; strcat(buf, "ab"); strcat(buf, "cd");
+    if (eq(buf, "abcd"))                       ok |= 0x01;
+    buf[0]='h'; buf[1]='i'; buf[2]=0;
+    strncat(buf, "world", 3);
+    if (eq(buf, "hiwor"))                      ok |= 0x02;
+    if (atol("  -12345 garbage") == -12345)    ok |= 0x04;
+    if (llabs(-(long long)1000) == 1000)       ok |= 0x08;
+    if (dEq(fabs(-1.5), 1.5))                  ok |= 0x10;
+    if (dEq(floor(2.7), 2.0))                  ok |= 0x20;
+    if (dEq(ceil(2.3), 3.0))                   ok |= 0x40;
+    if (dEq(copysign(1.0, -2.0), -1.0))        ok |= 0x80;
+    switchToBank2();
+    *(volatile unsigned char *)0x5000 = ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cExFile" -o "$oExFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binExFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oQsortF" \
+            "$oExtrasF" "$oMathF" "$oSfF" "$oSdF" "$oLibgccFile" "$oExFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binExFile" --check \
+                  0x025000=00ff >/dev/null 2>&1; then
+            die "MAME: extras + math basics bitmap != 0xff"
+        fi
+        rm -f "$cExFile" "$oExFile" "$binExFile"
+
         log "check: MAME runs udivmod(0x123...DEF, 0x10000, &m) → q=0x12345_6789AB m=0xCDEF (#69)"
         cUdmFile="$(mktemp --suffix=.c)"
         oUdmFile="$(mktemp --suffix=.o)"
@@ -2401,7 +2560,8 @@ EOF
         fi
         rm -f "$cDmaFile" "$oDmaFile" "$binDmaFile"
 
-        rm -f "$oLibcF" "$oStrtolF" "$oSfF" "$oSdF" "$oCrt0F"
+        rm -f "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oQsortF" \
+              "$oExtrasF" "$oMathF" "$oSfF" "$oSdF" "$oCrt0F"
     else
         warn "MAME or apple2gs ROMs not installed; skipping end-to-end test"
     fi

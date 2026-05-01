@@ -38,6 +38,18 @@ which runs correctly under MAME (apple2gs).
 - C++ minimal: clang++ compiles a class with virtual + non-trivial
   ctor (vtable + RTTI omitted; no exceptions).
 - printf with `%d %x %s %c %p` and width/precision specifiers.
+- sprintf / snprintf / vsprintf / vsnprintf with the same format
+  coverage as printf (`%d %u %x %ld %lu %s %c %f %p %%` + width).
+  C99 truncation semantics for snprintf.
+- qsort + bsearch over arbitrary element size with a user `cmp`
+  callback (insertion-sort variant — sidesteps the greedy regalloc
+  bug in the recursive iterative-qsort form).
+- Standard string/stdlib glue: strcat, strncat, atol, llabs (added
+  in their own translation unit so vprintf's branch layout doesn't
+  shift).
+- `<math.h>` basics: fabs, floor, ceil, fmod, copysign (and the
+  float variants).  All implemented via direct IEEE-754 bit
+  manipulation, no transcendentals.
 - `setjmp` / `longjmp` from libgcc.s.
 - Static constructors via crt0's init_array walk.
 
@@ -68,6 +80,14 @@ which runs correctly under MAME (apple2gs).
 
 Nothing currently in flight. All tracked tasks are closed; remaining
 items are listed under "What's still needed" below.
+
+Runtime grew sprintf/snprintf, qsort/bsearch, math.h basics, and
+the small string/stdlib gaps (strcat, strncat, atol, llabs).
+sprintf/snprintf was the most invasive — it tripped three independent
+W65816 backend miscompiles (struct-pointer mis-addressing, fmt-as-arg1
+loop-local uninit, `buf+0xFFFE` lowered to `dec a`) plus a fourth
+codegen bug in countdown loops; each workaround is documented in the
+file banner so a future cleanup pass doesn't undo them.
 
 The **DWARF sidecar** (`link816 --debug-out FILE`) now applies
 text/rodata/bss/init_array relocations to every `.debug_*` section
@@ -120,10 +140,13 @@ sidecar bytes.
   `softDouble.c` and unblocks pattern-rich code that currently
   must be compiled at `-O0` for correctness.
 
-- **More of the C standard library**: `<math.h>` transcendental
-  functions (sin, cos, exp, log, pow), `<string.h>` beyond what's
-  hand-coded, `<stdio.h>` file I/O (`fopen`, `fread`, `fwrite`,
-  `fseek`).
+- **More of the C standard library**: `<math.h>` transcendentals
+  (sin, cos, exp, log, pow), real `<stdio.h>` file I/O (`fopen`,
+  `fread`, `fwrite`, `fseek` are currently stubs returning
+  success/zero), and full snprintf %f fractional precision (today
+  only the integer part of `%f` is reliable — same caveat as
+  libc's writeDouble, the soft-double `(long)(frac * mul)` step
+  loses precision).
 
 - **C++ runtime support**: vtable layout for multiple inheritance,
   RTTI, exceptions (or a documented `-fno-exceptions` requirement).

@@ -35,6 +35,10 @@ asm "$SRC/crt0.s"
 asm "$SRC/libgcc.s"
 cc  "$SRC/libc.c"
 cc  "$SRC/strtol.c"
+cc  "$SRC/snprintf.c"
+cc  "$SRC/qsort.c"
+cc  "$SRC/extras.c"
+cc  "$SRC/math.c"
 cc  "$SRC/softFloat.c"
 # softDouble.c needs -regalloc=fast: __muldf3's 64x64 -> 128 mul +
 # inlined alignment shifts overflows the greedy allocator on the
