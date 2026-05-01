@@ -29,7 +29,8 @@ which runs correctly under MAME (apple2gs).
 - Strings: hand-rolled `strlen`, `strcmp`, `strcpy`, `strchr`, atoi/itoa
   roundtrip.
 - Soft-float (single): all four ops + comparisons, MAME-verified.
-- Soft-double: add, sub, mul, div all return correct bit patterns;
+- Soft-double: add, sub, mul, div all return correct bit patterns
+  bit-for-bit against gcc with round-to-nearest-even rounding;
   3-iter Newton sqrt converges. Long-running iterations may hit MAME's
   1-second sim-time budget (test config issue, not a compiler bug).
 - Inline assembly with `"a"`, `"x"`, `"y"` register constraints and
@@ -63,30 +64,41 @@ which runs correctly under MAME (apple2gs).
 - Frame is empty-descending (S points to next-free); offsets account
   for the +1 skew vs LLVM's full-descending model.
 
-## In flight (build-system level)
+## In flight
 
-- **DWARF sidecar — minimal version landed** (#51): `link816 --debug-out
-  FILE` collects every `.debug_*` section from the input objects and
-  writes them to a sidecar with section headers. Addresses are still
-  object-file-local (no relocation processing). A consumer that wants
-  source-mapped final-image addresses must re-run reloc against the
-  text/rodata bases, or use offsets within their object scope. Future
-  work: apply text/rodata relocations to `.debug_info` / `.debug_line`
-  so addresses match the final image, and emit a TOC the consumer
-  can index by source file or function.
+Nothing currently in flight. All tracked tasks are closed; remaining
+items are listed under "What's still needed" below.
+
+The **DWARF sidecar** (`link816 --debug-out FILE`) now applies
+text/rodata/bss/init_array relocations to every `.debug_*` section
+before writing it. PC values in `.debug_addr` and `.debug_line` end
+up as final-image addresses, so a consumer can map back to source
+lines without re-running the linker. Intra-debug references (e.g.
+`.debug_info` -> `.debug_str` offsets) are intentionally left
+object-local — sections are concatenated, not recompacted, and each
+slice carries an `; OBJ ... SEC ... SIZE ...` header so a multi-TU
+consumer can scope intra-debug offsets per-slice. The smoke test
+verifies the address of a known function appears in the patched
+sidecar bytes.
 
 ## Known issues / workarounds
 
 - **Greedy register allocator mis-orders spills** in iterative
-  quicksort with `if/else` recursion choice (#70). Complex live
-  ranges across two `swap()` calls produce wrong pointer args.
-  Reproduces only at `-O1`/`-O2` with greedy. Workaround:
-  `-mllvm -regalloc=fast` for the affected translation unit, or
-  rewrite the qsort with explicit recursion guards instead of the
-  iterative tail-elim form. `softDouble.c` already uses this
-  flag for `__muldf3` (build.sh applies it automatically). Real
-  fix is either a pre-RA pass that explicitly spills loop-carried
-  pointer args or a targeted greedy heuristic patch.
+  quicksort with `if/else` recursion choice (#70). Live-range
+  tracking for `hi` is wrong across the inner loop and post-loop
+  swap call, producing miscompiled code. Reproduces only at
+  `-O1`/`-O2` with greedy. Workarounds (any one):
+  - `__attribute__((noinline,optnone))` on the affected function —
+    routes through fast regalloc per-function. Verified in smoke
+    test; recommended for new code that hits this.
+  - `-mllvm -regalloc=fast` for the whole translation unit.
+    `softDouble.c` already uses this for `__muldf3` (build.sh
+    applies it automatically).
+  - Rewrite the loop with explicit recursion guards instead of
+    the iterative tail-elim form.
+
+  Real fix needs deeper greedy work; deferred behind the per-
+  function attribute since it covers the practical cases.
 
 - **(d,s),y / (sr,s),y addressing wraps the bank** when Y is
   negative as 16-bit unsigned. Worked around by `W65816NegYIndY`
@@ -107,16 +119,6 @@ which runs correctly under MAME (apple2gs).
   need for the per-file `-regalloc=fast` workaround on
   `softDouble.c` and unblocks pattern-rich code that currently
   must be compiled at `-O0` for correctness.
-
-- **Round-to-nearest-even in `__divdf3`** — currently
-  truncate-toward-zero, which differs from gcc by ±1 ULP in
-  several test cases. Acceptable today (Newton iterations still
-  converge); revisit when an exact-match test suite lands.
-
-- **DWARF sidecar with relocations applied** — current (#51) version
-  is raw section pass-through; addresses are object-file-local. A
-  real source-level debugger needs the linker to apply text/rodata
-  relocations to `.debug_info` / `.debug_line` first.
 
 - **More of the C standard library**: `<math.h>` transcendental
   functions (sin, cos, exp, log, pow), `<string.h>` beyond what's

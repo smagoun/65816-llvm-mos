@@ -64,16 +64,37 @@ u64 __adddf3(u64 a, u64 b) {
     u16 cb = dclass(b, &sb, &eb, &mb);
     if (ca == 0) return b;
     if (cb == 0) return a;
-    // Align mantissas to common exponent.
+    // Shift mantissas left by 3 to reserve guard / round / sticky bits
+    // below position 0.  Lead bit is now at position 55 instead of 52.
+    // The sticky bit is preserved by ORing it into the LSB whenever a
+    // significant bit would otherwise be shifted off the right side
+    // (during alignment or post-add normalization).  At the end, RNE
+    // rounds based on bits 2..0 (guard, round, sticky) and shifts back.
+    ma <<= 3;
+    mb <<= 3;
+    // Align mantissas to common exponent.  The smaller-exp operand is
+    // shifted right; bits shifted past position 0 become sticky.
     if (ea > eb) {
         s16 d = ea - eb;
-        if (d > 54) return a;
-        mb >>= d;
+        if (d > 56) return a;
+        u64 sticky = 0;
+        if (d > 3) {
+            u64 mask = (d >= 64) ? ~0ULL : ((1ULL << d) - 1);
+            sticky = (mb & mask) ? 1 : 0;
+        }
+        mb = (d >= 64) ? 0 : (mb >> d);
+        mb |= sticky;
         eb = ea;
     } else if (eb > ea) {
         s16 d = eb - ea;
-        if (d > 54) return b;
-        ma >>= d;
+        if (d > 56) return b;
+        u64 sticky = 0;
+        if (d > 3) {
+            u64 mask = (d >= 64) ? ~0ULL : ((1ULL << d) - 1);
+            sticky = (ma & mask) ? 1 : 0;
+        }
+        ma = (d >= 64) ? 0 : (ma >> d);
+        ma |= sticky;
         ea = eb;
     }
     u64 mr;
@@ -91,14 +112,31 @@ u64 __adddf3(u64 a, u64 b) {
         }
     }
     if (mr == 0) return 0;
-    // Renormalize.
-    while ((mr & DMANT_LEAD) == 0 && (mr & ~DMANT_MASK) == 0) {
+    // Renormalize.  Lead bit should land at position 55 (= 52 + 3 GRS).
+    // Right-shift first to bring an over-wide sum back in range; then
+    // left-shift if subtraction left the lead below 55.  Reverse order
+    // would shift an over-wide value out of u64 range entirely.
+    while (mr & ~((1ULL << 56) - 1)) {
+        u64 sticky = mr & 1;
+        mr = (mr >> 1) | sticky;
+        ea++;
+    }
+    while ((mr & (1ULL << 55)) == 0 && mr != 0) {
         mr <<= 1;
         ea--;
     }
-    while (mr & ~(DMANT_LEAD | DMANT_MASK)) {
-        mr >>= 1;
-        ea++;
+    // Round to nearest, ties to even.  Bits 0/1 are sticky+round, bit 2
+    // is guard, bit 3 is mantissa LSB.
+    int guard  = (int)((mr >> 2) & 1);
+    int sticky = (int)(mr & 0x3);
+    int lsb    = (int)((mr >> 3) & 1);
+    mr >>= 3;  // drop GRS bits to get the 53-bit mantissa
+    if (guard && (sticky || lsb)) {
+        mr++;
+        if (mr & (1ULL << 53)) {
+            mr >>= 1;
+            ea++;
+        }
     }
     return dpack(sr, ea, mr);
 }
@@ -129,7 +167,11 @@ typedef struct {
 // noinline boundary lowers to `sta (d,s),y` which uses DBR-relative
 // addressing — broken under DBR != 0 (e.g. after a bank switch).
 // Keeping these inline keeps the stores within the caller's frame.
-static inline u64 mulhi64Aligned(u64 ma, u64 mb, u16 *out_carry) {
+//
+// out_round encodes the round bits as (guard << 1) | sticky.  Caller
+// uses these for round-to-nearest-even.
+static inline u64 mulhi64Aligned(u64 ma, u64 mb,
+                                 u16 *out_carry, u16 *out_round) {
     u32 alo = (u32)ma;
     u32 ahi = (u32)(ma >> 32);
     u32 blo = (u32)mb;
@@ -142,10 +184,20 @@ static inline u64 mulhi64Aligned(u64 ma, u64 mb, u16 *out_carry) {
     u64 prod_hi = hh + (mid >> 32);
     u64 prod_lo = (ll & 0xFFFFFFFFULL) | ((mid & 0xFFFFFFFFULL) << 32);
     if (prod_hi & (1ULL << 41)) {
+        // Lead-at-105 case: shift right 53 within full product.  The
+        // bit at prod_lo position 52 is the guard; bits 0..51 are sticky.
         *out_carry = 1;
+        u16 guard = (u16)((prod_lo >> 52) & 1);
+        u16 sticky = (u16)((prod_lo & ((1ULL << 52) - 1)) != 0);
+        *out_round = (guard << 1) | sticky;
         return (prod_hi << 11) | (prod_lo >> 53);
     }
+    // Lead-at-104 case: shift right 52.  Guard at prod_lo bit 51,
+    // sticky = OR of bits 0..50.
     *out_carry = 0;
+    u16 guard = (u16)((prod_lo >> 51) & 1);
+    u16 sticky = (u16)((prod_lo & ((1ULL << 51) - 1)) != 0);
+    *out_round = (guard << 1) | sticky;
     return (prod_hi << 12) | (prod_lo >> 52);
 }
 
@@ -157,8 +209,19 @@ u64 __muldf3(u64 a, u64 b) {
     u64 sr = sa ^ sb;
     if (ca == 0 || cb == 0) return sr;
     u16 carry;
-    u64 mr = mulhi64Aligned(ma, mb, &carry);
+    u16 round_bits;
+    u64 mr = mulhi64Aligned(ma, mb, &carry, &round_bits);
     s16 er = ea + eb + (s16)carry;
+    // Round to nearest, ties to even.
+    int guard = (round_bits >> 1) & 1;
+    int sticky = round_bits & 1;
+    if (guard && (sticky || (mr & 1))) {
+        mr++;
+        if (mr & (1ULL << 53)) {
+            mr >>= 1;
+            er++;
+        }
+    }
     return dpack(sr, er, mr);
 }
 
@@ -191,6 +254,22 @@ u64 __divdf3(u64 a, u64 b) {
         if (r >= mb) {
             r -= mb;
             q |= (1ULL << i);
+        }
+    }
+    // Round to nearest, ties to even.  Generate one extra bit (the
+    // "guard"), examine the remainder for any non-zero "sticky" tail,
+    // and round q up when guard=1 and (sticky || (q & 1)).  Without
+    // this we'd be truncate-toward-zero, off by 1 ULP from gcc's RNE
+    // result on cases like 1.5/2.5.
+    r <<= 1;
+    int guard = (r >= mb) ? 1 : 0;
+    if (guard) r -= mb;
+    int sticky = (r != 0) ? 1 : 0;
+    if (guard && (sticky || (q & 1))) {
+        q++;
+        if (q & (1ULL << 53)) {  // mantissa overflow into bit 53 -> renormalize
+            q >>= 1;
+            er++;
         }
     }
     return dpack(sr, er, q);

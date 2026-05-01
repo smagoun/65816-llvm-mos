@@ -286,6 +286,7 @@ struct Layout {
     uint32_t textBase, textSize;
     uint32_t rodataBase, rodataSize;
     uint32_t bssBase, bssSize;
+    uint32_t initBase, initSize;
 };
 
 static void applyReloc(std::vector<uint8_t> &buf, uint32_t off,
@@ -370,6 +371,61 @@ struct Linker {
         objs.push_back(std::move(o));
     }
 
+    // Resolve a reloc to (target, name) using the symbol table and the
+    // per-object section base map.  Requires link() to have populated
+    // objOff/globalSyms/lastLayout first.  Returns false when the
+    // referenced section is one we don't track (e.g. another .debug_*
+    // section); strict callers should die() on false, lenient callers
+    // (the DWARF sidecar) should leave the bytes object-local.
+    bool resolveSym(const InputObject &obj, const ObjOffsets &oo,
+                    const Reloc &r,
+                    uint32_t &target, std::string &resolvedName) const {
+        if (r.symIdx >= obj.symbols.size())
+            die(obj.path + ": reloc symIdx out of range");
+        const Symbol &sym = obj.symbols[r.symIdx];
+        if (sym.type == STT_SECTION) {
+            if (sym.shndx >= obj.sections.size())
+                die(obj.path + ": section symbol shndx out of range");
+            const auto &refSec = obj.sections[sym.shndx];
+            std::string kind = sectionKind(refSec.name);
+            uint32_t base = 0;
+            if (kind == "text") {
+                auto wIt = oo.textWithin.find(sym.shndx);
+                base = lastLayout.textBase + oo.textBaseInMerged
+                     + (wIt == oo.textWithin.end() ? 0 : wIt->second);
+            } else if (kind == "rodata") {
+                auto wIt = oo.rodataWithin.find(sym.shndx);
+                base = lastLayout.rodataBase + oo.rodataBaseInMerged
+                     + (wIt == oo.rodataWithin.end() ? 0 : wIt->second);
+            } else if (kind == "bss") {
+                auto wIt = oo.bssWithin.find(sym.shndx);
+                base = lastLayout.bssBase + oo.bssBaseInMerged
+                     + (wIt == oo.bssWithin.end() ? 0 : wIt->second);
+            } else if (kind == "init_array") {
+                auto wIt = oo.initWithin.find(sym.shndx);
+                base = lastLayout.initBase + oo.initBaseInMerged
+                     + (wIt == oo.initWithin.end() ? 0 : wIt->second);
+            } else {
+                resolvedName = refSec.name;
+                return false;
+            }
+            target = base + r.addend;
+            resolvedName = refSec.name;
+            return true;
+        }
+        auto sIt = globalSyms.find(sym.name);
+        if (sIt == globalSyms.end()) {
+            // Undefined symbol — for the strict link path the caller
+            // dies; for the DWARF sidecar this just means "leave the
+            // bytes alone".
+            resolvedName = sym.name;
+            return false;
+        }
+        target = sIt->second + r.addend;
+        resolvedName = sym.name;
+        return true;
+    }
+
     Layout link(std::vector<uint8_t> &outImage) {
         // 1. Layout: each obj's sections at running offsets.
         objOff.resize(objs.size());
@@ -406,7 +462,12 @@ struct Linker {
         L.rodataBase = rodataBase ? rodataBase : (textBase + curText);
         L.rodataSize = curRodata;
         // .init_array goes immediately after .rodata in the image.
-        uint32_t initBase = L.rodataBase + L.rodataSize;
+        L.initBase = L.rodataBase + L.rodataSize;
+        L.initSize = curInit;
+        uint32_t initBase = L.initBase;
+        // Publish layout now so resolveSym() can read it during reloc
+        // application (it's a const member that uses lastLayout).
+        lastLayout = L;
 
         // Synthesize linker-defined symbols so crt0 / startup code
         // can find the section extents.  These must NOT be in the
@@ -480,52 +541,6 @@ struct Linker {
             }
         }
 
-        // Resolve a reloc to (target, name) using the symbol table and the
-        // per-object section base map.  Used by every .rela.{text,rodata,
-        // init_array} application below.
-        auto resolveSym = [&](const InputObject &obj, const ObjOffsets &oo,
-                              const Reloc &r,
-                              uint32_t &target, std::string &resolvedName) {
-            if (r.symIdx >= obj.symbols.size())
-                die(obj.path + ": reloc symIdx out of range");
-            const Symbol &sym = obj.symbols[r.symIdx];
-            if (sym.type == STT_SECTION) {
-                if (sym.shndx >= obj.sections.size())
-                    die(obj.path + ": section symbol shndx out of range");
-                const auto &refSec = obj.sections[sym.shndx];
-                std::string kind = sectionKind(refSec.name);
-                uint32_t base = 0;
-                if (kind == "text") {
-                    auto wIt = oo.textWithin.find(sym.shndx);
-                    base = textBase + oo.textBaseInMerged
-                         + (wIt == oo.textWithin.end() ? 0 : wIt->second);
-                } else if (kind == "rodata") {
-                    auto wIt = oo.rodataWithin.find(sym.shndx);
-                    base = L.rodataBase + oo.rodataBaseInMerged
-                         + (wIt == oo.rodataWithin.end() ? 0 : wIt->second);
-                } else if (kind == "bss") {
-                    auto wIt = oo.bssWithin.find(sym.shndx);
-                    base = bssBase + oo.bssBaseInMerged
-                         + (wIt == oo.bssWithin.end() ? 0 : wIt->second);
-                } else if (kind == "init_array") {
-                    auto wIt = oo.initWithin.find(sym.shndx);
-                    base = initBase + oo.initBaseInMerged
-                         + (wIt == oo.initWithin.end() ? 0 : wIt->second);
-                } else {
-                    die(obj.path + ": reloc against unknown section '"
-                        + refSec.name + "'");
-                }
-                target = base + r.addend;
-                resolvedName = refSec.name;
-            } else {
-                auto sIt = globalSyms.find(sym.name);
-                if (sIt == globalSyms.end())
-                    die(obj.path + ": undefined symbol '" + sym.name + "'");
-                target = sIt->second + r.addend;
-                resolvedName = sym.name;
-            }
-        };
-
         // 4. Apply relocations to text buffer.
         for (size_t fi = 0; fi < objs.size(); ++fi) {
             const auto &obj = *objs[fi];
@@ -539,7 +554,9 @@ struct Linker {
                     uint32_t patchAddr = textBase + patchOff;
                     uint32_t target;
                     std::string resolvedName;
-                    resolveSym(obj, oo, r, target, resolvedName);
+                    if (!resolveSym(obj, oo, r, target, resolvedName))
+                        die(obj.path + ": .text reloc to unresolved '"
+                            + resolvedName + "'");
                     applyReloc(textBuf, patchOff, patchAddr, target, r.type,
                                resolvedName);
                 }
@@ -563,7 +580,9 @@ struct Linker {
                     uint32_t patchAddr = L.rodataBase + patchOff;
                     uint32_t target;
                     std::string resolvedName;
-                    resolveSym(obj, oo, r, target, resolvedName);
+                    if (!resolveSym(obj, oo, r, target, resolvedName))
+                        die(obj.path + ": .rodata reloc to unresolved '"
+                            + resolvedName + "'");
                     applyReloc(rodataBuf, patchOff, patchAddr, target,
                                r.type, resolvedName);
                 }
@@ -598,46 +617,99 @@ struct Linker {
                 if (it == obj.relocs.end()) continue;
                 uint32_t inMerged = oo.initBaseInMerged + oo.initWithin.at(idx);
                 for (const Reloc &r : it->second) {
-                    if (r.symIdx >= obj.symbols.size())
-                        die(obj.path + ": reloc references invalid symbol");
-                    const Symbol &sym = obj.symbols[r.symIdx];
                     uint32_t target;
-                    if (sym.name.empty() || sym.shndx < obj.sections.size()) {
-                        // Section-relative: resolve against section base.
-                        if (sym.shndx >= obj.sections.size())
-                            die(obj.path + ": reloc bad shndx");
-                        const auto &refSec = obj.sections[sym.shndx];
-                        std::string kind = sectionKind(refSec.name);
-                        uint32_t base = 0;
-                        if (kind == "text") {
-                            auto wIt = oo.textWithin.find(sym.shndx);
-                            base = textBase + oo.textBaseInMerged
-                                 + (wIt == oo.textWithin.end() ? 0 : wIt->second);
-                        } else if (kind == "rodata") {
-                            auto wIt = oo.rodataWithin.find(sym.shndx);
-                            base = L.rodataBase + oo.rodataBaseInMerged
-                                 + (wIt == oo.rodataWithin.end() ? 0 : wIt->second);
-                        } else {
-                            die(obj.path + ": init_array reloc against non-text/rodata");
-                        }
-                        target = base + r.addend;
-                    } else {
-                        auto sIt = globalSyms.find(sym.name);
-                        if (sIt == globalSyms.end())
-                            die(obj.path + ": undefined symbol '" + sym.name + "'");
-                        target = sIt->second + r.addend;
-                    }
+                    std::string resolvedName;
+                    if (!resolveSym(obj, oo, r, target, resolvedName))
+                        die(obj.path + ": .init_array reloc to unresolved '"
+                            + resolvedName + "'");
                     uint32_t patchOff  = inMerged + r.offset;
                     uint32_t patchAddr = initBase + patchOff;
                     applyReloc(initBuf, patchOff, patchAddr, target, r.type,
-                               sym.name);
+                               resolvedName);
                 }
             }
         }
         outImage.insert(outImage.end(), initBuf.begin(), initBuf.end());
-
-        lastLayout = L;
         return L;
+    }
+
+    // ----------------------------------------------------------------
+    // DWARF sidecar.  Walks each input object and concatenates every
+    // section whose name starts with `.debug_`.  Each section is
+    // prefixed by an ASCII-readable header line:
+    //
+    //     ; OBJ <objname> SEC <sectionname> SIZE <bytes> RELOCS <n>
+    //
+    // followed by the section bytes after applying any text/rodata/bss/
+    // init_array relocations from `.rela.<sec>`.  This means PCs in
+    // .debug_info / .debug_line / .debug_aranges resolve to final-image
+    // addresses and a consumer like llvm-dwarfdump (or a custom MAME
+    // overlay) can map them back to source lines.
+    //
+    // Intra-debug references (e.g., .debug_info -> .debug_str offsets)
+    // are *not* renumbered; we concatenate sections without recompacting,
+    // so the original object-local offsets stay correct relative to each
+    // object's slice of the sidecar.  A multi-TU consumer would need to
+    // walk the slice headers to find the right base.
+    void writeDebugSidecar(const std::string &path) const {
+        std::ofstream f(path, std::ios::binary);
+        if (!f) die("cannot open '" + path + "' for writing");
+        f << "; llvm816 link816 DWARF sidecar v1\n";
+        f << "; text/rodata/bss/init_array relocs applied to final-image addresses\n";
+        f << "; intra-debug refs left object-local (per-OBJ slice scope)\n";
+        size_t total = 0;
+        size_t kept = 0;
+        size_t patched = 0;
+        for (size_t fi = 0; fi < objs.size(); ++fi) {
+            const InputObject &obj = *objs[fi];
+            const ObjOffsets  &oo  = objOff[fi];
+            for (uint32_t idx = 0; idx < obj.sections.size(); ++idx) {
+                const Section &sec = obj.sections[idx];
+                if (sec.name.rfind(".debug_", 0) != 0) continue;
+                if (sec.size == 0) continue;
+                std::vector<uint8_t> data(sec.size);
+                std::memcpy(data.data(), obj.raw.data() + sec.fileOffset,
+                            sec.size);
+                size_t applied = 0;
+                size_t skipped = 0;
+                auto it = obj.relocs.find(idx);
+                if (it != obj.relocs.end()) {
+                    for (const Reloc &r : it->second) {
+                        uint32_t target;
+                        std::string resolvedName;
+                        if (!resolveSym(obj, oo, r, target, resolvedName)) {
+                            skipped++;
+                            continue;
+                        }
+                        if (r.offset + 3 > sec.size) {
+                            // Out-of-range offset; defensively skip.
+                            skipped++;
+                            continue;
+                        }
+                        // patchAddr is only meaningful for PCREL types,
+                        // which DWARF doesn't use.  Pass 0; applyReloc
+                        // ignores it for absolute types.
+                        applyReloc(data, r.offset, 0, target, r.type,
+                                   resolvedName);
+                        applied++;
+                    }
+                }
+                patched += applied;
+                char hdr[256];
+                std::snprintf(hdr, sizeof(hdr),
+                    "; OBJ %s SEC %s SIZE %u RELOCS_APPLIED %zu RELOCS_SKIPPED %zu\n",
+                    obj.path.c_str(), sec.name.c_str(), sec.size,
+                    applied, skipped);
+                f.write(hdr, std::strlen(hdr));
+                f.write(reinterpret_cast<const char *>(data.data()), sec.size);
+                f << "\n";
+                total += sec.size;
+                kept++;
+            }
+        }
+        std::fprintf(stderr,
+            "debug sidecar: %zu sections, %zu bytes, %zu relocs applied -> %s\n",
+            kept, total, patched, path.c_str());
     }
 
     void writeMap(const std::string &path) const {
@@ -714,49 +786,6 @@ static void usage(const char *argv0) {
     std::exit(2);
 }
 
-// ---------------------------------------------------------------- DWARF
-// Sidecar emission.  Walks each input object and concatenates every
-// section whose name starts with `.debug_`.  Each section is prefixed
-// by a small ASCII-readable header line:
-//
-//     ; OBJ <objname> SEC <sectionname> SIZE <bytes>
-//
-// followed by the raw section bytes.  Address-bearing sections
-// (.debug_info, .debug_line, .debug_aranges, .debug_loc, etc.) are
-// written WITHOUT relocation processing — addresses are object-file-
-// local, not final-image-local.  A consumer that wants source-mapped
-// addresses needs to either (a) re-run reloc against the linked
-// section bases, or (b) use the relative offsets within their object
-// scope.  Better than nothing for a single-TU debug session.
-static void writeDebugSidecar(
-    const std::string &path,
-    const std::vector<std::unique_ptr<InputObject>> &objs) {
-    std::ofstream f(path, std::ios::binary);
-    if (!f) die("cannot open '" + path + "' for writing");
-    f << "; llvm816 link816 DWARF sidecar v0\n";
-    f << "; Object-file-local addresses; not relocated to final image.\n";
-    size_t total = 0;
-    size_t kept = 0;
-    for (const auto &objPtr : objs) {
-        const InputObject &obj = *objPtr;
-        for (const Section &sec : obj.sections) {
-            if (sec.name.rfind(".debug_", 0) != 0) continue;
-            if (sec.size == 0) continue;
-            f << "; OBJ " << obj.path << " SEC " << sec.name
-              << " SIZE " << sec.size << "\n";
-            f.write(reinterpret_cast<const char *>(obj.raw.data()
-                                                  + sec.fileOffset),
-                    sec.size);
-            f << "\n";
-            total += sec.size;
-            kept++;
-        }
-    }
-    std::fprintf(stderr,
-        "debug sidecar: %zu sections, %zu bytes -> %s\n",
-        kept, total, path.c_str());
-}
-
 } // anonymous namespace
 
 int main(int argc, char **argv) {
@@ -805,7 +834,7 @@ int main(int argc, char **argv) {
     f.write(reinterpret_cast<const char *>(image.data()), image.size());
 
     if (!mapPath.empty()) linker.writeMap(mapPath);
-    if (!debugOutPath.empty()) writeDebugSidecar(debugOutPath, linker.objs);
+    if (!debugOutPath.empty()) linker.writeDebugSidecar(debugOutPath);
 
     std::fprintf(stderr,
         "linked: text=[0x%04x+%u] rodata=[0x%04x+%u] bss=[0x%04x+%u] "

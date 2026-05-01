@@ -1399,10 +1399,13 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cFactFile" -o "$oFactFile"
         oLibcF="$(mktemp --suffix=.o)"
+        oStrtolF="$(mktemp --suffix=.o)"
         oSfF="$(mktemp --suffix=.o)"
         oSdF="$(mktemp --suffix=.o)"
         "$CLANG" --target=w65816 -O2 -ffunction-sections \
             -c "$PROJECT_ROOT/runtime/src/libc.c" -o "$oLibcF"
+        "$CLANG" --target=w65816 -O2 -ffunction-sections \
+            -c "$PROJECT_ROOT/runtime/src/strtol.c" -o "$oStrtolF"
         "$CLANG" --target=w65816 -O2 -ffunction-sections \
             -c "$PROJECT_ROOT/runtime/src/softFloat.c" -o "$oSfF"
         "$CLANG" --target=w65816 -O2 -ffunction-sections -mllvm -regalloc=fast \
@@ -2018,6 +2021,105 @@ EOF
         fi
         rm -f "$cAofFile" "$oAofFile" "$binAofFile"
 
+        log "check: MAME runs iterative qsort([3,1,2]) with optnone → [1,2,3] (#70 workaround)"
+        cQsFile="$(mktemp --suffix=.c)"
+        oQsFile="$(mktemp --suffix=.o)"
+        binQsFile="$(mktemp --suffix=.bin)"
+        cat > "$cQsFile" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((noinline)) void swap(short *a, short *b) {
+    short t = *a; *a = *b; *b = t;
+}
+// optnone routes this function through fast regalloc (per the
+// W65816TargetMachine choice), avoiding the greedy spill-ordering
+// bug that mis-compiles the iterative if/else recursion form.
+__attribute__((noinline,optnone))
+void qsortIter(short *arr, short lo, short hi) {
+    while (lo < hi) {
+        short pivot = arr[hi];
+        short i = lo - 1;
+        for (short j = lo; j < hi; j++) {
+            if (arr[j] <= pivot) { i++; swap(&arr[i], &arr[j]); }
+        }
+        i++;
+        swap(&arr[i], &arr[hi]);
+        if ((short)(i - lo) < (short)(hi - i)) {
+            qsortIter(arr, lo, (short)(i - 1));
+            lo = (short)(i + 1);
+        } else {
+            qsortIter(arr, (short)(i + 1), hi);
+            hi = (short)(i - 1);
+        }
+    }
+}
+int main(void) {
+    static short data[3] = { 3, 1, 2 };
+    qsortIter(data, 0, 2);
+    short s0 = data[0], s1 = data[1], s2 = data[2];
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = (unsigned short)s0;
+    *(volatile unsigned short *)0x5002 = (unsigned short)s1;
+    *(volatile unsigned short *)0x5004 = (unsigned short)s2;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cQsFile" -o "$oQsFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binQsFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oQsFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
+                  "$binQsFile" --check 0x025000=0001 0x025002=0002 \
+                  0x025004=0003 >/dev/null 2>&1; then
+            die "MAME: optnone qsort([3,1,2]) wrong (workaround for #70 broken)"
+        fi
+        rm -f "$cQsFile" "$oQsFile" "$binQsFile"
+
+        log "check: MAME runs strtol/strtoul: 12345, -999, 0x1ABC, 0755, 'xyz' (#74)"
+        cStFile="$(mktemp --suffix=.c)"
+        oStFile="$(mktemp --suffix=.o)"
+        binStFile="$(mktemp --suffix=.bin)"
+        cat > "$cStFile" <<'EOF'
+extern long strtol(const char *, char **, int);
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+int main(void) {
+    char *ep;
+    union { long l; unsigned short w[2]; } a, b, c, d, e;
+    a.l = strtol("12345", &ep, 10);
+    b.l = strtol("-999", &ep, 10);
+    c.l = strtol(" 0x1ABC ", &ep, 16);
+    d.l = strtol("0755", &ep, 0);
+    e.l = strtol("xyz", &ep, 10);
+    short epOff = (short)(ep - "xyz");
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = a.w[0];
+    *(volatile unsigned short *)0x5002 = a.w[1];
+    *(volatile unsigned short *)0x5004 = b.w[0];
+    *(volatile unsigned short *)0x5006 = b.w[1];
+    *(volatile unsigned short *)0x5008 = c.w[0];
+    *(volatile unsigned short *)0x500a = d.w[0];
+    *(volatile unsigned short *)0x500c = e.w[0];
+    *(volatile unsigned short *)0x500e = (unsigned short)epOff;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cStFile" -o "$oStFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binStFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oStrtolF" "$oSfF" "$oSdF" "$oLibgccFile" \
+            "$oStFile" >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binStFile" --check \
+                  0x025000=3039 0x025002=0000 0x025004=fc19 0x025006=ffff \
+                  0x025008=1abc 0x02500a=01ed 0x02500c=0000 0x02500e=0000 \
+                  >/dev/null 2>&1; then
+            die "MAME: strtol parse cases wrong"
+        fi
+        rm -f "$cStFile" "$oStFile" "$binStFile"
+
         log "check: MAME runs udivmod(0x123...DEF, 0x10000, &m) → q=0x12345_6789AB m=0xCDEF (#69)"
         cUdmFile="$(mktemp --suffix=.c)"
         oUdmFile="$(mktemp --suffix=.o)"
@@ -2299,7 +2401,7 @@ EOF
         fi
         rm -f "$cDmaFile" "$oDmaFile" "$binDmaFile"
 
-        rm -f "$oLibcF" "$oSfF" "$oSdF" "$oCrt0F"
+        rm -f "$oLibcF" "$oStrtolF" "$oSfF" "$oSdF" "$oCrt0F"
     else
         warn "MAME or apple2gs ROMs not installed; skipping end-to-end test"
     fi
@@ -2328,20 +2430,22 @@ EOF
     # Linker exports the synthetic __bss_start / __bss_end / etc.
     # symbols so crt0 can do BSS init and runtime malloc finds the
     # heap top.
-    log "check: link816 --debug-out emits a DWARF sidecar (#51)"
+    log "check: link816 --debug-out emits a DWARF sidecar with relocs applied (#51 + #75)"
     cDbgFile="$(mktemp --suffix=.c)"
     oDbgFile="$(mktemp --suffix=.o)"
     binDbgFile="$(mktemp --suffix=.bin)"
     dbgOutFile="$(mktemp --suffix=.dbg)"
+    mapDbgFile="$(mktemp --suffix=.map)"
     cat > "$cDbgFile" <<'EOF'
 int add(int a, int b) { return a + b; }
 int main(void) { return add(3, 4); }
 EOF
     "$CLANG" --target=w65816 -O2 -g -ffunction-sections -c "$cDbgFile" -o "$oDbgFile"
     "$PROJECT_ROOT/tools/link816" -o "$binDbgFile" --debug-out "$dbgOutFile" \
+        --map "$mapDbgFile" \
         --text-base 0x1000 "$oDbgFile" "$oLibgccFile" 2>/dev/null
-    if ! head -1 "$dbgOutFile" | grep -q "DWARF sidecar"; then
-        die "link816 --debug-out: sidecar missing header"
+    if ! head -1 "$dbgOutFile" | grep -q "DWARF sidecar v1"; then
+        die "link816 --debug-out: sidecar missing v1 header (reloc-apply path)"
     fi
     if ! grep -q "SEC \.debug_info" "$dbgOutFile"; then
         die "link816 --debug-out: sidecar missing .debug_info section"
@@ -2349,7 +2453,23 @@ EOF
     if ! grep -q "SEC \.debug_line" "$dbgOutFile"; then
         die "link816 --debug-out: sidecar missing .debug_line section"
     fi
-    rm -f "$cDbgFile" "$oDbgFile" "$binDbgFile" "$dbgOutFile"
+    if ! grep -q "RELOCS_APPLIED" "$dbgOutFile"; then
+        die "link816 --debug-out: sidecar missing RELOCS_APPLIED header (#75 path inactive)"
+    fi
+    # Check the linker actually patched text addresses into either
+    # .debug_addr (DWARF 5) or .debug_line.  The address of `add` from
+    # the map must appear as 3 LE bytes in the binary section payload.
+    addAddr=$(awk '/^[0-9a-fx]+ +add$/ {print $1}' "$mapDbgFile" | head -1)
+    if [ -z "$addAddr" ]; then
+        die "link816 map: 'add' symbol missing"
+    fi
+    # addAddr is 0x...... ; convert to 3 LE bytes and look for them.
+    addBytes=$(python3 -c "a=int('$addAddr',16); print(bytes([a&0xff,(a>>8)&0xff,(a>>16)&0xff]).hex())")
+    sidecarHex=$(xxd -p -c 99999 "$dbgOutFile" | tr -d '\n')
+    if ! echo "$sidecarHex" | grep -q "$addBytes"; then
+        die "link816 --debug-out: text address of 'add' ($addAddr -> $addBytes) not found in patched sidecar"
+    fi
+    rm -f "$cDbgFile" "$oDbgFile" "$binDbgFile" "$dbgOutFile" "$mapDbgFile"
 
     log "check: link816 emits __bss_start, __bss_end, __heap_start"
     cBssFile="$(mktemp --suffix=.c)"

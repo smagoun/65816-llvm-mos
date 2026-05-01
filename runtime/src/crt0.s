@@ -32,8 +32,13 @@ __start:
 	sta 0xc032               ; SCANINT clear
 	rep #0x20
 
-	; Top-of-stack at $01FF (one bank).  Loaders may already do this.
-	lda #0x01ff
+	; Top-of-stack at $0FFF.  Native-mode S is 16-bit, so we don't need
+	; to stay in page 1.  Soft-double frames can be ~170 bytes plus the
+	; usual call-chain overhead — at $01FF stack growth wraps into the
+	; direct page ($0000-$00FF) which holds our libcall scratch
+	; ($E0-$F4) and IMG slots ($D0-$DE), corrupting them.  $0FFF gives
+	; ~3.5 KB of headroom and stays below the text base ($1000).
+	lda #0x0fff
 	tcs
 
 	; Zero BSS.  X iterates from __bss_start to __bss_end; each
