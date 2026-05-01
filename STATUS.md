@@ -149,11 +149,16 @@ atol/llabs/atexit/exit/abort, and a smoke test that exercises
 malloc + struct pointers + strcmp/strcpy via a working hash table
 end-to-end in MAME.
 
-`strtok` / `strtok_r` live in their own TU built at `-O0` — the
-`-O2` codegen for the str==NULL continuation path miscompiles
-(documented as the same backend-fragility class as #70 / qsort,
-both mitigated by reaching for fast regalloc per-TU).  Multi-call
-strtok over "a,b,,c" works end-to-end in smoke.
+`strtok` / `strtok_r` live in their own TU at `-O2` (with
+`__attribute__((noinline))` on `strtok_r` so the strtok() wrapper
+doesn't duplicate it).  Multi-call strtok over "a,b,,c" works
+end-to-end in smoke.  Latent backend issue: at certain rodata
+layouts, -O2 strtok_r's BB0_7 inner CMP loop miscompiles due to
+LICM/sink interaction; current smoke layout passes but adding
+bytes upstream (e.g. growing softDouble.o) can shift delim into
+a failing address.  Surgical workaround `-mllvm -disable-machine-
+sink` on strtok.c is documented; not currently applied because
+smoke is green.
 
 A small **RPN calculator** test (smoke #87) chains strtok, atol,
 push/pop over a static stack, snprintf "%ld", and strcmp to verify
@@ -198,22 +203,19 @@ sidecar bytes.
 
 ## Known issues / workarounds
 
-- **Greedy register allocator mis-orders spills** in iterative
-  quicksort with `if/else` recursion choice (#70). Live-range
-  tracking for `hi` is wrong across the inner loop and post-loop
-  swap call, producing miscompiled code. Reproduces only at
-  `-O1`/`-O2` with greedy. Workarounds (any one):
-  - `__attribute__((noinline,optnone))` on the affected function —
-    routes through fast regalloc per-function. Verified in smoke
-    test; recommended for new code that hits this.
-  - `-mllvm -regalloc=fast` for the whole translation unit.
-    `softDouble.c` already uses this for `__muldf3` (build.sh
-    applies it automatically).
-  - Rewrite the loop with explicit recursion guards instead of
-    the iterative tail-elim form.
-
-  Real fix needs deeper greedy work; deferred behind the per-
-  function attribute since it covers the practical cases.
+- **#70 FIXED**: greedy regalloc + W65816StackSlotCleanup Pass -2
+  was deleting an entry-side store to a slot that the loop body
+  read.  Pass -2 collapses `LDAfi slotA; STAfi slotB; LDAfi slotC;
+  OPfi slotB` into `LDAfi slotC; OPfi slotA` (memory-to-memory copy
+  through A elimination), but didn't check whether slotB had other
+  refs in the function.  In iterative qsort, slotB happened to be
+  the spill home for `hi` — the Pass -2 transform deleted the only
+  initialiser, leaving the loop body's `lda <hi-slot>, s` reading
+  garbage.  Fix: function-wide `slotHasOtherRefs` safety check
+  before erasing the spill.  `softDouble.c` still uses
+  `-mllvm -regalloc=fast` for `__muldf3`'s 64×64→128 multiply
+  (different greedy bug — register-pressure-driven, not
+  spill-deletion-driven).
 
 - **(d,s),y / (sr,s),y addressing wraps the bank** when Y is
   negative as 16-bit unsigned. Worked around by `W65816NegYIndY`
@@ -228,12 +230,26 @@ sidecar bytes.
   beyond the existing DPF0 fake-physreg routing for the i64-return
   high half.
 
+- **strtok -O2 layout-sensitive miscompile FIXED** — modelling
+  `Uses=[P]` on the conditional branches (BEQ/BNE/BCS/BCC/BMI/BPL/
+  BVS/BVC) made MachineCSE see the dependency between an earlier
+  CMP and the consuming Bxx, eliminating an entire class of
+  layout-sensitive flag-corruption bugs.  Verified by sweeping
+  `--rodata-base` from text-end to text-end+300 in 13 increments
+  — every layout returns the correct strtok result.
+  As a follow-on, MachineCSE has been re-enabled (was previously
+  disabled in `W65816TargetMachine::addMachineSSAOptimization` as
+  a workaround for the same root cause).
+
 ## What's still needed for a "ship-ready" toolchain
 
-- **Greedy regalloc spill-ordering fix** — see above. Removes the
-  need for the per-file `-regalloc=fast` workaround on
-  `softDouble.c` and unblocks pattern-rich code that currently
-  must be compiled at `-O0` for correctness.
+- **softDouble.c -O1 hold-out** — `__muldf3`'s 64×64→128 multiply
+  with inlined alignment shifts overflows the greedy register
+  allocator at -O2 ("ran out of registers during register
+  allocation").  Builds correctly at -O1 (replaces the previous
+  -O2 + -mllvm -regalloc=fast workaround; -O1 is smaller and
+  doesn't require the non-default flag).
+
 
 - **More of the C standard library**: real `<stdio.h>` file I/O
   (`fopen`, `fread`, `fwrite`, `fseek` are currently stubs

@@ -1104,10 +1104,10 @@ int toInt(double x) { return (int)x; }
 double fromInt(int n) { return (double)n; }
 EOF
     "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cDblFile" -o "$oDblFile"
-    # softDouble.c uses -regalloc=fast because __muldf3's 64x64 -> 128
+    # softDouble.c builds at -O1 (not -O2): __muldf3's 64x64 -> 128
     # multiply with the inlined alignment shifts overflows the greedy
-    # allocator's spill heuristics on the single-A target.
-    "$CLANG" --target=w65816 -O2 -ffunction-sections -mllvm -regalloc=fast \
+    # allocator's spill heuristics on the single-A target at -O2.
+    "$CLANG" --target=w65816 -O1 -ffunction-sections \
         -c "$PROJECT_ROOT/runtime/src/softDouble.c" -o "$oSdFile"
     "$PROJECT_ROOT/tools/link816" -o "$binDblFile" \
         --text-base 0x8000 --map "$mapDblFile" \
@@ -1304,7 +1304,7 @@ int main(void) {
 }
 EOF
     "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cDblMame" -o "$oDblMame"
-    "$CLANG" --target=w65816 -O2 -ffunction-sections -mllvm -regalloc=fast \
+    "$CLANG" --target=w65816 -O1 -ffunction-sections \
         -c "$PROJECT_ROOT/runtime/src/softDouble.c" -o "$oSdMame"
     "$PROJECT_ROOT/tools/link816" -o "$binDblMame" \
         --text-base 0x1000 \
@@ -1443,7 +1443,7 @@ EOF
             -c "$PROJECT_ROOT/runtime/src/math.c" -o "$oMathF"
         "$CLANG" --target=w65816 -O2 -ffunction-sections \
             -c "$PROJECT_ROOT/runtime/src/softFloat.c" -o "$oSfF"
-        "$CLANG" --target=w65816 -O2 -ffunction-sections -mllvm -regalloc=fast \
+        "$CLANG" --target=w65816 -O1 -ffunction-sections \
             -c "$PROJECT_ROOT/runtime/src/softDouble.c" -o "$oSdF"
         oCrt0F="$(mktemp --suffix=.o)"
         "$PROJECT_ROOT/tools/llvm-mos-build/bin/llvm-mc" -arch=w65816 \
@@ -2056,7 +2056,7 @@ EOF
         fi
         rm -f "$cAofFile" "$oAofFile" "$binAofFile"
 
-        log "check: MAME runs iterative qsort([3,1,2]) with optnone → [1,2,3] (#70 workaround)"
+        log "check: MAME runs iterative qsort([3,1,2]) at -O2 → [1,2,3] (#70 fixed)"
         cQsFile="$(mktemp --suffix=.c)"
         oQsFile="$(mktemp --suffix=.o)"
         binQsFile="$(mktemp --suffix=.bin)"
@@ -2067,10 +2067,10 @@ __attribute__((noinline)) void switchToBank2(void) {
 __attribute__((noinline)) void swap(short *a, short *b) {
     short t = *a; *a = *b; *b = t;
 }
-// optnone routes this function through fast regalloc (per the
-// W65816TargetMachine choice), avoiding the greedy spill-ordering
-// bug that mis-compiles the iterative if/else recursion form.
-__attribute__((noinline,optnone))
+// #70 fixed (W65816StackSlotCleanup Pass -2 safety check): greedy
+// regalloc no longer mis-compiles the iterative if/else recursion
+// form.  This compiles at -O2 + greedy now, no per-function workaround.
+__attribute__((noinline))
 void qsortIter(short *arr, short lo, short hi) {
     while (lo < hi) {
         short pivot = arr[hi];
@@ -2108,7 +2108,7 @@ EOF
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
                   "$binQsFile" --check 0x025000=0001 0x025002=0002 \
                   0x025004=0003 >/dev/null 2>&1; then
-            die "MAME: optnone qsort([3,1,2]) wrong (workaround for #70 broken)"
+            die "MAME: -O2 qsort([3,1,2]) wrong (#70 fix regression — Pass -2 safety check)"
         fi
         rm -f "$cQsFile" "$oQsFile" "$binQsFile"
 

@@ -8,8 +8,10 @@ tools/
 # Runtime build artifacts: regenerable via runtime/build.sh from
 # runtime/src/*.s.  The source files (.s, build.sh) are tracked.
 runtime/*.o
+runtime/*.o.bak
 
 # Editor / OS
 *.swp
 *.swo
 .DS_Store
+*~

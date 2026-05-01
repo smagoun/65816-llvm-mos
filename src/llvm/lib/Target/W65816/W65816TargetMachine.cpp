@@ -106,20 +106,12 @@ TargetPassConfig *W65816TargetMachine::createPassConfig(PassManagerBase &PM) {
 }
 
 void W65816PassConfig::addMachineSSAOptimization() {
-  // MachineCSE incorrectly eliminates "redundant" CMP instructions when
-  // it sees an earlier identical CMP elsewhere in the function — the
-  // P (status) flag is considered "available", but on this target P is
-  // clobbered by every intervening LDA/STA/ADC, so the surviving Bxx
-  // ends up dispatching on stale flags.  We don't model `Uses=[P]` on
-  // Bxx because doing so causes regalloc/layout shifts that uncovered
-  // a different latent bug in vprintf.  Disabling the pass entirely
-  // is the lower-cost workaround until the Bxx-Uses=[P] regression is
-  // root-caused.  Caught by `printf("%d", n)` returning 0.
-  //
-  // Other SSA opts (early-tailduplication, opt-phis, dead-mi-elim,
-  // licm, machine-sink, peephole-opt, etc.) still run by chaining
-  // through the default impl — we just skip MachineCSE.
-  disablePass(&MachineCSELegacyID);
+  // MachineCSE used to be disabled here because it incorrectly
+  // eliminated "redundant" CMP instructions: P was considered
+  // "available" but on this target P is clobbered by every
+  // intervening LDA/STA/ADC.  The principled fix is to model
+  // Uses=[P] on Bxx (so MachineCSE sees the dep) and let the
+  // pass run normally — that landed in W65816InstrInfo.td.
   TargetPassConfig::addMachineSSAOptimization();
 }
 

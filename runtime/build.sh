@@ -41,9 +41,11 @@ cc  "$SRC/extras.c"
 cc  "$SRC/strtok.c"
 cc  "$SRC/math.c"
 cc  "$SRC/softFloat.c"
-# softDouble.c needs -regalloc=fast: __muldf3's 64x64 -> 128 mul +
-# inlined alignment shifts overflows the greedy allocator on the
-# single-A target.
-cc  "$SRC/softDouble.c" -mllvm -regalloc=fast
+# softDouble.c builds at -O1 instead of -O2: __muldf3's 64x64 -> 128
+# mul + inlined alignment shifts overflows the greedy allocator on
+# the single-A target ("ran out of registers during register
+# allocation").  -O1 produces correct + smaller code than the
+# previous -O2 + -regalloc=fast workaround.
+cc  "$SRC/softDouble.c" -O1
 
 echo "runtime built: $(ls -1 "$OUT"/*.o | wc -l) objects"

@@ -187,10 +187,10 @@ def SELECT_CC8  : W65816Pseudo<(outs Acc8:$dst),
 // NOT model that with `Defs = [P]`.  Adding `Defs = [P]` lets the
 // scheduler legally place an LDA between CMP and Bxx (P just gets
 // re-defined; the latest def is what Bxx tests) — same flag-corruption
-// bug, different mechanism.  The proper fix is the 4-block SELECT_CC
-// inserter (landed) for SETCC patterns and a similar BR_CC stub-block
-// pass (still TODO) for `while`/`for`/`if-goto` tests — see
-// memory/project_known_issue_lda_flags.md.
+// bug, different mechanism.  Two complementary fixes carry the load:
+// the 4-block SELECT_CC inserter for SETCC patterns, and the post-RA
+// PHP/PLP wrap pass (W65816StackSlotCleanup Pass -2.5) for BR_CC
+// patterns (`while`/`for`/`if-goto`).  Both landed.
 let isAsCheapAsAMove = 1, isReMaterializable = 1,
     hasSideEffects = 0, mayLoad = 0, mayStore = 0 in {
 def LDAi16imm : W65816Pseudo<(outs Acc16:$dst), (ins i16imm:$imm),
@@ -1257,7 +1257,15 @@ def PEA : InstAbs<0xF4, "pea">;
 def PER : InstPCRel16<0x62, "per">;
 
 //---------------------------------------------------------------- Branches
-let isBranch = 1, isTerminator = 1, mayLoad = 0, mayStore = 0 in {
+// Conditional branches READ the P (status) register.  Without this
+// Uses, MachineCSE saw no dependency between an earlier CMP (which
+// defines P) and the consuming Bxx, and would happily reuse a
+// "redundant" CMP whose flags had been clobbered by an intervening
+// LDA/STA/ADC.  Modelling the dep is the principled fix; the
+// W65816TargetMachine workaround that disabled MachineCSE entirely
+// can come back out once this is verified.
+let isBranch = 1, isTerminator = 1, mayLoad = 0, mayStore = 0,
+    Uses = [P] in {
 def BEQ : InstPCRel8<0xF0, "beq">;
 def BNE : InstPCRel8<0xD0, "bne">;
 def BCS : InstPCRel8<0xB0, "bcs">;

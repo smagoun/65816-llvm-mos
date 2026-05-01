@@ -666,9 +666,9 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
 
   // Pass -2.5: BR_CC flag-corruption mitigation via PHP/PLP.  When a
   // flag-test (CMP/ORA/etc.) is followed by P-corrupting ops (LDA/LDX
-  // /AND/etc.) and then a flag-testing branch (Bxx), the branch ends
-  // up testing the corrupting op's N/Z instead of the test's.  This is
-  // a real correctness bug — `while (n > 0)` always exits on first
+  // /AND/etc.) and then a flag-testing branch (Bxx), the branch would
+  // test the corrupting op's N/Z instead of the test's.  This is a
+  // real correctness bug — `while (n > 0)` always exits on first
   // iteration; `eq_test(0)` returns 0; etc.  Wrap the corrupting span
   // with PHP (push flags) / PLP (pop flags), preserving the test's
   // flags across the corruption.  Costs 2 bytes / 8 cycles per
@@ -680,6 +680,14 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
   //     and LDA doesn't touch C, so they're not affected.
   //   - There's at least one P-corrupting instruction between the
   //     flag-defining test and the Bxx.
+  //
+  // NOTE: Bxx instructions now declare `Uses = [P]` (W65816InstrInfo.td),
+  // so the pre-RA scheduler / regalloc / peephole won't legally insert
+  // a P-corrupting op between a CMP and the consuming Bxx.  This pass
+  // is now mostly defensive — it stays in place to catch any post-RA
+  // pass that might still violate the dep, and to wrap the rare cases
+  // where the IR-level test is a load (LDA flag side-effect) rather
+  // than an explicit CMP.
   for (MachineBasicBlock &MBB : MF) {
     SmallVector<MachineInstr *, 4> Branches;
     for (MachineInstr &MI : MBB) {
@@ -945,18 +953,9 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
       if (!OpfiTarget) continue;
       // Verify slotB has no OTHER references in this function (besides
       // Sta and OpfiTarget).  If it does, we can't safely drop Sta.
-      bool OtherUse = false;
-      for (MachineBasicBlock &MBBO : MF) {
-        for (MachineInstr &MIO : MBBO) {
-          if (&MIO == &Sta || &MIO == OpfiTarget) continue;
-          for (const MachineOperand &MO : MIO.operands()) {
-            if (MO.isFI() && MO.getIndex() == SlotB) { OtherUse = true; break; }
-          }
-          if (OtherUse) break;
-        }
-        if (OtherUse) break;
-      }
-      if (OtherUse) continue;
+      const MachineInstr *ignoreS2c[] = {&Sta, OpfiTarget};
+      if (slotHasOtherRefs(MF, SlotB, ignoreS2c))
+        continue;
       // Apply rewrite.
       OpfiTarget->getOperand(RewriteIdx).setIndex(SlotA);
       Erased.insert(Lda);
@@ -1024,6 +1023,18 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
           Op.getOperand(FiIdx).getIndex() != SlotB ||
           !Op.getOperand(FiIdx + 1).isImm() ||
           Op.getOperand(FiIdx + 1).getImm() != 0)
+        continue;
+
+      // Function-wide safety check: slotB must have no other refs
+      // besides Sta (which we erase) and Op (which we rewrite to use
+      // slotA instead).  Without this, deleting Sta orphans any other
+      // reader of slotB (e.g. a loop-header LDAfi reading the same
+      // copy that this entry-side STA initialises) — surfaces as the
+      // qsort #70 miscompile where greedy parks a value into a slot
+      // both for the immediate CMPfi and for a downstream loop-body
+      // reload, and Pass -2 silently kills the only initialiser.
+      const MachineInstr *ignoreS2[] = {&Sta, &Op};
+      if (slotHasOtherRefs(MF, SlotB, ignoreS2))
         continue;
 
       // Rewrite OP to use slotA, drop Lda1+Sta.
@@ -1096,6 +1107,15 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
       // Step 5: OPfi $a tied, slot_b — must be commutative.
       MachineInstr &Op = *It;
       if (!matchCommutativeFiOpOnSlot(Op, SlotB)) continue;
+
+      // Function-wide safety check: slot_b must have no other refs
+      // besides Sta2 (which we erase) and Op (which we rewrite).
+      // Same class of bug as #70's Pass -2: an inserter-spawned
+      // spill slot can get reused as a regalloc spill home, and
+      // erasing the only initialiser would orphan downstream reads.
+      const MachineInstr *ignoreS1[] = {&Sta2, &Op};
+      if (slotHasOtherRefs(MF, SlotB, ignoreS1))
+        continue;
 
       // Rewrite Op to use slot_a instead of slot_b, erase Sta2 + Lda.
       Op.getOperand(2).setIndex(SlotA);

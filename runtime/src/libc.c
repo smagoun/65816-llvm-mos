@@ -162,11 +162,9 @@ int puts(const char *s) {
 
 // ---- minimal printf ----
 
-// Forward-declared because varargs use stdarg.h's __builtin_va_list,
-// but our libc doesn't include stdarg.h yet — clang's built-in
-// va_arg/va_start/va_end work without an explicit include on most
-// targets.  Re-declare the types/macros locally to avoid including
-// the system header (which would pull in target-specific quirks).
+// Re-declare va_list / va_* locally rather than including stdarg.h —
+// clang's built-ins work directly and skip a header pull-in that's
+// otherwise harmless but adds compile time on every TU.
 typedef __builtin_va_list  va_list;
 #define va_start(ap, last) __builtin_va_start(ap, last)
 #define va_arg(ap, ty)     __builtin_va_arg(ap, ty)
@@ -208,12 +206,10 @@ static void writeStr(const char *s) {
     while (*s) { putchar(*s); s++; }
 }
 
-// Each format-spec handler is its own function so vprintf's main loop
-// stays small (avoids the W65816 backend's long-branch limitation
-// which fails to relax conditional branches > 128 bytes; nesting all
-// the format handlers inline produced functions whose internal Bxx
-// targets exceeded that range).
-__attribute__((noinline))
+// Format-spec handlers used to be marked noinline to keep vprintf's
+// main loop small for the long-branch limitation; now W65816BranchExpand
+// reliably promotes Bxx to BRL when needed, so the inliner is free to
+// merge them when it wants.
 static void writeSignedLong(long n) {
     if (n < 0) { putchar('-'); writeULong((unsigned long)(-n)); }
     else        writeULong((unsigned long)n);
@@ -225,7 +221,6 @@ static void writeSignedLong(long n) {
 // non-finite values.  Not IEEE-precise (intermediate truncation in
 // the soft-double mul/div), but good enough for typical formatted
 // numeric output.
-__attribute__((noinline))
 static void writeDouble(double v, int prec) {
     if (prec < 0) prec = 6;
     if (prec > 9) prec = 9;
@@ -585,46 +580,26 @@ int atexit(AtexitFn fn) {
     return 0;
 }
 
-// ---- File I/O via GS/OS toolbox calls ----
+// ---- File I/O stubs ----
 //
-// On a real Apple IIgs running GS/OS, these route through the GS/OS
-// dispatcher at $E100A8.  When running outside GS/OS (e.g., bare
-// MAME tests), every call returns failure so user code degrades
-// gracefully instead of trapping.
-//
-// Pclass-1 parameter blocks are stack-allocated as packed structs
-// matching the GS/OS class-1 layout; we pass the block's pointer
-// and call number to a single helper.
+// A real implementation would route through the GS/OS dispatcher at
+// $E100A8 (build a class-1 parm block, push its pointer, JSL with X
+// = callNum, copy the refNum out).  fopen would maintain a small
+// FD table mapping FILE* magic values back to GS/OS refNums.
+// Until that lands, every call returns failure so code that links
+// against stdio degrades gracefully instead of trapping.
 
-typedef unsigned long u32_t;
-typedef unsigned int  u16_t;
-typedef int           s16_t;
-
-// File descriptor table: fopen returns a FILE* whose 'magic' field
-// holds (u16)refNum + 0x8000 — distinguishing real fds from the
-// pre-baked stdin/stdout/stderr.
-#define FOPEN_MAGIC_BASE 0x8000
-
-// Static table of refNum-bearing FILE objects.  16 simultaneous opens.
-#define MAX_OPEN_FDS 16
-static FILE __fds[MAX_OPEN_FDS];
-static unsigned char __fdInUse[MAX_OPEN_FDS];
-
-// Stub fopen: a real implementation would build a GS/OS Open ($2010)
-// class-1 parm block (pathname as Pascal string, requestAccess, etc.),
-// invoke the dispatcher at $E100A8 with X=callNum and a PHA'd parm-
-// block pointer, then copy the refNum out.  For now, return NULL.
 FILE *fopen(const char *path, const char *mode) {
     (void)path; (void)mode;
     return (FILE *)0;
 }
 
-unsigned int fread(void *ptr, unsigned int size, unsigned int nmemb, FILE *stream) {
+size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
     (void)ptr; (void)size; (void)nmemb; (void)stream;
     return 0;
 }
 
-unsigned int fwrite(const void *ptr, unsigned int size, unsigned int nmemb, FILE *stream) {
+size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
     (void)ptr; (void)size; (void)nmemb; (void)stream;
     return 0;
 }

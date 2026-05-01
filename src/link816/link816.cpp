@@ -460,6 +460,21 @@ struct Linker {
         L.bssSize    = curBss;
         L.rodataBase = rodataBase ? rodataBase : (textBase + curText);
         L.rodataSize = curRodata;
+        // Reject a --rodata-base that overlaps text.  Without this
+        // check, the gap between text-end and rodata-base goes
+        // negative, the unsigned subtraction wraps to ~4GB, and the
+        // image-write loop creates a multi-gigabyte file with no
+        // diagnostic.  Caught while sweeping --rodata-base values
+        // in a strtok layout-sensitivity test.
+        if (rodataBase && L.rodataBase < L.textBase + L.textSize) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg),
+                "--rodata-base 0x%X overlaps text 0x%X+%u "
+                "(rodata must start at or after 0x%X)",
+                L.rodataBase, L.textBase, L.textSize,
+                L.textBase + L.textSize);
+            die(msg);
+        }
         // .init_array goes immediately after .rodata in the image.
         L.initBase = L.rodataBase + L.rodataSize;
         L.initSize = curInit;
