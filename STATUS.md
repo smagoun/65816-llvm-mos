@@ -105,6 +105,21 @@ push/pop over a static stack, snprintf "%ld", and strcmp to verify
 the end-to-end composition under a realistic-ish workload — adds,
 subs, muls, divs, and 3-deep operand stacks all work.
 
+**setjmp / longjmp** (smoke #88) now work end-to-end: setjmp saves
+SP / 24-bit ret addr / DP, longjmp restores them and returns the
+val argument as setjmp's "second return".  Required two fixes:
+(a) the assembler misencoded `sta (dp), y` as absolute,Y instead of
+DP-indirect-Y — switched to raw `.byte 0x91, 0xe0`; (b) added
+`__attribute__((returns_twice))` to the setjmp declaration so the
+optimizer doesn't constant-fold post-setjmp env reads to 0.
+
+**CRC32** (smoke #89) verifies the standard "123456789" → 0xCBF43926
+end-to-end — exercises uint32_t shifts, XORs, char-by-char loops.
+
+**Brainfuck interpreter** (smoke #90) executes a small bf program
+and verifies the output bytes — exercises loop bracket matching,
+pointer math (data pointer), branching on cell value.
+
 The **DWARF sidecar** (`link816 --debug-out FILE`) now applies
 text/rodata/bss/init_array relocations to every `.debug_*` section
 before writing it. PC values in `.debug_addr` and `.debug_line` end

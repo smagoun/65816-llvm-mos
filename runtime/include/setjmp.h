@@ -5,7 +5,10 @@
 
 typedef unsigned char jmp_buf[8];
 
-int  setjmp(jmp_buf env);
-void longjmp(jmp_buf env, int val) __attribute__((noreturn));
+// `returns_twice` tells clang that setjmp may "return" a second time
+// (via longjmp) — without this the optimizer may treat env as
+// uninitialized after the call and constant-fold reads to 0.
+int  setjmp(jmp_buf env)               __attribute__((returns_twice));
+void longjmp(jmp_buf env, int val)     __attribute__((noreturn));
 
 #endif

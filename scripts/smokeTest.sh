@@ -2531,6 +2531,153 @@ EOF
         fi
         rm -f "$cRpFile" "$oRpFile" "$binRpFile"
 
+        log "check: MAME runs setjmp/longjmp from nested recursion (#88)"
+        cSjFile="$(mktemp --suffix=.c)"
+        oSjFile="$(mktemp --suffix=.o)"
+        binSjFile="$(mktemp --suffix=.bin)"
+        cat > "$cSjFile" <<'EOF'
+typedef unsigned char jmp_buf[8];
+int  setjmp(jmp_buf env)              __attribute__((returns_twice));
+void longjmp(jmp_buf env, int val)    __attribute__((noreturn));
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((noinline))
+static void deep(jmp_buf env, int level) {
+    if (level >= 3) longjmp(env, 99);
+    deep(env, level + 1);
+}
+int main(void) {
+    jmp_buf env;
+    int v = setjmp(env);
+    unsigned short ok = 0;
+    if (v == 0) {
+        deep(env, 0);
+        ok = 0xDEAD;
+    } else if (v == 99) {
+        ok = 0x1234;
+    }
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cSjFile" -o "$oSjFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binSjFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oQsortF" \
+            "$oExtrasF" "$oStrtokF" "$oMathF" "$oSfF" "$oSdF" \
+            "$oLibgccFile" "$oSjFile" >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binSjFile" --check \
+                  0x025000=1234 >/dev/null 2>&1; then
+            die "MAME: setjmp/longjmp end-to-end != 0x1234 (#88)"
+        fi
+        rm -f "$cSjFile" "$oSjFile" "$binSjFile"
+
+        log "check: MAME runs CRC32('123456789') == 0xCBF43926 (#89)"
+        cCrFile="$(mktemp --suffix=.c)"
+        oCrFile="$(mktemp --suffix=.o)"
+        binCrFile="$(mktemp --suffix=.bin)"
+        cat > "$cCrFile" <<'EOF'
+typedef unsigned long uint32_t;
+typedef unsigned char uint8_t;
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+static uint32_t crc32(const uint8_t *buf, unsigned int len) {
+    uint32_t crc = 0xFFFFFFFFul;
+    for (unsigned int i = 0; i < len; i++) {
+        crc = crc ^ (uint32_t)buf[i];
+        for (int j = 0; j < 8; j++) {
+            uint32_t mask = -(crc & 1ul);
+            crc = (crc >> 1) ^ (0xEDB88320ul & mask);
+        }
+    }
+    return ~crc;
+}
+int main(void) {
+    const char *s = "123456789";
+    unsigned int n = 0;
+    while (s[n]) n++;
+    uint32_t c = crc32((const uint8_t *)s, n);
+    switchToBank2();
+    *(volatile uint32_t *)0x5000 = c;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cCrFile" -o "$oCrFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binCrFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oQsortF" \
+            "$oExtrasF" "$oStrtokF" "$oMathF" "$oSfF" "$oSdF" \
+            "$oLibgccFile" "$oCrFile" >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binCrFile" --check \
+                  0x025000=3926 0x025002=cbf4 >/dev/null 2>&1; then
+            die "MAME: CRC32 != 0xCBF43926 (#89)"
+        fi
+        rm -f "$cCrFile" "$oCrFile" "$binCrFile"
+
+        log "check: MAME runs brainfuck \"...AB...\" interpreter (#90)"
+        cBfFile="$(mktemp --suffix=.c)"
+        oBfFile="$(mktemp --suffix=.o)"
+        binBfFile="$(mktemp --suffix=.bin)"
+        cat > "$cBfFile" <<'EOF'
+typedef unsigned char u8;
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+#define TAPE_SIZE 32
+static u8 g_tape[TAPE_SIZE];
+static u8 g_out[8];
+static int g_outIdx;
+__attribute__((noinline,optnone))
+static void runBf(const char *prog) {
+    g_outIdx = 0;
+    for (int i = 0; i < TAPE_SIZE; i++) g_tape[i] = 0;
+    int dp = 0; int pc = 0;
+    while (prog[pc]) {
+        char c = prog[pc];
+        if      (c == '+') g_tape[dp]++;
+        else if (c == '-') g_tape[dp]--;
+        else if (c == '>') dp++;
+        else if (c == '<') dp--;
+        else if (c == '.') { if (g_outIdx < 8) g_out[g_outIdx++] = g_tape[dp]; }
+        else if (c == '[') {
+            if (g_tape[dp] == 0) {
+                int d = 1;
+                while (d > 0) { pc++; if (prog[pc]=='[') d++; else if (prog[pc]==']') d--; }
+            }
+        } else if (c == ']') {
+            if (g_tape[dp] != 0) {
+                int d = 1;
+                while (d > 0) { pc--; if (prog[pc]==']') d++; else if (prog[pc]=='[') d--; }
+            }
+        }
+        pc++;
+    }
+}
+int main(void) {
+    runBf("++++++++[>++++++++<-]>+.+.");
+    // Capture g_out values BEFORE bank switch — after the switch DBR=2
+    // and bank-0 globals can't be read absolutely.
+    unsigned short out01 = (unsigned short)g_out[0] | ((unsigned short)g_out[1] << 8);
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = out01;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cBfFile" -o "$oBfFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binBfFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oQsortF" \
+            "$oExtrasF" "$oStrtokF" "$oMathF" "$oSfF" "$oSdF" \
+            "$oLibgccFile" "$oBfFile" >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binBfFile" --check \
+                  0x025000=4241 >/dev/null 2>&1; then
+            die "MAME: brainfuck 'AB' output != 0x4241 (#90)"
+        fi
+        rm -f "$cBfFile" "$oBfFile" "$binBfFile"
+
         log "check: MAME runs sqrt/pow + sin/cos/exp/log + strpbrk/spn/cspn (#81 + #82 + #83)"
         cTrFile="$(mktemp --suffix=.c)"
         oTrFile="$(mktemp --suffix=.o)"

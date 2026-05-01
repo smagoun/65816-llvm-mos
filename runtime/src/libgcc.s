@@ -1146,6 +1146,10 @@ __negdi_b:
 ; setjmp returned 0 with all-callee-savable regs already preserved by
 ; setjmp's caller.
 ; --------------------------------------------------------------------
+; NOTE: llvm-mc misencodes `sta (dp), y` and `lda (dp), y` as the
+; absolute-,Y opcodes (0x99 / 0xb9) instead of the DP-indirect-Y
+; opcodes (0x91 / 0xb1).  Use raw `.byte` for those.  Y is supplied
+; via LDY before each indirect access.
 	.globl setjmp
 setjmp:
 	sta	0xe0		; jmp_buf addr -> DP scratch
@@ -1153,18 +1157,18 @@ setjmp:
 	clc
 	adc	#0x3		; A = caller's SP (undo JSL push)
 	ldy	#0
-	sta	(0xe0), y	; env[0..1] = caller SP
+	.byte 0x91, 0xe0	; sta (0xe0), y  : env[0..1] = caller SP (16-bit M)
 	lda	0x1, s		; A = retaddr lo:hi
 	ldy	#2
-	sta	(0xe0), y	; env[2..3] = retaddr lo:hi
+	.byte 0x91, 0xe0	; sta (0xe0), y  : env[2..3] = retaddr lo:hi
 	sep	#0x20
 	lda	0x3, s		; A_lo = bank
 	ldy	#4
-	sta	(0xe0), y	; env[4] = bank
+	.byte 0x91, 0xe0	; sta (0xe0), y  : env[4] = bank (8-bit M)
 	rep	#0x20
 	tdc			; A = DP
 	ldy	#5
-	sta	(0xe0), y	; env[5..6] = DP
+	.byte 0x91, 0xe0	; sta (0xe0), y  : env[5..6] = DP
 	lda	#0		; setjmp returns 0
 	rtl
 
@@ -1175,22 +1179,22 @@ longjmp:
 	sta	0xe2		; save val
 	; Restore SP: env[0..1] - 3 (so the upcoming PHAs land at the right slots).
 	ldy	#0
-	lda	(0xe0), y	; A = saved SP
+	.byte 0xb1, 0xe0	; lda (0xe0), y  : A = saved SP (16-bit)
 	sec
 	sbc	#0x3
 	tcs			; SP = saved_SP - 3
 	; Push retaddr: bank, then 16-bit lo:hi.  RTL pulls lo, hi, bank.
 	sep	#0x20
 	ldy	#4
-	lda	(0xe0), y	; bank
+	.byte 0xb1, 0xe0	; lda (0xe0), y  : bank (8-bit)
 	pha
 	rep	#0x20
 	ldy	#2
-	lda	(0xe0), y	; lo:hi
+	.byte 0xb1, 0xe0	; lda (0xe0), y  : lo:hi (16-bit)
 	pha
 	; Restore DP.
 	ldy	#5
-	lda	(0xe0), y
+	.byte 0xb1, 0xe0	; lda (0xe0), y  : DP (16-bit)
 	tcd
 	; Compute return value: val if nonzero, else 1.
 	lda	0xe2
