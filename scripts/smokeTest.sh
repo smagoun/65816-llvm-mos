@@ -1403,6 +1403,7 @@ EOF
         oSnprintfF="$(mktemp --suffix=.o)"
         oQsortF="$(mktemp --suffix=.o)"
         oExtrasF="$(mktemp --suffix=.o)"
+        oStrtokF="$(mktemp --suffix=.o)"
         oMathF="$(mktemp --suffix=.o)"
         oSfF="$(mktemp --suffix=.o)"
         oSdF="$(mktemp --suffix=.o)"
@@ -1416,6 +1417,9 @@ EOF
             -c "$PROJECT_ROOT/runtime/src/qsort.c" -o "$oQsortF"
         "$CLANG" --target=w65816 -O2 -ffunction-sections \
             -c "$PROJECT_ROOT/runtime/src/extras.c" -o "$oExtrasF"
+        # strtok.c needs -O0 (#84 mitigation).
+        "$CLANG" --target=w65816 -O0 -ffunction-sections \
+            -c "$PROJECT_ROOT/runtime/src/strtok.c" -o "$oStrtokF"
         "$CLANG" --target=w65816 -O2 -ffunction-sections \
             -c "$PROJECT_ROOT/runtime/src/math.c" -o "$oMathF"
         "$CLANG" --target=w65816 -O2 -ffunction-sections \
@@ -2160,7 +2164,7 @@ int main(void) {
     r = sprintf(buf, "[%c%c%%]", 'A', 'B');
     if (r == 5 && eq(buf, "[AB%]"))                      ok |= 0x20;
     switchToBank2();
-    *(volatile unsigned char *)0x5000 = ok;
+    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
     while (1) {}
 }
 EOF
@@ -2263,7 +2267,7 @@ int main(void) {
     if (dEq(ceil(2.3), 3.0))                   ok |= 0x40;
     if (dEq(copysign(1.0, -2.0), -1.0))        ok |= 0x80;
     switchToBank2();
-    *(volatile unsigned char *)0x5000 = ok;
+    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
     while (1) {}
 }
 EOF
@@ -2271,13 +2275,261 @@ EOF
             "$cExFile" -o "$oExFile"
         "$PROJECT_ROOT/tools/link816" -o "$binExFile" --text-base 0x1000 \
             "$oCrt0F" "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oQsortF" \
-            "$oExtrasF" "$oMathF" "$oSfF" "$oSdF" "$oLibgccFile" "$oExFile" \
+            "$oExtrasF" "$oStrtokF" "$oMathF" "$oSfF" "$oSdF" "$oLibgccFile" "$oExFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binExFile" --check \
                   0x025000=00ff >/dev/null 2>&1; then
             die "MAME: extras + math basics bitmap != 0xff"
         fi
         rm -f "$cExFile" "$oExFile" "$binExFile"
+
+        log "check: MAME runs atan/asin/acos/sinh/cosh/tanh (#85)"
+        cTr2File="$(mktemp --suffix=.c)"
+        oTr2File="$(mktemp --suffix=.o)"
+        binTr2File="$(mktemp --suffix=.bin)"
+        cat > "$cTr2File" <<'EOF'
+extern double atan(double);
+extern double asin(double);
+extern double acos(double);
+extern double sinh(double);
+extern double cosh(double);
+extern double tanh(double);
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+static int dApprox(double a, double b, double tol) {
+    double d = a - b;
+    if (d < 0) d = -d;
+    return d < tol;
+}
+int main(void) {
+    unsigned short ok = 0;
+    if (dApprox(atan(1.0), 0.7853981633, 0.001))    ok |= 0x01;
+    if (dApprox(sinh(0.0), 0.0, 0.001))             ok |= 0x02;
+    if (dApprox(cosh(0.0), 1.0, 0.001))             ok |= 0x04;
+    if (dApprox(tanh(0.0), 0.0, 0.001))             ok |= 0x08;
+    if (dApprox(asin(0.5), 0.5235987755, 0.001))    ok |= 0x10;
+    if (dApprox(acos(1.0), 0.0, 0.001))             ok |= 0x20;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cTr2File" -o "$oTr2File"
+        "$PROJECT_ROOT/tools/link816" -o "$binTr2File" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oQsortF" \
+            "$oExtrasF" "$oStrtokF" "$oMathF" "$oSfF" "$oSdF" "$oLibgccFile" "$oTr2File" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binTr2File" --check \
+                  0x025000=003f >/dev/null 2>&1; then
+            die "MAME: extended math (atan/asin/acos/sinh/cosh/tanh) bitmap != 0x3f"
+        fi
+        rm -f "$cTr2File" "$oTr2File" "$binTr2File"
+
+        log "check: MAME runs hash table end-to-end (malloc/strcmp/strcpy/struct ptrs) (#86)"
+        cHtFile="$(mktemp --suffix=.c)"
+        oHtFile="$(mktemp --suffix=.o)"
+        binHtFile="$(mktemp --suffix=.bin)"
+        cat > "$cHtFile" <<'EOF'
+extern void *malloc(unsigned int);
+extern int strcmp(const char *, const char *);
+extern char *strcpy(char *, const char *);
+extern unsigned int strlen(const char *);
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+typedef struct EntryT {
+    struct EntryT *next;
+    char          *key;
+    int            value;
+} EntryT;
+#define BUCKETS 8
+typedef struct { EntryT *bucket[BUCKETS]; int count; } HashT;
+static unsigned int hashKey(const char *s) {
+    unsigned int h = 5381;
+    while (*s) { h = (h * 33) + (unsigned int)(*s); s++; }
+    return h;
+}
+static void hashInit(HashT *h) {
+    for (int i = 0; i < BUCKETS; i++) h->bucket[i] = (EntryT *)0;
+    h->count = 0;
+}
+static void hashPut(HashT *h, const char *key, int value) {
+    unsigned int b = hashKey(key) & (BUCKETS - 1);
+    EntryT *e = h->bucket[b];
+    while (e) {
+        if (strcmp(e->key, key) == 0) { e->value = value; return; }
+        e = e->next;
+    }
+    EntryT *ne = (EntryT *)malloc(sizeof(EntryT));
+    char *kc = (char *)malloc(strlen(key) + 1);
+    strcpy(kc, key);
+    ne->key = kc; ne->value = value;
+    ne->next = h->bucket[b];
+    h->bucket[b] = ne;
+    h->count++;
+}
+static int hashGet(HashT *h, const char *key, int *out) {
+    unsigned int b = hashKey(key) & (BUCKETS - 1);
+    EntryT *e = h->bucket[b];
+    while (e) {
+        if (strcmp(e->key, key) == 0) { *out = e->value; return 1; }
+        e = e->next;
+    }
+    return 0;
+}
+int main(void) {
+    HashT h;
+    hashInit(&h);
+    hashPut(&h, "alpha", 1);
+    hashPut(&h, "beta",  2);
+    hashPut(&h, "gamma", 3);
+    hashPut(&h, "delta", 4);
+    hashPut(&h, "alpha", 100);
+    int v;
+    int v1 = hashGet(&h, "alpha", &v) ? v : -1;
+    int v2 = hashGet(&h, "gamma", &v) ? v : -1;
+    int miss = hashGet(&h, "epsilon", &v) ? 1 : 0;
+    unsigned char ok = 0;
+    if (h.count == 4) ok |= 0x01;
+    if (v1 == 100)    ok |= 0x02;
+    if (v2 == 3)      ok |= 0x04;
+    if (miss == 0)    ok |= 0x08;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cHtFile" -o "$oHtFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binHtFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oQsortF" \
+            "$oExtrasF" "$oStrtokF" "$oMathF" "$oSfF" "$oSdF" "$oLibgccFile" "$oHtFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binHtFile" --check \
+                  0x025000=000f >/dev/null 2>&1; then
+            die "MAME: hash table coverage bitmap != 0x0f"
+        fi
+        rm -f "$cHtFile" "$oHtFile" "$binHtFile"
+
+        log "check: MAME runs strtok 'a,b,,c' continuation (#84 mitigation: -O0 strtok.o)"
+        cTkFile="$(mktemp --suffix=.c)"
+        oTkFile="$(mktemp --suffix=.o)"
+        binTkFile="$(mktemp --suffix=.bin)"
+        cat > "$cTkFile" <<'EOF'
+extern char *strtok(char *, const char *);
+extern int strcmp(const char *, const char *);
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+int main(void) {
+    char buf[8];
+    buf[0]='a'; buf[1]=','; buf[2]='b'; buf[3]=','; buf[4]=','; buf[5]='c'; buf[6]=0;
+    char *t1 = strtok(buf, ",");
+    char *t2 = strtok((char *)0, ",");
+    char *t3 = strtok((char *)0, ",");
+    char *t4 = strtok((char *)0, ",");
+    unsigned short ok = 0;
+    if (t1 && strcmp(t1, "a") == 0)         ok |= 0x01;
+    if (t2 && strcmp(t2, "b") == 0)         ok |= 0x02;
+    if (t3 && strcmp(t3, "c") == 0)         ok |= 0x04;
+    if (t4 == (char *)0)                    ok |= 0x08;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cTkFile" -o "$oTkFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binTkFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oQsortF" \
+            "$oExtrasF" "$oStrtokF" "$oMathF" "$oSfF" "$oSdF" \
+            "$oLibgccFile" "$oTkFile" >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binTkFile" --check \
+                  0x025000=000f >/dev/null 2>&1; then
+            die "MAME: strtok 4-call continuation bitmap != 0x0f"
+        fi
+        rm -f "$cTkFile" "$oTkFile" "$binTkFile"
+
+        log "check: MAME runs RPN calculator '3 4 +', '2 3 4 + *', etc. (#87)"
+        cRpFile="$(mktemp --suffix=.c)"
+        oRpFile="$(mktemp --suffix=.o)"
+        binRpFile="$(mktemp --suffix=.bin)"
+        cat > "$cRpFile" <<'EOF'
+extern char *strtok(char *, const char *);
+extern long atol(const char *);
+extern int snprintf(char *, unsigned int, const char *, ...);
+extern int strcmp(const char *, const char *);
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+#define STACK_SIZE 16
+static long g_stack[STACK_SIZE];
+static int  g_top;
+static void push(long v) {
+    if (g_top < STACK_SIZE) g_stack[g_top++] = v;
+}
+static long pop(void) {
+    return g_top > 0 ? g_stack[--g_top] : 0;
+}
+static long evalRpn(char *expr) {
+    g_top = 0;
+    char *tok = strtok(expr, " ");
+    while (tok) {
+        if (tok[0] == '+' && tok[1] == 0) {
+            long b = pop(); long a = pop(); push(a + b);
+        } else if (tok[0] == '-' && tok[1] == 0) {
+            long b = pop(); long a = pop(); push(a - b);
+        } else if (tok[0] == '*' && tok[1] == 0) {
+            long b = pop(); long a = pop(); push(a * b);
+        } else if (tok[0] == '/' && tok[1] == 0) {
+            long b = pop(); long a = pop(); push(b != 0 ? a / b : 0);
+        } else {
+            push(atol(tok));
+        }
+        tok = strtok((char *)0, " ");
+    }
+    return pop();
+}
+static long g_r1, g_r2, g_r3, g_r4;
+__attribute__((noinline,optnone))
+static void runAll(void) {
+    char e1[] = "3 4 +";
+    char e2[] = "2 3 4 + *";
+    char e3[] = "100 25 /";
+    char e4[] = "10 2 - 5 *";
+    g_r1 = evalRpn(e1);
+    g_r2 = evalRpn(e2);
+    g_r3 = evalRpn(e3);
+    g_r4 = evalRpn(e4);
+}
+int main(void) {
+    runAll();
+    char buf[16];
+    snprintf(buf, 16, "%ld", g_r2);
+    unsigned short ok = 0;
+    if (g_r1 == 7)              ok |= 0x01;
+    if (g_r2 == 14)             ok |= 0x02;
+    if (g_r3 == 4)              ok |= 0x04;
+    if (g_r4 == 40)             ok |= 0x08;
+    if (strcmp(buf, "14") == 0) ok |= 0x10;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cRpFile" -o "$oRpFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binRpFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oQsortF" \
+            "$oExtrasF" "$oStrtokF" "$oMathF" "$oSfF" "$oSdF" \
+            "$oLibgccFile" "$oRpFile" >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binRpFile" --check \
+                  0x025000=001f >/dev/null 2>&1; then
+            die "MAME: RPN calculator bitmap != 0x1f"
+        fi
+        rm -f "$cRpFile" "$oRpFile" "$binRpFile"
 
         log "check: MAME runs sqrt/pow + sin/cos/exp/log + strpbrk/spn/cspn (#81 + #82 + #83)"
         cTrFile="$(mktemp --suffix=.c)"
@@ -2327,7 +2579,7 @@ EOF
             "$cTrFile" -o "$oTrFile"
         "$PROJECT_ROOT/tools/link816" -o "$binTrFile" --text-base 0x1000 \
             "$oCrt0F" "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oQsortF" \
-            "$oExtrasF" "$oMathF" "$oSfF" "$oSdF" "$oLibgccFile" "$oTrFile" \
+            "$oExtrasF" "$oStrtokF" "$oMathF" "$oSfF" "$oSdF" "$oLibgccFile" "$oTrFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binTrFile" --check \
                   0x025000=0fff >/dev/null 2>&1; then
@@ -2617,7 +2869,7 @@ EOF
         rm -f "$cDmaFile" "$oDmaFile" "$binDmaFile"
 
         rm -f "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oQsortF" \
-              "$oExtrasF" "$oMathF" "$oSfF" "$oSdF" "$oCrt0F"
+              "$oExtrasF" "$oStrtokF" "$oMathF" "$oSfF" "$oSdF" "$oCrt0F"
     else
         warn "MAME or apple2gs ROMs not installed; skipping end-to-end test"
     fi

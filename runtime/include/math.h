@@ -23,5 +23,19 @@ double exp     (double x);
 float  expf    (float  x);
 double log     (double x);
 float  logf    (float  x);
+double atan    (double x);
+float  atanf   (float  x);
+double atan2   (double y, double x);
+float  atan2f  (float  y, float  x);
+double asin    (double x);
+float  asinf   (float  x);
+double acos    (double x);
+float  acosf   (float  x);
+double sinh    (double x);
+float  sinhf   (float  x);
+double cosh    (double x);
+float  coshf   (float  x);
+double tanh    (double x);
+float  tanhf   (float  x);
 
 #endif

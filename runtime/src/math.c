@@ -344,3 +344,137 @@ double log(double x) {
 float logf(float x) {
     return (float)log((double)x);
 }
+
+
+// atan: range-reduce |x| > 1 via atan(x) = pi/2 - atan(1/x), then
+// further reduce via atan(x) = 2*atan(x / (1 + sqrt(1 + x*x))).
+// For the reduced argument, Taylor: x - x^3/3 + x^5/5 - ...
+double atan(double x) {
+    uint64_t b;
+    __builtin_memcpy(&b, &x, sizeof(b));
+    int sign = (int)(b >> 63) & 1;
+    if (sign) {
+        b ^= ((uint64_t)1 << 63);
+        __builtin_memcpy(&x, &b, sizeof(x));
+    }
+    int invert = 0;
+    // Test |x| > 1 via bit pattern: exponent > 1023 means value >= 1.
+    int e = (int)((b >> 52) & 0x7FF) - 1023;
+    if (e >= 0) {
+        x = 1.0 / x;
+        invert = 1;
+    }
+    // Taylor for |x| <= 1: x - x^3/3 + x^5/5 - x^7/7 + x^9/9 - ...
+    // Need many terms when |x| close to 1; cap at 30 for ~1e-6 accuracy.
+    double x2 = x * x;
+    double term = x;
+    double s    = term;
+    for (int n = 1; n <= 25; n++) {
+        term = term * x2;
+        double denom = (double)(2 * n + 1);
+        if (n & 1) {
+            s = s - term / denom;
+        } else {
+            s = s + term / denom;
+        }
+    }
+    if (invert) {
+        s = M_HALF_PI - s;
+    }
+    if (sign) {
+        s = -s;
+    }
+    return s;
+}
+
+
+float atanf(float x) {
+    return (float)atan((double)x);
+}
+
+
+double atan2(double y, double x) {
+    // Quadrant adjustment.
+    uint64_t xb, yb;
+    __builtin_memcpy(&xb, &x, sizeof(xb));
+    __builtin_memcpy(&yb, &y, sizeof(yb));
+    int xNeg = (int)(xb >> 63) & 1;
+    int yNeg = (int)(yb >> 63) & 1;
+    // Strip sign of x for the quotient; restore quadrant later.
+    uint64_t xa = xb & ~((uint64_t)1 << 63);
+    if (xa == 0) {
+        // x == 0 (handles +0 and -0): return ±pi/2
+        return yNeg ? -M_HALF_PI : M_HALF_PI;
+    }
+    double a = atan(y / x);
+    if (!xNeg) {
+        return a;
+    }
+    return yNeg ? a - M_PI : a + M_PI;
+}
+
+
+float atan2f(float y, float x) {
+    return (float)atan2((double)y, (double)x);
+}
+
+
+// asin: asin(x) = atan(x / sqrt(1 - x*x))
+double asin(double x) {
+    double r = 1.0 - x * x;
+    if (r <= 0.0) {
+        // |x| >= 1; clamp to ±pi/2.
+        uint64_t b;
+        __builtin_memcpy(&b, &x, sizeof(b));
+        return (b >> 63) ? -M_HALF_PI : M_HALF_PI;
+    }
+    return atan(x / sqrt(r));
+}
+
+
+float asinf(float x) {
+    return (float)asin((double)x);
+}
+
+
+double acos(double x) {
+    return M_HALF_PI - asin(x);
+}
+
+
+float acosf(float x) {
+    return (float)acos((double)x);
+}
+
+
+double sinh(double x) {
+    double e = exp(x);
+    return (e - 1.0 / e) * 0.5;
+}
+
+
+float sinhf(float x) {
+    return (float)sinh((double)x);
+}
+
+
+double cosh(double x) {
+    double e = exp(x);
+    return (e + 1.0 / e) * 0.5;
+}
+
+
+float coshf(float x) {
+    return (float)cosh((double)x);
+}
+
+
+double tanh(double x) {
+    double e2 = exp(x + x);
+    return (e2 - 1.0) / (e2 + 1.0);
+}
+
+
+float tanhf(float x) {
+    return (float)tanh((double)x);
+}

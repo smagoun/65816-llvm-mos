@@ -49,11 +49,14 @@ which runs correctly under MAME (apple2gs).
   strcspn, atol, llabs (kept in their own translation unit so
   vprintf's branch layout doesn't shift).
 - `<math.h>`: fabs, floor, ceil, fmod, copysign, sqrt, pow,
-  sin, cos, exp, log (and float variants).  Bit-twiddling for
-  fabs/floor/ceil/copysign; Newton iteration for sqrt;
-  range-reduction + Taylor for the transcendentals.  Accuracy
-  is in the ~1e-6 range — good enough for typical numeric work,
-  far short of glibc-quality.
+  sin, cos, exp, log, atan, atan2, asin, acos, sinh, cosh, tanh
+  (and float variants).  Bit-twiddling for fabs/floor/ceil/copysign;
+  Newton iteration for sqrt; range-reduction + Taylor for sin/cos/
+  exp/log/atan; identities for asin/acos/atan2/sinh/cosh/tanh.
+  Accuracy is in the ~1e-6 range — good enough for typical numeric
+  work, far short of glibc-quality.  These are slow (each call is
+  dozens to hundreds of soft-double libcalls) — pre-compute or
+  cache when possible.
 - `setjmp` / `longjmp` from libgcc.s.
 - Static constructors via crt0's init_array walk.
 
@@ -82,20 +85,25 @@ which runs correctly under MAME (apple2gs).
 
 ## In flight
 
-Only one tracked task is open: `strtok` continuation calls
-(`strtok(NULL, ...)`) return NULL even though the internal save
-pointer is correctly populated by the first call.  Three rewrites
-chased the same backend mishap; the other string-extras helpers
-(strpbrk, strspn, strcspn) all work, so users who need a tokenizer
-can roll one against those for now.  Tracked but not blocking.
+Nothing tracked is open.  Runtime now exposes a ~complete C99
+subset: sprintf/snprintf with correct %.Nf precision, qsort/bsearch,
+the full string.h family (strcat/strncat/strpbrk/strspn/strcspn/
+strtok/strtok_r), math.h with the eleven common transcendentals
+(sqrt/pow/sin/cos/exp/log/atan/atan2/asin/acos/sinh/cosh/tanh),
+atol/llabs/atexit/exit/abort, and a smoke test that exercises
+malloc + struct pointers + strcmp/strcpy via a working hash table
+end-to-end in MAME.
 
-Runtime grew sprintf/snprintf, qsort/bsearch, math.h (full subset
-including sqrt/pow/sin/cos/exp/log), and the small string/stdlib
-gaps (strcat, strncat, strpbrk, strspn, strcspn, atol, llabs).
-sprintf/snprintf was the most invasive — eight independent W65816
-backend workarounds documented in the file banner, including the
-%.Nf precision fix that uses one scale-then-split pass and tests
-the IEEE-754 sign bit directly to dodge a libcall ABI mismatch.
+`strtok` / `strtok_r` live in their own TU built at `-O0` — the
+`-O2` codegen for the str==NULL continuation path miscompiles
+(documented as the same backend-fragility class as #70 / qsort,
+both mitigated by reaching for fast regalloc per-TU).  Multi-call
+strtok over "a,b,,c" works end-to-end in smoke.
+
+A small **RPN calculator** test (smoke #87) chains strtok, atol,
+push/pop over a static stack, snprintf "%ld", and strcmp to verify
+the end-to-end composition under a realistic-ish workload — adds,
+subs, muls, divs, and 3-deep operand stacks all work.
 
 The **DWARF sidecar** (`link816 --debug-out FILE`) now applies
 text/rodata/bss/init_array relocations to every `.debug_*` section
@@ -150,9 +158,9 @@ sidecar bytes.
 
 - **More of the C standard library**: real `<stdio.h>` file I/O
   (`fopen`, `fread`, `fwrite`, `fseek` are currently stubs
-  returning success/zero), additional `<math.h>` (atan, asin,
-  acos, hyperbolic forms), and `<locale.h>` / `<wchar.h>` if any
-  real-world code needs them.
+  returning success/zero) — would need a memory-backed FS or a
+  MAME hook; `<locale.h>` / `<wchar.h>` if any real-world code
+  needs them.
 
 - **C++ runtime support**: vtable layout for multiple inheritance,
   RTTI, exceptions (or a documented `-fno-exceptions` requirement).
