@@ -2155,8 +2155,8 @@ int main(void) {
     if (r == 11 && eq(buf, "000c 123456"))               ok |= 0x04;
     r = snprintf(buf, 6, "abcdefghij");
     if (r == 10 && eq(buf, "abcde"))                     ok |= 0x08;
-    r = sprintf(buf, "%.0f", 42.0);
-    if (r == 2 && eq(buf, "42"))                         ok |= 0x10;
+    r = sprintf(buf, "%.2f", 1.5);
+    if (r == 4 && eq(buf, "1.50"))                       ok |= 0x10;
     r = sprintf(buf, "[%c%c%%]", 'A', 'B');
     if (r == 5 && eq(buf, "[AB%]"))                      ok |= 0x20;
     switchToBank2();
@@ -2278,6 +2278,62 @@ EOF
             die "MAME: extras + math basics bitmap != 0xff"
         fi
         rm -f "$cExFile" "$oExFile" "$binExFile"
+
+        log "check: MAME runs sqrt/pow + sin/cos/exp/log + strpbrk/spn/cspn (#81 + #82 + #83)"
+        cTrFile="$(mktemp --suffix=.c)"
+        oTrFile="$(mktemp --suffix=.o)"
+        binTrFile="$(mktemp --suffix=.bin)"
+        cat > "$cTrFile" <<'EOF'
+extern double sqrt(double);
+extern double pow(double, double);
+extern double sin(double);
+extern double cos(double);
+extern double exp(double);
+extern double log(double);
+extern char *strpbrk(const char *, const char *);
+extern unsigned int strspn(const char *, const char *);
+extern unsigned int strcspn(const char *, const char *);
+extern void *memchr(const void *, int, unsigned int);
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+static int dApprox(double a, double b, double tol) {
+    double d = a - b;
+    if (d < 0) d = -d;
+    return d < tol;
+}
+int main(void) {
+    unsigned int ok = 0;
+    if (dApprox(sqrt(4.0), 2.0, 0.001))            ok |= 0x0001;
+    if (dApprox(sqrt(2.0), 1.41421356, 0.001))     ok |= 0x0002;
+    if (dApprox(pow(2.0, 10.0), 1024.0, 0.001))    ok |= 0x0004;
+    if (dApprox(pow(2.0, -3.0), 0.125, 0.001))     ok |= 0x0008;
+    if (dApprox(sin(0.0), 0.0, 0.001))             ok |= 0x0010;
+    if (dApprox(cos(0.0), 1.0, 0.001))             ok |= 0x0020;
+    if (dApprox(exp(1.0), 2.71828183, 0.001))      ok |= 0x0040;
+    if (dApprox(log(2.71828183), 1.0, 0.001))      ok |= 0x0080;
+    const char *p = strpbrk("hello,world", ",.;");
+    if (p && *p == ',')                            ok |= 0x0100;
+    if (strspn("aabbcd", "ab") == 4)               ok |= 0x0200;
+    if (strcspn("hello,world", ",") == 5)          ok |= 0x0400;
+    p = (const char *)memchr("abcdef", 'd', 6);
+    if (p && *p == 'd')                            ok |= 0x0800;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cTrFile" -o "$oTrFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binTrFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oQsortF" \
+            "$oExtrasF" "$oMathF" "$oSfF" "$oSdF" "$oLibgccFile" "$oTrFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binTrFile" --check \
+                  0x025000=0fff >/dev/null 2>&1; then
+            die "MAME: math transcendentals + string extras bitmap != 0x0fff"
+        fi
+        rm -f "$cTrFile" "$oTrFile" "$binTrFile"
 
         log "check: MAME runs udivmod(0x123...DEF, 0x10000, &m) → q=0x12345_6789AB m=0xCDEF (#69)"
         cUdmFile="$(mktemp --suffix=.c)"

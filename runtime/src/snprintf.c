@@ -174,43 +174,52 @@ static void emitDouble(double v, int prec) {
     if (prec > 9) {
         prec = 9;
     }
-    if (v < 0) {
+    // Avoid `if (v < 0)` (which calls __ltdf2) — the W65816 codegen
+    // for that comparison passes its double arg with a missing word,
+    // and the test silently returns false for negatives.  Read the
+    // IEEE-754 sign bit and clear it inline instead.
+    unsigned long long bits;
+    __builtin_memcpy(&bits, &v, 8);
+    if (bits & ((unsigned long long)1 << 63)) {
         emit('-');
-        v = -v;
+        bits &= ~((unsigned long long)1 << 63);
+        __builtin_memcpy(&v, &bits, 8);
     }
-    long ipart = (long)v;
-    emitULong((unsigned long)ipart);
+    // Avoid `v - (double)ipart` and `frac * 10.0`: those produced
+    // wrong results when chained in this function (likely a softfp
+    // libcall-ABI mismatch where the subdf3 return placement didn't
+    // match the muldf3 arg placement).  Instead scale v by 10^prec in
+    // one chain, do integer division to split, and emit two fields.
+    unsigned long mul = 1;
+    for (int i = 0; i < prec; i++) {
+        v = v * 10.0;
+        mul *= 10;
+    }
+    // Round-half-up before truncation: 3.14 * 100 = 313.999... in
+    // soft-double, but `%.2f` of 3.14 should be "3.14" not "3.13".
+    // Adding 0.5 then truncating is equivalent to round-half-up for
+    // the non-negative `v` we have at this point.
+    v = v + 0.5;
+    // Cast via signed first; the runtime ships __fixdfsi but not
+    // __fixunsdfsi.  v has been forced non-negative above so the
+    // signed cast loses no value range we care about.
+    unsigned long scaled  = (unsigned long)(long)v;
+    unsigned long intPart = scaled / mul;
+    unsigned long frcPart = scaled - intPart * mul;
+    emitULong(intPart);
     if (prec == 0) {
         return;
     }
     emit('.');
-    double frac = v - (double)ipart;
-    long   mul  = 1;
-    for (int i = 0; i < prec; i++) {
-        mul *= 10;
-    }
-    long fdigits = (long)(frac * (double)mul);
-    if (fdigits < 0) {
-        fdigits = -fdigits;
-    }
+    // Emit `frcPart` as `prec` digits with leading zeros.  Build into
+    // a small buffer in reverse, then emit forward (countdown loops
+    // are still suspect — see the reverse-emit comment above).
     char buf[10];
-    int  n     = 0;
-    long scale = mul / 10;
-    while (n < prec) {
-        if (scale == 0) {
-            scale = 1;
-        }
-        long d = fdigits / scale;
-        buf[n++] = '0' + (char)(d % 10);
-        scale /= 10;
-        if (scale == 0) {
-            break;
-        }
+    for (int i = prec - 1; i >= 0; i--) {
+        buf[i] = (char)('0' + (frcPart % 10));
+        frcPart /= 10;
     }
-    while (n < prec) {
-        buf[n++] = '0';
-    }
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < prec; i++) {
         emit(buf[i]);
     }
 }

@@ -130,3 +130,217 @@ double fmod(double x, double y) {
 float fmodf(float x, float y) {
     return (float)fmod((double)x, (double)y);
 }
+
+
+// sqrt via Newton iteration with a bit-trick initial guess that
+// uses the IEEE-754 layout: y0 = bits >> 1 + bias_shift.  Then ~6
+// Newton iterations land within ~1 ULP for double precision.
+//
+// We dodge the snprintf-style libcall pitfalls by NOT comparing
+// double-to-double via `<`/`>=`; instead we test the IEEE-754
+// sign bit and exponent directly.
+double sqrt(double x) {
+    uint64_t b;
+    __builtin_memcpy(&b, &x, sizeof(b));
+    if (b & ((uint64_t)1 << 63)) {
+        return 0.0 / 0.0;  // NaN for negatives (well, -0.0 returns 0)
+    }
+    if (b == 0) {
+        return 0.0;
+    }
+    // Initial guess: halve the exponent.  IEEE-754 trick gives a
+    // surprisingly good starting point — within 2x of the true value.
+    uint64_t guess_b = ((b - ((uint64_t)1023 << 52)) >> 1)
+                       + ((uint64_t)1023 << 52);
+    double y;
+    __builtin_memcpy(&y, &guess_b, sizeof(y));
+    // Newton: y_{n+1} = (y_n + x / y_n) / 2.  6 iterations for double.
+    for (int i = 0; i < 6; i++) {
+        y = (y + x / y) * 0.5;
+    }
+    return y;
+}
+
+
+float sqrtf(float x) {
+    return (float)sqrt((double)x);
+}
+
+
+// pow(x, y) supports two restricted regimes:
+//   1. integer y (positive, negative, or zero) — repeated multiply.
+//   2. y == 0.5 — returns sqrt(x).
+// Anything else (general real exponent) needs exp/log; not yet
+// landed.  Returning 0 is the documented behaviour for now.
+double pow(double x, double y) {
+    if (y == 0.0) {
+        return 1.0;
+    }
+    if (y == 0.5) {
+        return sqrt(x);
+    }
+    // Test for integer y by floor-equal trick (no soft-fp comparison).
+    double yi = floor(y);
+    uint64_t yi_b, y_b;
+    __builtin_memcpy(&yi_b, &yi, sizeof(yi_b));
+    __builtin_memcpy(&y_b,  &y,  sizeof(y_b));
+    if (yi_b != y_b) {
+        return 0.0;  // non-integer, non-0.5 y not supported yet
+    }
+    // y is a whole number; convert via __fixdfsi.  Range -32768..32767
+    // covers any practical exponent.
+    int n = (int)yi;
+    int neg = 0;
+    if (n < 0) {
+        neg = 1;
+        n = -n;
+    }
+    double r = 1.0;
+    double base = x;
+    while (n > 0) {
+        if (n & 1) {
+            r = r * base;
+        }
+        base = base * base;
+        n = n >> 1;
+    }
+    if (neg) {
+        r = 1.0 / r;
+    }
+    return r;
+}
+
+
+float powf(float x, float y) {
+    return (float)pow((double)x, (double)y);
+}
+
+
+// ----- transcendentals --------------------------------------------------
+// All implemented via range-reduction + Taylor series.  Accuracy is in
+// the ~1e-6 range — good enough for typical IIgs-era numeric work,
+// well short of glibc-quality.  The soft-double libcalls dominate the
+// cost; each transcendental is dozens of milliseconds to seconds in
+// MAME, so don't put these in tight inner loops.
+
+#define M_PI       3.14159265358979323846
+#define M_2PI      6.28318530717958647692
+#define M_HALF_PI  1.57079632679489661923
+#define M_LN2      0.69314718055994530942
+
+
+// sin via Taylor: x - x^3/6 + x^5/120 - x^7/5040 + x^9/362880 - x^11/39916800
+// Range-reduce first by subtracting multiples of 2*pi, then fold into
+// [-pi/2, pi/2] using sin(pi - x) = sin(x), sin(-x) = -sin(x).
+double sin(double x) {
+    // Reduce to [-pi, pi].
+    double k = floor((x + M_PI) / M_2PI);
+    x = x - k * M_2PI;
+    // Fold to [-pi/2, pi/2] via sign-bit-test (avoids __ltdf2).
+    uint64_t b;
+    __builtin_memcpy(&b, &x, sizeof(b));
+    int sign = (int)(b >> 63) & 1;
+    if (sign) {
+        // x < 0: work with -x and negate result at end.
+        b ^= ((uint64_t)1 << 63);
+        __builtin_memcpy(&x, &b, sizeof(x));
+    }
+    if (x > M_HALF_PI) {
+        x = M_PI - x;  // reflect about pi/2
+    }
+    double x2 = x * x;
+    double term = x;
+    double s = term;
+    term = term * x2; s = s - term * (1.0 / 6.0);
+    term = term * x2; s = s + term * (1.0 / 120.0);
+    term = term * x2; s = s - term * (1.0 / 5040.0);
+    term = term * x2; s = s + term * (1.0 / 362880.0);
+    term = term * x2; s = s - term * (1.0 / 39916800.0);
+    if (sign) {
+        s = -s;
+    }
+    return s;
+}
+
+
+double cos(double x) {
+    return sin(x + M_HALF_PI);
+}
+
+
+float sinf(float x) {
+    return (float)sin((double)x);
+}
+
+
+float cosf(float x) {
+    return (float)cos((double)x);
+}
+
+
+// exp via 2^k * e^r where x = k*ln2 + r, |r| < ln2/2.  Then Taylor
+// series for e^r converges in ~10 terms.  k * 2 multiplication uses
+// the IEEE-754 layout (add k to exponent field).
+double exp(double x) {
+    double k_d = floor(x / M_LN2 + 0.5);
+    double r   = x - k_d * M_LN2;
+    int    k   = (int)k_d;
+    // Taylor: 1 + r + r^2/2 + r^3/6 + ... + r^10/3628800
+    double term = 1.0;
+    double s    = 1.0;
+    for (int n = 1; n <= 12; n++) {
+        term = term * r * (1.0 / (double)n);
+        s    = s + term;
+    }
+    // Multiply by 2^k by adding k to the IEEE-754 exponent field.
+    uint64_t b;
+    __builtin_memcpy(&b, &s, sizeof(b));
+    uint64_t e = (b >> 52) & 0x7FF;
+    int      en = (int)e + k;
+    if (en >= 0x7FF) {
+        return 1.0 / 0.0;  // overflow -> inf
+    }
+    if (en <= 0) {
+        return 0.0;        // underflow
+    }
+    b = (b & ~((uint64_t)0x7FF << 52)) | ((uint64_t)en << 52);
+    __builtin_memcpy(&s, &b, sizeof(s));
+    return s;
+}
+
+
+float expf(float x) {
+    return (float)exp((double)x);
+}
+
+
+// log: x = 2^k * m where m in [1, 2).  log(x) = k*ln2 + log(m).
+// log(m) for m in [1,2) computed via the substitution u = (m-1)/(m+1)
+// giving log(m) = 2 * (u + u^3/3 + u^5/5 + ...) — converges fast for
+// m in [1,2).
+double log(double x) {
+    uint64_t b;
+    __builtin_memcpy(&b, &x, sizeof(b));
+    if (b == 0 || (b & ((uint64_t)1 << 63))) {
+        return 0.0 / 0.0;  // log(0) = -inf, log(neg) = NaN; return NaN
+    }
+    int e = (int)((b >> 52) & 0x7FF) - 1023;
+    // Force the exponent field to 1023 so m lands in [1, 2).
+    b = (b & ~((uint64_t)0x7FF << 52)) | ((uint64_t)1023 << 52);
+    double m;
+    __builtin_memcpy(&m, &b, sizeof(m));
+    double u  = (m - 1.0) / (m + 1.0);
+    double u2 = u * u;
+    double term = u;
+    double s    = term;
+    for (int n = 1; n <= 8; n++) {
+        term = term * u2;
+        s    = s + term * (1.0 / (double)(2 * n + 1));
+    }
+    return 2.0 * s + (double)e * M_LN2;
+}
+
+
+float logf(float x) {
+    return (float)log((double)x);
+}

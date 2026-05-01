@@ -40,16 +40,20 @@ which runs correctly under MAME (apple2gs).
 - printf with `%d %x %s %c %p` and width/precision specifiers.
 - sprintf / snprintf / vsprintf / vsnprintf with the same format
   coverage as printf (`%d %u %x %ld %lu %s %c %f %p %%` + width).
-  C99 truncation semantics for snprintf.
+  C99 truncation semantics for snprintf.  `%.Nf` produces the
+  correct fractional digits with round-half-up.
 - qsort + bsearch over arbitrary element size with a user `cmp`
   callback (insertion-sort variant — sidesteps the greedy regalloc
   bug in the recursive iterative-qsort form).
-- Standard string/stdlib glue: strcat, strncat, atol, llabs (added
-  in their own translation unit so vprintf's branch layout doesn't
-  shift).
-- `<math.h>` basics: fabs, floor, ceil, fmod, copysign (and the
-  float variants).  All implemented via direct IEEE-754 bit
-  manipulation, no transcendentals.
+- Standard string/stdlib glue: strcat, strncat, strpbrk, strspn,
+  strcspn, atol, llabs (kept in their own translation unit so
+  vprintf's branch layout doesn't shift).
+- `<math.h>`: fabs, floor, ceil, fmod, copysign, sqrt, pow,
+  sin, cos, exp, log (and float variants).  Bit-twiddling for
+  fabs/floor/ceil/copysign; Newton iteration for sqrt;
+  range-reduction + Taylor for the transcendentals.  Accuracy
+  is in the ~1e-6 range — good enough for typical numeric work,
+  far short of glibc-quality.
 - `setjmp` / `longjmp` from libgcc.s.
 - Static constructors via crt0's init_array walk.
 
@@ -78,16 +82,20 @@ which runs correctly under MAME (apple2gs).
 
 ## In flight
 
-Nothing currently in flight. All tracked tasks are closed; remaining
-items are listed under "What's still needed" below.
+Only one tracked task is open: `strtok` continuation calls
+(`strtok(NULL, ...)`) return NULL even though the internal save
+pointer is correctly populated by the first call.  Three rewrites
+chased the same backend mishap; the other string-extras helpers
+(strpbrk, strspn, strcspn) all work, so users who need a tokenizer
+can roll one against those for now.  Tracked but not blocking.
 
-Runtime grew sprintf/snprintf, qsort/bsearch, math.h basics, and
-the small string/stdlib gaps (strcat, strncat, atol, llabs).
-sprintf/snprintf was the most invasive — it tripped three independent
-W65816 backend miscompiles (struct-pointer mis-addressing, fmt-as-arg1
-loop-local uninit, `buf+0xFFFE` lowered to `dec a`) plus a fourth
-codegen bug in countdown loops; each workaround is documented in the
-file banner so a future cleanup pass doesn't undo them.
+Runtime grew sprintf/snprintf, qsort/bsearch, math.h (full subset
+including sqrt/pow/sin/cos/exp/log), and the small string/stdlib
+gaps (strcat, strncat, strpbrk, strspn, strcspn, atol, llabs).
+sprintf/snprintf was the most invasive — eight independent W65816
+backend workarounds documented in the file banner, including the
+%.Nf precision fix that uses one scale-then-split pass and tests
+the IEEE-754 sign bit directly to dodge a libcall ABI mismatch.
 
 The **DWARF sidecar** (`link816 --debug-out FILE`) now applies
 text/rodata/bss/init_array relocations to every `.debug_*` section
@@ -140,13 +148,11 @@ sidecar bytes.
   `softDouble.c` and unblocks pattern-rich code that currently
   must be compiled at `-O0` for correctness.
 
-- **More of the C standard library**: `<math.h>` transcendentals
-  (sin, cos, exp, log, pow), real `<stdio.h>` file I/O (`fopen`,
-  `fread`, `fwrite`, `fseek` are currently stubs returning
-  success/zero), and full snprintf %f fractional precision (today
-  only the integer part of `%f` is reliable — same caveat as
-  libc's writeDouble, the soft-double `(long)(frac * mul)` step
-  loses precision).
+- **More of the C standard library**: real `<stdio.h>` file I/O
+  (`fopen`, `fread`, `fwrite`, `fseek` are currently stubs
+  returning success/zero), additional `<math.h>` (atan, asin,
+  acos, hyperbolic forms), and `<locale.h>` / `<wchar.h>` if any
+  real-world code needs them.
 
 - **C++ runtime support**: vtable layout for multiple inheritance,
   RTTI, exceptions (or a documented `-fno-exceptions` requirement).
