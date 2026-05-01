@@ -214,6 +214,71 @@ bool W65816SepRepCleanup::runOnMachineFunction(MachineFunction &MF) {
   const auto &STI = MF.getSubtarget<W65816Subtarget>();
   const auto &TII = *STI.getInstrInfo();
   for (MachineBasicBlock &MBB : MF) {
+    // Pre-pass: hoist LDAi8imm out of byte-store SEP/REP wraps.
+    // The post-RA scheduler can move LDAi8imm (which is marked
+    // hasSideEffects=0 at MIR but expands at AsmPrinter to its OWN
+    // SEP+LDA8+REP that toggles M) INSIDE an STBptr inserter's
+    // SEP/REP wrap.  When that happens, the LDAi8imm's expansion
+    // REP fires BEFORE the byte STA, leaving the STA in M=16 — the
+    // store becomes a 16-bit zero write, corrupting the byte AFTER
+    // the intended target.  Detect the pattern and hoist the
+    // LDAi8imm above the outer SEP.  #107 strtok_r BB0_15 was this
+    // exact bug.
+    {
+      SmallVector<MachineInstr *, 8> SepHoists;
+      for (auto It = MBB.begin(); It != MBB.end(); ++It) {
+        if (It->getOpcode() != W65816::SEP) continue;
+        if (It->getNumOperands() < 1 || !It->getOperand(0).isImm()) continue;
+        if (It->getOperand(0).getImm() != 0x20) continue;
+        // Walk forward looking for LDAi8imm before any STAfi_indY
+        // or REP at this nesting level.
+        auto Walker = std::next(It);
+        MachineInstr *LdaToHoist = nullptr;
+        while (Walker != MBB.end()) {
+          if (Walker->isDebugInstr()) { ++Walker; continue; }
+          unsigned Opc = Walker->getOpcode();
+          // Hit a REP — wrap is closing without LDAi8imm inside.
+          if (Opc == W65816::REP) break;
+          // Hit a call / branch / asm — bail.
+          if (Walker->isCall() || Walker->isBranch() ||
+              Walker->isReturn() || Walker->isInlineAsm()) break;
+          // Hit an STAfi_indY — this is the byte store; an LDAi8imm
+          // before it would be the bug, but if we found one already
+          // we'd have hoisted it; nothing to do here, stop scanning.
+          if (Opc == W65816::STAfi_indY) break;
+          if (Opc == W65816::LDAi8imm) {
+            LdaToHoist = &*Walker;
+            break;
+          }
+          ++Walker;
+        }
+        if (LdaToHoist)
+          SepHoists.push_back(LdaToHoist);
+      }
+      for (MachineInstr *Lda : SepHoists) {
+        // Find the SEP we entered before the LDA.  Walk backward.
+        auto Back = Lda->getIterator();
+        MachineInstr *OuterSep = nullptr;
+        while (Back != MBB.begin()) {
+          --Back;
+          if (Back->isDebugInstr()) continue;
+          if (Back->getOpcode() == W65816::SEP &&
+              Back->getNumOperands() >= 1 &&
+              Back->getOperand(0).isImm() &&
+              Back->getOperand(0).getImm() == 0x20) {
+            OuterSep = &*Back;
+            break;
+          }
+          if (Back->isCall() || Back->isBranch() || Back->isInlineAsm())
+            break;
+        }
+        if (!OuterSep) continue;
+        Lda->removeFromParent();
+        MBB.insert(OuterSep->getIterator(), Lda);
+        Changed = true;
+      }
+    }
+
     SmallVector<MachineInstr *, 8> Toggles;
     for (MachineInstr &MI : MBB) {
       unsigned Opc = MI.getOpcode();

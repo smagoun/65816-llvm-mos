@@ -109,5 +109,4 @@ size_t strcspn(const char *s, const char *reject) {
 }
 
 
-// strtok / strtok_r are in runtime/src/strtok.c (built at -O0 to dodge
-// a backend miscompile of the str==NULL continuation path; #84).
+// strtok / strtok_r are in runtime/src/strtok.c.

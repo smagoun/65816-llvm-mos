@@ -610,31 +610,10 @@ typedef int           s16_t;
 static FILE __fds[MAX_OPEN_FDS];
 static unsigned char __fdInUse[MAX_OPEN_FDS];
 
-// GS/OS call helper.  Invokes the dispatcher with X=callNum, A=parmsLow,
-// PHA before JSL pushes A as the parmblock pointer.  Returns the toolerror
-// code (0 = success).  Inline asm; calls into bank E1.
-static inline u16_t __gsosCall(u16_t callNum, void *parms) {
-    u16_t err;
-    __asm__ volatile (
-        "pha\n"
-        "phx\n"          // we'd push the parm-block ptr, but...
-        "ldx %1\n"
-        "lda %2\n"
-        "pha\n"
-        "jsl 0xe100a8\n"
-        "sta %0\n"
-        : "=r"(err)
-        : "r"(callNum), "r"(parms)
-        : "x", "y", "memory"
-    );
-    return err;
-}
-
-// Stub fopen: try GS/OS Open ($2010) — but we don't have parm-block
-// definitions wired here.  For now, return NULL (failure).  A full
-// implementation would build an Open_GSOSp class-1 block, fill in
-// pathname (Pascal string), requestAccess, etc., call __gsosCall,
-// then copy refNum out.
+// Stub fopen: a real implementation would build a GS/OS Open ($2010)
+// class-1 parm block (pathname as Pascal string, requestAccess, etc.),
+// invoke the dispatcher at $E100A8 with X=callNum and a PHA'd parm-
+// block pointer, then copy the refNum out.  For now, return NULL.
 FILE *fopen(const char *path, const char *mode) {
     (void)path; (void)mode;
     return (FILE *)0;

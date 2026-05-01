@@ -2432,7 +2432,7 @@ EOF
         fi
         rm -f "$cHtFile" "$oHtFile" "$binHtFile"
 
-        log "check: MAME runs strtok 'a,b,,c' continuation (#84 mitigation: -O0 strtok.o)"
+        log "check: MAME runs strtok 'a,b,,c' continuation (#84 fixed)"
         cTkFile="$(mktemp --suffix=.c)"
         oTkFile="$(mktemp --suffix=.o)"
         binTkFile="$(mktemp --suffix=.bin)"
@@ -2512,7 +2512,7 @@ static long evalRpn(char *expr) {
     return pop();
 }
 static long g_r1, g_r2, g_r3, g_r4;
-__attribute__((noinline,optnone))
+__attribute__((noinline))
 static void runAll(void) {
     char e1[] = "3 4 +";
     char e2[] = "2 3 4 + *";
@@ -2649,7 +2649,7 @@ __attribute__((noinline)) void switchToBank2(void) {
 static u8 g_tape[TAPE_SIZE];
 static u8 g_out[8];
 static int g_outIdx;
-__attribute__((noinline,optnone))
+__attribute__((noinline))
 static void runBf(const char *prog) {
     g_outIdx = 0;
     for (int i = 0; i < TAPE_SIZE; i++) g_tape[i] = 0;
@@ -2742,10 +2742,10 @@ static long parseExpr(void) {
         if (c == '+') v = v + r; else v = v - r;
     }
 }
-__attribute__((noinline,optnone))
+__attribute__((noinline))
 static long evalExpr(const char *s) { g_p = s; return parseExpr(); }
 static long g_r1, g_r2, g_r3, g_r4, g_r5;
-__attribute__((noinline,optnone))
+__attribute__((noinline))
 static void runAll(void) {
     g_r1 = evalExpr("3 + 4");
     g_r2 = evalExpr("2 * 3 + 4");
@@ -3142,6 +3142,30 @@ EOF
         die "inline asm: 'inc a' missing from output"
     fi
 
+    # iigs/toolbox.h compiles cleanly and emits the JSL $E10000 dispatch
+    # for at least one wrapper.  Don't run in MAME (toolbox needs the
+    # real ROM dispatcher, smoke runs in bare-CPU mode); just check
+    # the codegen.
+    log "check: iigs/toolbox.h wrappers compile and emit JSL E10000"
+    cToolFile="$(mktemp --suffix=.c)"
+    sToolFile="$(mktemp --suffix=.s)"
+    trap 'rm -f "$irFile" "$sFile" "$irCallFile" "$sCallFile" "$irMaFile" "$sMaFile" "$irI8File" "$sI8File" "$cFile" "$oFile2" "$cI32File" "$oI32File" "$cFibFile" "$sFibFile" "$cMulFile" "$sMulFile" "$cAllocaFile" "$sAllocaFile" "$cStrFile" "$sStrFile" "$cIndFile" "$sIndFile" "$irCoalesceFile" "$sCoalesceFile" "$cMixFile" "$sMixFile" "$cLinkFile" "$oLinkFile" "$oLibgccFile" "$binLinkFile" "$mapLinkFile" "$cFltFile" "$oFltFile" "$oSfFile" "$binFltFile" "$mapFltFile" "$cAsmFile" "$sAsmFile" "$cToolFile" "$sToolFile"' EXIT
+    cat > "$cToolFile" <<'EOF'
+#include <iigs/toolbox.h>
+void greet(void) {
+    TBoxWriteCString("Hello");
+    TBoxBeep();
+}
+EOF
+    "$CLANG" --target=w65816 -O2 -I"$PROJECT_ROOT/runtime/include" \
+        -S "$cToolFile" -o "$sToolFile"
+    if ! grep -qE '\bjsl\s+0xe10000\b' "$sToolFile"; then
+        die "iigs/toolbox.h: JSL \$E10000 (Tool Locator) not emitted"
+    fi
+    if ! grep -qE '\bldx\s+#0x290[Bb]\b' "$sToolFile"; then
+        die "iigs/toolbox.h: WriteCString tool number 0x290B not in output"
+    fi
+
     # Linker exports the synthetic __bss_start / __bss_end / etc.
     # symbols so crt0 can do BSS init and runtime malloc finds the
     # heap top.
@@ -3205,6 +3229,45 @@ EOF
             die "linker missing synthetic symbol: ${sym}"
         fi
     done
+
+    log "check: link816 auto-relocates bss above text when default 0x2000 overlaps"
+    # Synthesize a small object that BLOATS text past 0x2000 so the
+    # default --bss-base 0x2000 would land inside text.  link816 must
+    # auto-shift bss above text+rodata, skipping the IIgs IO window
+    # at 0xC000-0xCFFF.  We don't use the runtime objects here because
+    # earlier checks may have cleaned up their temp paths.
+    cBigFile="$(mktemp --suffix=.c)"
+    oBigFile="$(mktemp --suffix=.o)"
+    binBssAutoFile="$(mktemp --suffix=.bin)"
+    mapBssAutoFile="$(mktemp --suffix=.map)"
+    # 0x2000 worth of dead code (~8KB) — way over 0x1000 (which is
+    # 0x2000 - 0x1000 textBase, the threshold where auto-relocate
+    # must fire).
+    {
+        echo "char __bss_overflow_pad;"
+        echo "int __dummy_arr[2048];"
+        echo "int main(void) { return __bss_overflow_pad + __dummy_arr[0]; }"
+        # Add 200 noinline functions to inflate text
+        for i in $(seq 1 200); do
+            echo "__attribute__((noinline)) int dummy${i}(int x) { return x*${i}+${i}*2+${i}*3+${i}*4; }"
+        done
+    } > "$cBigFile"
+    "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cBigFile" -o "$oBigFile"
+    "$PROJECT_ROOT/tools/link816" -o "$binBssAutoFile" --text-base 0x1000 \
+        --map "$mapBssAutoFile" "$oBigFile" "$oLibgccFile" 2>/tmp/bsslink.err || \
+        die "link816 bss-base test: link failed: $(cat /tmp/bsslink.err)"
+    bssAddr=$(grep "^__bss_start = " "$mapBssAutoFile" | awk '{print $3}' || echo "MISSING")
+    if [ -z "$bssAddr" ] || [ "$bssAddr" = "MISSING" ]; then
+        die "link816 bss-base test: __bss_start not in map"
+    fi
+    bssVal=$((bssAddr))
+    if [ "$bssVal" -le "$((0x2000))" ]; then
+        die "link816 bss-base safety: __bss_start=$bssAddr should be > 0x2000 (text overflows)"
+    fi
+    if [ "$bssVal" -ge "$((0xC000))" ] && [ "$bssVal" -lt "$((0xD000))" ]; then
+        die "link816 bss-base safety: __bss_start=$bssAddr is inside IIgs IO window 0xC000-0xCFFF"
+    fi
+    rm -f "$cBigFile" "$oBigFile" "$binBssAutoFile" "$mapBssAutoFile"
 
     # OMF emitter — wrap the linked binary as a single-segment OMF
     # file ready for IIgs loading.

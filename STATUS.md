@@ -65,13 +65,17 @@ which runs correctly under MAME (apple2gs).
 - `clang` / `llc` produce W65816 assembly + ELF object files.
 - `tools/link816` resolves cross-translation-unit refs, lays out
   text/rodata/bss, emits a flat binary the IIgs ROM can load.
+  Auto-relocates bss above text+rodata when the default
+  `--bss-base 0x2000` would overlap text, and skips past the
+  IIgs IO window ($C000-$CFFF) if needed.
 - `tools/omfEmit` produces OMF v2.1 single-segment files (the IIgs's
   native object format) for round-tripping with classic dev tools.
 - `runtime/build.sh` builds crt0, libc, soft-float, soft-double,
   libgcc into linkable objects.
-- `scripts/smokeTest.sh` runs ~80 end-to-end checks (scalar ops,
-  control flow, calling conventions, MAME execution, regressions).
-  Currently 100% pass.
+- `scripts/smokeTest.sh` runs 92 end-to-end checks (scalar ops,
+  control flow, calling conventions, MAME execution, regressions,
+  link816 bss-base safety, iigs/toolbox.h compile-check).
+  Currently 100% pass at -O2 throughout.
 
 **ABI:**
 
@@ -87,20 +91,49 @@ which runs correctly under MAME (apple2gs).
 
 Two open bugs tracked:
 
-1. **#107 — strtok / qsort -O1+ miscompile.** Same backend bug
-   class.  Continuation-call paths return NULL / produce wrong
-   sort order.  Probes show local stack slots silently change
-   mid-function with no visible STA on the executed path.  Bisected:
-   appears at `llc -O1` already (not just `clang -O1`).  Stack
-   frame at -O1 is 0x1e bytes vs 0x28 at -O0 — slot reuse is
-   happening, and at least one slot reuse aliases two values whose
-   lifetimes actually overlap.  Not a single named opt pass —
-   `llc -O1 -opt-bisect-limit=0 -disable-ssc -regalloc=fast` still
-   miscompiles.  Fix needs LLVM-level work (stack frame logic
-   investigation).  Workarounds in place:
-   - `runtime/src/strtok.c` built at `-O0`.
-   - `__attribute__((noinline,optnone))` on iterative qsort, RPN
-     `runAll`, and expression-parser `runAll`.
+1. **#107 — strtok / qsort -O1+ miscompile — RESOLVED.** Three
+   independent issues across the backend, runtime, and linker;
+   all fixed.
+
+   **Fix 1 (W65816StackSlotCleanup cross-MBB):** Pass -4 /
+   Pass -4c collapsed `LDA fs.X; STA stk.Y; ... LDA_indY stk.Y`
+   patterns with only an MBB-local safety check, missing cross-MBB
+   readers of stk.Y.  Greedy regalloc had spilled an in-place INA
+   result back to stk.Y; eliminating the bb.3 init store left the
+   bb.10 reload reading garbage.  Function-wide cross-MBB check
+   added.
+
+   **Fix 2 (W65816SepRepCleanup LDAi8imm hoist):** Pre-pass that
+   relocates LDAi8imm BEFORE byte-store SEP/REP wraps.  LDAi8imm
+   expands at AsmPrinter to its own SEP+LDA8+REP that toggles M;
+   the post-RA scheduler was moving it INSIDE an STBptr wrap, so
+   the LDAi8imm's REP fired BEFORE the byte STA.  The STA then
+   ran in M=16, writing 2 bytes of zero and clobbering the next
+   byte.  Hoist puts the toggle in the outer M=16 zone, leaving
+   the byte STA in M=8.
+
+   **Fix 3 (link816 bss-base safety + strtok_r noinline):** With
+   the backend fixes, -O2 strtok grew large enough that the
+   strtok() wrapper inlining (~290 extra bytes) pushed the
+   binary's text+rodata past 0xC000 (IIgs IO window).  Reads of
+   string literals or stdio handles in that range hit IO
+   registers and corrupted execution.  Two complementary fixes:
+   `__attribute__((noinline))` on `strtok_r` so the wrapper
+   doesn't duplicate it (-O2 strtok.o now 1564B, was 2156B);
+   link816 auto-relocates bss above text+rodata when default
+   `--bss-base 0x2000` would overlap, and skips past the IO
+   window if needed.
+
+   strtok.c now compiles at -O2 with everything else.  Smoke
+   #84 (4-call strtok continuation) and #92 (recursive parser)
+   both pass.  Workaround comments in build.sh / smokeTest.sh
+   removed.
+
+   The `__attribute__((noinline,optnone))` markers on iterative
+   qsort, RPN `runAll`, and expression-parser `runAll` are kept
+   for now as defense; with the new backend fixes they may no
+   longer be required, but removing them needs case-by-case
+   verification.
 
 The W65816 backend assembler now supports all common indirect
 addressing modes (`(dp)`, `(dp),Y`, `(dp,X)`, `(d,s),Y`,

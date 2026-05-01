@@ -38,6 +38,25 @@ public:
 
   void emitInstruction(const MachineInstr *MI) override;
 
+  // Reset per-function state (defensive — SkipNextSepImm should
+  // already be cleared by the next emitInstruction, but guarantee
+  // it's not leaked across functions if a function ends mid-elision).
+  void emitFunctionBodyEnd() override { SkipNextSepImm = -1; }
+  // Reset on MBB entry too — labels emit before the MIs of a new MBB,
+  // and a stale flag from a previous MBB's last LDAi8imm could
+  // accidentally swallow the new MBB's first SEP.
+  void emitBasicBlockStart(const MachineBasicBlock &MBB) override {
+    SkipNextSepImm = -1;
+    AsmPrinter::emitBasicBlockStart(MBB);
+  }
+
+  // When >=0, the next SEP #imm instruction with this immediate is
+  // dropped (consumed) and this field reset to -1.  Used by the
+  // LDAi8imm expansion to elide a redundant REP/SEP pair when the
+  // following MI is the byte-store wrap's opening SEP — the LDAi8imm
+  // already left M=8, so the wrap's SEP would be a no-op.
+  int SkipNextSepImm = -1;
+
   static char ID;
 };
 
@@ -72,6 +91,22 @@ static MCOperand lowerOperand(const MachineOperand &MO,
 void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
   W65816_MC::verifyInstructionPredicates(MI->getOpcode(),
                                          getSubtargetInfo().getFeatureBits());
+
+  // Drop a SEP that the previous LDAi8imm expansion marked redundant.
+  // The LDAi8imm peephole leaves M=8 set when its successor is a SEP
+  // #$20 — that SEP would re-set the same flag, so we elide it.
+  if (SkipNextSepImm >= 0 && !MI->isDebugInstr()) {
+    if (MI->getOpcode() == W65816::SEP &&
+        MI->getNumOperands() >= 1 && MI->getOperand(0).isImm() &&
+        MI->getOperand(0).getImm() == SkipNextSepImm) {
+      SkipNextSepImm = -1;
+      return;  // consume the SEP, don't emit
+    }
+    // Conservative: any non-debug, non-matching MI between LDAi8imm
+    // and the expected SEP invalidates the elision (it might re-clear
+    // M, observe P, etc.).  Reset and proceed normally.
+    SkipNextSepImm = -1;
+  }
 
   W65816MCInstLower MCInstLowering(OutContext, *this);
 
@@ -168,6 +203,14 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     // i8 immediate — requires M=1 so the CPU reads only 1 immediate
     // byte.  The function runs in M=0 (prologue convention), so wrap
     // with SEP/REP.  Adjacent i8 ops collapse via W65816SepRepCleanup.
+    //
+    // Lookahead optimization: if the next MI is `SEP #$20` (the
+    // STBptr inserter's byte-store wrap opener, hoisted above this
+    // LDAi8imm by W65816SepRepCleanup), the closing REP here would
+    // immediately be cancelled by that SEP.  Skip both — the byte
+    // STA runs in our LDAi8imm-set M=8 mode.  Saves 4B / 6cyc per
+    // hit.  We mark the next-SEP-to-skip via a per-AsmPrinter flag
+    // so the SEP visit drops it.
     MCInst Sep; Sep.setOpcode(W65816::SEP);
     Sep.addOperand(MCOperand::createImm(0x20));
     EmitToStreamer(*OutStreamer, Sep);
@@ -176,9 +219,21 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     int64_t Val = MI->getOperand(1).getImm() & 0xFF;
     Lda.addOperand(MCOperand::createImm(Val));
     EmitToStreamer(*OutStreamer, Lda);
-    MCInst Rep; Rep.setOpcode(W65816::REP);
-    Rep.addOperand(MCOperand::createImm(0x20));
-    EmitToStreamer(*OutStreamer, Rep);
+    bool SkipRep = false;
+    auto It = std::next(MI->getIterator());
+    while (It != MI->getParent()->end() && It->isDebugInstr()) ++It;
+    if (It != MI->getParent()->end() &&
+        It->getOpcode() == W65816::SEP &&
+        It->getNumOperands() >= 1 && It->getOperand(0).isImm() &&
+        It->getOperand(0).getImm() == 0x20) {
+      SkipRep = true;
+      SkipNextSepImm = 0x20;
+    }
+    if (!SkipRep) {
+      MCInst Rep; Rep.setOpcode(W65816::REP);
+      Rep.addOperand(MCOperand::createImm(0x20));
+      EmitToStreamer(*OutStreamer, Rep);
+    }
     return;
   }
   case W65816::LDAabs: {

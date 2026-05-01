@@ -457,7 +457,6 @@ struct Linker {
         Layout L;
         L.textBase   = textBase;
         L.textSize   = curText;
-        L.bssBase    = bssBase;
         L.bssSize    = curBss;
         L.rodataBase = rodataBase ? rodataBase : (textBase + curText);
         L.rodataSize = curRodata;
@@ -465,6 +464,25 @@ struct Linker {
         L.initBase = L.rodataBase + L.rodataSize;
         L.initSize = curInit;
         uint32_t initBase = L.initBase;
+        // bss-base safety: default 0x2000 only works if text doesn't
+        // grow past it.  When text + rodata + init_array would
+        // overflow the 0x2000 bss start, shift bss above them so
+        // crt0's bss-init doesn't zero loaded text bytes.  Caller
+        // can still force a specific bssBase via --bss-base.
+        // The IIgs IO window at $C000-$CFFF is unusable; if loadEnd
+        // would push bss into IO, jump above it to bank 1 ($10000+).
+        uint32_t loadEnd = L.initBase + L.initSize;
+        L.bssBase    = bssBase;
+        if (L.bssBase < loadEnd) {
+            // Page-align upward for nicer addresses in the map.
+            L.bssBase = (loadEnd + 0xFF) & ~0xFFu;
+            // If bss would land in the IIgs IO window ($C000-$CFFF),
+            // skip past it to $D000.  bss reads/writes via DBR=0
+            // would be intercepted by IO if we placed it there.
+            if (L.bssBase >= 0xC000 && L.bssBase < 0xD000) {
+                L.bssBase = 0xD000;
+            }
+        }
         // Publish layout now so resolveSym() can read it during reloc
         // application (it's a const member that uses lastLayout).
         lastLayout = L;
@@ -507,7 +525,7 @@ struct Linker {
                          + sym.value;
                 } else if (kind == "bss") {
                     auto it = oo.bssWithin.find(sym.shndx);
-                    addr = bssBase + oo.bssBaseInMerged
+                    addr = L.bssBase + oo.bssBaseInMerged
                          + (it == oo.bssWithin.end() ? 0 : it->second)
                          + sym.value;
                 } else if (kind == "init_array") {

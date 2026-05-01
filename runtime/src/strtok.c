@@ -1,31 +1,15 @@
-// strtok / strtok_r — kept in their own translation unit so it can
-// be built at -O0.  At -O2 (the default for everything else in
-// runtime/build.sh) the W65816 backend miscompiles this code: the
-// second `strtok(NULL, ...)` call returns NULL even though the save
-// pointer is correctly populated by the first call.
-//
-// Investigation (#107):
-//
-// - Bisected to "appears at -O1 already, not -O2 specific".
-// - NOT a single named optimization pass — `-O1 -mllvm -opt-bisect-limit=0`
-//   (disable all named passes) still miscompiles, so it's something
-//   gated only on `OptimizationLevel > None` in the codegen pipeline.
-// - NOT inlining-related — `-O2 -fno-inline` still fails.
-// - NOT regalloc-related — `-O2 -mllvm -regalloc=fast` still fails.
-// - Tried 5 source-level rewrites (global ternary, explicit if/else,
-//   strtok_r wrapper, hand-rolled inner loops without inSet helper,
-//   unsigned-char throughout, combined-skip-walk single-loop with
-//   `tok` sentinel).  Each shifts the bug to a slightly different
-//   surface — the combined-loop form fixed the str==NULL second-call
-//   path but broke consecutive-delim skipping with an off-by-one.
-//
-// The simplest reliable fix is to compile this TU at -O0 — see
-// runtime/build.sh.  Same as the optnone-on-qsort workaround for #70:
-// a known LLVM-mos backend fragility that we route around for now.
+// strtok / strtok_r — own TU so the noinline on strtok_r doesn't
+// affect other functions' inlining decisions.  Kept separate from
+// extras.c by historical convention.
 
 static char *gStrtokSave;
 
 
+// noinline: at -O2 the strtok() wrapper otherwise inlines all of
+// strtok_r, growing the .o by ~70%.  The runtime's bank-0 budget
+// is tight enough that the duplicated code pushes rodata past
+// 0xC000 (IIgs IO window), corrupting string literals at runtime.
+__attribute__((noinline))
 char *strtok_r(char *str, const char *delim, char **saveptr) {
     unsigned char *s;
     if (str != (char *)0) {
