@@ -10,9 +10,14 @@
 
 // (strtoimax / strtoumax not implemented — runtime has strtol /
 // strtoul for the 32-bit forms which cover the common needs.)
-
-// PRIxN format macros.  `int` is 16-bit on W65816, `long` is 32,
-// `long long` is 64.
+//
+// **WARNING — limited printf support.**  The runtime's printf /
+// snprintf understand the `l` length modifier (long, 32-bit) but
+// NOT `ll` (long long, 64-bit).  Using PRId64 / PRIu64 / PRIx64
+// will compile but the runtime treats the format as a literal
+// "%lld" rather than reading 8 bytes off the va_list — wrong output
+// AND a stack misalignment for any subsequent args.  For 32-bit
+// values, PRId32 / PRIu32 / PRIx32 work correctly.
 
 #define PRId8  "d"
 #define PRIi8  "i"

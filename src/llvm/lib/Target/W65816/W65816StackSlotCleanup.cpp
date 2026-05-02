@@ -1301,10 +1301,29 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
   // implicit-def $a but the return-value flags aren't reliably set,
   // and other corner cases break smoke.
   auto isATransparent = [](const MachineInstr &MI) {
-    // Stores that don't touch A or P-bits-other-than-via-A.
-    return MI.getOpcode() == W65816::STAfi ||
-           MI.getOpcode() == W65816::STAfi_indY ||
-           MI.getOpcode() == W65816::STA8fi;
+    // Stores that don't touch A or P-bits-other-than-via-A.  (Byte
+    // stores that internally SEP/REP wrap toggle the M flag, but that
+    // doesn't affect N/Z based on A's current value.)  Also call-stack
+    // pseudos (ADJCALLSTACKDOWN / UP) which are zero-effect at this
+    // point in the pipeline (PEI eliminates UP; DOWN is always nil).
+    switch (MI.getOpcode()) {
+    case W65816::STAfi:
+    case W65816::STAfi_indY:
+    case W65816::STA8fi:
+    case W65816::STAabs:
+    case W65816::STA8abs:
+    case W65816::STAptr:
+    case W65816::STBptr:
+    case W65816::STAptrOff:
+    case W65816::STBptrOff:
+    case W65816::ADJCALLSTACKDOWN:
+      // DOWN expands to nothing (PUSH16 chain already shifted SP).
+      // UP is NOT transparent: when PEI doesn't process it, AsmPrinter
+      // emits a TSC/CLC/ADC/TCS sequence that clobbers A and flags.
+      return true;
+    default:
+      return false;
+    }
   };
   // Returns true iff walking back from `Start` (exclusive) finds an
   // A-modifier as the first non-skip op.  Skips debug ops and

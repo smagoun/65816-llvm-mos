@@ -19,6 +19,8 @@ double sin     (double x);
 float  sinf    (float  x);
 double cos     (double x);
 float  cosf    (float  x);
+double tan     (double x);
+float  tanf    (float  x);
 double exp     (double x);
 float  expf    (float  x);
 double log     (double x);

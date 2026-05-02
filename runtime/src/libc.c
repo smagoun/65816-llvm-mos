@@ -133,15 +133,17 @@ long labs(long n)     { return n < 0 ? -n : n; }
 
 int atoi(const char *s) {
     int sign = 1;
-    int n = 0;
     while (isspace(*s)) s++;
     if (*s == '-') { sign = -1; s++; }
     else if (*s == '+') { s++; }
+    // Parse magnitude as unsigned to dodge signed-overflow UB on
+    // values like "32768" (parsing INT_MAX+1 as signed int).
+    unsigned int u = 0;
     while (isdigit(*s)) {
-        n = n * 10 + (*s - '0');
+        u = u * 10 + (unsigned int)(*s - '0');
         s++;
     }
-    return sign * n;
+    return sign < 0 ? (int)(0u - u) : (int)u;
 }
 
 
@@ -197,7 +199,10 @@ static void writeUDec(unsigned int n) {
 }
 
 static void writeDec(int n) {
-    if (n < 0) { putchar('-'); writeUDec((unsigned int)(-n)); }
+    // For INT_MIN, `-n` overflows signed int (UB).  Negate as unsigned
+    // — well-defined (two's-complement wrap), and the magnitude is
+    // identical for the print path.
+    if (n < 0) { putchar('-'); writeUDec((unsigned int)(0u - (unsigned int)n)); }
     else        writeUDec((unsigned int)n);
 }
 
@@ -211,10 +216,14 @@ static void writeULong(unsigned long n) {
 
 static void writeHex(unsigned int n, int width) {
     static const char digits[] = "0123456789abcdef";
-    char buf[5];
+    // unsigned int is 16-bit on this target -> at most 4 hex digits.
+    // Cap width to that; without it `printf("%08x", ...)` blew past
+    // the buf[] tail and corrupted the stack.
+    char buf[4];
+    if (width > 4) width = 4;
     int i = 0;
     if (n == 0) { buf[i++] = '0'; }
-    while (n > 0) { buf[i++] = digits[n & 0xF]; n >>= 4; }
+    while (n > 0 && i < 4) { buf[i++] = digits[n & 0xF]; n >>= 4; }
     while (i < width) buf[i++] = '0';
     while (i > 0) putchar(buf[--i]);
 }
@@ -229,7 +238,8 @@ static void writeStr(const char *s) {
 // reliably promotes Bxx to BRL when needed, so the inliner is free to
 // merge them when it wants.
 static void writeSignedLong(long n) {
-    if (n < 0) { putchar('-'); writeULong((unsigned long)(-n)); }
+    // See writeDec: avoid the signed-overflow UB on LONG_MIN.
+    if (n < 0) { putchar('-'); writeULong(0ul - (unsigned long)n); }
     else        writeULong((unsigned long)n);
 }
 
@@ -242,7 +252,17 @@ static void writeSignedLong(long n) {
 static void writeDouble(double v, int prec) {
     if (prec < 0) prec = 6;
     if (prec > 9) prec = 9;
-    if (v < 0) { putchar('-'); v = -v; }
+    // Test the IEEE-754 sign bit (so -0.0 prints with the sign per
+    // C99) and avoid the soft-float __ltdf2 comparison, which has
+    // historically miscompiled for negative inputs (see snprintf.c
+    // banner for the same workaround).
+    unsigned long long vbits;
+    __builtin_memcpy(&vbits, &v, 8);
+    if (vbits & ((unsigned long long)1 << 63)) {
+        putchar('-');
+        vbits &= ~((unsigned long long)1 << 63);
+        __builtin_memcpy(&v, &vbits, 8);
+    }
     long ipart = (long)v;
     writeULong((unsigned long)ipart);
     if (prec == 0) return;
@@ -398,6 +418,12 @@ static void mallocInitOnce(void) {
 void *malloc(size_t n) {
     mallocInitOnce();
     if (n == 0) n = 1;
+    // Overflow guard: size_t is 16-bit on this target.  Without this,
+    // malloc(65535) rounds up to 65536 -> wraps to 0 -> allocates 2
+    // bytes (wrong size); even shorter values can wrap the bumpPtr
+    // sum below.  The heap ceiling is ~32KB so anything > 0x7FF0 is
+    // unsatisfiable regardless.
+    if (n > (size_t)0x7FF0) return (void *)0;
     n = (n + 1) & ~(size_t)1;            // round up to 2 bytes
     if (n < FREE_NODE_SZ - HDR_SZ)
         n = FREE_NODE_SZ - HDR_SZ;       // ensure freed block can hold next-ptr
@@ -435,38 +461,57 @@ void free(void *p) {
     FreeBlk *blk = (FreeBlk *)((char *)p - HDR_SZ);
     blk->next = freeList;
     freeList = blk;
-    // Coalesce: walk the free list and merge adjacent blocks.  O(n^2)
-    // in the worst case but n is small in practice.
-    FreeBlk *a = freeList;
+    // Coalesce: walk the free list and merge adjacent blocks.  Outer
+    // loop tracks a's predecessor (a_link) so we can excise `a` when
+    // it gets absorbed into a lower-address neighbour.  Without that,
+    // an `aEnd == b` from b's perspective (i.e. b precedes a in
+    // memory) would extend b but leave a in the list — a future malloc
+    // could then hand out a's range as a "free" block while the
+    // expanded b overlaps it.  O(n^2) in the worst case; n is small.
+    FreeBlk **a_link = &freeList;
+    FreeBlk  *a      = freeList;
     while (a) {
+        int a_absorbed = 0;
         FreeBlk **link = &a->next;
         FreeBlk  *b    = a->next;
         while (b) {
             char *aEnd = (char *)a + HDR_SZ + a->size;
             char *bEnd = (char *)b + HDR_SZ + b->size;
             if (aEnd == (char *)b) {
+                // a immediately precedes b — extend a, drop b.
                 a->size += HDR_SZ + b->size;
                 *link = b->next;
                 b = *link;
                 continue;
             }
             if (bEnd == (char *)a) {
+                // b immediately precedes a — extend b, drop a from
+                // the outer list.  We can't continue the inner walk
+                // (a is gone), so break out and let the outer loop
+                // restart from a's successor.
                 b->size += HDR_SZ + a->size;
-                // Remove `a` from the list (a is freeList head if first).
-                // Simpler: relink b in place of a, but a is at top.
-                // For correctness, just skip — coalesce on next pass.
-                link = &b->next;
-                b    = b->next;
-                continue;
+                *a_link = a->next;
+                a_absorbed = 1;
+                break;
             }
             link = &b->next;
             b    = b->next;
         }
-        a = a->next;
+        if (a_absorbed) {
+            a = *a_link;  // already advanced by the excise
+        } else {
+            a_link = &a->next;
+            a      = a->next;
+        }
     }
 }
 
 void *calloc(size_t nmemb, size_t size) {
+    // size_t is 16-bit on this target; nmemb*size can overflow and
+    // wrap to a small value (e.g. calloc(65536, 1) -> 0 -> 2-byte
+    // alloc), then the caller writes way past the returned region.
+    // Bail when the multiplication would overflow.
+    if (size != 0 && nmemb > (size_t)0xFFFF / size) return (void *)0;
     size_t total = nmemb * size;
     void *p = malloc(total);
     if (p) memset(p, 0, total);
@@ -485,14 +530,25 @@ void *realloc(void *ptr, size_t n) {
     return q;
 }
 
-// ---- exit ----
+// ---- atexit / exit ----
 //
-// Standard exit() halts via BRK.  Programs running under the IIgs
-// runtime typically would call back into GS/OS Quit; here we just
-// wedge the CPU.
+// Standard exit() halts via BRK after running any registered atexit
+// handler.  Programs running under the IIgs runtime typically would
+// call back into GS/OS Quit; here we just wedge the CPU.  Single-slot
+// atexit (the storage and registration function are below).
+
+typedef void (*AtexitFn)(void);
+static AtexitFn __atexitFn = (AtexitFn)0;
 
 void exit(int code) {
     (void)code;
+    // C99 7.20.4.3: exit() must invoke registered atexit handlers in
+    // reverse-registration order before terminating.
+    if (__atexitFn) {
+        AtexitFn fn = __atexitFn;
+        __atexitFn = (AtexitFn)0;   // prevent re-entry if fn calls exit
+        fn();
+    }
     // BRK $00 — halts a 65816 in BRK, MAME's debugger catches.
     __asm__ volatile (".byte 0x00, 0x00");
     while (1) {}  // unreachable
@@ -522,14 +578,38 @@ char *strerror(int err) {
     }
 }
 
+// perror — write `prefix: errno-string\n` to stderr.  Common pattern in
+// portable programs that report I/O failures.
+void perror(const char *prefix) {
+    if (prefix && *prefix) {
+        const char *p = prefix;
+        while (*p) { putchar(*p); p++; }
+        putchar(':');
+        putchar(' ');
+    }
+    const char *m = strerror(errno);
+    while (*m) { putchar(*m); m++; }
+    putchar('\n');
+}
+
 // ---- time.h ----
 //
-// W65816/IIgs has no standard clock from C's perspective.  Provide
-// stubs that return 0 / -1 so code that calls time() at least links.
-// A real implementation would call ReadTimeHex (GS/OS toolbox) or
-// poll the IIgs real-time clock.
+// time() and clock() are stubs returning 0.  A real implementation
+// could either:
+//  - Use ReadTimeHex (Misc Tool $0D03) — but this requires the GS
+//    Tool Locator to be initialised (TLStartUp from iigs/toolbox.h)
+//    in the crt0, otherwise the JSL $E10000 dispatcher reads
+//    uninitialised state and crashes.  Smoke verified that the
+//    direct toolbox call segfaults MAME without prior init.
+//  - Use the IIgs vertical-blank counter at $00/E1/006B (24-bit
+//    address, needs long-pointer access via inline asm — the C
+//    pointer type is 16-bit on this target, so a literal 0xE1006B
+//    silently truncates to $006B in zero page).
+//
+// We leave both as stubs until the runtime has a Tool-Locator-
+// init crt0 path or proper 24-bit far-pointer support.
 
-typedef long time_t;
+typedef long          time_t;
 typedef unsigned long clock_t;
 
 time_t time(time_t *t) {
@@ -559,7 +639,14 @@ FILE *stdout = &__stdout_obj;
 FILE *stderr = &__stderr_obj;
 
 int fputc(int c, FILE *stream) { (void)stream; return putchar(c); }
-int fputs(const char *s, FILE *stream) { (void)stream; return puts(s); }
+// fputs writes the string WITHOUT appending a newline (puts does append).
+// Forwarding to puts() was a real bug — `fputs("hi", stdout)` was
+// printing "hi\n" instead of "hi".
+int fputs(const char *s, FILE *stream) {
+    (void)stream;
+    while (*s) { putchar(*s); s++; }
+    return 0;
+}
 int fflush(FILE *stream) { (void)stream; return 0; }
 int fclose(FILE *stream) { (void)stream; return 0; }
 
@@ -570,6 +657,11 @@ int fprintf(FILE *stream, const char *fmt, ...) {
     int r = vprintf(fmt, ap);
     __builtin_va_end(ap);
     return r;
+}
+
+int vfprintf(FILE *stream, const char *fmt, va_list ap) {
+    (void)stream;
+    return vprintf(fmt, ap);
 }
 
 // ---- assert ----
@@ -589,9 +681,7 @@ void abort(void) {
     exit(127);
 }
 
-// ---- atexit (stub — single slot) ----
-typedef void (*AtexitFn)(void);
-static AtexitFn __atexitFn = (AtexitFn)0;
+// ---- atexit (single slot; storage + exit() invocation above) ----
 int atexit(AtexitFn fn) {
     if (__atexitFn) return -1;
     __atexitFn = fn;
@@ -618,7 +708,20 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
 }
 
 size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
-    (void)ptr; (void)size; (void)nmemb; (void)stream;
+    // For stdout/stderr, route through putchar so programs that use
+    // fwrite for binary output ("write %d bytes to stdout") actually
+    // produce output instead of silently dropping it.  For other
+    // streams (real file handles), still a stub returning 0.
+    if (stream == stdout || stream == stderr) {
+        // size * nmemb can overflow size_t (16-bit on this target);
+        // bail rather than silently truncate the byte count.
+        if (size != 0 && nmemb > (size_t)0xFFFF / size) return 0;
+        const u8 *p = (const u8 *)ptr;
+        size_t total = size * nmemb;
+        for (size_t i = 0; i < total; i++) putchar(p[i]);
+        return nmemb;
+    }
+    (void)ptr; (void)size; (void)nmemb;
     return 0;
 }
 

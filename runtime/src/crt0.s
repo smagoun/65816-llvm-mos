@@ -24,12 +24,13 @@ __start:
 	rep #0x30
 	; Disable IIgs peripheral interrupt sources at the chip level —
 	; SEI alone leaves the hardware lines asserted, and the IRQ trap
-	; in ROM keeps re-firing if the source isn't quiesced.
+	; in ROM keeps re-firing if the source isn't quiesced.  STZ
+	; stores zero without going through A; in M=8 it stores 1 byte
+	; (matching the 8-bit registers), so no LDA #0 prelude is needed.
 	sep #0x20
-	.byte 0xa9, 0x00         ; lda #$00 (8-bit M)
-	sta 0xc041               ; INTEN = 0  (clear AN3/mouse/0.25s/VBL/mouse-IRQ enables)
-	sta 0xc023               ; VGCINT = 0 (clear external/1-sec/scan-line IRQ enables)
-	sta 0xc032               ; SCANINT clear
+	stz 0xc041               ; INTEN = 0  (clear AN3/mouse/0.25s/VBL/mouse-IRQ enables)
+	stz 0xc023               ; VGCINT = 0 (clear external/1-sec/scan-line IRQ enables)
+	stz 0xc032               ; SCANINT clear
 	rep #0x20
 
 	; Top-of-stack at $0FFF.  Native-mode S is 16-bit, so we don't need
@@ -58,20 +59,15 @@ __start:
 
 	; Zero BSS.  X iterates from __bss_start to __bss_end; each
 	; iteration writes one byte of zero at addr X (via DP=0 +
-	; offset 0 — which is just X).  Wraps in 8-bit M for the
-	; byte-store.
+	; offset 0 — which is just X).  STZ in M=8 stores 1 byte and
+	; doesn't touch A, so we don't need the LDA #0 prelude.
 	rep #0x10                ; ensure X is 16-bit
 	ldx #__bss_start
 .Lbss_loop:
 	cpx #__bss_end
 	bcs .Lbss_done           ; X >= end -> done
 	sep #0x20                ; 8-bit M for 1-byte store
-	; llvm-mc doesn't track SEP/REP — `lda #$0` after SEP gets
-	; encoded as a 3-byte 16-bit immediate, so the CPU reads
-	; `a9 00 00` = LDA #$00 then BRK.  Force the 1-byte form
-	; with raw bytes.
-	.byte 0xa9, 0x00         ; lda #$00 (8-bit M imm)
-	sta 0x0, x               ; *(uint8_t *)X = 0   (DP=0)
+	stz 0x0, x               ; *(uint8_t *)X = 0   (DP=0)
 	rep #0x20
 	inx
 	bra .Lbss_loop

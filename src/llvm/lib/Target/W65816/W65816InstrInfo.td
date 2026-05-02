@@ -278,6 +278,12 @@ def : Pat<(store Acc16:$src, (W65816Wrapper tglobaladdr:$g)),
           (STAabs Acc16:$src, tglobaladdr:$g)>;
 def : Pat<(store Acc16:$src, (W65816Wrapper texternalsym:$s)),
           (STAabs Acc16:$src, texternalsym:$s)>;
+// Store via a constant-int address (MMIO-style fixed pointer like
+// `*(volatile uint16 *)0x5000 = v`).  Lower to STAabs (DBR-relative,
+// opcode 0x8D) — keeps the access shorter than going through STAptr
+// (which would also be DBR-relative via (sr,s),Y, but 4-5 bytes longer).
+def : Pat<(store Acc16:$src, (iPTR imm:$addr)),
+          (STAabs Acc16:$src, (i32 imm:$addr))>;
 
 // 16-bit ADD: expands to CLC + ADC_Imm16.  The 65816 ADC sums with the
 // carry flag, so a clean add needs CLC first.  Constraints tie the
@@ -893,30 +899,40 @@ def CMP_RR : W65816Pseudo<(outs), (ins Acc16:$lhs, Acc16:$rhs),
 // fresh stack slot, set Y=0, and emit LDA/STA (slot,S),Y.  Y gets
 // clobbered as a side effect.  hasSideEffects=1 covers the spill
 // store the inserter adds, in addition to the deref.
+// LDAptr / STAptr / STBptr lower to [dp],Y indirect-long via DP
+// scratch $E0..$E2 (see W65816ISelLowering.cpp inserter).  The
+// inserter uses A and Y plus the DP scratch — X is not touched.
+// Defs: Y (LDY #0) and P (STA/LDA set N/Z).
+// $ptr is Wide16 (A or IMGn) so when bb.3-style pressure forces the
+// pointer to share A with another live vreg, RA can park ptr in an
+// IMGn DP slot.  Acc16:$ptr was being silently coalesced with the
+// loop-PHI accumulator: both wanted A at end of bb, and PHI-elim
+// dropped the COPY needed to refresh A with the pointer at top of
+// the loop.  With Wide16, the COPY $a = ptr lowers to a real LDA $dp.
 let usesCustomInserter = 1, hasSideEffects = 1, mayLoad = 1,
-    Defs = [Y] in {
-def LDAptr : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$ptr),
+    Defs = [Y, P] in {
+def LDAptr : W65816Pseudo<(outs Acc16:$dst), (ins Wide16:$ptr),
                           "# LDAptr $dst, $ptr",
-                          [(set Acc16:$dst, (load Acc16:$ptr))]>;
+                          [(set Acc16:$dst, (load Wide16:$ptr))]>;
 }
 let usesCustomInserter = 1, hasSideEffects = 1, mayStore = 1,
-    Defs = [Y] in {
-def STAptr : W65816Pseudo<(outs), (ins Acc16:$val, Acc16:$ptr),
+    Defs = [Y, P] in {
+def STAptr : W65816Pseudo<(outs), (ins Acc16:$val, Wide16:$ptr),
                           "# STAptr $val, $ptr",
-                          [(store Acc16:$val, Acc16:$ptr)]>;
+                          [(store Acc16:$val, Wide16:$ptr)]>;
 }
 
 // i8 zero-extending pointer load: do a 16-bit LDA (slot,s),y and mask
 // the high byte.  Reads one byte past the source — fine for byte-array
 // iteration where the buffer is at least 2 bytes long.  A future
 // SEP/REP-aware mode pass could switch to a true 8-bit LDA.
-def : Pat<(i16 (zextloadi8 Acc16:$ptr)),
-          (ANDi16imm (LDAptr Acc16:$ptr), 0xFF)>;
+def : Pat<(i16 (zextloadi8 Wide16:$ptr)),
+          (ANDi16imm (LDAptr Wide16:$ptr), 0xFF)>;
 // Anyext byte load via pointer: consumer doesn't care about the high
 // byte, so just LDA (16-bit).  Same 1-byte-past-buffer caveat as
 // zextloadi8.
-def : Pat<(i16 (extloadi8 Acc16:$ptr)),
-          (LDAptr Acc16:$ptr)>;
+def : Pat<(i16 (extloadi8 Wide16:$ptr)),
+          (LDAptr Wide16:$ptr)>;
 // And the equivalent for absolute addresses (byte loads via global ptr).
 // (Already covered for Wrapper(global) above; this catches the case
 // where the ptr is materialised as a value.)
@@ -941,10 +957,10 @@ def STAfi_indY : W65816Pseudo<(outs), (ins Acc16:$src, memfi:$addr),
 // natural truncstorei8 from an i16 value (common with arg promotion),
 // and a true i8 store (Acc8) that arises from i8-typed IR.
 let usesCustomInserter = 1, hasSideEffects = 1, mayStore = 1,
-    Defs = [Y] in {
-def STBptr : W65816Pseudo<(outs), (ins Acc16:$val, Acc16:$ptr),
+    Defs = [Y, P] in {
+def STBptr : W65816Pseudo<(outs), (ins Acc16:$val, Wide16:$ptr),
                           "# STBptr $val, $ptr",
-                          [(truncstorei8 Acc16:$val, Acc16:$ptr)]>;
+                          [(truncstorei8 Acc16:$val, Wide16:$ptr)]>;
 }
 
 // Pointer access with constant offset.  `(load (add ptr, $off))` and
@@ -953,40 +969,42 @@ def STBptr : W65816Pseudo<(outs), (ins Acc16:$val, Acc16:$ptr),
 // the offset becomes an explicit ADC #imm that has to spill A and
 // recompute the pointer per access.  With them, we just load Y with
 // the offset in the inserter (Y is 16-bit so any i16 constant fits).
+// LDAptrOff / STAptrOff / STBptrOff: same [dp],Y lowering as the
+// no-offset variants but folds the offset into Y.
 let usesCustomInserter = 1, hasSideEffects = 1, mayLoad = 1,
-    Defs = [Y] in {
+    Defs = [Y, P] in {
 def LDAptrOff : W65816Pseudo<(outs Acc16:$dst),
-                             (ins Acc16:$ptr, i16imm:$off),
+                             (ins Wide16:$ptr, i16imm:$off),
                              "# LDAptrOff $dst, $ptr, $off", []>;
 }
 let usesCustomInserter = 1, hasSideEffects = 1, mayStore = 1,
-    Defs = [Y] in {
+    Defs = [Y, P] in {
 def STAptrOff : W65816Pseudo<(outs),
-                             (ins Acc16:$val, Acc16:$ptr, i16imm:$off),
+                             (ins Acc16:$val, Wide16:$ptr, i16imm:$off),
                              "# STAptrOff $val, $ptr, $off", []>;
 def STBptrOff : W65816Pseudo<(outs),
-                             (ins Acc16:$val, Acc16:$ptr, i16imm:$off),
+                             (ins Acc16:$val, Wide16:$ptr, i16imm:$off),
                              "# STBptrOff $val, $ptr, $off", []>;
 }
-def : Pat<(i16 (load (add Acc16:$ptr, (i16 imm:$off)))),
-          (LDAptrOff Acc16:$ptr, imm:$off)>;
-def : Pat<(store Acc16:$val, (add Acc16:$ptr, (i16 imm:$off))),
-          (STAptrOff Acc16:$val, Acc16:$ptr, imm:$off)>;
-def : Pat<(truncstorei8 Acc16:$val, (add Acc16:$ptr, (i16 imm:$off))),
-          (STBptrOff Acc16:$val, Acc16:$ptr, imm:$off)>;
-def : Pat<(store Acc8:$val, (add Acc16:$ptr, (i16 imm:$off))),
+def : Pat<(i16 (load (add Wide16:$ptr, (i16 imm:$off)))),
+          (LDAptrOff Wide16:$ptr, imm:$off)>;
+def : Pat<(store Acc16:$val, (add Wide16:$ptr, (i16 imm:$off))),
+          (STAptrOff Acc16:$val, Wide16:$ptr, imm:$off)>;
+def : Pat<(truncstorei8 Acc16:$val, (add Wide16:$ptr, (i16 imm:$off))),
+          (STBptrOff Acc16:$val, Wide16:$ptr, imm:$off)>;
+def : Pat<(store Acc8:$val, (add Wide16:$ptr, (i16 imm:$off))),
           (STBptrOff (COPY_TO_REGCLASS Acc8:$val, Acc16),
-                     Acc16:$ptr, imm:$off)>;
-def : Pat<(store Acc8:$val, Acc16:$ptr),
-          (STBptr (COPY_TO_REGCLASS Acc8:$val, Acc16), Acc16:$ptr)>;
+                     Wide16:$ptr, imm:$off)>;
+def : Pat<(store Acc8:$val, Wide16:$ptr),
+          (STBptr (COPY_TO_REGCLASS Acc8:$val, Acc16), Wide16:$ptr)>;
 
 // i8 load via Acc16 pointer producing a true i8 (Acc8) result.  Reuses
 // the existing zextloadi8 16-bit-LDA-and-mask path: load 2 bytes, mask
 // the high byte, then narrow to Acc8.  COPY_TO_REGCLASS to Acc8 is a
 // no-op at MC level (same physical A).  Reads one byte past the source;
 // fine for char-array iteration where the buffer is at least 2 bytes.
-def : Pat<(i8 (load Acc16:$ptr)),
-          (COPY_TO_REGCLASS (ANDi16imm (LDAptr Acc16:$ptr), 0xFF), Acc8)>;
+def : Pat<(i8 (load Wide16:$ptr)),
+          (COPY_TO_REGCLASS (ANDi16imm (LDAptr Wide16:$ptr), 0xFF), Acc8)>;
 
 // Acc8-to-Acc16 type conversions.  Both Acc8 and Acc16 alias physical A,
 // so COPY_TO_REGCLASS is a no-op at MC level.  ZEXT additionally masks
@@ -1109,8 +1127,12 @@ def LDA_AbsY  : InstAbsY<0xB9, "lda">;
 def LDA_DPInd  : InstDPInd <0xB2, "lda">;
 def LDA_DPIndY : InstDPIndY<0xB1, "lda">;
 def LDA_DPIndX : InstDPIndX<0xA1, "lda">;
-def LDA_DPIndLong  : InstDPIndLong <0xA7, "lda">;
-def LDA_DPIndLongY : InstDPIndLongY<0xB7, "lda">;
+def LDA_DPIndLong  : InstDPIndLong <0xA7, "lda"> { let Defs = [A]; }
+// LDA [dp],Y: reads Y to compute the indexed address, defines A.
+// Without these, regalloc thought A was unaffected by the load and
+// dead-code-eliminated COPYs that were supposed to materialise the
+// next pointer in A — silent miscompile in mySwap-style helpers.
+def LDA_DPIndLongY : InstDPIndLongY<0xB7, "lda"> { let Defs = [A]; let Uses = [Y]; }
 def LDA_LongX  : InstAbsLongX<0xBF, "lda">;
 
 //---------------------------------------------------------------- STA (store A)
@@ -1123,8 +1145,10 @@ def STA_AbsY : InstAbsY<0x99, "sta">;
 def STA_DPInd  : InstDPInd <0x92, "sta">;
 def STA_DPIndY : InstDPIndY<0x91, "sta">;
 def STA_DPIndX : InstDPIndX<0x81, "sta">;
-def STA_DPIndLong  : InstDPIndLong <0x87, "sta">;
-def STA_DPIndLongY : InstDPIndLongY<0x97, "sta">;
+def STA_DPIndLong  : InstDPIndLong <0x87, "sta"> { let Uses = [A]; }
+// STA [dp],Y: reads A (the value to store) and Y (the index).  Mark
+// both so regalloc keeps A's value live across this instruction.
+def STA_DPIndLongY : InstDPIndLongY<0x97, "sta"> { let Uses = [A, Y]; }
 def STA_LongX  : InstAbsLongX<0x9F, "sta">;
 
 //---------------------------------------------------------------- LDX (load X)

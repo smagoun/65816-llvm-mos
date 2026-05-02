@@ -134,7 +134,13 @@ static std::vector<uint8_t> emitOMF(const std::vector<uint8_t> &image,
 }
 
 static uint32_t parseInt(const std::string &s) {
-    return static_cast<uint32_t>(std::stoul(s, nullptr, 0));
+    char *end = nullptr;
+    unsigned long v = std::strtoul(s.c_str(), &end, 0);
+    if (end == s.c_str() || *end != '\0')
+        die("bad numeric value '" + s + "'");
+    if (v > 0xFFFFFF)
+        die("address '" + s + "' exceeds 24-bit range");
+    return static_cast<uint32_t>(v);
 }
 
 static void usage(const char *argv0) {

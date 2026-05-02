@@ -2,11 +2,11 @@
 // and the byte-swap inner loop don't perturb other libc code.
 //
 // qsort uses insertion sort (O(n^2)) rather than recursion-driven
-// quicksort; the W65816 backend's greedy regalloc still mis-orders
-// spills in iterative quicksort with if/else recursion (#70), and
-// for the small arrays this runtime targets (typical IIgs C
-// program: dozens of items, not thousands) the constant-factor win
-// of insertion sort over recursive quicksort is meaningful.
+// quicksort.  Originally chosen because the W65816 greedy regalloc
+// mis-ordered spills in iterative quicksort (#70 — since fixed by a
+// W65816StackSlotCleanup safety check), but kept because the typical
+// IIgs C program sorts dozens of items, not thousands, and the
+// constant-factor win of insertion sort dominates at that scale.
 
 typedef unsigned int size_t;
 typedef int (*CmpFnT)(const void *, const void *);

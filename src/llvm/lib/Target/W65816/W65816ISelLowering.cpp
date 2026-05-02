@@ -260,20 +260,54 @@ static W65816CC::CondCode normalizeCC(SDValue &LHS, SDValue &RHS,
     CC = ISD::getSetCCSwappedOperands(CC);
   }
 
-  // Rewrite SETULE / SETUGT / SETLE / SETGT to SETULT / SETUGE / SETLT /
-  // SETGE with constant +/- 1.  Keeps the variable on the LHS and lets
-  // us use BCS / BCC / BMI / BPL natively.  Only valid when the constant
-  // is not at its signed/unsigned boundary; we bail in that pathological
-  // case for now.
+  // Signed compare via "EOR with sign bit then unsigned compare":
+  //   a < b (signed)  iff  (a ^ 0x8000) < (b ^ 0x8000) (unsigned)
+  // The XOR flips the sign bit, which converts signed-int ordering to
+  // unsigned-int ordering on the same bits.  This avoids the WDC's
+  // missing "BLT signed" — BMI/BPL alone read the sign of (a-b)
+  // without the V-flag overflow correction, giving wrong results
+  // when the subtraction overflows (e.g., INT16_MIN < 1 produced
+  // false because (-32768 - 1) = +32767 has N=0).  After the EOR
+  // transform we use BCC/BCS which depend on the carry from CMP and
+  // don't suffer overflow corruption.
+  //
+  // Cost: 1 EOR per operand (3 bytes each in M=16) — comparable to
+  // the V-aware multi-branch sequence (5+ bytes of branches), but
+  // happens at SDAG time so subsequent SDAG combining can fold
+  // EORs against constants or already-EOR'd values.
+  bool SignedCmp = (CC == ISD::SETLT || CC == ISD::SETLE ||
+                    CC == ISD::SETGT || CC == ISD::SETGE);
+  if (SignedCmp && LHS.getValueType() == MVT::i16) {
+    EVT VT = LHS.getValueType();
+    SDValue Mask = DAG.getConstant(0x8000, DL, VT);
+    LHS = DAG.getNode(ISD::XOR, DL, VT, LHS, Mask);
+    RHS = DAG.getNode(ISD::XOR, DL, VT, RHS, Mask);
+    switch (CC) {
+    case ISD::SETLT: CC = ISD::SETULT; break;
+    case ISD::SETLE: CC = ISD::SETULE; break;
+    case ISD::SETGT: CC = ISD::SETUGT; break;
+    case ISD::SETGE: CC = ISD::SETUGE; break;
+    default: break;
+    }
+  }
+
+  // Rewrite SETULE / SETUGT to SETULT / SETUGE with constant +/- 1.
+  // (SETLE / SETGT have already been converted to their unsigned
+  // counterparts above for i16; this handles original SETULE/SETUGT
+  // and the post-transform SETULE/SETUGT.)  Keeps the variable on the
+  // LHS and lets us use BCS / BCC natively.
   if (auto *RhsConst = dyn_cast<ConstantSDNode>(RHS)) {
     int64_t V = RhsConst->getSExtValue();
-    if (CC == ISD::SETULE && (uint64_t)V < 0xffff) {
-      RHS = DAG.getConstant(V + 1, DL, RHS.getValueType());
+    uint64_t UV = (uint64_t)V & 0xFFFF;
+    if (CC == ISD::SETULE && UV < 0xffff) {
+      RHS = DAG.getConstant(UV + 1, DL, RHS.getValueType());
       CC = ISD::SETULT;
-    } else if (CC == ISD::SETUGT && (uint64_t)V < 0xffff) {
-      RHS = DAG.getConstant(V + 1, DL, RHS.getValueType());
+    } else if (CC == ISD::SETUGT && UV < 0xffff) {
+      RHS = DAG.getConstant(UV + 1, DL, RHS.getValueType());
       CC = ISD::SETUGE;
     } else if (CC == ISD::SETLE && V < 0x7fff) {
+      // Reachable only when SignedCmp transform was skipped (i8 case
+      // before promoteI8Cmp could get it, or non-i16 in the future).
       RHS = DAG.getConstant(V + 1, DL, RHS.getValueType());
       CC = ISD::SETLT;
     } else if (CC == ISD::SETGT && V < 0x7fff) {
@@ -1129,12 +1163,16 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
   case W65816::LDAptrOff:
   case W65816::STAptrOff:
   case W65816::STBptrOff: {
-    // Pointer access with a constant offset folded into Y.  Saves a
-    // CLC/ADC #off pair plus a spill/reload over computing
-    // `ptr + off` then doing LDAptr/STAptr.  Since Y is 16-bit, any
-    // i16 offset fits.  Operand layout:
-    //   LDAptrOff: 0=dst, 1=ptr, 2=off
-    //   STAptrOff / STBptrOff: 0=val, 1=ptr, 2=off
+    // Pointer access with a constant offset.  Folds the offset into
+    // the pointer (CLC; ADC #off in A) BEFORE staging at $E0..$E2,
+    // then accesses via [$E0],Y with Y=0.  We can't fold into Y
+    // because [dp],Y on the W65816 adds Y to the full 24-bit pointer
+    // — for a negative Y like 0xFFFE (= -2 signed), the addition
+    // crosses into bank 1 (e.g. ptr=0x4000 + Y=0xFFFE → 0x13FFE).
+    // Folding into the pointer keeps the add at 16-bit (in A) so the
+    // bank byte stays 0.
+    //
+    // DBR-independent — see LDAptr/STAptr/STBptr.
     MachineFunction *MF = BB->getParent();
     const W65816Subtarget &STI = MF->getSubtarget<W65816Subtarget>();
     const W65816InstrInfo &TII = *STI.getInstrInfo();
@@ -1143,24 +1181,48 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     bool IsByteStore = MI.getOpcode() == W65816::STBptrOff;
     Register Ptr = MI.getOperand(1).getReg();
     int64_t Off = MI.getOperand(2).getImm();
+
+    // Spill the pointer vreg to a fresh 2-byte stack slot, then
+    // reload via LDAfi.  Forces RA to materialize the source — see
+    // the LDAptr/STAptr/STBptr case below for the full rationale.
     int FI = MF->getFrameInfo().CreateStackObject(2, Align(2),
-                                                  /*isSpillSlot=*/true);
+                                                  /*isSpillSlot=*/false);
     BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::STAfi))
         .addReg(Ptr).addFrameIndex(FI).addImm(0);
-    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDY_Imm16))
-        .addImm(Off);
+    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi),
+            W65816::A).addFrameIndex(FI).addImm(0);
+
+    // Compute ptr + off in A.  CLC + ADC for the add.
+    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::CLC));
+    BuildMI(*BB, MI.getIterator(), DL,
+            TII.get(W65816::ADC_Imm16)).addImm(Off);
+    BuildMI(*BB, MI.getIterator(), DL,
+            TII.get(W65816::STA_DP)).addImm(0xE0);
+    BuildMI(*BB, MI.getIterator(), DL,
+            TII.get(W65816::STZ_DP)).addImm(0xE2);
+
     if (IsLoad) {
       Register Dst = MI.getOperand(0).getReg();
-      BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi_indY), Dst)
-          .addFrameIndex(FI).addImm(0);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::LDY_Imm16)).addImm(0);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::LDA_DPIndLongY)).addImm(0xE0);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(TargetOpcode::COPY), Dst).addReg(W65816::A);
     } else {
       Register Val = MI.getOperand(0).getReg();
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(TargetOpcode::COPY), W65816::A).addReg(Val);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::LDY_Imm16)).addImm(0);
       if (IsByteStore)
-        BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::SEP)).addImm(0x20);
-      BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::STAfi_indY))
-          .addReg(Val).addFrameIndex(FI).addImm(0);
+        BuildMI(*BB, MI.getIterator(), DL,
+                TII.get(W65816::SEP)).addImm(0x20);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::STA_DPIndLongY)).addImm(0xE0);
       if (IsByteStore)
-        BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::REP)).addImm(0x20);
+        BuildMI(*BB, MI.getIterator(), DL,
+                TII.get(W65816::REP)).addImm(0x20);
     }
     MI.eraseFromParent();
     return BB;
@@ -1168,11 +1230,36 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
   case W65816::LDAptr:
   case W65816::STAptr:
   case W65816::STBptr: {
-    // Spill the pointer to a fresh 2-byte stack slot.  Then LDY #0 and
-    // emit LDAfi_indY / STAfi_indY against that slot.  The (slot,S),Y
-    // addressing reads the pointer from the spill, adds Y (=0), and
-    // dereferences.  STBptr (truncating i8 store) wraps the actual STA
-    // in SEP/REP so M=8 across the store and only one byte is written.
+    // Pointer load/store via [dp],Y indirect-long (opcodes 0xB7 / 0x97):
+    //   STA $E0           ; pointer low/hi at $E0..$E1
+    //   STZ $E2           ; bank byte at $E2 = 0
+    //   LDY #0
+    //   LDA [$E0], Y      ; bank 0:ptr + 0
+    //   STA [$E0], Y
+    // The bank byte is forced to 0, so the access ignores DBR — the
+    // whole point.  The previous lowering used (slot,S),Y indirect
+    // (opcode 0x91 / 0x93), but (sr,s),Y is DBR-relative — when the
+    // caller had set DBR != 0 (e.g. via `pha;plb` to bank 2 to reach
+    // IIgs hardware), the deref silently wrote to the wrong bank.
+    //
+    // Const-int pointers (`*(volatile uint16 *)0x5000 = v`) are NOT
+    // lowered through this pseudo — there's a TableGen pattern that
+    // takes them straight to STAabs (DBR-relative), which preserves
+    // the IIgs MMIO + bank-switch idiom that the smoke tests use.
+    //
+    // We use $E0..$E2 in libcall-scratch DP — safe because the
+    // pseudo expansion is a leaf (no calls between SEP and STA),
+    // and any subsequent libcall reinitialises its own scratch.
+    //
+    // Why [dp],Y not abs-long-X (`STA $0,X`)?  abs-long-X is shorter
+    // (~3 bytes less) but uses X to hold the pointer.  In high-
+    // pressure functions like the recursive expression parser, X
+    // is often live with another value, and forcing X to be free
+    // for every pointer-deref triggered "ran out of registers".
+    // [dp],Y uses A and Y only — leaves X for spill-bridge use.
+    //
+    // STBptr (truncating i8 store) wraps the actual STA in SEP/REP
+    // so M=8 across the store and only one byte is written.
     MachineFunction *MF = BB->getParent();
     const W65816Subtarget &STI = MF->getSubtarget<W65816Subtarget>();
     const W65816InstrInfo &TII = *STI.getInstrInfo();
@@ -1180,38 +1267,55 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     bool IsLoad = MI.getOpcode() == W65816::LDAptr;
     bool IsByteStore = MI.getOpcode() == W65816::STBptr;
 
-    // Operand layout (explicit only; Defs=[Y] adds an implicit at the
-    // end which we don't read here):
-    //   LDAptr: 0=dst, 1=ptr
-    //   STAptr / STBptr: 0=val, 1=ptr
-    // The pointer operand is always at index 1.  Earlier code reading
-    // operand 2 for stores hit the implicit Y def, not the pointer —
-    // which only "worked" because regalloc didn't notice and A
-    // happened to hold the right bytes by accident.
     Register Ptr = MI.getOperand(1).getReg();
-    int FI = MF->getFrameInfo().CreateStackObject(2, Align(2),
-                                                  /*isSpillSlot=*/true);
 
-    // Spill ptr.
+    // Why we spill the pointer to a fresh stack slot first:
+    // a direct `COPY $a = ptr_vreg ; STA $E0` lets RA elide the COPY
+    // when ptr_vreg is already allocated to A.  In a loop body where
+    // multiple Acc16 PHIs (pointer + accumulator) compete for A, the
+    // PHI elimination pass picks one to be in A at the bottom of the
+    // block and silently drops the COPY needed to refresh A with the
+    // OTHER value at the top of the next iteration — silent miscompile
+    // (sumTable read its own accumulator as the pointer on iter 2+).
+    // STAfi forces RA to materialize ptr_vreg's value so it gets stored
+    // to the slot, then LDAfi reads it back as a real machine load.
+    int FI = MF->getFrameInfo().CreateStackObject(2, Align(2),
+                                                  /*isSpillSlot=*/false);
     BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::STAfi))
         .addReg(Ptr).addFrameIndex(FI).addImm(0);
-    // LDY #0.  LDY_Imm16 has no output operand; Y is defined implicitly
-    // via the pseudo's Defs=[Y] marking.
-    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDY_Imm16))
-        .addImm(0);
+    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi),
+            W65816::A).addFrameIndex(FI).addImm(0);
+
+    BuildMI(*BB, MI.getIterator(), DL,
+            TII.get(W65816::STA_DP)).addImm(0xE0);
+    // Bank byte at $E2 = 0.  STZ in M=16 writes 2 bytes ($E2..$E3);
+    // $E3 is junk-clobbered, OK (libcall scratch is caller-saved).
+    BuildMI(*BB, MI.getIterator(), DL,
+            TII.get(W65816::STZ_DP)).addImm(0xE2);
 
     if (IsLoad) {
       Register Dst = MI.getOperand(0).getReg();
-      BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi_indY), Dst)
-          .addFrameIndex(FI).addImm(0);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::LDY_Imm16)).addImm(0);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::LDA_DPIndLongY)).addImm(0xE0);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(TargetOpcode::COPY), Dst).addReg(W65816::A);
     } else {
       Register Val = MI.getOperand(0).getReg();
+      // Load val into A.
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(TargetOpcode::COPY), W65816::A).addReg(Val);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::LDY_Imm16)).addImm(0);
       if (IsByteStore)
-        BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::SEP)).addImm(0x20);
-      BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::STAfi_indY))
-          .addReg(Val).addFrameIndex(FI).addImm(0);
+        BuildMI(*BB, MI.getIterator(), DL,
+                TII.get(W65816::SEP)).addImm(0x20);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::STA_DPIndLongY)).addImm(0xE0);
       if (IsByteStore)
-        BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::REP)).addImm(0x20);
+        BuildMI(*BB, MI.getIterator(), DL,
+                TII.get(W65816::REP)).addImm(0x20);
     }
     MI.eraseFromParent();
     return BB;

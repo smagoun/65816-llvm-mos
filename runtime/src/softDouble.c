@@ -43,11 +43,12 @@ __attribute__((noinline)) static u64 dpack(u64 sign, s16 exp, u64 mant) {
 
 // Decompose `x` into sign / unbiased-exp / mantissa-with-leading-bit.
 // Returns the class: 0=zero, 1=normal, 2=infinity, 3=NaN.
-// Inlinable on purpose — out_sign/out_exp/out_mant point at caller
-// stack locals; if dclass were noinline the writes would lower to
-// `sta (d,s),y` which uses DBR for the bank, silently corrupting
-// data when the caller has switched DBR.  Caught by smoke's
-// dmul-after-bank-switch test (#dmul-bank-switch).
+// noinline reduces register pressure in __muldf3/__divdf3/__adddf3
+// — without it, greedy regalloc runs out of registers in __muldf3
+// at -O2.  Now safe because pointer-arg writes lower to STBptr/STAptr
+// which use [$E0],Y indirect-long with the bank byte forced to 0
+// (DBR-independent).  See `feedback_dbr_ptr_deref_spill.md`.
+__attribute__((noinline))
 static u16 dclass(u64 x, u64 *out_sign, s16 *out_exp, u64 *out_mant) {
     *out_sign = x & DSIGN_BIT;
     s16 e = (s16)((x >> DEXP_SHIFT) & 0x7FF);

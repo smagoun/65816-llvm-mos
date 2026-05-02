@@ -40,7 +40,8 @@ unsigned long strtoul(const char *nptr, char **endptr, int base) {
         s++;
     }
     if (endptr) *endptr = (char *)(saw_digit ? s : nptr);
-    return neg ? (unsigned long)-(long)n : n;
+    // Negate in unsigned arithmetic to avoid signed-overflow UB.
+    return neg ? (0ul - n) : n;
 }
 
 long strtol(const char *nptr, char **endptr, int base) {
@@ -55,5 +56,7 @@ long strtol(const char *nptr, char **endptr, int base) {
         return 0;
     }
     if (endptr) *endptr = ep;
-    return neg ? -(long)n : (long)n;
+    // Negate as unsigned to avoid signed-overflow UB on LONG_MIN
+    // ("-2147483648" — the magnitude doesn't fit in long).
+    return neg ? (long)(0ul - n) : (long)n;
 }

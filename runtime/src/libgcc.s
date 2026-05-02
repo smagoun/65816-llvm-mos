@@ -179,8 +179,7 @@ __divhi3:
 	jsr	__divmod_setup
 	jsr	__udivmod_core
 	; Quotient is in $ea.  Negate if bit 1 of $ee is set.
-	lda	0xea
-	pha
+	pei	0xea
 	lda	0xee
 	and	#0x2
 	beq	.Ldiv_pos
@@ -199,8 +198,7 @@ __modhi3:
 	jsr	__udivmod_core
 	; Remainder is in $ec.  Negate if bit 0 of $ee is set (dividend
 	; was negative).
-	lda	0xec
-	pha
+	pei	0xec
 	lda	0xee
 	and	#0x1
 	beq	.Lmod_pos
@@ -1131,10 +1129,9 @@ __negdi_b:
 ; setjmp returned 0 with all-callee-savable regs already preserved by
 ; setjmp's caller.
 ; --------------------------------------------------------------------
-; NOTE: llvm-mc misencodes `sta (dp), y` and `lda (dp), y` as the
-; absolute-,Y opcodes (0x99 / 0xb9) instead of the DP-indirect-Y
-; opcodes (0x91 / 0xb1).  Use raw `.byte` for those.  Y is supplied
-; via LDY before each indirect access.
+; setjmp / longjmp use the (dp),y indirect mode (opcodes 0x91/0xb1)
+; to write through the jmp_buf pointer in $E0.  Y is set explicitly
+; before each indirect access; M=0 except where noted.
 	.globl setjmp
 setjmp:
 	sta	0xe0		; jmp_buf addr -> DP scratch

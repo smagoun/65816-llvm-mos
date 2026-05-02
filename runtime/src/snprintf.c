@@ -92,9 +92,10 @@ static void emitUDec(unsigned int n) {
 
 __attribute__((noinline))
 static void emitDec(int n) {
+    // -n on INT_MIN is signed-overflow UB; negate as unsigned.
     if (n < 0) {
         emit('-');
-        emitUDec((unsigned int)(-n));
+        emitUDec(0u - (unsigned int)n);
     } else {
         emitUDec((unsigned int)n);
     }
@@ -123,9 +124,10 @@ static void emitULong(unsigned long n) {
 
 __attribute__((noinline))
 static void emitSignedLong(long n) {
+    // See emitDec: avoid the signed-overflow UB on LONG_MIN.
     if (n < 0) {
         emit('-');
-        emitULong((unsigned long)(-n));
+        emitULong(0ul - (unsigned long)n);
     } else {
         emitULong((unsigned long)n);
     }
@@ -135,12 +137,16 @@ static void emitSignedLong(long n) {
 __attribute__((noinline))
 static void emitHex(unsigned int n, int width) {
     static const char digits[] = "0123456789abcdef";
-    char buf[5];
+    // unsigned int is 16-bit on this target -> at most 4 hex digits.
+    // Cap width to that; without it `snprintf("%08x", ...)` blew past
+    // the buf[] tail and corrupted the stack.
+    char buf[4];
+    if (width > 4) width = 4;
     int  i = 0;
     if (n == 0) {
         buf[i++] = '0';
     }
-    while (n > 0) {
+    while (n > 0 && i < 4) {
         buf[i++] = digits[n & 0xF];
         n >>= 4;
     }
@@ -278,6 +284,11 @@ static int format(const char *fmt, va_list ap) {
     if (gCur < gEnd) {
         *gCur = '\0';
     } else if (gEnd > (char *)0) {
+        // Truncated, but n > 0: overwrite the last byte with NUL so
+        // the result is a valid C string.  snprintf with n=0 sets
+        // gEnd = NULL up front so this branch correctly skips —
+        // previously it wrote `gEnd[-1]` to `buf[-1]`, clobbering
+        // memory before the buffer.
         gEnd[-1] = '\0';
     }
     return (int)gTotal;
@@ -286,7 +297,10 @@ static int format(const char *fmt, va_list ap) {
 
 int snprintf(char *buf, size_t n, const char *fmt, ...) {
     gCur   = buf;
-    gEnd   = buf + (n ? n : 0);
+    // n == 0 must NOT touch the buffer (C99 7.19.6.5).  Setting
+    // gEnd = NULL here makes both `gCur < gEnd` and `gEnd > 0`
+    // false, so no NUL terminator gets written.
+    gEnd   = n ? buf + n : (char *)0;
     gTotal = 0;
     va_list ap;
     va_start(ap, fmt);
@@ -315,7 +329,7 @@ int sprintf(char *buf, const char *fmt, ...) {
 
 int vsnprintf(char *buf, size_t n, const char *fmt, va_list ap) {
     gCur   = buf;
-    gEnd   = buf + (n ? n : 0);
+    gEnd   = n ? buf + n : (char *)0;
     gTotal = 0;
     return format(fmt, ap);
 }

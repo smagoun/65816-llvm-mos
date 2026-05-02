@@ -53,12 +53,14 @@ long atol(const char *s) {
     } else if (*s == '+') {
         s++;
     }
-    long n = 0;
+    // Parse magnitude as unsigned to avoid signed-overflow UB (e.g.
+    // "-2147483648" — the magnitude 2147483648 doesn't fit in long).
+    unsigned long u = 0;
     while (*s >= '0' && *s <= '9') {
-        n = n * 10 + (*s - '0');
+        u = u * 10 + (unsigned long)(*s - '0');
         s++;
     }
-    return sign < 0 ? -n : n;
+    return sign < 0 ? (long)(0ul - u) : (long)u;
 }
 
 

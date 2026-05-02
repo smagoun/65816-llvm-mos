@@ -30,18 +30,26 @@ W65816InstrInfo::W65816InstrInfo(const W65816Subtarget &STI)
                          W65816::ADJCALLSTACKUP),
       RI() {}
 
-// Maps IMGn to its DP address ($D0..$DE in steps of 2).  Returns -1 if
-// the reg isn't an IMG.
+// Maps IMGn to its DP address (IMG0..IMG7 at $D0..$DE, IMG8..IMG15 at
+// $C0..$CE, both in steps of 2).  Returns -1 if the reg isn't an IMG.
 static int imgDPAddr(Register R) {
   switch (R) {
-  case W65816::IMG0: return 0xD0;
-  case W65816::IMG1: return 0xD2;
-  case W65816::IMG2: return 0xD4;
-  case W65816::IMG3: return 0xD6;
-  case W65816::IMG4: return 0xD8;
-  case W65816::IMG5: return 0xDA;
-  case W65816::IMG6: return 0xDC;
-  case W65816::IMG7: return 0xDE;
+  case W65816::IMG0:  return 0xD0;
+  case W65816::IMG1:  return 0xD2;
+  case W65816::IMG2:  return 0xD4;
+  case W65816::IMG3:  return 0xD6;
+  case W65816::IMG4:  return 0xD8;
+  case W65816::IMG5:  return 0xDA;
+  case W65816::IMG6:  return 0xDC;
+  case W65816::IMG7:  return 0xDE;
+  case W65816::IMG8:  return 0xC0;
+  case W65816::IMG9:  return 0xC2;
+  case W65816::IMG10: return 0xC4;
+  case W65816::IMG11: return 0xC6;
+  case W65816::IMG12: return 0xC8;
+  case W65816::IMG13: return 0xCA;
+  case W65816::IMG14: return 0xCC;
+  case W65816::IMG15: return 0xCE;
   default: return -1;
   }
 }

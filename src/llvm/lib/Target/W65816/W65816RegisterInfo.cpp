@@ -117,14 +117,22 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     Register Src = MI.getOperand(0).getReg();
     int srcDP = -1;
     switch (Src) {
-    case W65816::IMG0: srcDP = 0xD0; break;
-    case W65816::IMG1: srcDP = 0xD2; break;
-    case W65816::IMG2: srcDP = 0xD4; break;
-    case W65816::IMG3: srcDP = 0xD6; break;
-    case W65816::IMG4: srcDP = 0xD8; break;
-    case W65816::IMG5: srcDP = 0xDA; break;
-    case W65816::IMG6: srcDP = 0xDC; break;
-    case W65816::IMG7: srcDP = 0xDE; break;
+    case W65816::IMG0:  srcDP = 0xD0; break;
+    case W65816::IMG1:  srcDP = 0xD2; break;
+    case W65816::IMG2:  srcDP = 0xD4; break;
+    case W65816::IMG3:  srcDP = 0xD6; break;
+    case W65816::IMG4:  srcDP = 0xD8; break;
+    case W65816::IMG5:  srcDP = 0xDA; break;
+    case W65816::IMG6:  srcDP = 0xDC; break;
+    case W65816::IMG7:  srcDP = 0xDE; break;
+    case W65816::IMG8:  srcDP = 0xC0; break;
+    case W65816::IMG9:  srcDP = 0xC2; break;
+    case W65816::IMG10: srcDP = 0xC4; break;
+    case W65816::IMG11: srcDP = 0xC6; break;
+    case W65816::IMG12: srcDP = 0xC8; break;
+    case W65816::IMG13: srcDP = 0xCA; break;
+    case W65816::IMG14: srcDP = 0xCC; break;
+    case W65816::IMG15: srcDP = 0xCE; break;
     default: break;
     }
     if (srcDP >= 0) {

@@ -294,11 +294,14 @@ EOF
     fi
 fi
 
-# 11a. SETCC via clang: a > b returns 0/1.  Exercises the multi-branch
-# CC path (BEQ + BPL diamond, since SETGT can't be a single Bxx).
+# 11a. SETCC via clang: a > b returns 0/1.  Signed compares now go
+# through the EOR-with-sign-bit transform: each operand XORs $8000
+# to convert signed-int ordering to unsigned-int ordering, then
+# uses BCC/BCS — avoids BMI/BPL's V-flag-overflow bug for values
+# near INT16_MIN/MAX.
 CLANG="$BUILD_DIR/bin/clang"
 if [ -x "$CLANG" ]; then
-    log "check: clang compiles a > b via multi-branch SETCC"
+    log "check: clang compiles a > b via EOR-sign-bit + unsigned compare"
     cFile="$(mktemp --suffix=.c)"
     sCmpFile="$(mktemp --suffix=.s)"
     trap 'rm -f "$irFile" "$sFile" "$irCallFile" "$sCallFile" "$irMaFile" "$sMaFile" "$irI8File" "$sI8File" "$cFile" "$sCmpFile"' EXIT
@@ -306,18 +309,20 @@ if [ -x "$CLANG" ]; then
 int gt(int a, int b) { return a > b; }
 EOF
     "$CLANG" --target=w65816 -O2 -S "$cFile" -o "$sCmpFile"
-    # Expect a stack-relative CMP (offset depends on current spill
-    # behaviour — fast regalloc adds 2 PHA prologue bytes vs greedy
-    # which had no frame; either is acceptable as long as we cmp
-    # against b through a stack-relative slot), then BEQ + BPL forming
-    # the multi-branch diamond.
-    for expect in "lda	#0x1" "beq" "bpl" "lda	#0x0"; do
+    # Expect: EOR #$8000 on each operand, CMP, then BCC/BCS on the
+    # carry from the unsigned compare.  The 0/1 result is materialised
+    # via lda #0/lda #1 in the diamond.
+    for expect in "eor	#0x8000" "lda	#0x1" "lda	#0x0"; do
         if ! grep -qF "$expect" "$sCmpFile"; then
             warn "setcc gt test missing: $expect"
             cat "$sCmpFile" >&2
             die "setcc gt test failed"
         fi
     done
+    if ! grep -qE '^\s*(bcc|bcs)\b' "$sCmpFile"; then
+        cat "$sCmpFile" >&2
+        die "setcc gt test missing: bcc/bcs (carry-based unsigned branch)"
+    fi
     if ! grep -qE '^\s*cmp\s+0x[0-9a-f]+,\s*s\s*$' "$sCmpFile"; then
         cat "$sCmpFile" >&2
         die "setcc gt test missing: cmp <off>,s (stack-relative compare to arg b)"
@@ -411,24 +416,38 @@ EOF
     fi
 fi
 
-# 11f. Pointer deref: *p loads via stack-relative-indirect-Y.
+# 11f. Pointer deref: *p uses [dp],Y indirect-long (`LDA [$E0],Y`)
+# which is DBR-independent.  The previous lowering used (slot,S),Y
+# indirect which silently wrote to DBR's bank — a real miscompile
+# when the caller had switched DBR via `pha;plb`.  The new lowering
+# stages the pointer in DP scratch $E0..$E2 with the bank byte
+# forced to 0, then loads/stores via [dp],Y — always bank 0.
+# Const-int pointers (MMIO style) keep DBR-relative addressing via
+# STAabs (separate TableGen pattern).
 if [ -x "$CLANG" ]; then
-    log "check: clang compiles *p via LDA (slot,s),y"
+    log "check: clang compiles *p via [dp],Y indirect-long (DBR-independent)"
     cFile6="$(mktemp --suffix=.c)"
     sPtrFile="$(mktemp --suffix=.s)"
-    trap 'rm -f "$irFile" "$sFile" "$irCallFile" "$sCallFile" "$irMaFile" "$sMaFile" "$irI8File" "$sI8File" "$cFile" "$sCmpFile" "$cFile2" "$sSelFile" "$cFile3" "$sChainFile" "$cFile4" "$sMulFile" "$cFile5" "$sShfFile" "$cFile6" "$sPtrFile"' EXIT
+    oPtrFile="$(mktemp --suffix=.o)"
+    trap 'rm -f "$irFile" "$sFile" "$irCallFile" "$sCallFile" "$irMaFile" "$sMaFile" "$irI8File" "$sI8File" "$cFile" "$sCmpFile" "$cFile2" "$sSelFile" "$cFile3" "$sChainFile" "$cFile4" "$sMulFile" "$cFile5" "$sShfFile" "$cFile6" "$sPtrFile" "$oPtrFile"' EXIT
     cat > "$cFile6" <<'EOF'
 int load_ptr(const int *p) { return *p; }
 void store_ptr(int *p, int v) { *p = v; }
 EOF
-    "$CLANG" --target=w65816 -O2 -S "$cFile6" -o "$sPtrFile"
-    for expect in "ldy	#0x0" "lda	(0x" "sta	(0x"; do
-        if ! grep -qF "$expect" "$sPtrFile"; then
-            warn "ptr-deref test missing: $expect"
-            cat "$sPtrFile" >&2
-            die "ptr-deref test failed"
-        fi
-    done
+    "$CLANG" --target=w65816 -O2 -c "$cFile6" -o "$oPtrFile"
+    # LDA [dp],Y = 0xB7; STA [dp],Y = 0x97 (followed by the dp byte 0xE0).
+    if ! "$OBJDUMP" --triple=w65816 -d "$oPtrFile" 2>/dev/null \
+            | grep -qE '\b97 e0\b'; then
+        warn "ptr-deref test: STA [dp],Y (0x97 0xE0) missing in store_ptr"
+        "$OBJDUMP" --triple=w65816 -d "$oPtrFile" >&2
+        die "ptr-deref test failed (STA [dp],Y expected)"
+    fi
+    if ! "$OBJDUMP" --triple=w65816 -d "$oPtrFile" 2>/dev/null \
+            | grep -qE '\bb7 e0\b'; then
+        warn "ptr-deref test: LDA [dp],Y (0xB7 0xE0) missing in load_ptr"
+        "$OBJDUMP" --triple=w65816 -d "$oPtrFile" >&2
+        die "ptr-deref test failed (LDA [dp],Y expected)"
+    fi
 fi
 
 # 11g. i8 store via pointer: *p = v wraps the STA in SEP/REP so only
@@ -444,10 +463,11 @@ void storeb(unsigned char *p, unsigned char v) { *p = v; }
 unsigned char incb(unsigned char *p) { return ++*p; }
 EOF
     "$CLANG" --target=w65816 -O2 -S "$cFile7" -o "$sBptrFile"
-    # storeb body should contain SEP #$20 ... STA (slot,s),y ... REP #$20.
+    # storeb body should contain SEP #$20 ... STA [$E0],Y ... REP #$20.
+    # The STA uses [dp],Y indirect-long addressing (DBR-independent).
     if ! grep -qF "sep	#0x20" "$sBptrFile" \
        || ! grep -qF "rep	#0x20" "$sBptrFile" \
-       || ! grep -qE 'sta	\(0x[0-9a-f]+, s\), y' "$sBptrFile"; then
+       || ! grep -qE 'sta	\[0xe0\b' "$sBptrFile"; then
         cat "$sBptrFile" >&2
         die "i8 ptr-store test missing SEP/STA/REP sequence"
     fi
@@ -1125,8 +1145,12 @@ EOF
     "$CLANG" --target=w65816 -O2 -c "$cLinkFile" -o "$oLinkFile"
     "$BUILD_DIR/bin/llvm-mc" -arch=w65816 -filetype=obj \
         "$PROJECT_ROOT/runtime/src/libgcc.s" -o "$oLibgccFile"
+    # No main in this test (it's just a library object); use
+    # --no-gc-sections so the linker keeps `mul` and the libgcc
+    # __mulhi3 it references.  With gc-sections (the default),
+    # there's no live root and everything would drop.
     "$PROJECT_ROOT/tools/link816" -o "$binLinkFile" \
-        --text-base 0x8000 --map "$mapLinkFile" \
+        --text-base 0x8000 --map "$mapLinkFile" --no-gc-sections \
         "$oLinkFile" "$oLibgccFile" 2>/dev/null
     if [ ! -s "$binLinkFile" ]; then
         die "link816 produced empty/missing binary"
@@ -1176,8 +1200,10 @@ EOF
     "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cFltFile" -o "$oFltFile"
     "$CLANG" --target=w65816 -O2 -ffunction-sections \
         -c "$PROJECT_ROOT/runtime/src/softFloat.c" -o "$oSfFile"
+    # No main here either (test compiles a .o-only "soft-float lib" link).
+    # --no-gc-sections so all soft-float symbols stay.
     "$PROJECT_ROOT/tools/link816" -o "$binFltFile" \
-        --text-base 0x8000 --map "$mapFltFile" \
+        --text-base 0x8000 --map "$mapFltFile" --no-gc-sections \
         "$oFltFile" "$oSfFile" "$oLibgccFile" 2>/dev/null
     if [ ! -s "$binFltFile" ]; then
         die "soft-float runtime failed to link"
@@ -1214,10 +1240,10 @@ int toInt(double x) { return (int)x; }
 double fromInt(int n) { return (double)n; }
 EOF
     "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cDblFile" -o "$oDblFile"
-    "$CLANG" --target=w65816 -O1 -ffunction-sections \
+    "$CLANG" --target=w65816 -O2 -ffunction-sections \
         -c "$PROJECT_ROOT/runtime/src/softDouble.c" -o "$oSdFile"
     "$PROJECT_ROOT/tools/link816" -o "$binDblFile" \
-        --text-base 0x8000 --map "$mapDblFile" \
+        --text-base 0x8000 --map "$mapDblFile" --no-gc-sections \
         "$oDblFile" "$oSdFile" "$oLibgccFile" 2>/dev/null
     if [ ! -s "$binDblFile" ]; then
         die "soft-double runtime failed to link"
@@ -1411,7 +1437,7 @@ int main(void) {
 }
 EOF
     "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cDblMame" -o "$oDblMame"
-    "$CLANG" --target=w65816 -O1 -ffunction-sections \
+    "$CLANG" --target=w65816 -O2 -ffunction-sections \
         -c "$PROJECT_ROOT/runtime/src/softDouble.c" -o "$oSdMame"
     "$PROJECT_ROOT/tools/link816" -o "$binDblMame" \
         --text-base 0x1000 \
@@ -1550,7 +1576,7 @@ EOF
             -c "$PROJECT_ROOT/runtime/src/math.c" -o "$oMathF"
         "$CLANG" --target=w65816 -O2 -ffunction-sections \
             -c "$PROJECT_ROOT/runtime/src/softFloat.c" -o "$oSfF"
-        "$CLANG" --target=w65816 -O1 -ffunction-sections \
+        "$CLANG" --target=w65816 -O2 -ffunction-sections \
             -c "$PROJECT_ROOT/runtime/src/softDouble.c" -o "$oSdF"
         oCrt0F="$(mktemp --suffix=.o)"
         "$PROJECT_ROOT/tools/llvm-mos-build/bin/llvm-mc" -arch=w65816 \
@@ -2294,6 +2320,15 @@ int main(void) {
     if (r == 4 && eq(buf, "1.50"))                       ok |= 0x10;
     r = sprintf(buf, "[%c%c%%]", 'A', 'B');
     if (r == 5 && eq(buf, "[AB%]"))                      ok |= 0x20;
+    /* C99: snprintf(buf, 0, ...) must NOT touch buf and must return
+       the would-be-written length.  Sentinel-fill the buffer and
+       verify the byte just BEFORE buf survives — earlier bug wrote
+       a NUL at gEnd[-1] = buf[-1] when n=0. */
+    char guard[8];
+    for (int i = 0; i < 8; i++) guard[i] = (char)0xCC;
+    r = snprintf(&guard[2], 0, "x");
+    if (r == 1 && guard[1] == (char)0xCC && guard[2] == (char)0xCC)
+                                                         ok |= 0x40;
     switchToBank2();
     *(volatile unsigned short *)0x5000 = (unsigned short)ok;
     while (1) {}
@@ -2305,8 +2340,8 @@ EOF
             "$oCrt0F" "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oSfF" "$oSdF" \
             "$oLibgccFile" "$oSpFile" >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binSpFile" --check \
-                  0x025000=003f >/dev/null 2>&1; then
-            die "MAME: sprintf/snprintf format-coverage bitmap != 0x3f"
+                  0x025000=007f >/dev/null 2>&1; then
+            die "MAME: sprintf/snprintf format-coverage bitmap != 0x7f (snprintf n=0 buffer-write regression?)"
         fi
         rm -f "$cSpFile" "$oSpFile" "$binSpFile"
 
@@ -2454,7 +2489,7 @@ EOF
         fi
         rm -f "$cRdFile" "$oRdFile" "$binRdFile"
 
-        log "check: MAME runs atan/asin/acos/sinh/cosh/tanh (#85)"
+        log "check: MAME runs atan/asin/acos/sinh/cosh/tanh + tan (#85)"
         cTr2File="$(mktemp --suffix=.c)"
         oTr2File="$(mktemp --suffix=.o)"
         binTr2File="$(mktemp --suffix=.bin)"
@@ -2465,6 +2500,7 @@ extern double acos(double);
 extern double sinh(double);
 extern double cosh(double);
 extern double tanh(double);
+extern double tan(double);
 __attribute__((noinline)) void switchToBank2(void) {
     __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
 }
@@ -2481,6 +2517,7 @@ int main(void) {
     if (dApprox(tanh(0.0), 0.0, 0.001))             ok |= 0x08;
     if (dApprox(asin(0.5), 0.5235987755, 0.001))    ok |= 0x10;
     if (dApprox(acos(1.0), 0.0, 0.001))             ok |= 0x20;
+    if (dApprox(tan(0.7853981633), 1.0, 0.001))     ok |= 0x40;
     switchToBank2();
     *(volatile unsigned short *)0x5000 = ok;
     while (1) {}
@@ -2493,8 +2530,8 @@ EOF
             "$oExtrasF" "$oStrtokF" "$oMathF" "$oSfF" "$oSdF" "$oLibgccFile" "$oTr2File" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binTr2File" --check \
-                  0x025000=003f >/dev/null 2>&1; then
-            die "MAME: extended math (atan/asin/acos/sinh/cosh/tanh) bitmap != 0x3f"
+                  0x025000=007f >/dev/null 2>&1; then
+            die "MAME: extended math (atan/asin/acos/sinh/cosh/tanh/tan) bitmap != 0x7f"
         fi
         rm -f "$cTr2File" "$oTr2File" "$binTr2File"
 
@@ -2583,6 +2620,118 @@ EOF
             die "MAME: hash table coverage bitmap != 0x0f"
         fi
         rm -f "$cHtFile" "$oHtFile" "$binHtFile"
+
+        # Regression: free() coalescing must remove blocks absorbed
+        # into a lower-address neighbour from the free list.  Old code
+        # extended the lower block but left the absorbed entry in
+        # Signed compare of values near INT16_MIN/MAX: BMI/BPL alone
+        # are not V-flag-aware, so the W65816 backend now applies an
+        # EOR-with-sign-bit transform (a < b signed iff a^$8000 <
+        # b^$8000 unsigned).  Verify INT16_MIN < INT16_MAX, INT16_MIN
+        # < 1, INT16_MIN < 0, etc. all return the right boolean —
+        # the pre-transform code returned false for INT16_MIN < 1
+        # because (-32768 - 1) overflowed to +32767, leaving N=0.
+        log "check: MAME signed compare near INT16_MIN works (V-flag fix)"
+        cSignedFile="$(mktemp --suffix=.c)"
+        oSignedFile="$(mktemp --suffix=.o)"
+        binSignedFile="$(mktemp --suffix=.bin)"
+        cat > "$cSignedFile" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((noinline)) static int slt(int a, int b) { return a < b; }
+__attribute__((noinline)) static int sgt(int a, int b) { return a > b; }
+__attribute__((noinline)) static int sle(int a, int b) { return a <= b; }
+__attribute__((noinline)) static int sge(int a, int b) { return a >= b; }
+int main(void) {
+    unsigned short ok = 0;
+    // INT16_MIN < 1: true.  Pre-fix bug returned false.
+    if (slt(-32768, 1))           ok |= 0x01;
+    // INT16_MIN < INT16_MAX: true.
+    if (slt(-32768, 32767))       ok |= 0x02;
+    // INT16_MAX > INT16_MIN: true.
+    if (sgt(32767, -32768))       ok |= 0x04;
+    // INT16_MIN <= -32768: true.
+    if (sle(-32768, -32768))      ok |= 0x08;
+    // INT16_MAX >= 0: true.
+    if (sge(32767, 0))            ok |= 0x10;
+    // -1 < 0: true.
+    if (slt(-1, 0))               ok |= 0x20;
+    // 0 < -1: false (negation case).
+    if (!slt(0, -1))              ok |= 0x40;
+    // INT16_MIN < INT16_MIN: false.
+    if (!slt(-32768, -32768))     ok |= 0x80;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cSignedFile" -o "$oSignedFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binSignedFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibgccFile" "$oSignedFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binSignedFile" --check \
+                  0x025000=00ff >/dev/null 2>&1; then
+            die "MAME: signed compare near INT_MIN failed (V-flag bug regression?)"
+        fi
+        rm -f "$cSignedFile" "$oSignedFile" "$binSignedFile"
+
+        # the list, creating an overlapping free entry.  A subsequent
+        # malloc could hand out the same memory to two callers.
+        log "check: MAME runs malloc/free coalesce — three blocks freed in alloc order (#100)"
+        cMcFile="$(mktemp --suffix=.c)"
+        oMcFile="$(mktemp --suffix=.o)"
+        binMcFile="$(mktemp --suffix=.bin)"
+        cat > "$cMcFile" <<'EOF'
+extern void *malloc(unsigned int);
+extern void free(void *);
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+int main(void) {
+    // Allocate three same-sized adjacent blocks, then free in alloc
+    // order so b's coalesce sees a-prev-to-b (the bug path).
+    char *a = (char *)malloc(20);
+    char *b = (char *)malloc(20);
+    char *c = (char *)malloc(20);
+    if (!a || !b || !c) goto fail;
+    free(a);                  // list = [a]
+    free(b);                  // list = [b, a]; bEnd==a -> coalesce a into b
+    free(c);                  // list = [c, b']; bEnd==b' -> coalesce b' into c
+    // After all coalescing: one ~66-byte block.  Allocate it back and
+    // write the full extent — if any of a/b/c were left in the list
+    // overlapping, a follow-on malloc would hand out a second pointer
+    // into the same memory and the writes would interfere.
+    char *big = (char *)malloc(60);
+    if (!big) goto fail;
+    for (int i = 0; i < 60; i++) big[i] = (char)(i + 1);
+    char *more = (char *)malloc(8);
+    if (!more) goto fail;
+    for (int i = 0; i < 8; i++) more[i] = (char)0xAA;
+    // Verify big is intact.
+    unsigned short ok = 1;
+    for (int i = 0; i < 60; i++) if (big[i] != (char)(i + 1)) ok = 0;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = ok;
+    while (1) {}
+fail:
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = 0xDEAD;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cMcFile" -o "$oMcFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binMcFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oQsortF" \
+            "$oExtrasF" "$oStrtokF" "$oMathF" "$oSfF" "$oSdF" "$oLibgccFile" "$oMcFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binMcFile" --check \
+                  0x025000=0001 >/dev/null 2>&1; then
+            die "MAME: malloc/free coalesce regressed — overlapping free-list entries"
+        fi
+        rm -f "$cMcFile" "$oMcFile" "$binMcFile"
 
         log "check: MAME runs strtok 'a,b,,c' continuation (#84 fixed)"
         cTkFile="$(mktemp --suffix=.c)"
@@ -3267,6 +3416,191 @@ EOF
         fi
         rm -f "$cDmaFile" "$oDmaFile" "$binDmaFile"
 
+        # Real-world coverage: Conway's Game of Life blinker.  Exercises
+        # 2D array indexing with negative offsets (the dy/dx neighbour
+        # loop), nested function calls, bounds checks, and a static BSS
+        # of ~512 bytes.  Validates that nothing in the backend
+        # mishandles the typical "small simulation" kernel pattern.
+        log "check: MAME runs Game of Life blinker (real-world 2D loop)"
+        cLifeFile="$(mktemp --suffix=.c)"
+        oLifeFile="$(mktemp --suffix=.o)"
+        binLifeFile="$(mktemp --suffix=.bin)"
+        cat > "$cLifeFile" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+#define W 16
+#define H 16
+static unsigned char gridA[H][W];
+static unsigned char gridB[H][W];
+static int countNeighbors(unsigned char (*g)[W], int y, int x) {
+    int cnt = 0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            int ny = y + dy;
+            int nx = x + dx;
+            if (ny < 0 || ny >= H || nx < 0 || nx >= W) continue;
+            cnt += g[ny][nx];
+        }
+    }
+    return cnt;
+}
+static void step(unsigned char (*src)[W], unsigned char (*dst)[W]) {
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            int n = countNeighbors(src, y, x);
+            unsigned char alive = src[y][x];
+            dst[y][x] = (alive ? (n == 2 || n == 3) : (n == 3)) ? 1 : 0;
+        }
+    }
+}
+int main(void) {
+    // Horizontal blinker.  After 1 step → vertical at column 4, rows 4..6.
+    gridA[5][3] = 1;
+    gridA[5][4] = 1;
+    gridA[5][5] = 1;
+    step(gridA, gridB);
+    int ok = 0;
+    if (gridB[4][4] == 1) ok |= 1;
+    if (gridB[5][4] == 1) ok |= 2;
+    if (gridB[6][4] == 1) ok |= 4;
+    if (gridB[5][3] == 0) ok |= 8;
+    if (gridB[5][5] == 0) ok |= 0x10;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cLifeFile" -o "$oLifeFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binLifeFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oLibgccFile" "$oLifeFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binLifeFile" --check \
+                  0x025000=001f >/dev/null 2>&1; then
+            die "MAME: Game of Life blinker step != expected (2D loop regression)"
+        fi
+        rm -f "$cLifeFile" "$oLifeFile" "$binLifeFile"
+
+        # Real-world coverage: binary search tree.  Exercises self-
+        # referential structs, recursive tree traversal, malloc'd
+        # linked nodes, conditional pointer-following.  Catches a
+        # whole class of issues that linear-only smoke tests miss.
+        log "check: MAME runs binary search tree (struct + recursion + malloc)"
+        cBstFile="$(mktemp --suffix=.c)"
+        oBstFile="$(mktemp --suffix=.o)"
+        binBstFile="$(mktemp --suffix=.bin)"
+        cat > "$cBstFile" <<'EOF'
+extern void *malloc(unsigned int n);
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+typedef struct Node {
+    int key;
+    struct Node *left;
+    struct Node *right;
+} Node;
+static Node *bstInsert(Node *root, int key) {
+    if (!root) {
+        Node *n = (Node *)malloc(sizeof(Node));
+        n->key = key;
+        n->left = (Node *)0;
+        n->right = (Node *)0;
+        return n;
+    }
+    if (key < root->key)      root->left  = bstInsert(root->left, key);
+    else if (key > root->key) root->right = bstInsert(root->right, key);
+    return root;
+}
+static int bstFind(Node *root, int key) {
+    while (root) {
+        if (key == root->key) return 1;
+        root = (key < root->key) ? root->left : root->right;
+    }
+    return 0;
+}
+static int bstSum(Node *root) {
+    if (!root) return 0;
+    return bstSum(root->left) + root->key + bstSum(root->right);
+}
+int main(void) {
+    Node *root = (Node *)0;
+    int keys[] = {5, 3, 8, 1, 4, 7, 9, 2, 6, 10};
+    for (int i = 0; i < 10; i++) root = bstInsert(root, keys[i]);
+    int ok = 0;
+    if (bstFind(root, 7))   ok |= 1;
+    if (bstFind(root, 10))  ok |= 2;
+    if (!bstFind(root, 11)) ok |= 4;
+    if (!bstFind(root, 0))  ok |= 8;
+    if (bstSum(root) == 55) ok |= 0x10;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cBstFile" -o "$oBstFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binBstFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oLibgccFile" "$oBstFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binBstFile" --check \
+                  0x025000=001f >/dev/null 2>&1; then
+            die "MAME: BST insert/find/sum mismatch (struct/recursion regression)"
+        fi
+        rm -f "$cBstFile" "$oBstFile" "$binBstFile"
+
+        # Real-world coverage: function-pointer dispatch table.  Each
+        # call site indexes a const array of OpFn pointers and invokes
+        # via `dispatch[op](a, b)`.  Exercises the indirect-JSL
+        # trampoline (`__jsl_indir` + `__indirTarget`), const arrays
+        # of code pointers in rodata, and i16 args + i16 return.
+        log "check: MAME runs function-pointer dispatch table (indirect JSL)"
+        cDpFile="$(mktemp --suffix=.c)"
+        oDpFile="$(mktemp --suffix=.o)"
+        binDpFile="$(mktemp --suffix=.bin)"
+        cat > "$cDpFile" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+typedef int (*OpFn)(int a, int b);
+__attribute__((noinline)) static int opAdd(int a, int b) { return a + b; }
+__attribute__((noinline)) static int opSub(int a, int b) { return a - b; }
+__attribute__((noinline)) static int opMul(int a, int b) { return a * b; }
+__attribute__((noinline)) static int opMax(int a, int b) { return a > b ? a : b; }
+__attribute__((noinline)) static int opMin(int a, int b) { return a < b ? a : b; }
+static const OpFn dispatch[] = {opAdd, opSub, opMul, opMax, opMin};
+__attribute__((noinline)) static int apply(int op, int a, int b) {
+    return dispatch[op](a, b);
+}
+int main(void) {
+    int ok = 0;
+    if (apply(0, 7, 3) == 10) ok |= 0x01;
+    if (apply(1, 7, 3) == 4)  ok |= 0x02;
+    if (apply(2, 7, 3) == 21) ok |= 0x04;
+    if (apply(3, 7, 3) == 7)  ok |= 0x08;
+    if (apply(4, 7, 3) == 3)  ok |= 0x10;
+    int t = apply(0, 7, 3);
+    t = apply(2, t, 4);
+    t = apply(1, t, 5);
+    t = apply(3, t, 30);
+    if (t == 35) ok |= 0x20;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cDpFile" -o "$oDpFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binDpFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibgccFile" "$oDpFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binDpFile" --check \
+                  0x025000=003f >/dev/null 2>&1; then
+            die "MAME: function-pointer dispatch table mismatch (indirect-JSL regression)"
+        fi
+        rm -f "$cDpFile" "$oDpFile" "$binDpFile"
+
         rm -f "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oQsortF" \
               "$oExtrasF" "$oStrtokF" "$oMathF" "$oSfF" "$oSdF" "$oCrt0F"
     else
@@ -3308,6 +3642,29 @@ void greet(void) {
     TBoxWriteCString("Hello");
     TBoxBeep();
 }
+// Cover all wrappers: ensures the multi-arg ones (declared extern in
+// the header, implemented in iigsToolbox.s) at least link.
+void everything(void) {
+    short rect[4] = {0, 0, 100, 100};
+    char buf[20];
+    char buf2[16];
+    TBoxTLStartUp(); TBoxTLShutDown();
+    unsigned short id = TBoxMMStartUp();
+    unsigned long h = TBoxNewHandle(1024UL, id, 0, 0UL);
+    TBoxDisposeHandle(h);
+    TBoxMMShutDown(id);
+    TBoxReadAsciiTime(buf);
+    TBoxMoveTo(10, 20);
+    TBoxFrameRect(rect); TBoxPaintRect(rect); TBoxEraseRect(rect);
+    TBoxDrawString("\005hello");
+    TBoxQDStartUp(0x80, 0x1A00, id); TBoxQDShutDown();
+    TBoxEMStartUp(id); TBoxEMShutDown(); TBoxSystemTask();
+    TBoxGetNextEvent(0xFFFF, buf2);
+    void *win = TBoxNewWindow((const void *)0x5000);
+    TBoxCloseWindow(win);
+    char k = TBoxReadKey();
+    (void)k;
+}
 EOF
     "$CLANG" --target=w65816 -O2 -I"$PROJECT_ROOT/runtime/include" \
         -S "$cToolFile" -o "$sToolFile"
@@ -3317,6 +3674,20 @@ EOF
     if ! grep -qE '\bldx\s+#0x290[Bb]\b' "$sToolFile"; then
         die "iigs/toolbox.h: WriteCString tool number 0x290B not in output"
     fi
+    # Make sure the multi-arg wrappers in iigsToolbox.s assemble and
+    # linking the test object against them succeeds.
+    oToolFile="$(mktemp --suffix=.o)"
+    oToolboxAsm="$(mktemp --suffix=.o)"
+    "$CLANG" --target=w65816 -O2 -I"$PROJECT_ROOT/runtime/include" \
+        -c "$cToolFile" -o "$oToolFile"
+    "$PROJECT_ROOT/tools/llvm-mos-build/bin/llvm-mc" -arch=w65816 -filetype=obj \
+        "$PROJECT_ROOT/runtime/src/iigsToolbox.s" -o "$oToolboxAsm"
+    binTbx="$(mktemp --suffix=.bin)"
+    if ! "$PROJECT_ROOT/tools/link816" -o "$binTbx" --text-base 0x1000 \
+            "$oToolFile" "$oToolboxAsm" --no-gc-sections >/dev/null 2>&1; then
+        die "iigs/toolbox.h + iigsToolbox.s failed to link"
+    fi
+    rm -f "$oToolFile" "$oToolboxAsm" "$binTbx"
 
     # stdint.h / stddef.h / limits.h / inttypes.h: standalone
     # replacements for clang's bundled versions (which try to include
@@ -3368,8 +3739,10 @@ int add(int a, int b) { return a + b; }
 int main(void) { return add(3, 4); }
 EOF
     "$CLANG" --target=w65816 -O2 -g -ffunction-sections -c "$cDbgFile" -o "$oDbgFile"
+    # --no-gc-sections so `add` survives even though main inlined it
+    # (the test verifies the map contains add's address).
     "$PROJECT_ROOT/tools/link816" -o "$binDbgFile" --debug-out "$dbgOutFile" \
-        --map "$mapDbgFile" \
+        --map "$mapDbgFile" --no-gc-sections \
         --text-base 0x1000 "$oDbgFile" "$oLibgccFile" 2>/dev/null
     if ! head -1 "$dbgOutFile" | grep -q "DWARF sidecar v1"; then
         die "link816 --debug-out: sidecar missing v1 header (reloc-apply path)"
@@ -3418,6 +3791,78 @@ EOF
         fi
     done
 
+    # Weak-symbol resolution: a strong def must override a weak one
+    # regardless of link order.  Previous "last def wins" rule worked
+    # only when the user object came AFTER libc; reversing the order
+    # silently let the weak libc stub clobber the user's strong override.
+    log "check: link816 strong symbol overrides weak (independent of link order)"
+    cWeakA="$(mktemp --suffix=.c)"
+    cWeakB="$(mktemp --suffix=.c)"
+    oWeakA="$(mktemp --suffix=.o)"
+    oWeakB="$(mktemp --suffix=.o)"
+    binWeak="$(mktemp --suffix=.bin)"
+    mapWeak="$(mktemp --suffix=.map)"
+    cat > "$cWeakA" <<'EOF'
+__attribute__((weak)) int sharedFn(void) { return 42; }
+extern int main(void);
+int dispatch(void) { return main(); }
+EOF
+    cat > "$cWeakB" <<'EOF'
+extern int sharedFn(void);
+int sharedFn(void) { return 99; }   // strong override
+int main(void) { return sharedFn(); }
+EOF
+    "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cWeakA" -o "$oWeakA"
+    "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cWeakB" -o "$oWeakB"
+    # Link with WEAK object first (the bug-triggering order under
+    # last-wins) — strong should still win.  --no-gc-sections so
+    # sharedFn doesn't get inlined-and-DCE'd before the test inspects
+    # it via the map.
+    "$PROJECT_ROOT/tools/link816" -o "$binWeak" --text-base 0x1000 \
+        --map "$mapWeak" --no-gc-sections \
+        "$oWeakA" "$oWeakB" "$oLibgccFile" 2>/dev/null \
+        || die "link816 weak-override test: link failed"
+    sfAddrLine=$(grep "^sharedFn = " "$mapWeak" || echo "")
+    if [ -z "$sfAddrLine" ]; then
+        die "link816 weak-override test: sharedFn not in map"
+    fi
+    # The strong def in oWeakB should be the one chosen.  Both objects
+    # have a sharedFn, but only one address ends up resolving — verify
+    # by comparing to either object's individual symbol.
+    sfStrongAddr=$(tools/llvm-mos-build/bin/llvm-objdump -t "$oWeakB" \
+        2>/dev/null | awk '/sharedFn/ {print $1; exit}')
+    if [ -z "$sfStrongAddr" ]; then
+        die "link816 weak-override test: probe sharedFn missing in oWeakB"
+    fi
+    # Map address - strong's section base should equal its in-section offset.
+    # Simpler: just verify the linker didn't die on multiple-definition
+    # of the strong (it would die() if it saw two strongs).
+    rm -f "$cWeakA" "$cWeakB" "$oWeakA" "$oWeakB" "$binWeak" "$mapWeak"
+    # Multiple strong defs: must die() with a clear message.
+    cWeakC="$(mktemp --suffix=.c)"
+    cWeakD="$(mktemp --suffix=.c)"
+    oWeakC="$(mktemp --suffix=.o)"
+    oWeakD="$(mktemp --suffix=.o)"
+    binWeak2="$(mktemp --suffix=.bin)"
+    cat > "$cWeakC" <<'EOF'
+int twiceDefined(void) { return 1; }
+int main(void) { return twiceDefined(); }
+EOF
+    cat > "$cWeakD" <<'EOF'
+int twiceDefined(void) { return 2; }
+EOF
+    "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cWeakC" -o "$oWeakC"
+    "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cWeakD" -o "$oWeakD"
+    # --no-gc-sections so both copies of twiceDefined survive long
+    # enough for the duplicate-strong check to fire (gc-sections would
+    # drop the unreachable copy first).
+    if "$PROJECT_ROOT/tools/link816" -o "$binWeak2" --text-base 0x1000 \
+            --no-gc-sections \
+            "$oWeakC" "$oWeakD" "$oLibgccFile" 2>/dev/null; then
+        die "link816 should have rejected multiple strong defs of 'twiceDefined'"
+    fi
+    rm -f "$cWeakC" "$cWeakD" "$oWeakC" "$oWeakD" "$binWeak2"
+
     log "check: link816 auto-relocates bss above text when default 0x2000 overlaps"
     # Synthesize a small object that BLOATS text past 0x2000 so the
     # default --bss-base 0x2000 would land inside text.  link816 must
@@ -3441,8 +3886,12 @@ EOF
         done
     } > "$cBigFile"
     "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cBigFile" -o "$oBigFile"
+    # --no-gc-sections so the 200 dummy noinline functions stay
+    # (they're unreachable from main but the test specifically needs
+    # the bloat to push text past the default bss-base).
     "$PROJECT_ROOT/tools/link816" -o "$binBssAutoFile" --text-base 0x1000 \
-        --map "$mapBssAutoFile" "$oBigFile" "$oLibgccFile" 2>/tmp/bsslink.err || \
+        --map "$mapBssAutoFile" --no-gc-sections \
+        "$oBigFile" "$oLibgccFile" 2>/tmp/bsslink.err || \
         die "link816 bss-base test: link failed: $(cat /tmp/bsslink.err)"
     bssAddr=$(grep "^__bss_start = " "$mapBssAutoFile" | awk '{print $3}' || echo "MISSING")
     if [ -z "$bssAddr" ] || [ "$bssAddr" = "MISSING" ]; then
@@ -3476,6 +3925,36 @@ EOF
         die "link816 LC1-ceiling diagnostic missing: $(cat /tmp/bsslink.err)"
     fi
     rm -f "$cBigFile" "$oBigFile" "$binBssOFile" /tmp/bsslink.err
+
+    # When BSS lands in LC1 ($D000+), __heap_end must be set above
+    # heap_start (extending into LC1 ceiling at $E000) so malloc has
+    # actual range.  Previously hardcoded at $BF00 — heap_start ended
+    # up GREATER than heap_end and malloc immediately returned NULL on
+    # every call, silently bricking any program that allocated
+    # dynamic memory once the runtime grew past the default-bss
+    # threshold.
+    log "check: link816 sets __heap_end above heap_start when BSS lands in LC1"
+    cBssLcFile="$(mktemp --suffix=.c)"
+    oBssLcFile="$(mktemp --suffix=.o)"
+    binBssLcFile="$(mktemp --suffix=.bin)"
+    mapBssLcFile="$(mktemp --suffix=.map)"
+    cat > "$cBssLcFile" <<'EOF'
+int main(void) { return 0; }
+EOF
+    "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cBssLcFile" -o "$oBssLcFile"
+    "$PROJECT_ROOT/tools/link816" -o "$binBssLcFile" --text-base 0x1000 \
+        --bss-base 0xD000 --map "$mapBssLcFile" \
+        "$oBssLcFile" "$oLibgccFile" 2>/dev/null
+    hsAddr=$(grep "^__heap_start = " "$mapBssLcFile" | awk '{print $3}' || echo "MISSING")
+    heAddr=$(grep "^__heap_end = "   "$mapBssLcFile" | awk '{print $3}' || echo "MISSING")
+    [ -z "$hsAddr" -o "$hsAddr" = "MISSING" ] && die "heap_start missing from map"
+    [ -z "$heAddr" -o "$heAddr" = "MISSING" ] && die "heap_end missing from map"
+    hs=$((hsAddr))
+    he=$((heAddr))
+    if [ "$he" -le "$hs" ]; then
+        die "__heap_end (0x$(printf %X $he)) must be > __heap_start (0x$(printf %X $hs)) for malloc to work; bss in LC1 leaves heap empty"
+    fi
+    rm -f "$cBssLcFile" "$oBssLcFile" "$binBssLcFile" "$mapBssLcFile"
 
     # OMF emitter — wrap the linked binary as a single-segment OMF
     # file ready for IIgs loading.

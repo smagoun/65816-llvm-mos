@@ -142,11 +142,13 @@ float fmodf(float x, float y) {
 double sqrt(double x) {
     uint64_t b;
     __builtin_memcpy(&b, &x, sizeof(b));
-    if (b & ((uint64_t)1 << 63)) {
-        return 0.0 / 0.0;  // NaN for negatives (well, -0.0 returns 0)
+    // Check zero first (positive or negative) — IEEE-754 says
+    // sqrt(+0)=+0 and sqrt(-0)=-0; both lower 63 bits are zero.
+    if ((b & ~((uint64_t)1 << 63)) == 0) {
+        return x;
     }
-    if (b == 0) {
-        return 0.0;
+    if (b & ((uint64_t)1 << 63)) {
+        return 0.0 / 0.0;  // NaN for negatives
     }
     // Initial guess: halve the exponent.  IEEE-754 trick gives a
     // surprisingly good starting point — within 2x of the true value.
@@ -188,12 +190,16 @@ double pow(double x, double y) {
         return 0.0;  // non-integer, non-0.5 y not supported yet
     }
     // y is a whole number; convert via __fixdfsi.  Range -32768..32767
-    // covers any practical exponent.
-    int n = (int)yi;
+    // covers any practical exponent.  Use unsigned for the magnitude
+    // to avoid signed-overflow UB on INT_MIN.
+    int sn = (int)yi;
     int neg = 0;
-    if (n < 0) {
+    unsigned int n;
+    if (sn < 0) {
         neg = 1;
-        n = -n;
+        n = 0u - (unsigned int)sn;
+    } else {
+        n = (unsigned int)sn;
     }
     double r = 1.0;
     double base = x;
@@ -268,6 +274,15 @@ double cos(double x) {
 }
 
 
+// tan(x) = sin(x) / cos(x).  No special handling for poles at pi/2
+// + n*pi (where cos(x) == 0): the soft-double divide returns +/-Inf,
+// which is the IEEE-754-correct answer.  Accuracy follows sin/cos
+// (~1e-6) but degrades fast as |x| approaches a pole.
+double tan(double x) {
+    return sin(x) / cos(x);
+}
+
+
 float sinf(float x) {
     return (float)sin((double)x);
 }
@@ -275,6 +290,11 @@ float sinf(float x) {
 
 float cosf(float x) {
     return (float)cos((double)x);
+}
+
+
+float tanf(float x) {
+    return (float)tan((double)x);
 }
 
 
@@ -321,8 +341,13 @@ float expf(float x) {
 double log(double x) {
     uint64_t b;
     __builtin_memcpy(&b, &x, sizeof(b));
-    if (b == 0 || (b & ((uint64_t)1 << 63))) {
-        return 0.0 / 0.0;  // log(0) = -inf, log(neg) = NaN; return NaN
+    // log(±0) = -Infinity (pole error).  Mask off the sign bit when
+    // testing for zero so -0.0 lands here instead of the negative path.
+    if ((b & ~((uint64_t)1 << 63)) == 0) {
+        return -1.0 / 0.0;
+    }
+    if (b & ((uint64_t)1 << 63)) {
+        return 0.0 / 0.0;  // log(negative) = NaN (domain error)
     }
     int e = (int)((b >> 52) & 0x7FF) - 1023;
     // Force the exponent field to 1023 so m lands in [1, 2).

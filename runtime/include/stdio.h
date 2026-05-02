@@ -19,6 +19,8 @@ int  snprintf(char *buf, size_t n, const char *fmt, ...);
 int  vsprintf(char *buf, const char *fmt, va_list ap);
 int  vsnprintf(char *buf, size_t n, const char *fmt, va_list ap);
 int  fprintf(FILE *stream, const char *fmt, ...);
+int  vfprintf(FILE *stream, const char *fmt, va_list ap);
+void perror(const char *prefix);
 int  fputc(int c, FILE *stream);
 int  fputs(const char *s, FILE *stream);
 int  fflush(FILE *stream);

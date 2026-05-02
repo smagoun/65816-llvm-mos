@@ -29,7 +29,9 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -89,6 +91,10 @@ static constexpr uint16_t SHN_ABS    = 0xFFF1;
 static constexpr uint16_t SHN_COMMON = 0xFFF2;
 
 inline uint8_t  ELF32_ST_TYPE(uint8_t i) { return i & 0x0F; }
+inline uint8_t  ELF32_ST_BIND(uint8_t i) { return (i >> 4) & 0x0F; }
+static constexpr uint8_t STB_LOCAL  = 0;
+static constexpr uint8_t STB_GLOBAL = 1;
+static constexpr uint8_t STB_WEAK   = 2;
 
 static constexpr uint8_t STT_NOTYPE  = 0;
 static constexpr uint8_t STT_OBJECT  = 1;
@@ -156,6 +162,7 @@ struct Symbol {
     uint32_t    value;     // st_value
     uint16_t    shndx;
     uint8_t     type;      // STT_*
+    uint8_t     bind;      // STB_LOCAL / STB_GLOBAL / STB_WEAK
 };
 
 struct Reloc {
@@ -240,6 +247,7 @@ struct InputObject {
             symbols[i].value = sym.st_value;
             symbols[i].shndx = sym.st_shndx;
             symbols[i].type  = ELF32_ST_TYPE(sym.st_info);
+            symbols[i].bind  = ELF32_ST_BIND(sym.st_info);
         }
 
         // Walk RELA sections; index by their target section (sh_info).
@@ -348,6 +356,101 @@ struct Linker {
     uint32_t textBase   = 0x8000;
     uint32_t rodataBase = 0;
     uint32_t bssBase    = 0x2000;
+    bool     gcSections = true;
+
+    // Per-section identity: (object index, section index within obj).
+    using SecID = std::pair<size_t, uint32_t>;
+    std::set<SecID>                liveSecs;
+    std::map<std::string, SecID>   symToSection;
+
+    // Build the "global symbol name -> (objIdx, secIdx) where defined"
+    // map.  Honors weak vs strong: strong def overrides weak; first
+    // weak-only def wins.  Used by computeLiveSet() to follow cross-
+    // object reloc references back to their defining section.
+    void buildSymToSection() {
+        std::map<std::string, bool> strongSeen;
+        for (size_t fi = 0; fi < objs.size(); ++fi) {
+            const auto &obj = *objs[fi];
+            for (const Symbol &sym : obj.symbols) {
+                if (sym.name.empty()) continue;
+                if (sym.bind == STB_LOCAL) continue;
+                if (sym.shndx == SHN_UNDEF || sym.shndx == SHN_ABS ||
+                    sym.shndx == SHN_COMMON ||
+                    sym.shndx >= obj.sections.size())
+                    continue;
+                bool thisStrong = (sym.bind != STB_WEAK);
+                auto sit = strongSeen.find(sym.name);
+                if (sit == strongSeen.end()) {
+                    symToSection[sym.name] = {fi, sym.shndx};
+                    strongSeen[sym.name] = thisStrong;
+                } else if (thisStrong && !sit->second) {
+                    symToSection[sym.name] = {fi, sym.shndx};
+                    sit->second = true;
+                }
+            }
+        }
+    }
+
+    // Compute the live-section set via BFS from roots (entry point,
+    // init_array sections — crt0 walks them at runtime).  Without
+    // gc-sections, every section is implicitly live.
+    void computeLiveSet() {
+        if (!gcSections) return;
+        buildSymToSection();
+        std::vector<SecID> work;
+        auto markLive = [&](SecID s) {
+            if (liveSecs.insert(s).second) work.push_back(s);
+        };
+        // Roots: entry symbols.  __start is the canonical crt0 entry;
+        // also keep main (crt0 calls it) and __indirTarget (used by
+        // __jsl_indir).  Plus any defined symbol whose name starts
+        // with __ (linker-defined globals like __heap_start are also
+        // synthesized but their section refs follow naturally).
+        for (const char *root : {"__start", "_start", "main",
+                                 "__indirTarget", "__jsl_indir"}) {
+            auto it = symToSection.find(root);
+            if (it != symToSection.end()) markLive(it->second);
+        }
+        // crt0's init-loop walks .init_array via the linker-defined
+        // boundary symbols __init_array_start/_end.  All init_array
+        // sections must therefore be considered live.  Same for
+        // .fini_array if any object provides it.
+        for (size_t fi = 0; fi < objs.size(); ++fi) {
+            for (uint32_t idx : objs[fi]->sectionsByKind("init_array"))
+                markLive({fi, idx});
+        }
+        // BFS: each live section's relocs reference symbols whose
+        // defining sections are in turn live.  Local refs via section
+        // symbols (STT_SECTION) resolve within the same object.
+        for (size_t i = 0; i < work.size(); ++i) {
+            SecID cur = work[i];
+            const auto &obj = *objs[cur.first];
+            auto relIt = obj.relocs.find(cur.second);
+            if (relIt == obj.relocs.end()) continue;
+            for (const Reloc &r : relIt->second) {
+                if (r.symIdx >= obj.symbols.size()) continue;
+                const Symbol &sym = obj.symbols[r.symIdx];
+                if (sym.shndx != SHN_UNDEF &&
+                    sym.shndx != SHN_ABS &&
+                    sym.shndx != SHN_COMMON &&
+                    sym.shndx < obj.sections.size()) {
+                    // Local def (incl. STT_SECTION refs).
+                    markLive({cur.first, sym.shndx});
+                    continue;
+                }
+                // External — look up the global definition.
+                auto sit = symToSection.find(sym.name);
+                if (sit != symToSection.end()) markLive(sit->second);
+                // Else: undefined external; resolveSym() will die later
+                // (or the user explicitly declared the ref weak).
+            }
+        }
+    }
+
+    bool isLive(size_t fi, uint32_t idx) const {
+        if (!gcSections) return true;
+        return liveSecs.count({fi, idx}) > 0;
+    }
 
     // Per-object, per-section: in-merged-text/rodata/bss offset.
     struct ObjOffsets {
@@ -430,25 +533,32 @@ struct Linker {
         // 1. Layout: each obj's sections at running offsets.
         objOff.resize(objs.size());
         uint32_t curText = 0, curRodata = 0, curBss = 0, curInit = 0;
+        // gc-sections: compute the live-section set before accumulating
+        // so dead sections drop out of every later layout/reloc step.
+        computeLiveSet();
         for (size_t fi = 0; fi < objs.size(); ++fi) {
             ObjOffsets &oo = objOff[fi];
             oo.textBaseInMerged = curText;
             for (uint32_t idx : objs[fi]->sectionsByKind("text")) {
+                if (!isLive(fi, idx)) continue;
                 oo.textWithin[idx] = curText - oo.textBaseInMerged;
                 curText += objs[fi]->sections[idx].size;
             }
             oo.rodataBaseInMerged = curRodata;
             for (uint32_t idx : objs[fi]->sectionsByKind("rodata")) {
+                if (!isLive(fi, idx)) continue;
                 oo.rodataWithin[idx] = curRodata - oo.rodataBaseInMerged;
                 curRodata += objs[fi]->sections[idx].size;
             }
             oo.bssBaseInMerged = curBss;
             for (uint32_t idx : objs[fi]->sectionsByKind("bss")) {
+                if (!isLive(fi, idx)) continue;
                 oo.bssWithin[idx] = curBss - oo.bssBaseInMerged;
                 curBss += objs[fi]->sections[idx].size;
             }
             oo.initBaseInMerged = curInit;
             for (uint32_t idx : objs[fi]->sectionsByKind("init_array")) {
+                if (!isLive(fi, idx)) continue;
                 oo.initWithin[idx] = curInit - oo.initBaseInMerged;
                 curInit += objs[fi]->sections[idx].size;
             }
@@ -475,9 +585,58 @@ struct Linker {
                 L.textBase + L.textSize);
             die(msg);
         }
+        // Hard-fail if text crosses into the IO window ($C000-$CFFF).
+        // Code there would fetch instructions from hardware registers.
+        // Programs that grow this big need to split into bank 1 (not
+        // currently supported by this linker).
+        if (L.textBase < 0xC000 &&
+            L.textBase + L.textSize > 0xC000) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg),
+                "text [0x%X+%u] crosses IIgs IO window 0xC000-0xCFFF — "
+                "shrink the program or split into bank 1",
+                L.textBase, L.textSize);
+            die(msg);
+        }
+        // Auto-skip the IO window ($C000-$CFFF) if rodata would land
+        // there.  Loads from $C000-$CFFF return hardware register
+        // values (and writes hit the soft switches), so any rodata
+        // data that landed there would silently corrupt at runtime
+        // — caught when math.o grew past ~28KB and pushed string
+        // literals into the IO range, breaking smoke #86 (hash
+        // table strcmp returned garbage because the keys read back
+        // as IO register values).  Catches both "starts before IO,
+        // crosses in" and "starts inside IO" cases.
+        if (!rodataBase &&
+            L.rodataBase < 0xD000 &&
+            L.rodataBase + L.rodataSize > 0xC000) {
+            // Page-align upward past the IO window.
+            L.rodataBase = 0xD000;
+            // Pad the image so the gap between text-end and rodata-
+            // start is just zeros.  The runInMame loader skips
+            // writes to the IO range so the soft switches stay
+            // intact.
+        }
         // .init_array goes immediately after .rodata in the image.
         L.initBase = L.rodataBase + L.rodataSize;
         L.initSize = curInit;
+        // Init_array can also land in IO if rodata ends just before
+        // or starts inside.
+        if (L.initBase < 0xD000 &&
+            L.initBase + L.initSize > 0xC000) {
+            L.initBase = 0xD000;
+        }
+        // After all skips, sanity-check we haven't gone past the LC1
+        // ceiling or wrapped.
+        if (L.initBase + L.initSize > 0xE000) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg),
+                "rodata + init_array [0x%X+%u] exceeds bank-0 LC1 "
+                "ceiling 0xE000 — shrink the runtime or split into bank 1",
+                L.rodataBase,
+                (unsigned)(L.initBase + L.initSize - L.rodataBase));
+            die(msg);
+        }
         uint32_t initBase = L.initBase;
         // bss-base safety: default 0x2000 only works if text doesn't
         // grow past it.  When text + rodata + init_array would
@@ -530,10 +689,36 @@ struct Linker {
         globalSyms["__init_array_end"]    = initBase + curInit;
         globalSyms["__bss_start"]         = L.bssBase;
         globalSyms["__bss_end"]           = L.bssBase + L.bssSize;
-        globalSyms["__heap_start"]        = L.bssBase + L.bssSize;
-        globalSyms["__heap_end"]          = 0xBF00;  // bank 0 hi-RAM ceiling (below IIgs ROM windows)
+        // __heap_start / __heap_end: pick the largest contiguous safe
+        // range above bss_end.  Without this, the previous hardcoded
+        // heap_end=$BF00 gave heap_end < heap_start whenever BSS
+        // spilled into LC1 — malloc immediately returned NULL.
+        // Skip the IO window if heap_start would land there.
+        uint32_t heapStart = L.bssBase + L.bssSize;
+        if (heapStart >= 0xC000 && heapStart < 0xD000) {
+            heapStart = 0xD000;  // skip IO window
+        }
+        globalSyms["__heap_start"] = heapStart;
+        if (heapStart < 0xC000) {
+            globalSyms["__heap_end"] = 0xBF00;
+        } else if (heapStart < 0xE000) {
+            // Heap in LC1 ($D000-$DFFF); cap at $E000 (LC1 ceiling).
+            globalSyms["__heap_end"] = 0xE000;
+        } else {
+            // Should be unreachable — earlier `bssBase + bssSize >
+            // 0xE000` check would have died first.
+            globalSyms["__heap_end"] = heapStart;
+        }
 
-        // 2. Build global symbol map.
+        // 2. Build global symbol map.  Honor weak vs strong binding:
+        //   - strong def overrides any prior weak def
+        //   - strong + strong is a multiple-definition error
+        //   - weak + weak: first wins (any choice would be valid)
+        //   - weak after strong: ignored
+        // Without this, the previous "last def wins" rule meant a weak
+        // libc stub (e.g. putchar) could silently overwrite a user's
+        // strong override depending on link order.
+        std::map<std::string, bool> isStrong;  // name -> strong-def seen
         for (size_t fi = 0; fi < objs.size(); ++fi) {
             const auto &obj = *objs[fi];
             const auto &oo  = objOff[fi];
@@ -542,6 +727,10 @@ struct Linker {
                 if (sym.shndx == SHN_UNDEF || sym.shndx == SHN_ABS ||
                     sym.shndx == SHN_COMMON || sym.shndx >= obj.sections.size())
                     continue;
+                // Skip dead sections under gc-sections — their symbols
+                // would otherwise resolve to whatever junk address the
+                // missing oo.{text,rodata,bss,init}Within entry implies.
+                if (!isLive(fi, sym.shndx)) continue;
                 const auto &sec = obj.sections[sym.shndx];
                 std::string kind = sectionKind(sec.name);
                 uint32_t addr = 0;
@@ -568,15 +757,30 @@ struct Linker {
                 } else {
                     continue;
                 }
-                globalSyms[sym.name] = addr;  // last def wins
+                bool thisStrong = (sym.bind != STB_WEAK);
+                auto sit = isStrong.find(sym.name);
+                if (sit == isStrong.end()) {
+                    globalSyms[sym.name] = addr;
+                    isStrong[sym.name] = thisStrong;
+                } else if (thisStrong && !sit->second) {
+                    // strong over weak — replace.
+                    globalSyms[sym.name] = addr;
+                    sit->second = true;
+                } else if (thisStrong && sit->second) {
+                    die("multiple strong definitions of '" + sym.name + "'");
+                }
+                // weak after strong, or weak after weak: keep first.
             }
         }
 
-        // 3. Build text and rodata buffers.
+        // 3. Build text and rodata buffers.  Skip dead sections under
+        // gc-sections (isLive() returns true for everything when gc
+        // is off).
         std::vector<uint8_t> textBuf;
         textBuf.reserve(curText);
         for (size_t fi = 0; fi < objs.size(); ++fi) {
             for (uint32_t idx : objs[fi]->sectionsByKind("text")) {
+                if (!isLive(fi, idx)) continue;
                 const uint8_t *p = objs[fi]->sectionData(idx);
                 textBuf.insert(textBuf.end(), p, p + objs[fi]->sections[idx].size);
             }
@@ -585,6 +789,7 @@ struct Linker {
         rodataBuf.reserve(curRodata);
         for (size_t fi = 0; fi < objs.size(); ++fi) {
             for (uint32_t idx : objs[fi]->sectionsByKind("rodata")) {
+                if (!isLive(fi, idx)) continue;
                 const uint8_t *p = objs[fi]->sectionData(idx);
                 rodataBuf.insert(rodataBuf.end(), p,
                                  p + objs[fi]->sections[idx].size);
@@ -596,6 +801,7 @@ struct Linker {
             const auto &obj = *objs[fi];
             const auto &oo  = objOff[fi];
             for (uint32_t textIdx : obj.sectionsByKind("text")) {
+                if (!isLive(fi, textIdx)) continue;
                 auto it = obj.relocs.find(textIdx);
                 if (it == obj.relocs.end()) continue;
                 uint32_t inMerged = oo.textBaseInMerged + oo.textWithin.at(textIdx);
@@ -622,6 +828,7 @@ struct Linker {
             const auto &obj = *objs[fi];
             const auto &oo  = objOff[fi];
             for (uint32_t rdIdx : obj.sectionsByKind("rodata")) {
+                if (!isLive(fi, rdIdx)) continue;
                 auto it = obj.relocs.find(rdIdx);
                 if (it == obj.relocs.end()) continue;
                 uint32_t inMerged = oo.rodataBaseInMerged + oo.rodataWithin.at(rdIdx);
@@ -654,6 +861,7 @@ struct Linker {
         initBuf.reserve(curInit);
         for (size_t fi = 0; fi < objs.size(); ++fi) {
             for (uint32_t idx : objs[fi]->sectionsByKind("init_array")) {
+                if (!isLive(fi, idx)) continue;
                 const uint8_t *p = objs[fi]->sectionData(idx);
                 initBuf.insert(initBuf.end(), p,
                                p + objs[fi]->sections[idx].size);
@@ -663,6 +871,7 @@ struct Linker {
             const auto &obj = *objs[fi];
             const auto &oo  = objOff[fi];
             for (uint32_t idx : obj.sectionsByKind("init_array")) {
+                if (!isLive(fi, idx)) continue;
                 auto it = obj.relocs.find(idx);
                 if (it == obj.relocs.end()) continue;
                 uint32_t inMerged = oo.initBaseInMerged + oo.initWithin.at(idx);
@@ -824,6 +1033,10 @@ static uint32_t parseInt(const std::string &s) {
     unsigned long v = std::strtoul(s.c_str(), &end, 0);
     if (end == s.c_str() || *end != '\0')
         die("bad numeric value '" + s + "'");
+    // 65816 addresses are 24-bit; reject anything that doesn't fit so
+    // a typo like `--text-base 0x100000000` doesn't silently wrap to 0.
+    if (v > 0xFFFFFF)
+        die("address '" + s + "' exceeds 24-bit range");
     return static_cast<uint32_t>(v);
 }
 
@@ -831,6 +1044,7 @@ static void usage(const char *argv0) {
     std::fprintf(stderr,
         "usage: %s -o <output> [--text-base ADDR] [--rodata-base ADDR]\n"
         "           [--bss-base ADDR] [--map FILE] [--debug-out FILE]\n"
+        "           [--no-gc-sections]\n"
         "           <input.o> ...\n",
         argv0);
     std::exit(2);
@@ -865,6 +1079,18 @@ int main(int argc, char **argv) {
         } else if (a == "--debug-out") {
             if (++i >= argc) usage(argv[0]);
             debugOutPath = argv[i++];
+        } else if (a == "--gc-sections") {
+            // Drop sections not reachable from __start / main /
+            // init_array.  Requires `-ffunction-sections` (so each
+            // function is in its own section).  Significantly shrinks
+            // text for programs that link the whole runtime but only
+            // use a fraction of it.  ON by default; --no-gc-sections
+            // disables.
+            linker.gcSections = true;
+            i++;
+        } else if (a == "--no-gc-sections") {
+            linker.gcSections = false;
+            i++;
         } else if (a == "-h" || a == "--help") {
             usage(argv[0]);
         } else if (!a.empty() && a[0] == '-') {

@@ -72,11 +72,13 @@ which runs correctly under MAME (apple2gs).
   native object format) for round-tripping with classic dev tools.
 - `runtime/build.sh` builds crt0, libc, soft-float, soft-double,
   libgcc into linkable objects.
-- `scripts/smokeTest.sh` runs 99 end-to-end checks (scalar ops,
+- `scripts/smokeTest.sh` runs 102 end-to-end checks (scalar ops,
   control flow, calling conventions, MAME execution, regressions,
-  link816 bss-base safety, iigs/toolbox.h compile-check, standalone
-  runtime headers, AsmPrinter peepholes for STZ / PEA / PEI —
-  single-STA, shared-LDA-multi-STA, and DPF0-forwarding cases).
+  link816 bss-base safety + weak-symbol resolution +
+  heap_end-vs-heap_start sanity, iigs/toolbox.h compile-check,
+  standalone runtime headers, AsmPrinter peepholes for STZ /
+  PEA / PEI — single-STA, shared-LDA-multi-STA, and DPF0-
+  forwarding cases — malloc/free coalesce ordering).
   Currently 100% pass at -O2 throughout.
 
 **ABI:**
@@ -131,11 +133,10 @@ Two open bugs tracked:
    both pass.  Workaround comments in build.sh / smokeTest.sh
    removed.
 
-   The `__attribute__((noinline,optnone))` markers on iterative
-   qsort, RPN `runAll`, and expression-parser `runAll` are kept
-   for now as defense; with the new backend fixes they may no
-   longer be required, but removing them needs case-by-case
-   verification.
+   The `__attribute__((noinline,optnone))` defenses on iterative
+   qsort / RPN `runAll` / expression-parser `runAll` were
+   subsequently dropped; the smoke now compiles them at plain
+   `-O2` without escape hatches.
 
 The W65816 backend assembler now supports all common indirect
 addressing modes (`(dp)`, `(dp),Y`, `(dp,X)`, `(d,s),Y`,
@@ -208,18 +209,45 @@ sidecar bytes.
   rewriting the affected ops to `TAX ; LDA/STA $0000,X`. Stays
   correct for negative offsets like `arr[i-1]`.
 
-- **(d,s),y for stack-local pointer dereferences uses DBR**, so
-  user code that switches DBR (e.g. `pha;plb` to bank 2 to reach
-  IIgs hardware) must not call into a function that takes the
-  address of one of its locals — the callee's `*p = v` will write
-  to the wrong bank. Documented; no compiler-side mitigation
-  beyond the existing DPF0 fake-physreg routing for the i64-return
-  high half.  Workaround: inline pointer-arg helpers so the writes
-  stay in the caller's frame using stack-rel direct stores.  The
-  W65816 only has three DBR-independent addressing modes
-  (abs_long, abs_long,X, [dp],Y) — none cheap to retrofit into
-  the current pointer-deref lowering (+5 bytes minimum per access).
-  Real fix needs PHB/PLB at noinline-pointer-callee entry/exit.
+- **Pointer-deref bank policy is now split-by-syntax** (FIXED):
+  `*p` (where `p` is a runtime pointer / local-or-arg vreg) lowers
+  via `LDAptr / STAptr / STBptr` to `[$E0],Y` indirect-LONG with
+  the bank byte at `$E2` forced to 0 — DBR-independent.  The
+  `*(volatile uint16 *)0x5000 = v` MMIO idiom (const-int pointer)
+  is matched by a separate TableGen pattern that lowers straight
+  to `STAabs` (DBR-relative) so the smoke tests' bank-2 write
+  path still works.  Two tracked issues this resolved:
+  (a) PHI-elim was eliding the inserter's `COPY $a = ptr_vreg`
+  when the loop body had multiple Acc16 PHIs competing for A —
+  the inserter now spills the pointer to a fresh stack slot and
+  reloads via LDAfi to keep RA honest; sumTable now correct.
+  (b) pointer staging through `[$E0]` is bank-0 only, so
+  switchToBank2 + helper-with-local-ptr no longer corrupts data
+  in the wrong bank.  See `feedback_dbr_ptr_deref_spill.md`.
+
+- **Greedy regalloc fails on long-arg call chains** — a function
+  that strings ~7+ independent `helper(longArg1, longArg2)` calls
+  overflows greedy at -O1+ ("ran out of registers during register
+  allocation"). Same root issue as softDouble's old -O2 hold-out.
+  Threshold raised somewhat by expanding IMG slots from 8 to 16
+  (now backed by DP $C0..$DE) — most "normal-looking" mixed-arity
+  workloads now compile, but pathological pressure (many i32+ args
+  + bitmask SETCC chain) still fails.  Workarounds (in order of
+  preference): mark the heaviest helper `__attribute__((noinline))`
+  to reduce caller pressure; `-mllvm -regalloc=fast` for that TU;
+  or `__attribute__((optnone))` on the affected function.  A proper
+  fix needs either a custom greedy→fast fallback in
+  `W65816TargetMachine::createTargetRegisterAllocator` or a smarter
+  spill-placement pre-RA pass.
+
+- **Bank-0 size limit (~48KB)** — the runtime + program must fit in
+  $1000-$BFFF (text+rodata) plus $D000-$DFFF (LC1 for rodata-spill
+  and BSS).  Past that, link816 hard-fails because text would
+  cross the IO window.  In practice this is rarely hit now that
+  link816 has `--gc-sections` (default ON, see Recently Fixed)
+  which drops unreachable functions: a minimal program shrinks
+  from ~43KB (whole runtime) to ~1.5KB.  Programs that genuinely
+  use most of the runtime can still hit the limit.
 
 ## Recently fixed
 
@@ -288,24 +316,173 @@ sidecar bytes.
   also removes two PHA/PLA save-restore wraps around the LDA #0
   (STZ doesn't touch A, so the wraps are unnecessary).
 
+- **libgcc.s `lda dp; pha` -> `pei dp`** — 2 sites in __divhi3 /
+  __modhi3 where the loaded A is dead after the push.  PEI
+  doesn't touch A, saves 1 byte each.
+
+- **W65816StackSlotCleanup Pass 1c skip-list extended** — added
+  STAabs / STA8abs / STAptr / STBptr / STAptrOff / STBptrOff and
+  ADJCALLSTACKDOWN to the A-transparent list.  Lets the redundant-
+  CMP-after-A-modifier elimination see through more pseudo
+  stores and the call-stack-down pseudo.  Saves 8 bytes in math.o.
+  (ADJCALLSTACKUP is NOT transparent — when PEI doesn't process
+  it, AsmPrinter emits a TSC/CLC/ADC/TCS that clobbers A.)
+
+- **crt0.s `lda #0; sta` -> `stz`** — IRQ-disable block and the
+  BSS-zero loop both used `.byte 0xa9, 0x00 ; sta` raw-byte
+  workarounds for `lda #0` (the assembler emits a 16-bit immediate
+  in M=8, mis-encoding it).  `stz` works in M=8 (stores 1 byte) and
+  doesn't touch A — both `.byte` workarounds removed; saves 4 bytes
+  in crt0.o.
+
+- **Runtime correctness pass — five real bugs fixed:**
+  - `free()` coalesce: when a freed block was absorbed into a
+    lower-address neighbour (`bEnd == a` path), the absorbed entry
+    was left in the free list overlapping the extended one.  A
+    follow-on malloc could hand out the same memory to two
+    callers.  Fix: track outer-loop predecessor and excise the
+    absorbed entry.  Smoke #100 added.
+  - `sqrt(-0.0)` returned NaN; should return -0.0 per IEEE-754.
+    The sign-bit check fired before the zero check.  Fix: mask
+    sign bit when testing for zero.
+  - `log(0)` returned NaN; should return -Infinity (pole error).
+    Same sign-bit-vs-zero ordering issue; both ±0 now return
+    `-1.0/0.0`.
+  - `snprintf(buf, 0, ...)` wrote `'\0'` to `buf[-1]` (one byte
+    BEFORE the buffer).  C99 says n=0 must not touch the buffer.
+    Fix: set `gEnd = NULL` for n=0 so neither the normal nor the
+    truncation NUL-write path fires.  Smoke #76 extended.
+  - `malloc(>~32KB)` and `calloc(n, m)` had silent integer overflow
+    on size_t (16-bit), wrapping to small values and handing out
+    tiny allocations claiming huge sizes.  Bumped malloc to bail
+    above 0x7FF0 (heap is at most ~32KB anyway) and made calloc
+    overflow-check before multiplying.
+
+- **Removed** dead `runtime/src/softDouble.s` (a stub from before
+  `softDouble.c` was implemented; the build script doesn't reference
+  it but it was confusing to leave around).
+
+- **inttypes.h PRId64 / PRIu64 / PRIx64** documented as
+  unsupported in the runtime's printf — the macros expand to
+  `"lld"`/`"llu"`/`"llx"` but the formatter only knows the `l`
+  length modifier, not `ll`, so the format prints literally and
+  the va_list misaligns.  Use `PRId32` etc. for now.
+
+- **More runtime fixes (round 2):**
+  - `fputs(s, stream)` was forwarding to `puts(s)`, which appends a
+    newline.  C says fputs MUST NOT add one.  Direct char-by-char
+    write now.
+  - `exit(code)` never invoked the registered `atexit` handler.
+    C99 7.20.4.3 requires it.  Now runs the single-slot handler
+    (with re-entry guard) before the BRK.
+  - `printf("%f", -0.0)` printed `0.000000` instead of `-0.000000`
+    because `if (v < 0)` (a `__ltdf2` call) returns false for
+    negative zero.  Switched to the IEEE-754 sign-bit test that
+    snprintf already uses.
+  - `vfprintf` was missing entirely (declared neither in stdio.h
+    nor implemented).  Added a thin wrapper around vprintf.
+
+- **link816 weak-symbol resolution:** the linker previously used
+  "last def wins" with no regard for STB_GLOBAL vs STB_WEAK.  When
+  a user provided a strong override of a weak libc stub (e.g.
+  `putchar`), it worked only by link-order luck — reversing the
+  order let the weak stub silently overwrite the strong def.
+  Now properly: strong over weak (any order), strong + strong
+  errors out, weak + weak picks the first.  Smoke #100 added.
+
+- **More runtime fixes (round 3):**
+  - `writeHex` / `emitHex` had a stack-overflow buffer overrun
+    (`char buf[5]` but `printf("%08x", ...)` would write 8 bytes).
+    On 16-bit `unsigned int`, max useful width is 4 — buf shrunk
+    to 4 and width is now capped.
+  - `writeDec` / `writeSignedLong` / `emitDec` / `emitSignedLong`
+    used `-n` on signed input, which overflows for INT_MIN /
+    LONG_MIN (UB).  All four switched to unsigned-negation
+    (`0u - (unsigned)n`) for correctness and to keep an
+    optimizer-aware compiler from exploiting the UB.
+  - `atoi` / `atol` / `strtol` / `strtoul` likewise built the
+    parsed magnitude in a signed accumulator and negated at the
+    end — same UB on the boundary value.  All switched to
+    unsigned magnitude + unsigned-negation cast.
+  - `link816 parseInt` / `omfEmit parseInt` silently truncated
+    addresses > 24 bits to `uint32_t` low bits — `--text-base
+    0x100000000` would silently wrap to 0.  Both now reject
+    out-of-range addresses with a clear error.
+
+- **More runtime fixes (round 4):**
+  - `pow(x, y)` computed `n = -n` for the integer-y branch when
+    yi was INT_MIN (-32768); same signed-overflow UB pattern as
+    the print functions.  Switched to unsigned magnitude.
+  - Added `perror(prefix)` — was missing from the runtime; common
+    pattern in portable code that reports I/O failure via
+    `errno + strerror`.  Declared in stdio.h, implemented as
+    char-by-char emit through putchar (no fprintf dependency).
+
+- **link816 `__heap_end` was hardcoded at $BF00**, ignoring where
+  `__heap_start` actually ended up.  When BSS got auto-relocated
+  into LC1 ($D000+), heap_start ended up > heap_end and malloc
+  immediately returned NULL on every call — silently bricking any
+  program that allocated dynamic memory after the runtime grew
+  past the default-bss threshold.  Heap_end now picks
+  $BF00 / $E000 based on where heap_start lands (and skips the IO
+  window if heap_start would have landed in $C000-$CFFF).
+  Smoke #102 added.
+
+- **link816 rodata auto-skips IIgs IO window** ($C000-$CFFF).  When
+  text+rodata grew past 0xC000 the rodata bytes silently corrupted
+  at runtime — string literals in the IO range read back as
+  hardware register values, breaking strcmp / strstr / printf / etc.
+  Now: rodata that would land in or cross $C000-$CFFF auto-skips
+  to $D000.  Init_array gets the same treatment.  Text that would
+  cross IO is hard-rejected at link time (no auto-fix possible —
+  PC fetches in IO would read hardware registers).  This was the
+  root cause of the "tan/tanf triggers layout-sensitive failure"
+  symptom listed in older STATUS notes.
+
+- **runInMame skips writes to IO window** during the binary load.
+  Without this, the zero-padding in the rodata-skip gap would
+  clobber soft switches (e.g. the LC1 RAM enable that crt0 sets
+  via $C083) when the loader naively wrote the entire image
+  byte-by-byte to memory.
+
+- **link816 `--gc-sections` (default ON)** — discards sections not
+  reachable from the entry point (`__start` / `_start` / `main`
+  for the canonical crt0 setup) plus all `.init_array` sections.
+  Built on `-ffunction-sections` so each function is in its own
+  section.  A minimal program with full runtime linked shrinks
+  from ~43KB to ~1.5KB.  Adding `tan/tanf` to math.c (which
+  caused the latent layout-sensitive failure described above)
+  no longer pushes any test past the bank-0 limit.  Tests that
+  intentionally check unreachable symbols pass `--no-gc-sections`
+  to opt out.
+
+- **`fwrite(stdout, ...)` was a stub returning 0** even though
+  `stdout` has a working `putchar` route.  Now actually writes
+  through `putchar` for stdout/stderr (only).  Also gained the
+  same `size * nmemb` overflow guard as `calloc`.
+
 ## What's still needed for a "ship-ready" toolchain
 
-- **softDouble.c -O1 hold-out** — `__muldf3`'s u64 lifetime pressure
-  overflows the greedy register allocator at -O2 ("ran out of
-  registers during register allocation").  Builds correctly at
-  -O1.  Investigated: marking dpack noinline reduces pressure but
-  isn't enough; making dclass noinline would unblock -O2 (verified)
-  but the (d,s),y-uses-DBR bug then corrupts dclass's pointer-arg
-  writes when a caller has switched DBR (caught by smoke's
-  dmul-after-bank-switch test).  Real fix is gated on the broader
-  DBR-pointer-deref limitation listed above.
+- **softDouble.c -O2 — FIXED.** Marking `dclass` noinline (in
+  addition to `dpack`) drops register pressure in `__muldf3`/
+  `__divdf3`/`__adddf3` enough that greedy regalloc no longer
+  runs out.  The previous blocker was that noinline-dclass would
+  write through pointer args via the DBR-relative `(d,s),y` mode
+  and corrupt caller data after a bank switch — that path now
+  goes through `STAptr/STBptr` which use `[$E0],Y` indirect-long
+  with the bank byte forced to 0, so DBR is irrelevant.  All
+  three smoke build sites moved to `-O2`.
 
 
 - **More of the C standard library**: real `<stdio.h>` file I/O
   (`fopen`, `fread`, `fwrite`, `fseek` are currently stubs
   returning success/zero) — would need a memory-backed FS or a
-  MAME hook.  `<locale.h>` / `<signal.h>` are stubbed (compile and
-  return safe defaults); `<wchar.h>` / `<time.h>` mostly absent.
+  MAME hook.  `<locale.h>` / `<signal.h>` / `<time.h>` are stubbed
+  (compile and return safe defaults).  `<wchar.h>` mostly absent.
+  A `time()` impl wired to ReadTimeHex (Misc Tool $0D03) was
+  attempted but crashes MAME without the Tool Locator initialised
+  in crt0; `clock()` via VBL counter at $E1006B needs 24-bit
+  far-pointer support that the backend doesn't yet model.
 
 - **C++ runtime support**: vtable layout for multiple inheritance,
   RTTI, exceptions (or a documented `-fno-exceptions` requirement).
@@ -315,9 +492,15 @@ sidecar bytes.
   whether any 8-bit accumulator value is used. A per-region
   scheduler would reduce the SEP/REP wrap overhead on i8 stores.
 
-- **Toolbox / IIgs system call bindings**: header files declaring
-  the Apple IIgs system calls (`SystemTask`, `WaitMouseUp`,
-  `DrawString`, …) with the right inline-asm dispatch glue.
+- **Toolbox / IIgs system call bindings**: `iigs/toolbox.h` covers
+  the common entry points across Tool Locator, Memory Manager,
+  Misc Tools, QuickDraw II, Event Manager, Window Manager, plus
+  GS/OS Quit.  Multi-arg wrappers (NewHandle, QDStartUp, MoveTo,
+  EMStartUp, GetNextEvent, NewWindow, CloseWindow) live in
+  `runtime/src/iigsToolbox.s` because the backend's inline-asm
+  constraints can't take memory operands.  Single-arg / no-arg
+  wrappers stay inline.  More routines (Menu Manager, Dialog
+  Manager, Standard File, Sound) still TBD.
 
 - **Real-world program coverage**: the smoke tests are
   microbenchmarks. A few known-good Apple IIgs C programs (e.g.

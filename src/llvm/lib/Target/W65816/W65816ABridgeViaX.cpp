@@ -117,9 +117,12 @@ static bool clobbersImg(const MachineInstr &MI,
     Register R = MO.getReg();
     if (!R.isValid()) continue;
     if (R.isPhysical()) {
-      if (R == W65816::IMG0 || R == W65816::IMG1 || R == W65816::IMG2 ||
-          R == W65816::IMG3 || R == W65816::IMG4 || R == W65816::IMG5 ||
-          R == W65816::IMG6 || R == W65816::IMG7)
+      if (R == W65816::IMG0  || R == W65816::IMG1  || R == W65816::IMG2  ||
+          R == W65816::IMG3  || R == W65816::IMG4  || R == W65816::IMG5  ||
+          R == W65816::IMG6  || R == W65816::IMG7  ||
+          R == W65816::IMG8  || R == W65816::IMG9  || R == W65816::IMG10 ||
+          R == W65816::IMG11 || R == W65816::IMG12 || R == W65816::IMG13 ||
+          R == W65816::IMG14 || R == W65816::IMG15)
         return true;
       continue;
     }

@@ -63,7 +63,17 @@ emu.register_frame_done(function()
         -- apple2gs CPU model doesn't honor a Lua-side PB!=0 set.
         -- The user's code can switch DBR to bank 2+ for safe data
         -- writes (bank 2 is clear of IIgs ROM IRQ scribbling).
-        for i = 1, #data do mem:write_u8(0x001000 + i - 1, data:byte(i)) end
+        -- Skip writes that would land in the IIgs IO window
+        -- (\$C000-\$CFFF).  link816 may pad this range with zeros
+        -- when rodata auto-skips it, and writing zeros into soft
+        -- switches could clobber IO state (e.g., the LC1 RAM enable
+        -- that crt0 sets up).
+        for i = 1, #data do
+            local addr = 0x001000 + i - 1
+            if not (addr >= 0x00C000 and addr < 0x00D000) then
+                mem:write_u8(addr, data:byte(i))
+            end
+        end
         loaded = true
         cpu.state["PC"].value = 0x1000
         cpu.state["PB"].value = 0x00
