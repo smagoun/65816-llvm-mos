@@ -37,4 +37,14 @@ void   clearerr(FILE *stream);
 #define SEEK_CUR 1
 #define SEEK_END 2
 
+#define EOF (-1)
+
+// Input stubs.  Real implementations would route through GS/OS
+// console I/O; current impl in libc.c returns EOF / 0.
+int   getchar(void);
+int   fgetc(FILE *stream);
+char *fgets(char *buf, int n, FILE *stream);
+int   ungetc(int c, FILE *stream);
+#define getc(s) fgetc(s)
+
 #endif

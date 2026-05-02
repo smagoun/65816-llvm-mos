@@ -22,7 +22,12 @@ typedef unsigned char      u8;
 #define DEXP_SHIFT 52
 #define DEXP_BIAS  1023
 
-static inline u64 dpack(u64 sign, s16 exp, u64 mant) {
+// noinline: keeps register pressure in the callers (esp. __muldf3)
+// low enough for greedy regalloc to allocate at -O2.  Without this,
+// __muldf3 fails with "ran out of registers during register
+// allocation" — too many concurrent u64 lifetimes (sa, sb, ma, mb,
+// sr, mr) and the dpack inline blew it past the spill capacity.
+__attribute__((noinline)) static u64 dpack(u64 sign, s16 exp, u64 mant) {
     if (mant == 0) return sign;
     u64 e = (u64)(exp + DEXP_BIAS);
     if (e >= 2047) {
@@ -38,6 +43,11 @@ static inline u64 dpack(u64 sign, s16 exp, u64 mant) {
 
 // Decompose `x` into sign / unbiased-exp / mantissa-with-leading-bit.
 // Returns the class: 0=zero, 1=normal, 2=infinity, 3=NaN.
+// Inlinable on purpose — out_sign/out_exp/out_mant point at caller
+// stack locals; if dclass were noinline the writes would lower to
+// `sta (d,s),y` which uses DBR for the bank, silently corrupting
+// data when the caller has switched DBR.  Caught by smoke's
+// dmul-after-bank-switch test (#dmul-bank-switch).
 static u16 dclass(u64 x, u64 *out_sign, s16 *out_exp, u64 *out_mant) {
     *out_sign = x & DSIGN_BIT;
     s16 e = (s16)((x >> DEXP_SHIFT) & 0x7FF);

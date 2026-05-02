@@ -41,6 +41,21 @@ __start:
 	lda #0x0fff
 	tcs
 
+	; Enable Language Card 1 RAM at $D000-$DFFF for read+write.
+	; By default the IIgs maps that range to ROM (read-only).  Two
+	; reads of $C083 enable RAM-bank-1, second read also enables
+	; writes.  Without this, BSS auto-relocated past $C000 lands on
+	; ROM and globals never initialise (writes drop on the floor;
+	; reads return ROM bytes).  Caught by the expression-parser
+	; smoke test (#92) when runtime growth pushed bss past $BFFF.
+	; The reads must be 8-bit (one byte at a time) — a 16-bit M
+	; read at $C083 would also touch $C084 (a different soft
+	; switch), wiping the LC enable we just set.
+	sep #0x20
+	lda 0xc083
+	lda 0xc083
+	rep #0x20
+
 	; Zero BSS.  X iterates from __bss_start to __bss_end; each
 	; iteration writes one byte of zero at addr X (via DP=0 +
 	; offset 0 — which is just X).  Wraps in 8-bit M for the

@@ -484,19 +484,36 @@ struct Linker {
         // overflow the 0x2000 bss start, shift bss above them so
         // crt0's bss-init doesn't zero loaded text bytes.  Caller
         // can still force a specific bssBase via --bss-base.
-        // The IIgs IO window at $C000-$CFFF is unusable; if loadEnd
-        // would push bss into IO, jump above it to bank 1 ($10000+).
+        //
+        // IIgs bank-0 hazard zones:
+        //   $C000-$CFFF: IO and soft switches (ALWAYS unusable —
+        //                reads/writes hit hardware registers).
+        //   $D000-$DFFF: Language Card 1 area.  Read-only ROM by
+        //                default; crt0 enables LC1 RAM via the
+        //                $C083 soft switch (read-twice trick) so
+        //                BSS placed here is writable.
+        //   $E000-$FFFF: bank-0 ROM area, also LC-switched but
+        //                we don't enable it (less common need).
+        // Skip past the IO window if BSS would land there; LC1
+        // ($D000-$DFFF) IS now usable thanks to crt0's soft-switch
+        // enable.  Above $DFFF means BSS exceeds 16-bit range —
+        // bail clearly rather than silently corrupt.
         uint32_t loadEnd = L.initBase + L.initSize;
         L.bssBase    = bssBase;
         if (L.bssBase < loadEnd) {
             // Page-align upward for nicer addresses in the map.
             L.bssBase = (loadEnd + 0xFF) & ~0xFFu;
-            // If bss would land in the IIgs IO window ($C000-$CFFF),
-            // skip past it to $D000.  bss reads/writes via DBR=0
-            // would be intercepted by IO if we placed it there.
             if (L.bssBase >= 0xC000 && L.bssBase < 0xD000) {
                 L.bssBase = 0xD000;
             }
+        }
+        if (L.bssBase + L.bssSize > 0xE000) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg),
+                "bss [0x%X+%u] exceeds bank-0 LC1 ceiling 0xE000 — "
+                "shrink the runtime or split into bank 1",
+                L.bssBase, L.bssSize);
+            die(msg);
         }
         // Publish layout now so resolveSym() can read it during reloc
         // application (it's a const member that uses lastLayout).

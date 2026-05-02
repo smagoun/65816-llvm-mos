@@ -41,12 +41,18 @@ public:
   // Reset per-function state (defensive — SkipNextSepImm should
   // already be cleared by the next emitInstruction, but guarantee
   // it's not leaked across functions if a function ends mid-elision).
-  void emitFunctionBodyEnd() override { SkipNextSepImm = -1; }
+  void emitFunctionBodyEnd() override {
+    SkipNextSepImm = -1;
+    SkipNextStaAbs = false;
+    SkipNextPush16 = false;
+  }
   // Reset on MBB entry too — labels emit before the MIs of a new MBB,
   // and a stale flag from a previous MBB's last LDAi8imm could
   // accidentally swallow the new MBB's first SEP.
   void emitBasicBlockStart(const MachineBasicBlock &MBB) override {
     SkipNextSepImm = -1;
+    SkipNextStaAbs = false;
+    SkipNextPush16 = false;
     AsmPrinter::emitBasicBlockStart(MBB);
   }
 
@@ -56,6 +62,14 @@ public:
   // following MI is the byte-store wrap's opening SEP — the LDAi8imm
   // already left M=8, so the wrap's SEP would be a no-op.
   int SkipNextSepImm = -1;
+
+  // When true, the next STAabs is consumed (already replaced with STZ
+  // by the LDAi16imm-0 peephole).
+  bool SkipNextStaAbs = false;
+
+  // When true, the next PUSH16 is consumed (already replaced with PEA
+  // by the LDAi16imm + PUSH16 peephole).
+  bool SkipNextPush16 = false;
 
   static char ID;
 };
@@ -106,6 +120,26 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     // and the expected SEP invalidates the elision (it might re-clear
     // M, observe P, etc.).  Reset and proceed normally.
     SkipNextSepImm = -1;
+  }
+
+  // Drop the STAabs that the LDAi16imm-0 peephole replaced with STZ.
+  if (SkipNextStaAbs && !MI->isDebugInstr()) {
+    if (MI->getOpcode() == W65816::STAabs) {
+      SkipNextStaAbs = false;
+      return;  // consume, already emitted as STZ
+    }
+    // Anything other than the expected STAabs cancels the elision.
+    SkipNextStaAbs = false;
+  }
+
+  // Drop the PUSH16 that the LDAi16imm + PUSH16 peephole replaced
+  // with PEA.
+  if (SkipNextPush16 && !MI->isDebugInstr()) {
+    if (MI->getOpcode() == W65816::PUSH16) {
+      SkipNextPush16 = false;
+      return;  // consume, already emitted as PEA
+    }
+    SkipNextPush16 = false;
   }
 
   W65816MCInstLower MCInstLowering(OutContext, *this);
@@ -193,6 +227,70 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     return;
   }
   case W65816::LDAi16imm: {
+    // Peek at the next non-debug MI for two peephole patterns:
+    //   (1) LDAi16imm 0 + STAabs $g  -> STZ_Abs $g (saves 3B)
+    //   (2) LDAi16imm $imm + PUSH16  -> PEA #$imm  (saves 1B)
+    // Both replace the LDA+next pair with a single 3- or 4-byte op
+    // that achieves the same memory effect.
+    auto It = std::next(MI->getIterator());
+    while (It != MI->getParent()->end() && It->isDebugInstr()) ++It;
+
+    bool IsZero = MI->getOperand(1).isImm() &&
+                  MI->getOperand(1).getImm() == 0;
+    // STAabs operand layout: (value:Acc16, addr).  Operand 0 is the A
+    // register; only fire when this STA kills A — otherwise dropping
+    // the LDA leaves a later A-consumer without its value.  E.g. SDAG
+    // CSE'd `g16 = 0; g32 = 0;` shares one LDAi16imm 0 across multiple
+    // STAabs; only the LAST one kills A, so the peephole would have
+    // miscompiled the earlier two by deleting the LDA but not the
+    // remaining STAs.
+    if (IsZero && It != MI->getParent()->end() &&
+        It->getOpcode() == W65816::STAabs &&
+        It->getOperand(0).isReg() && It->getOperand(0).isKill()) {
+      MCInst Stz;
+      Stz.setOpcode(W65816::STZ_Abs);
+      Stz.addOperand(lowerOperand(It->getOperand(1), MCInstLowering));
+      EmitToStreamer(*OutStreamer, Stz);
+      SkipNextStaAbs = true;
+      return;
+    }
+
+    // PEA peephole: LDAi16imm + PUSH16 -> PEA.  Safe iff A is dead
+    // after the PUSH16 — the next instruction must redefine A (so the
+    // value PUSH16 read is genuinely dead).  We use modifiesRegister
+    // which handles both explicit defs and implicit-defs (e.g. JSL
+    // clobbers A as part of the calling convention).  Falls through
+    // to a normal LDA #imm; PHA pair if A might be live afterward.
+    // Note: physreg use-kill flags on PUSH16's implicit-$a are not
+    // reliably set at AsmPrinter time, so we can't gate on them
+    // directly; checking the next instruction's def-set is robust.
+    if (It != MI->getParent()->end() && It->getOpcode() == W65816::PUSH16) {
+      auto It2 = std::next(It);
+      while (It2 != MI->getParent()->end() && It2->isDebugInstr()) ++It2;
+      bool ADead = false;
+      if (It2 != MI->getParent()->end()) {
+        const TargetRegisterInfo *TRI =
+            MI->getParent()->getParent()->getSubtarget().getRegisterInfo();
+        if (It2->modifiesRegister(W65816::A, TRI))
+          ADead = true;
+      } else {
+        // PUSH16 is the last instruction in the BB.  A is dead at
+        // BB exit iff it's not live-out.  Check the BB's live-out
+        // set via successors; if no successor lists A as live-in,
+        // it's safe.  Conservative: treat as not-dead (skip peephole).
+        // This case is uncommon — the PUSH chain almost always feeds
+        // a JSL within the same BB.
+      }
+      if (ADead) {
+        MCInst Pea;
+        Pea.setOpcode(W65816::PEA);
+        Pea.addOperand(lowerOperand(MI->getOperand(1), MCInstLowering));
+        EmitToStreamer(*OutStreamer, Pea);
+        SkipNextPush16 = true;
+        return;
+      }
+    }
+
     MCInst Lda;
     Lda.setOpcode(W65816::LDA_Imm16);
     Lda.addOperand(lowerOperand(MI->getOperand(1), MCInstLowering));
@@ -251,6 +349,40 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     Sta.addOperand(lowerOperand(MI->getOperand(1), MCInstLowering));
     EmitToStreamer(*OutStreamer, Sta);
     return;
+  }
+  case W65816::LDA_DP: {
+    // PEI peephole: LDA_DP $dp + PUSH16 -> PEI $dp.  PEI pushes the
+    // 16-bit value at direct page $dp directly onto the stack without
+    // touching A, saving 1 byte (PEI=2B vs LDA_DP+PHA=3B).  Safe iff
+    // A is dead after the PUSH16, same as the LDAi16imm+PUSH16
+    // peephole.  Common case: i64-libcall-return forwarding —
+    // copyPhysReg(A=DPF0) emits LDA $F0; the next op is PUSH16 to
+    // forward the i64 high-half into a downstream call's args; the
+    // chained call's first op then redefines A.
+    auto It = std::next(MI->getIterator());
+    while (It != MI->getParent()->end() && It->isDebugInstr()) ++It;
+    if (It != MI->getParent()->end() &&
+        It->getOpcode() == W65816::PUSH16) {
+      auto It2 = std::next(It);
+      while (It2 != MI->getParent()->end() && It2->isDebugInstr()) ++It2;
+      bool ADead = false;
+      if (It2 != MI->getParent()->end()) {
+        const TargetRegisterInfo *TRI =
+            MI->getParent()->getParent()->getSubtarget().getRegisterInfo();
+        if (It2->modifiesRegister(W65816::A, TRI))
+          ADead = true;
+      }
+      if (ADead) {
+        MCInst Pei;
+        Pei.setOpcode(W65816::PEI_DP);
+        Pei.addOperand(lowerOperand(MI->getOperand(0), MCInstLowering));
+        EmitToStreamer(*OutStreamer, Pei);
+        SkipNextPush16 = true;
+        return;
+      }
+    }
+    // Fall through to default emit (no peephole opportunity).
+    break;
   }
   case W65816::ADCi16imm:
   case W65816::SBCi16imm: {

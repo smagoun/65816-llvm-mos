@@ -119,6 +119,9 @@ int isxdigit(int c) {
 }
 int isprint(int c)  { return c >= 0x20 && c < 0x7f; }
 int ispunct(int c)  { return isprint(c) && !isalnum(c) && c != ' '; }
+int iscntrl(int c)  { return (c >= 0 && c < 0x20) || c == 0x7f; }
+int isgraph(int c)  { return isprint(c) && c != ' '; }
+int isblank(int c)  { return c == ' ' || c == '\t'; }
 
 int toupper(int c) { return islower(c) ? c - 32 : c; }
 int tolower(int c) { return isupper(c) ? c + 32 : c; }
@@ -159,6 +162,21 @@ int puts(const char *s) {
     putchar('\n');
     return 0;
 }
+
+// ---- input stubs ----
+//
+// Real input would route through GS/OS console / event handling.
+// These return EOF / NULL so user code that calls them links and
+// gets predictable end-of-input behaviour.  FILE struct is defined
+// further down (alongside fopen etc.) — forward-declare for the
+// signatures.
+struct __sFILE;
+int  getchar(void)                                 { return -1; /* EOF */ }
+int  fgetc(struct __sFILE *s)                      { (void)s; return -1; }
+char *fgets(char *b, int n, struct __sFILE *s)     {
+    (void)b; (void)n; (void)s; return (char *)0;
+}
+int  ungetc(int c, struct __sFILE *s)              { (void)c; (void)s; return -1; }
 
 // ---- minimal printf ----
 
@@ -617,3 +635,76 @@ long ftell(FILE *stream) {
 int feof(FILE *stream) { (void)stream; return 1; }
 int ferror(FILE *stream) { (void)stream; return 0; }
 void clearerr(FILE *stream) { (void)stream; }
+
+// ---- locale.h stubs ----
+//
+// No real locale support — IIgs is single-locale.  setlocale always
+// returns "C", localeconv returns a fixed C-locale struct.  These
+// are stubs so portable code that calls setlocale("") for diagnostic
+// purposes compiles and runs.
+
+struct lconv {
+    char *decimal_point;
+    char *thousands_sep;
+    char *grouping;
+    char *int_curr_symbol;
+    char *currency_symbol;
+    char *mon_decimal_point;
+    char *mon_thousands_sep;
+    char *mon_grouping;
+    char *positive_sign;
+    char *negative_sign;
+    char  int_frac_digits;
+    char  frac_digits;
+    char  p_cs_precedes;
+    char  p_sep_by_space;
+    char  n_cs_precedes;
+    char  n_sep_by_space;
+    char  p_sign_posn;
+    char  n_sign_posn;
+};
+
+static struct lconv __c_lconv = {
+    (char *)".",  // decimal_point
+    (char *)"",   // thousands_sep
+    (char *)"",   // grouping
+    (char *)"",   // int_curr_symbol
+    (char *)"",   // currency_symbol
+    (char *)"",   // mon_decimal_point
+    (char *)"",   // mon_thousands_sep
+    (char *)"",   // mon_grouping
+    (char *)"",   // positive_sign
+    (char *)"",   // negative_sign
+    (char)127,    // int_frac_digits   (CHAR_MAX = "unspecified")
+    (char)127,    // frac_digits
+    (char)127, (char)127, (char)127, (char)127, (char)127, (char)127,
+};
+
+char *setlocale(int category, const char *locale) {
+    (void)category; (void)locale;
+    return (char *)"C";
+}
+
+struct lconv *localeconv(void) {
+    return &__c_lconv;
+}
+
+// ---- signal.h stubs ----
+//
+// IIgs has no POSIX-style signal model.  signal() always fails (returns
+// SIG_ERR); raise() returns -1.  Code that uses these for diagnostic
+// fall-through (e.g. abort -> raise(SIGABRT) -> stub) compiles and
+// behaves as "signals disabled".
+
+typedef void (*__sighandler_t)(int);
+#define _SIG_ERR ((__sighandler_t)-1)
+
+__sighandler_t signal(int sig, __sighandler_t handler) {
+    (void)sig; (void)handler;
+    return _SIG_ERR;
+}
+
+int raise(int sig) {
+    (void)sig;
+    return -1;
+}

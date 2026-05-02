@@ -268,12 +268,23 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
                          TII.get(NewOpc)).addImm(Offset);
   switch (NewOpc) {
   case W65816::LDA_StackRel:
-  case W65816::LDA_StackRelIndY:
     Builder.addReg(W65816::A, RegState::ImplicitDefine);
     break;
+  case W65816::LDA_StackRelIndY:
+    // Indirect-Y: A def + Y use.  The Y use is critical — without it,
+    // post-RA passes can reorder a Y-defining op past us, leaving the
+    // load reading at (ptr + stale_Y).  Caught when modelling the dep
+    // for the (sr,s),Y bank-wrap workaround in W65816NegYIndY.
+    Builder.addReg(W65816::A, RegState::ImplicitDefine)
+           .addReg(W65816::Y, RegState::Implicit);
+    break;
   case W65816::STA_StackRel:
-  case W65816::STA_StackRelIndY:
     Builder.addReg(W65816::A, RegState::Implicit);
+    break;
+  case W65816::STA_StackRelIndY:
+    // Indirect-Y store: A use + Y use (same Y reasoning as above).
+    Builder.addReg(W65816::A, RegState::Implicit)
+           .addReg(W65816::Y, RegState::Implicit);
     break;
   case W65816::ADC_StackRel:
   case W65816::SBC_StackRel:

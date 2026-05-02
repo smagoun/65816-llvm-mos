@@ -1295,6 +1295,32 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
   // path (i32 (lo|hi) == 0): the OR sets Z, then the SETCC compares
   // against 0.  The second compare is provably redundant because $a
   // hasn't changed since the previous flag-defining op.
+  // Intra-MBB only — cross-MBB recursion into predecessors was tried
+  // (catches SETCC merge blocks where each pred ends with `lda #c`)
+  // but proved too brittle: predecessors ending with JSLpseudo declare
+  // implicit-def $a but the return-value flags aren't reliably set,
+  // and other corner cases break smoke.
+  auto isATransparent = [](const MachineInstr &MI) {
+    // Stores that don't touch A or P-bits-other-than-via-A.
+    return MI.getOpcode() == W65816::STAfi ||
+           MI.getOpcode() == W65816::STAfi_indY ||
+           MI.getOpcode() == W65816::STA8fi;
+  };
+  // Returns true iff walking back from `Start` (exclusive) finds an
+  // A-modifier as the first non-skip op.  Skips debug ops and
+  // A-transparent stores; stops at the first real op.  Templated to
+  // accept either iterator or const_iterator (Cmps came from a non-
+  // const iteration; predecessors are walked via const_iterator).
+  auto walkbackBefore = [&](auto Start, auto Begin) -> bool {
+    auto It = Start;
+    while (It != Begin) {
+      --It;
+      if (It->isDebugInstr()) continue;
+      if (isATransparent(*It)) continue;
+      return It->modifiesRegister(W65816::A, TRI);
+    }
+    return false;
+  };
   for (MachineBasicBlock &MBB : MF) {
     SmallVector<MachineInstr *, 8> Cmps;
     for (MachineInstr &MI : MBB)
@@ -1308,27 +1334,7 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
           !Cmp->getOperand(1).isImm() ||
           Cmp->getOperand(1).getImm() != 0)
         continue;
-      // Walk back across debug ops to find the immediately-prior real
-      // instruction.  If it modifies $a (i.e. it's an A-defining op
-      // that ALSO sets N/Z — true for every A-write op on the 65816
-      // except the no-op TSC variants), the CMP is redundant.
-      auto PrevIt = Cmp->getIterator();
-      bool Found = false;
-      while (PrevIt != MBB.begin()) {
-        --PrevIt;
-        if (PrevIt->isDebugInstr()) continue;
-        // Stores don't change $a — skip and keep walking back.  This
-        // pass runs pre-PEI, so the skip-list uses the *pseudo* opcodes
-        // (STAfi / STAfi_indY / STA8fi); their post-PEI MC counterparts
-        // never appear here.  STA8fi flips M via SEP/REP (Defs=[P]) but
-        // doesn't touch A or N/Z, so it's transparent for this CMP.
-        if (PrevIt->getOpcode() == W65816::STAfi ||
-            PrevIt->getOpcode() == W65816::STAfi_indY ||
-            PrevIt->getOpcode() == W65816::STA8fi)
-          continue;
-        Found = PrevIt->modifiesRegister(W65816::A, TRI);
-        break;
-      }
+      bool Found = walkbackBefore(Cmp->getIterator(), MBB.begin());
       if (Found) {
         Cmp->eraseFromParent();
         Changed = true;

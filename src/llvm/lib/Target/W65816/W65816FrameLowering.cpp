@@ -27,6 +27,19 @@ using namespace llvm;
 
 // (The pure-i8-detection helpers were removed when the prologue went
 // to "always 16-bit M".  See emitPrologue comment.)
+//
+// (DBR-zero wrap was prototyped here — PHB at function entry to save
+// caller's DBR, set DBR=0, restore at exit.  Two issues blocked it:
+// (a) saving DBR to a DP slot ($F2/$F3) conflicts with libgcc's
+// muldi3/divdi3 scratch — those routines use $F2..$F8 freely, so
+// the saved DBR doesn't survive a libcall in the function body.
+// (b) saving via PHB shifts SP, which means LowerFormalArguments
+// would need to bump every arg's StackOffset by 1 — but at
+// LowerFormalArguments time we don't know yet whether the function
+// will need the wrap (indirect-Y emission is a later lowering
+// choice).  Right approach is a per-function attribute the user
+// opts into, plus PEI integration to add a fixed-size "saved DBR"
+// slot.  Deferred — see STATUS.md.)
 
 W65816FrameLowering::W65816FrameLowering(const W65816Subtarget &STI)
     : TargetFrameLowering(TargetFrameLowering::StackGrowsDown, Align(1), 0,
@@ -153,14 +166,15 @@ void W65816FrameLowering::emitEpilogue(MachineFunction &MF,
   // before the RTL.
   uint64_t StackSize = MF.getFrameInfo().getStackSize();
   bool HasVLA = MF.getFrameInfo().hasVarSizedObjects();
-  if (StackSize == 0 && !HasVLA)
-    return;
 
   const W65816Subtarget &STI = MF.getSubtarget<W65816Subtarget>();
   const W65816InstrInfo &TII = *STI.getInstrInfo();
   MachineBasicBlock::iterator MBBI = MBB.getLastNonDebugInstr();
   // Insert before the terminator (the return).
   DebugLoc DL = MBBI != MBB.end() ? MBBI->getDebugLoc() : DebugLoc();
+
+  if (StackSize == 0 && !HasVLA)
+    return;
 
   // Detect whether the return live-out includes Y or X — for i64 returns
   // (Outs[0..2] -> A,X,Y), Y holds bits 32-47 and X holds bits 16-31, so

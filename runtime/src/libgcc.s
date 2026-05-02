@@ -60,8 +60,7 @@ __mulhi3:
 	sta	0xe0		; multiplier
 	lda	0x4, s
 	sta	0xe2		; multiplicand
-	lda	#0x0
-	sta	0xe4		; running product
+	stz	0xe4		; running product = 0
 .Lmul_loop:
 	lda	0xe0
 	beq	.Lmul_done
@@ -225,12 +224,9 @@ __modhi3:
 ; Uses JSR/RTS, same bank.
 ; --------------------------------------------------------------------
 __divmod_setup:
-	; Sign tracker.  We don't have STZ in our instruction set yet, so
-	; clear via PHA/LDA #0/STA/PLA to avoid trashing A.
-	pha
-	lda	#0x0
-	sta	0xee
-	pla
+	; Sign tracker.  STZ doesn't touch A — preserves the value
+	; we still need below.
+	stz	0xee
 	; Dividend sign + abs value.
 	cmp	#0x8000
 	bcc	.Lset_a_pos
@@ -269,9 +265,8 @@ __divmod_setup:
 ; outputs quotient at $ea, remainder at $ec.  JSR/RTS local helper.
 ; --------------------------------------------------------------------
 __udivmod_core:
-	lda	#0x0
-	sta	0xea
-	sta	0xec
+	stz	0xea
+	stz	0xec
 	ldx	#0x10
 .Lcore_loop:
 	asl	0xe6
@@ -327,9 +322,8 @@ __mulsi3:
 	lda	0x6, s
 	sta	0xe6
 	; Clear running product at $e8/$ea.
-	lda	#0x0
-	sta	0xe8
-	sta	0xea
+	stz	0xe8
+	stz	0xea
 	; Loop 32 times: examine LSB of multiplier, conditionally add
 	; multiplicand to product, then shift multiplier right and
 	; multiplicand left.  Use Y as a 16-bit counter (X mode = 16).
@@ -456,10 +450,9 @@ __ashrsi3:
 ; JSR/RTS local helper.
 ; --------------------------------------------------------------------
 __udivmodsi_core:
-	lda	#0x0
-	sta	0xe8
-	sta	0xea
-	sta	0xec
+	stz	0xe8
+	stz	0xea
+	stz	0xec
 	sta	0xee
 	ldy	#0x20
 .Lcoresi_loop:
@@ -588,11 +581,8 @@ __modsi3:
 ; (8,s)=b_hi.
 ; --------------------------------------------------------------------
 __divmodsi_setup:
-	; Clear sign tracker.
-	pha
-	lda	#0x0
-	sta	0xf0
-	pla
+	; Clear sign tracker.  STZ preserves A.
+	stz	0xf0
 	; |a|: A=a_lo, X=a_hi.  Save them first (we need a_hi for sign test).
 	sta	0xe0			; tentative a_lo (may negate below)
 	stx	0xe2			; tentative a_hi
@@ -805,11 +795,10 @@ __ashrdi3:
 __muldi3:
 	jsr	__divmoddi4_stash
 	; Clear product P0..P3 at $F2..$F8.
-	lda	#0x0
-	sta	0xf2
-	sta	0xf4
-	sta	0xf6
-	sta	0xf8
+	stz	0xf2
+	stz	0xf4
+	stz	0xf6
+	stz	0xf8
 	; Loop 64 times on a's bits.
 	ldy	#0x40
 .Lmuldi_loop:
@@ -975,11 +964,10 @@ __umoddi3:
 ; Output: quotient at $E0..$E6, remainder at $F2..$F8.
 __udivmoddi_core:
 	; Clear remainder $F2..$F8.
-	lda	#0x0
-	sta	0xf2
-	sta	0xf4
-	sta	0xf6
-	sta	0xf8
+	stz	0xf2
+	stz	0xf4
+	stz	0xf6
+	stz	0xf8
 	ldy	#0x40
 .Ludivmoddi_loop:
 	; Shift left: dividend (becomes quotient) and remainder together

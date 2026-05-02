@@ -210,6 +210,19 @@ class InstAbsLong<bits<8> op, string mnem>
   let Inst{31-8}  = addr;
 }
 
+// Absolute Long Indexed X.  EA = addr_long + X.  The bank comes from
+// the operand's high byte, NOT from DBR — useful for accessing data
+// in a known bank (typically bank 0) regardless of the caller's DBR
+// state.  4-byte instruction.
+class InstAbsLongX<bits<8> op, string mnem>
+    : W65816Inst<(outs), (ins addrLong:$addr), !strconcat(mnem, "\t$addr, x")> {
+  let Size = 4;
+  bits<24> addr;
+  bits<32> Inst;
+  let Inst{7-0}   = op;
+  let Inst{31-8}  = addr;
+}
+
 class InstAbsX<bits<8> op, string mnem>
     : W65816Inst<(outs), (ins addrAbs:$addr), !strconcat(mnem, "\t$addr, x")> {
   let Size = 3;

@@ -1072,6 +1072,26 @@ def XBA : InstImplied<0xEB, "xba"> { let mayLoad = 0; let mayStore = 0; }
 def WAI : InstImplied<0xCB, "wai">;
 def STP : InstImplied<0xDB, "stp">;
 
+// WDM (William D Mensch) — reserved 2-byte NOP-equivalent.  Useful as
+// a debugger / emulator hook: MAME's apple2gs CPU traps on WDM and a
+// Lua plugin can dispatch on the operand byte.  CPU-side, it acts as
+// a 2-byte NOP.  Operand syntax mirrors MVN: `wdm $ab` (no `#`).
+def WDM : InstDP<0x42, "wdm">;
+
+// TRB / TSB — Test and Reset/Set memory Bits.  Atomic bit clear/set
+// on a byte (or 16-bit word per M flag) at the given DP or abs
+// address.  Z flag set per (M & A) where M is the memory operand.
+// Useful for memory-mapped IO bit twiddling.  No DP indexing form.
+def TRB_DP  : InstDP<0x14, "trb">;
+def TRB_Abs : InstAbs<0x1C, "trb">;
+def TSB_DP  : InstDP<0x04, "tsb">;
+def TSB_Abs : InstAbs<0x0C, "tsb">;
+
+// PEI — Push Effective Indirect.  Reads a 16-bit value from DP and
+// pushes it.  Useful for indirect parameter passing without going
+// through A first.
+def PEI_DP : InstDP<0xD4, "pei">;
+
 //---------------------------------------------------------------- LDA (load A)
 // The `_Imm8` forms of the mode-dependent load/arith/compare ops are
 // marked isCodeGenOnly so the asm matcher never picks them — our
@@ -1091,6 +1111,7 @@ def LDA_DPIndY : InstDPIndY<0xB1, "lda">;
 def LDA_DPIndX : InstDPIndX<0xA1, "lda">;
 def LDA_DPIndLong  : InstDPIndLong <0xA7, "lda">;
 def LDA_DPIndLongY : InstDPIndLongY<0xB7, "lda">;
+def LDA_LongX  : InstAbsLongX<0xBF, "lda">;
 
 //---------------------------------------------------------------- STA (store A)
 def STA_DP   : InstDP<0x85, "sta">;
@@ -1104,6 +1125,7 @@ def STA_DPIndY : InstDPIndY<0x91, "sta">;
 def STA_DPIndX : InstDPIndX<0x81, "sta">;
 def STA_DPIndLong  : InstDPIndLong <0x87, "sta">;
 def STA_DPIndLongY : InstDPIndLongY<0x97, "sta">;
+def STA_LongX  : InstAbsLongX<0x9F, "sta">;
 
 //---------------------------------------------------------------- LDX (load X)
 def LDX_Imm8  : InstImm8<0xA2, "ldx">  { let XHigh = 1; let DecoderNamespace = "W65816XHigh"; let isCodeGenOnly = 1; let Defs = [X]; }
@@ -1130,6 +1152,14 @@ def LDY_AbsX  : InstAbsX<0xBC, "ldy">;
 def STY_DP  : InstDP<0x84, "sty">;
 def STY_Abs : InstAbs<0x8C, "sty">;
 def STY_DPX : InstDPX<0x94, "sty">;
+
+//---------------------------------------------------------------- STZ (store zero)
+// Width follows M flag — same as STA.  Useful for zeroing DP scratch
+// without burning A.  Saves 1 byte vs `LDA #0; STA dp` per zero.
+def STZ_DP   : InstDP<0x64, "stz">;
+def STZ_Abs  : InstAbs<0x9C, "stz">;
+def STZ_DPX  : InstDPX<0x74, "stz">;
+def STZ_AbsX : InstAbsX<0x9E, "stz">;
 
 //------------------------------------------------------------------------- ADC
 def ADC_Imm8  : InstImm8<0x69, "adc">  { let MHigh = 1; let DecoderNamespace = "W65816MHigh"; let isCodeGenOnly = 1; }

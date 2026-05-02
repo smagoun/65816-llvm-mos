@@ -83,7 +83,11 @@ if [ -x "$LLVM_MC" ]; then
 	sta 0x1000
 	sta 0x010000
 	mvn 0x01, 0x02
-	jsl 0x012345'
+	jsl 0x012345
+	lda 0x123456, x
+	sta 0xabcdef, x
+	stz 0xe2
+	stz 0x1234'
     mcOut="$(printf '%s\n' "$mcInput" | "$LLVM_MC" -arch=w65816 -show-encoding 2>&1)"
 
     assertHas() {
@@ -103,6 +107,27 @@ if [ -x "$LLVM_MC" ]; then
     assertHas "[0x8f,0x00,0x00,0x01]"
     assertHas "[0x54,0x01,0x02]"
     assertHas "[0x22,0x45,0x23,0x01]"
+    # abs_long,X (DBR-independent X-indexed access — used by future
+    # DBR-safe pointer-deref lowering)
+    assertHas "[0xbf,0x56,0x34,0x12]"
+    assertHas "[0x9f,0xef,0xcd,0xab]"
+    # STZ (store zero) — saves a byte vs `LDA #0; STA dp` for zeroing
+    # DP scratch slots (used by the upcoming [dp],Y bank-byte
+    # invariant for DBR-safe pointer derefs).
+    assertHas "[0x64,0xe2]"
+    assertHas "[0x9c,0x34,0x12]"
+    # WDM / TRB / TSB / PEI — useful 65816 instructions added for
+    # MAME debug hooks (WDM), atomic memory bit ops on hardware
+    # registers (TRB/TSB), and indirect data push (PEI).
+    extOut="$(printf '\twdm 0xab\n\ttrb 0x1234\n\ttsb 0x10\n\tpei 0xe0\n' \
+        | "$LLVM_MC" -arch=w65816 -show-encoding 2>&1)"
+    for enc in "[0x42,0xab]" "[0x1c,0x34,0x12]" "[0x04,0x10]" "[0xd4,0xe0]"; do
+        if ! printf '%s\n' "$extOut" | grep -qF "$enc"; then
+            warn "missing extended-opcode encoding: $enc"
+            printf '%s\n' "$extOut" >&2
+            die "llvm-mc did not produce expected extended-opcode encoding"
+        fi
+    done
 else
     warn "llvm-mc not built; skipping MC round-trip check"
 fi
@@ -843,6 +868,91 @@ EOF
     # function.  STA8abs in AsmPrinter must wrap with SEP/REP when
     # UsesAcc8 is false; bare `sta g+N` in M=0 writes 2 bytes and
     # corrupts the next global.
+    log "check: clang lowers 'g = 0' to single STZ via AsmPrinter peephole"
+    cStzFile="$(mktemp --suffix=.c)"
+    sStzFile="$(mktemp --suffix=.s)"
+    cat > "$cStzFile" <<'EOF'
+unsigned short g;
+void zero(void) { g = 0; }
+EOF
+    "$CLANG" --target=w65816 -O2 -S "$cStzFile" -o "$sStzFile"
+    # Should see exactly one `stz g` and zero `lda #0` in the function.
+    if ! grep -qE '^\s*stz\s+g\b' "$sStzFile"; then
+        warn "STZ peephole not firing"; cat "$sStzFile" >&2
+        die "expected 'stz g' in zero() but didn't find it"
+    fi
+    if grep -qE '^\s*lda\s+#0x0' "$sStzFile"; then
+        warn "STZ peephole left a redundant LDA #0"; cat "$sStzFile" >&2
+        die "STZ peephole should have eliminated the LDA #0"
+    fi
+    rm -f "$cStzFile" "$sStzFile"
+
+    # Multi-STA-from-shared-LDA: when SDAG CSE shares one `lda #0` across
+    # multiple `sta`s, the peephole MUST NOT fire on the first STA (would
+    # delete the LDA, leaving the remaining STAs reading dead A).  Verify
+    # the LDA #0 is preserved and no STZ appears in this case.
+    log "check: STZ peephole skips when LDA #0 feeds multiple STAs"
+    cStzMultiFile="$(mktemp --suffix=.c)"
+    sStzMultiFile="$(mktemp --suffix=.s)"
+    cat > "$cStzMultiFile" <<'EOF'
+unsigned short ga, gb, gc;
+void zeroAll(void) { ga = 0; gb = 0; gc = 0; }
+EOF
+    "$CLANG" --target=w65816 -O2 -S "$cStzMultiFile" -o "$sStzMultiFile"
+    if ! grep -qE '^\s*lda\s+#0x0' "$sStzMultiFile"; then
+        warn "STZ peephole over-eagerly deleted shared LDA #0"
+        cat "$sStzMultiFile" >&2
+        die "expected lda #0 preserved when feeding multiple STAs"
+    fi
+    n_sta=$(grep -cE '^\s*sta\s+g[abc]\b' "$sStzMultiFile")
+    if [ "$n_sta" -ne 3 ]; then
+        warn "expected 3 STA after shared LDA #0, found $n_sta"
+        cat "$sStzMultiFile" >&2
+        die "STZ peephole regressed on multi-STA case"
+    fi
+    rm -f "$cStzMultiFile" "$sStzMultiFile"
+
+    log "check: clang lowers 'foo(1,2,3)' constant args via PEA"
+    cPeaFile="$(mktemp --suffix=.c)"
+    sPeaFile="$(mktemp --suffix=.s)"
+    cat > "$cPeaFile" <<'EOF'
+extern void foo(int a, int b, int c);
+void caller(void) { foo(1, 2, 3); }
+EOF
+    "$CLANG" --target=w65816 -O2 -S "$cPeaFile" -o "$sPeaFile"
+    # arg2 (c=3) and arg1 (b=2) are pushed via PEA.  arg0 (a=1)
+    # stays in A.  Expect at least 2 `pea` instructions and zero
+    # `pha` after a `lda #imm`.
+    n_pea=$(grep -cE '^\s*pea\s+' "$sPeaFile")
+    if [ "$n_pea" -lt 2 ]; then
+        warn "PEA peephole not firing on constant-arg pushes"
+        cat "$sPeaFile" >&2
+        die "expected >= 2 PEA in caller() but found $n_pea"
+    fi
+    rm -f "$cPeaFile" "$sPeaFile"
+
+    # PEI peephole: an i64-libcall return whose high half lives in
+    # DPF0 ($F0..$F1) is forwarded to the next call as a stacked arg.
+    # Pre-peephole shape: `lda $f0; pha`.  Post-peephole: `pei $f0`,
+    # saving 1 byte and not touching A.
+    log "check: clang lowers DPF0 forwarding via PEI"
+    cPeiFile="$(mktemp --suffix=.c)"
+    sPeiFile="$(mktemp --suffix=.s)"
+    cat > "$cPeiFile" <<'EOF'
+unsigned long long divmod(unsigned long long a, unsigned long long b);
+unsigned long long use(unsigned long long x);
+unsigned long long chain(unsigned long long a, unsigned long long b) {
+    return use(divmod(a, b));
+}
+EOF
+    "$CLANG" --target=w65816 -O2 -S "$cPeiFile" -o "$sPeiFile"
+    if ! grep -qE '^\s*pei\s+0xf0\b' "$sPeiFile"; then
+        warn "PEI peephole not firing on DPF0 forwarding"
+        cat "$sPeiFile" >&2
+        die "expected 'pei 0xf0' in chain() but didn't find it"
+    fi
+    rm -f "$cPeiFile" "$sPeiFile"
+
     log "check: clang i8 store to global in M=0 mode is SEP/REP bracketed"
     cGlobFile="$(mktemp --suffix=.c)"
     sGlobFile="$(mktemp --suffix=.s)"
@@ -1104,9 +1214,6 @@ int toInt(double x) { return (int)x; }
 double fromInt(int n) { return (double)n; }
 EOF
     "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cDblFile" -o "$oDblFile"
-    # softDouble.c builds at -O1 (not -O2): __muldf3's 64x64 -> 128
-    # multiply with the inlined alignment shifts overflows the greedy
-    # allocator's spill heuristics on the single-A target at -O2.
     "$CLANG" --target=w65816 -O1 -ffunction-sections \
         -c "$PROJECT_ROOT/runtime/src/softDouble.c" -o "$oSdFile"
     "$PROJECT_ROOT/tools/link816" -o "$binDblFile" \
@@ -2176,7 +2283,12 @@ int main(void) {
     if (r == 10 && eq(buf, "n=-42 s=hi"))                ok |= 0x02;
     r = sprintf(buf, "%04x %lu", 0xC, (unsigned long)123456);
     if (r == 11 && eq(buf, "000c 123456"))               ok |= 0x04;
-    r = snprintf(buf, 6, "abcdefghij");
+    /* Test that snprintf truncates per C99: 10 chars asked, only 5 fit + NUL.
+       Funnel the format through a non-literal pointer so clang's
+       -Wformat-truncation static check doesn't fire (the truncation IS
+       what we're testing). */
+    const char *fmt_trunc = "abcdefghij";
+    r = snprintf(buf, 6, "%s", fmt_trunc);
     if (r == 10 && eq(buf, "abcde"))                     ok |= 0x08;
     r = sprintf(buf, "%.2f", 1.5);
     if (r == 4 && eq(buf, "1.50"))                       ok |= 0x10;
@@ -2301,6 +2413,46 @@ EOF
             die "MAME: extras + math basics bitmap != 0xff"
         fi
         rm -f "$cExFile" "$oExFile" "$binExFile"
+
+        log "check: MAME runs rand/srand reproducible sequence (#93)"
+        cRdFile="$(mktemp --suffix=.c)"
+        oRdFile="$(mktemp --suffix=.o)"
+        binRdFile="$(mktemp --suffix=.bin)"
+        cat > "$cRdFile" <<'EOF'
+extern int rand(void);
+extern void srand(unsigned int);
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+int main(void) {
+    srand(1);
+    int r1 = rand();
+    int r2 = rand();
+    int r3 = rand();
+    // Same seed: must reproduce.
+    srand(1);
+    int r1b = rand();
+    int r2b = rand();
+    unsigned char ok = 0;
+    if (r1 != 0 && r1 == r1b) ok |= 0x01;  // reproducible
+    if (r2 != 0 && r2 == r2b) ok |= 0x02;  // reproducible
+    if (r1 != r2 && r2 != r3) ok |= 0x04;  // diverse
+    if (r1 >= 0 && r1 <= 0x7FFF) ok |= 0x08;  // RAND_MAX bound
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cRdFile" -o "$oRdFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binRdFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSfF" "$oSdF" "$oLibgccFile" \
+            "$oRdFile" >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binRdFile" --check \
+                  0x025000=000f >/dev/null 2>&1; then
+            die "MAME: rand/srand sequence broken"
+        fi
+        rm -f "$cRdFile" "$oRdFile" "$binRdFile"
 
         log "check: MAME runs atan/asin/acos/sinh/cosh/tanh (#85)"
         cTr2File="$(mktemp --suffix=.c)"
@@ -3166,6 +3318,42 @@ EOF
         die "iigs/toolbox.h: WriteCString tool number 0x290B not in output"
     fi
 
+    # stdint.h / stddef.h / limits.h / inttypes.h: standalone
+    # replacements for clang's bundled versions (which try to include
+    # glibc bits/* headers and break the build).  Compile a small
+    # program that exercises the typedefs and the offsetof macro.
+    log "check: standalone runtime headers (stdint/stddef/limits/inttypes/locale/signal)"
+    cStdiFile="$(mktemp --suffix=.c)"
+    sStdiFile="$(mktemp --suffix=.s)"
+    cat > "$cStdiFile" <<'EOF'
+#include <stdint.h>
+#include <stddef.h>
+#include <limits.h>
+#include <inttypes.h>
+#include <locale.h>
+#include <signal.h>
+struct S { uint8_t a; uint16_t b; uint32_t c; uint64_t d; };
+int main(void) {
+    /* Touch typedefs / functions from each header so the build
+       catches missing symbols, not just absent files. */
+    uint64_t big = UINT64_C(0xDEADBEEFCAFE);
+    intmax_t maxv = INTMAX_MAX;
+    int      i_max = INT_MAX;
+    size_t   off = offsetof(struct S, c);
+    char    *loc = setlocale(LC_ALL, "C");
+    struct lconv *lc = localeconv();
+    signal(SIGINT, SIG_IGN);
+    return (int)(off + i_max + (int)(big & 1) + (int)(maxv & 1)
+                 + (loc[0] - 'C') + lc->frac_digits);
+}
+EOF
+    "$CLANG" --target=w65816 -O2 -I"$PROJECT_ROOT/runtime/include" \
+        -S "$cStdiFile" -o "$sStdiFile"
+    if [ ! -s "$sStdiFile" ]; then
+        die "standalone runtime headers compile failed"
+    fi
+    rm -f "$cStdiFile" "$sStdiFile"
+
     # Linker exports the synthetic __bss_start / __bss_end / etc.
     # symbols so crt0 can do BSS init and runtime malloc finds the
     # heap top.
@@ -3268,6 +3456,26 @@ EOF
         die "link816 bss-base safety: __bss_start=$bssAddr is inside IIgs IO window 0xC000-0xCFFF"
     fi
     rm -f "$cBigFile" "$oBigFile" "$binBssAutoFile" "$mapBssAutoFile"
+
+    log "check: link816 hard-fails when BSS would exceed LC1 ceiling (\$E000)"
+    # Force BSS to land past $E000 — link must reject with the LC1
+    # ceiling diagnostic (without crt0's LC2 RAM enable, that range
+    # silently corrupts).
+    cBigFile="$(mktemp --suffix=.c)"
+    oBigFile="$(mktemp --suffix=.o)"
+    binBssOFile="$(mktemp --suffix=.bin)"
+    cat > "$cBigFile" <<'EOF'
+int main(void) { return 0; }
+EOF
+    "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cBigFile" -o "$oBigFile"
+    if "$PROJECT_ROOT/tools/link816" -o "$binBssOFile" --text-base 0x1000 \
+            --bss-base 0xE100 "$oBigFile" "$oLibgccFile" 2>/tmp/bsslink.err; then
+        die "link816 should have rejected --bss-base 0xE100 (above LC1 ceiling)"
+    fi
+    if ! grep -q 'exceeds bank-0 LC1 ceiling' /tmp/bsslink.err; then
+        die "link816 LC1-ceiling diagnostic missing: $(cat /tmp/bsslink.err)"
+    fi
+    rm -f "$cBigFile" "$oBigFile" "$binBssOFile" /tmp/bsslink.err
 
     # OMF emitter — wrap the linked binary as a single-segment OMF
     # file ready for IIgs loading.

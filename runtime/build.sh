@@ -41,11 +41,12 @@ cc  "$SRC/extras.c"
 cc  "$SRC/strtok.c"
 cc  "$SRC/math.c"
 cc  "$SRC/softFloat.c"
-# softDouble.c builds at -O1 instead of -O2: __muldf3's 64x64 -> 128
-# mul + inlined alignment shifts overflows the greedy allocator on
-# the single-A target ("ran out of registers during register
-# allocation").  -O1 produces correct + smaller code than the
-# previous -O2 + -regalloc=fast workaround.
+# softDouble.c builds at -O1: __muldf3's u64 live-range pressure
+# overflows the greedy allocator at -O2.  dpack is already noinline
+# to reduce pressure, but dclass MUST stay inline (its pointer-arg
+# writes from a noinline boundary would lower to `sta (d,s),y` which
+# uses DBR for the bank — silently corrupted under DBR != 0, caught
+# by the dmul-after-bank-switch test).  -O1 sidesteps this.
 cc  "$SRC/softDouble.c" -O1
 
 echo "runtime built: $(ls -1 "$OUT"/*.o | wc -l) objects"

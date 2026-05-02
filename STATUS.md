@@ -72,9 +72,11 @@ which runs correctly under MAME (apple2gs).
   native object format) for round-tripping with classic dev tools.
 - `runtime/build.sh` builds crt0, libc, soft-float, soft-double,
   libgcc into linkable objects.
-- `scripts/smokeTest.sh` runs 92 end-to-end checks (scalar ops,
+- `scripts/smokeTest.sh` runs 99 end-to-end checks (scalar ops,
   control flow, calling conventions, MAME execution, regressions,
-  link816 bss-base safety, iigs/toolbox.h compile-check).
+  link816 bss-base safety, iigs/toolbox.h compile-check, standalone
+  runtime headers, AsmPrinter peepholes for STZ / PEA / PEI —
+  single-STA, shared-LDA-multi-STA, and DPF0-forwarding cases).
   Currently 100% pass at -O2 throughout.
 
 **ABI:**
@@ -152,13 +154,11 @@ end-to-end in MAME.
 `strtok` / `strtok_r` live in their own TU at `-O2` (with
 `__attribute__((noinline))` on `strtok_r` so the strtok() wrapper
 doesn't duplicate it).  Multi-call strtok over "a,b,,c" works
-end-to-end in smoke.  Latent backend issue: at certain rodata
-layouts, -O2 strtok_r's BB0_7 inner CMP loop miscompiles due to
-LICM/sink interaction; current smoke layout passes but adding
-bytes upstream (e.g. growing softDouble.o) can shift delim into
-a failing address.  Surgical workaround `-mllvm -disable-machine-
-sink` on strtok.c is documented; not currently applied because
-smoke is green.
+end-to-end in smoke.  The layout-sensitive miscompile that
+previously haunted strtok_r's inner CMP loop has been fixed by
+modelling `Uses=[P]` on the conditional branches (the LICM/sink
+interaction that elided "redundant" CMPs no longer fires); no
+surgical workaround flags needed.
 
 A small **RPN calculator** test (smoke #87) chains strtok, atol,
 push/pop over a static stack, snprintf "%ld", and strcmp to verify
@@ -203,20 +203,6 @@ sidecar bytes.
 
 ## Known issues / workarounds
 
-- **#70 FIXED**: greedy regalloc + W65816StackSlotCleanup Pass -2
-  was deleting an entry-side store to a slot that the loop body
-  read.  Pass -2 collapses `LDAfi slotA; STAfi slotB; LDAfi slotC;
-  OPfi slotB` into `LDAfi slotC; OPfi slotA` (memory-to-memory copy
-  through A elimination), but didn't check whether slotB had other
-  refs in the function.  In iterative qsort, slotB happened to be
-  the spill home for `hi` — the Pass -2 transform deleted the only
-  initialiser, leaving the loop body's `lda <hi-slot>, s` reading
-  garbage.  Fix: function-wide `slotHasOtherRefs` safety check
-  before erasing the spill.  `softDouble.c` still uses
-  `-mllvm -regalloc=fast` for `__muldf3`'s 64×64→128 multiply
-  (different greedy bug — register-pressure-driven, not
-  spill-deletion-driven).
-
 - **(d,s),y / (sr,s),y addressing wraps the bank** when Y is
   negative as 16-bit unsigned. Worked around by `W65816NegYIndY`
   rewriting the affected ops to `TAX ; LDA/STA $0000,X`. Stays
@@ -228,34 +214,98 @@ sidecar bytes.
   address of one of its locals — the callee's `*p = v` will write
   to the wrong bank. Documented; no compiler-side mitigation
   beyond the existing DPF0 fake-physreg routing for the i64-return
-  high half.
+  high half.  Workaround: inline pointer-arg helpers so the writes
+  stay in the caller's frame using stack-rel direct stores.  The
+  W65816 only has three DBR-independent addressing modes
+  (abs_long, abs_long,X, [dp],Y) — none cheap to retrofit into
+  the current pointer-deref lowering (+5 bytes minimum per access).
+  Real fix needs PHB/PLB at noinline-pointer-callee entry/exit.
 
-- **strtok -O2 layout-sensitive miscompile FIXED** — modelling
-  `Uses=[P]` on the conditional branches (BEQ/BNE/BCS/BCC/BMI/BPL/
-  BVS/BVC) made MachineCSE see the dependency between an earlier
-  CMP and the consuming Bxx, eliminating an entire class of
-  layout-sensitive flag-corruption bugs.  Verified by sweeping
-  `--rodata-base` from text-end to text-end+300 in 13 increments
-  — every layout returns the correct strtok result.
-  As a follow-on, MachineCSE has been re-enabled (was previously
-  disabled in `W65816TargetMachine::addMachineSSAOptimization` as
-  a workaround for the same root cause).
+## Recently fixed
+
+- **#70 — iterative qsort -O2 miscompile** — `W65816StackSlotCleanup`
+  Pass -2 was deleting a store to a slot the loop body read.
+  Function-wide `slotHasOtherRefs` safety check added (Pass -1 and
+  Pass -2c hardened with the same pattern).  Iterative qsort at
+  plain -O2 + greedy now compiles correctly; the `optnone` workaround
+  in smoke #70 was removed.
+
+- **strtok -O2 layout-sensitive miscompile** — modelling `Uses=[P]`
+  on the conditional branches (BEQ/BNE/BCS/BCC/BMI/BPL/BVS/BVC) made
+  MachineCSE / scheduler / LICM / sink see the CMP→Bxx flag
+  dependency.  An entire class of layout-sensitive flag-corruption
+  bugs went away; verified by sweeping `--rodata-base` from text-end
+  to text-end+300 in 13 increments — every layout returns the correct
+  strtok result.  As a follow-on, MachineCSE has been re-enabled
+  (was previously disabled in `W65816TargetMachine::addMachineSSAOpti­
+  mization` as a workaround for the same root cause).
+
+- **link816 silently produced 4.3GB binaries** when `--rodata-base`
+  was set inside the text region.  Now dies with a clear error:
+  `--rodata-base 0xX overlaps text 0xY+N (must start at or after 0xZ)`.
+
+- **link816 BSS-relocate landed in IIgs Language Card area** —
+  when text+rodata grew past $C000, link816 placed BSS at $D000
+  (the LC1 area), where IIgs-by-default maps ROM (writes drop
+  silently, reads return ROM bytes).  Globals never initialised;
+  caught by the expression-parser smoke (#92) when adding rand /
+  strnlen / etc. pushed the runtime past that threshold.  Two-part
+  fix: crt0 now enables LC1 RAM via the standard `lda $C083`
+  read-twice trick at startup, and link816 hard-fails (rather
+  than silently corrupt) if BSS would exceed the LC1 ceiling
+  ($E000) — past that you'd need crt0 to also enable LC2 / shadow
+  RAM, which we haven't wired up.
+
+- **STZ peephole multi-STA latent miscompile** — AsmPrinter's
+  `LDA #0; STA $g` -> `STZ $g` peephole eliminated the LDA but
+  only consumed the FIRST `STA`.  When SDAG-CSE shared one
+  `LDA #0` across multiple `STA`s (`g16=0; g32=0;` is one IR
+  shape), trailing `STA`s read whatever was in A on entry —
+  silently corrupting any global where A wasn't 0 at function
+  entry.  Smoke happened to pass because A was 0 by luck in
+  every covered path.  Fixed by gating the peephole on the
+  consuming `STA` killing A (regalloc only sets `killed` on the
+  last reader); smoke #98 added to lock the multi-STA case.
+
+- **PEI AsmPrinter peephole** — new: `LDA $dp; PHA` -> `PEI $dp`
+  saves 1 byte and avoids touching A.  Fires on the
+  `copyPhysReg(A=DPF0); PUSH16` pattern (i64-libcall return-value
+  forwarding into the next call's stacked args), which appears
+  in every chained soft-double / soft-int64 expression.  Saves
+  68 bytes across the runtime (-64 in math.o alone).  Same
+  next-instruction-modifies-A safety check as the PEA peephole.
+  Smoke #99 added.
+
+- **PEA peephole opcode-allowlist replaced with `modifiesRegister`** —
+  the next-after-PUSH16 check that gates the PEA peephole was a
+  hand-curated list of opcodes that obviously redefine A; switched
+  to `MachineInstr::modifiesRegister(A, TRI)` which also catches
+  implicit-defs (e.g. JSL clobbering A as part of the call ABI).
+  Saves a few bytes and is more robust.
+
+- **libgcc.s `lda #0; sta $XX` -> `stz $XX`** — 7 sites converted
+  in libgcc.s after STZ landed in the assembler.  Saves 28 bytes;
+  also removes two PHA/PLA save-restore wraps around the LDA #0
+  (STZ doesn't touch A, so the wraps are unnecessary).
 
 ## What's still needed for a "ship-ready" toolchain
 
-- **softDouble.c -O1 hold-out** — `__muldf3`'s 64×64→128 multiply
-  with inlined alignment shifts overflows the greedy register
-  allocator at -O2 ("ran out of registers during register
-  allocation").  Builds correctly at -O1 (replaces the previous
-  -O2 + -mllvm -regalloc=fast workaround; -O1 is smaller and
-  doesn't require the non-default flag).
+- **softDouble.c -O1 hold-out** — `__muldf3`'s u64 lifetime pressure
+  overflows the greedy register allocator at -O2 ("ran out of
+  registers during register allocation").  Builds correctly at
+  -O1.  Investigated: marking dpack noinline reduces pressure but
+  isn't enough; making dclass noinline would unblock -O2 (verified)
+  but the (d,s),y-uses-DBR bug then corrupts dclass's pointer-arg
+  writes when a caller has switched DBR (caught by smoke's
+  dmul-after-bank-switch test).  Real fix is gated on the broader
+  DBR-pointer-deref limitation listed above.
 
 
 - **More of the C standard library**: real `<stdio.h>` file I/O
   (`fopen`, `fread`, `fwrite`, `fseek` are currently stubs
   returning success/zero) — would need a memory-backed FS or a
-  MAME hook; `<locale.h>` / `<wchar.h>` if any real-world code
-  needs them.
+  MAME hook.  `<locale.h>` / `<signal.h>` are stubbed (compile and
+  return safe defaults); `<wchar.h>` / `<time.h>` mostly absent.
 
 - **C++ runtime support**: vtable layout for multiple inheritance,
   RTTI, exceptions (or a documented `-fno-exceptions` requirement).

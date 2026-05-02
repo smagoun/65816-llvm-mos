@@ -67,6 +67,70 @@ long long llabs(long long n) {
 }
 
 
+// strnlen: like strlen but capped at maxlen.  Useful for safely
+// measuring strings that may not be NUL-terminated within a known
+// buffer size.
+size_t strnlen(const char *s, size_t maxlen) {
+    size_t n = 0;
+    while (n < maxlen && s[n]) {
+        n++;
+    }
+    return n;
+}
+
+
+static int toLowerByte(int c) {
+    if (c >= 'A' && c <= 'Z') {
+        return c - 'A' + 'a';
+    }
+    return c;
+}
+
+
+int strcasecmp(const char *a, const char *b) {
+    while (*a && *b) {
+        int da = toLowerByte((unsigned char)*a);
+        int db = toLowerByte((unsigned char)*b);
+        if (da != db) {
+            return da - db;
+        }
+        a++;
+        b++;
+    }
+    return toLowerByte((unsigned char)*a) - toLowerByte((unsigned char)*b);
+}
+
+
+int strncasecmp(const char *a, const char *b, size_t n) {
+    while (n && *a && *b) {
+        int da = toLowerByte((unsigned char)*a);
+        int db = toLowerByte((unsigned char)*b);
+        if (da != db) {
+            return da - db;
+        }
+        a++;
+        b++;
+        n--;
+    }
+    if (!n) return 0;
+    return toLowerByte((unsigned char)*a) - toLowerByte((unsigned char)*b);
+}
+
+
+// Linear congruential generator — Numerical Recipes constants.
+// Returns 15-bit values (RAND_MAX = 0x7FFF) per C standard convention.
+static unsigned long randSeed = 1;
+
+void srand(unsigned int seed) {
+    randSeed = seed;
+}
+
+int rand(void) {
+    randSeed = randSeed * 1103515245UL + 12345UL;
+    return (int)((randSeed >> 16) & 0x7FFF);
+}
+
+
 // ----- additional string.h ----------------------------------------------
 
 static int inSet(char c, const char *set) {
