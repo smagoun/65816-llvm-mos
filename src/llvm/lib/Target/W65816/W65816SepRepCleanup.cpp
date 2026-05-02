@@ -307,6 +307,93 @@ bool W65816SepRepCleanup::runOnMachineFunction(MachineFunction &MF) {
       Changed = true;
     }
 
+    // Extended toggle coalesce — REP/SEP scheduling.
+    //
+    // Walk the MBB looking for `T1 ; ...neutral... ; T2` where T1 and
+    // T2 are opposite-polarity SEP/REP toggles (T1=REP T2=SEP, or
+    // vice versa) with the same imm, and the gap contains only
+    // M-mode-neutral instructions (transfers/branches/X-flag-only
+    // index ops).  In that case T1+T2 form a no-op pair around code
+    // that doesn't care about M, so both can be dropped.  Equivalent
+    // to "moving the SEP/REP wrap inward to skip the neutral region".
+    //
+    // Saves 4 bytes / 12 cycles per gap collapsed.  The common
+    // trigger is two STA8 stores separated by an LDY for the second
+    // store's address — STA8fi each emit SEP/STA/REP, the existing
+    // adjacent coalesce can't see across the LDY, this pass can.
+    {
+      // Mode-neutral instruction set: don't touch the M-bit and
+      // don't depend on A's width.  X-flag dependent ops (LDX/LDY/
+      // STX/STY/INX/DEX/INY/DEY/CPX/CPY/PHX/PHY/PLX/PLY) are
+      // independent of M.  So are all branches, JMP/JSR/JSL/RTL/RTS,
+      // CLC/SEC/CLI/SEI/CLD/SED/CLV, NOP, and PHP/PLP (they push
+      // 8-bit P regardless of M).
+      auto isMNeutral = [](const MachineInstr &MI) -> bool {
+        if (MI.isDebugInstr()) return true;
+        if (MI.isBranch() || MI.isReturn()) return true;
+        unsigned O = MI.getOpcode();
+        switch (O) {
+        case W65816::LDX_Imm16: case W65816::LDX_DP: case W65816::LDX_Abs:
+        case W65816::LDX_DPY:   case W65816::LDX_AbsY:
+        case W65816::LDY_Imm16: case W65816::LDY_DP: case W65816::LDY_Abs:
+        case W65816::LDY_DPX:   case W65816::LDY_AbsX:
+        case W65816::STX_DP:    case W65816::STX_Abs: case W65816::STX_DPY:
+        case W65816::STY_DP:    case W65816::STY_Abs: case W65816::STY_DPX:
+        case W65816::INX:       case W65816::DEX:
+        case W65816::INY:       case W65816::DEY:
+        case W65816::CPX_Imm16: case W65816::CPX_DP: case W65816::CPX_Abs:
+        case W65816::CPY_Imm16: case W65816::CPY_DP: case W65816::CPY_Abs:
+        case W65816::PHX:       case W65816::PHY:
+        case W65816::PLX:       case W65816::PLY:
+        case W65816::CLC:       case W65816::SEC:
+        case W65816::PHP:       case W65816::PLP:
+        case W65816::NOP:
+          return true;
+        default:
+          return false;
+        }
+      };
+
+      bool again = true;
+      while (again) {
+        again = false;
+        for (auto It = MBB.begin(); It != MBB.end(); ++It) {
+          unsigned Op1 = It->getOpcode();
+          if (Op1 != W65816::REP && Op1 != W65816::SEP) continue;
+          if (It->getNumOperands() < 1 || !It->getOperand(0).isImm()) continue;
+          int Imm1 = It->getOperand(0).getImm();
+          if (Imm1 != 0x20) continue;  // M-bit only
+          // Walk forward across mode-neutral ops looking for the matching
+          // opposite toggle.  Bail at calls, asm, ALU ops on A, etc.
+          unsigned WantOp = (Op1 == W65816::REP) ? W65816::SEP : W65816::REP;
+          auto Walker = std::next(It);
+          MachineInstr *Match = nullptr;
+          while (Walker != MBB.end()) {
+            if (Walker->isDebugInstr()) { ++Walker; continue; }
+            unsigned WO = Walker->getOpcode();
+            if (WO == WantOp && Walker->getNumOperands() >= 1 &&
+                Walker->getOperand(0).isImm() &&
+                Walker->getOperand(0).getImm() == Imm1) {
+              Match = &*Walker;
+              break;
+            }
+            // Bail on anything that touches A or otherwise cares about M.
+            if (Walker->isCall() || Walker->isInlineAsm()) break;
+            if (!isMNeutral(*Walker)) break;
+            ++Walker;
+          }
+          if (!Match) continue;
+          // Drop both toggles.  Erasing changes iterator stability; restart.
+          MachineInstr *T1 = &*It;
+          T1->eraseFromParent();
+          Match->eraseFromParent();
+          Changed = true;
+          again = true;
+          break;
+        }
+      }
+    }
+
     // Second peephole: collapse `ADCi16imm src, ±1/±2` (and SBCi16imm)
     // into INA/DEA chains when the carry flag they would set is unused.
     // ADCi16imm is a pseudo (expands to CLC+ADC_Imm16); we rewrite it

@@ -41,12 +41,19 @@ void   clearerr(FILE *stream);
 
 #define EOF (-1)
 
-// Input stubs.  Real implementations would route through GS/OS
-// console I/O; current impl in libc.c returns EOF / 0.
 int   getchar(void);
 int   fgetc(FILE *stream);
 char *fgets(char *buf, int n, FILE *stream);
 int   ungetc(int c, FILE *stream);
 #define getc(s) fgetc(s)
+
+// Memory-backed FS: register a memory region as a named file so
+// fopen can open it.  `cap` should be >= size; use cap > size for
+// files that may grow on write.  `writable` controls whether
+// fopen("...", "w") / "a" / "r+" succeeds.  Returns 0 on success,
+// -1 on duplicate name or table full.
+int  mfsRegister(const char *path, void *buf, size_t size, size_t cap,
+                 int writable);
+int  mfsUnregister(const char *path);
 
 #endif

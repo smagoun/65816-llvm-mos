@@ -176,3 +176,107 @@ size_t strcspn(const char *s, const char *reject) {
 
 
 // strtok / strtok_r are in runtime/src/strtok.c.
+
+// ---- wchar.h ----
+// wchar_t is 16-bit on this target.  The wcs* functions mirror the
+// str* family.  mbtowc / wctomb use the trivial 1:1 byte<->wide-char
+// mapping (essentially Latin-1) — no real multi-byte / locale support.
+
+typedef unsigned short wchar_t;
+
+size_t wcslen(const wchar_t *s) {
+    size_t n = 0;
+    while (*s++) n++;
+    return n;
+}
+
+int wcscmp(const wchar_t *a, const wchar_t *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (int)((short)*a - (short)*b);
+}
+
+int wcsncmp(const wchar_t *a, const wchar_t *b, size_t n) {
+    while (n && *a && *a == *b) { a++; b++; n--; }
+    if (!n) return 0;
+    return (int)((short)*a - (short)*b);
+}
+
+wchar_t *wcscpy(wchar_t *dst, const wchar_t *src) {
+    wchar_t *d = dst;
+    while ((*d++ = *src++)) {}
+    return dst;
+}
+
+wchar_t *wcsncpy(wchar_t *dst, const wchar_t *src, size_t n) {
+    wchar_t *d = dst;
+    while (n && (*d = *src)) { d++; src++; n--; }
+    while (n--) *d++ = 0;
+    return dst;
+}
+
+wchar_t *wcscat(wchar_t *dst, const wchar_t *src) {
+    wchar_t *d = dst;
+    while (*d) d++;
+    while ((*d++ = *src++)) {}
+    return dst;
+}
+
+wchar_t *wcschr(const wchar_t *s, wchar_t c) {
+    while (*s) {
+        if (*s == c) return (wchar_t *)s;
+        s++;
+    }
+    return (c == 0) ? (wchar_t *)s : (wchar_t *)0;
+}
+
+wchar_t *wcsrchr(const wchar_t *s, wchar_t c) {
+    const wchar_t *last = (const wchar_t *)0;
+    while (*s) {
+        if (*s == c) last = s;
+        s++;
+    }
+    if (c == 0) return (wchar_t *)s;
+    return (wchar_t *)last;
+}
+
+int mbtowc(wchar_t *pwc, const char *s, size_t n) {
+    if (!s) return 0;            // no shift state
+    if (n == 0) return -1;
+    unsigned char c = (unsigned char)*s;
+    if (pwc) *pwc = (wchar_t)c;
+    return c ? 1 : 0;
+}
+
+int wctomb(char *s, wchar_t wc) {
+    if (!s) return 0;            // no shift state
+    if (wc > 0xFF) return -1;
+    *s = (char)wc;
+    return 1;
+}
+
+size_t mbstowcs(wchar_t *pwcs, const char *s, size_t n) {
+    size_t i = 0;
+    while (i < n && s[i]) {
+        if (pwcs) pwcs[i] = (wchar_t)(unsigned char)s[i];
+        i++;
+    }
+    if (pwcs && i < n) pwcs[i] = 0;
+    return i;
+}
+
+size_t wcstombs(char *s, const wchar_t *pwcs, size_t n) {
+    size_t i = 0;
+    while (i < n && pwcs[i]) {
+        if (pwcs[i] > 0xFF) return (size_t)-1;
+        if (s) s[i] = (char)pwcs[i];
+        i++;
+    }
+    if (s && i < n) s[i] = 0;
+    return i;
+}
+
+int mblen(const char *s, size_t n) {
+    if (!s) return 0;
+    if (n == 0) return -1;
+    return *s ? 1 : 0;
+}

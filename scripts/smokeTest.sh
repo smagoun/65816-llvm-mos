@@ -3601,6 +3601,345 @@ EOF
         fi
         rm -f "$cDpFile" "$oDpFile" "$binDpFile"
 
+        # Memory-backed file I/O.  mfsRegister stages a buffer as a
+        # named file, then fopen/fread/fwrite/fseek/ftell/fclose
+        # operate on it.  Verifies fopen returns a non-NULL FILE,
+        # fread copies bytes into the caller's buffer, ftell advances,
+        # fseek rewinds, fclose succeeds, fprintf into a writable
+        # in-memory file produces the expected formatted bytes.
+        log "check: MAME runs memory-backed stdio (fopen/fread/fseek/fprintf)"
+        cFioFile="$(mktemp --suffix=.c)"
+        oFioFile="$(mktemp --suffix=.o)"
+        binFioFile="$(mktemp --suffix=.bin)"
+        cat > "$cFioFile" <<'EOF'
+extern int mfsRegister(const char *path, void *buf, unsigned int size, unsigned int cap, int writable);
+extern struct __sFILE *fopen(const char *path, const char *mode);
+extern unsigned int fread(void *p, unsigned int s, unsigned int n, struct __sFILE *f);
+extern int fseek(struct __sFILE *f, long off, int whence);
+extern long ftell(struct __sFILE *f);
+extern int fclose(struct __sFILE *f);
+extern int fgetc(struct __sFILE *f);
+extern int fprintf(struct __sFILE *f, const char *fmt, ...);
+extern int strcmp(const char *a, const char *b);
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+static char data[14] = "Hello, world!";
+static char wbuf[64];
+static char rbuf[32];
+int main(void) {
+    unsigned short ok = 0;
+    if (mfsRegister("greet", data, 13, 13, 0) == 0) ok |= 0x01;
+    struct __sFILE *f = fopen("greet", "r");
+    if (f) ok |= 0x02;
+    unsigned int n = fread(rbuf, 1, 13, f);
+    rbuf[13] = 0;
+    if (n == 13 && strcmp(rbuf, "Hello, world!") == 0) ok |= 0x04;
+    if (ftell(f) == 13L) ok |= 0x08;
+    fseek(f, 0L, 0);
+    if (fgetc(f) == 'H') ok |= 0x10;
+    if (fclose(f) == 0) ok |= 0x20;
+    if (mfsRegister("out", wbuf, 0, 64, 1) == 0) ok |= 0x40;
+    f = fopen("out", "w");
+    int wlen = fprintf(f, "n=%d", 42);
+    if (wlen == 4 && wbuf[0] == 'n' && wbuf[1] == '=' && wbuf[2] == '4' && wbuf[3] == '2')
+        ok |= 0x80;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cFioFile" -o "$oFioFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binFioFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSnprintfF" \
+            "$oSfF" "$oSdF" "$oLibgccFile" "$oFioFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binFioFile" --check \
+                  0x025000=00ff >/dev/null 2>&1; then
+            die "MAME: memory-backed file I/O bitmap != 0xFF (mfsRegister/fopen/fread/fwrite/fseek regression)"
+        fi
+        rm -f "$cFioFile" "$oFioFile" "$binFioFile"
+
+        # wchar.h + signal.h.  wcslen/wcscmp/wcscpy/wcschr cover the
+        # core wide-char family; mbtowc/wctomb verify the trivial 1:1
+        # Latin-1 mapping.  signal()/raise() are exercised by
+        # installing a handler, raising, and verifying the handler ran.
+        log "check: MAME runs wchar.h + signal.h core API"
+        cWsFile="$(mktemp --suffix=.c)"
+        oWsFile="$(mktemp --suffix=.o)"
+        binWsFile="$(mktemp --suffix=.bin)"
+        cat > "$cWsFile" <<'EOF'
+#include <wchar.h>
+#include <signal.h>
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+static volatile int sigSeen = 0;
+static void onSig(int s) { sigSeen = s; }
+int main(void) {
+    unsigned short ok = 0;
+    static const wchar_t hello[] = { 'h','e','l','l','o',0 };
+    static const wchar_t hellp[] = { 'h','e','l','l','p',0 };
+    wchar_t buf[16];
+    if (wcslen(hello) == 5)             ok |= 0x01;
+    if (wcscmp(hello, hello) == 0)      ok |= 0x02;
+    if (wcscmp(hello, hellp) < 0)       ok |= 0x04;
+    wcscpy(buf, hello);
+    if (wcscmp(buf, hello) == 0)        ok |= 0x08;
+    if (wcschr(hello, 'l') == hello + 2) ok |= 0x10;
+    char mb[8]; wchar_t wc;
+    int n = mbtowc(&wc, "A", 1);
+    if (n == 1 && wc == 'A')            ok |= 0x20;
+    if (wctomb(mb, 'Z') == 1 && mb[0] == 'Z') ok |= 0x40;
+    // signal: install handler, raise, verify it fired.
+    signal(SIGABRT, onSig);   // would normally abort; we override
+    signal(SIGFPE, onSig);
+    raise(SIGFPE);
+    if (sigSeen == SIGFPE)              ok |= 0x80;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -I"$PROJECT_ROOT/runtime/include" -c \
+            "$cWsFile" -o "$oWsFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binWsFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oLibgccFile" "$oWsFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binWsFile" --check \
+                  0x025000=00ff >/dev/null 2>&1; then
+            die "MAME: wchar/signal core != 0xFF (wcs* / mbtowc / signal/raise regression)"
+        fi
+        rm -f "$cWsFile" "$oWsFile" "$binWsFile"
+
+        # C++ subset: classes, single inheritance, virtual functions,
+        # polymorphism via base-class pointer arrays, virtual dtors.
+        # Compiled with -fno-exceptions -fno-rtti (the supported subset
+        # — full RTTI / exceptions / multi-inheritance with virtual
+        # bases are not supported).
+        log "check: MAME runs C++ polymorphism (virtuals + single inheritance)"
+        cppFile="$(mktemp --suffix=.cpp)"
+        oCppFile="$(mktemp --suffix=.o)"
+        binCppFile="$(mktemp --suffix=.bin)"
+        cat > "$cppFile" <<'EOF'
+extern "C" __attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+class Shape {
+public:
+    virtual int area() const = 0;
+    virtual int perimeter() const = 0;
+    virtual ~Shape() {}
+};
+class Rect : public Shape {
+    int w, h;
+public:
+    Rect(int w, int h) : w(w), h(h) {}
+    int area() const override { return w * h; }
+    int perimeter() const override { return 2 * (w + h); }
+};
+class Square : public Rect {
+public:
+    Square(int s) : Rect(s, s) {}
+};
+class Circle : public Shape {
+    int r;
+public:
+    Circle(int r) : r(r) {}
+    int area() const override { return (314 * r * r) / 100; }
+    int perimeter() const override { return (628 * r) / 100; }
+};
+static int sumAreas(Shape **shapes, int n) {
+    int total = 0;
+    for (int i = 0; i < n; i++) total += shapes[i]->area();
+    return total;
+}
+extern "C" int main(void) {
+    Rect r(3, 4); Square s(5); Circle c(2);
+    Shape *arr[3] = { &r, &s, &c };
+    int total = sumAreas(arr, 3);
+    int ok = 0;
+    if (r.area() == 12)      ok |= 1;
+    if (r.perimeter() == 14) ok |= 2;
+    if (s.area() == 25)      ok |= 4;
+    if (c.area() == 12)      ok |= 8;
+    if (total == 49)         ok |= 0x10;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    while (1) {}
+}
+EOF
+        "$PROJECT_ROOT/tools/llvm-mos-build/bin/clang++" --target=w65816 -O2 \
+            -ffunction-sections -fno-exceptions -fno-rtti \
+            -c "$cppFile" -o "$oCppFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binCppFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibgccFile" "$oCppFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binCppFile" --check \
+                  0x025000=001f >/dev/null 2>&1; then
+            die "MAME: C++ polymorphism != 0x1F (vtable / virtual call regression)"
+        fi
+        rm -f "$cppFile" "$oCppFile" "$binCppFile"
+
+        # Real-world: hex dumper using memory-backed file I/O.  Reads
+        # 16 bytes from a registered "in" file, writes a hex+ASCII
+        # dump to a registered "out" file via fprintf.  Verifies the
+        # output via strstr lookups (clang DCE's static-buffer
+        # byte-reads after extern fn calls — strstr defeats that).
+        log "check: MAME runs hex dumper (file I/O + fprintf real-world)"
+        cHdFile="$(mktemp --suffix=.c)"
+        oHdFile="$(mktemp --suffix=.o)"
+        binHdFile="$(mktemp --suffix=.bin)"
+        cat > "$cHdFile" <<'EOF'
+extern int mfsRegister(const char *path, void *buf, unsigned int size, unsigned int cap, int writable);
+extern struct __sFILE *fopen(const char *path, const char *mode);
+extern int fclose(struct __sFILE *f);
+extern int fgetc(struct __sFILE *f);
+extern int fprintf(struct __sFILE *f, const char *fmt, ...);
+extern char *strstr(const char *h, const char *n);
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((noinline)) void hexdump(struct __sFILE *in, struct __sFILE *out) {
+    unsigned int offset = 0;
+    unsigned char line[16];
+    int linelen;
+    while (1) {
+        linelen = 0;
+        while (linelen < 16) {
+            int c = fgetc(in);
+            if (c < 0) break;
+            line[linelen++] = (unsigned char)c;
+        }
+        if (linelen == 0) break;
+        fprintf(out, "%04x: ", offset);
+        for (int i = 0; i < 16; i++) {
+            if (i < linelen) fprintf(out, "%02x ", line[i]);
+            else fprintf(out, "   ");
+        }
+        fprintf(out, " |");
+        for (int i = 0; i < linelen; i++) {
+            unsigned char c = line[i];
+            int p = (c >= 0x20 && c < 0x7F) ? c : '.';
+            fprintf(out, "%c", p);
+        }
+        fprintf(out, "|\n");
+        offset += linelen;
+        if (linelen < 16) break;
+    }
+}
+static char input[16] = { 'H','e','l','l','o','!','\n','A','B','C',0,1,2,3,4,5 };
+static char output[300];
+int main(void) {
+    mfsRegister("in", input, 16, 16, 0);
+    mfsRegister("out", output, 0, 300, 1);
+    struct __sFILE *in  = fopen("in", "r");
+    struct __sFILE *out = fopen("out", "w");
+    hexdump(in, out);
+    fclose(in); fclose(out);
+    int ok = 0;
+    if (strstr(output, "0000:")) ok |= 1;
+    if (strstr(output, "48 65 6c 6c 6f 21")) ok |= 2;
+    if (strstr(output, "|Hello!.ABC......|")) ok |= 4;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cHdFile" -o "$oHdFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binHdFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSnprintfF" \
+            "$oSfF" "$oSdF" "$oLibgccFile" "$oHdFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binHdFile" --check \
+                  0x025000=0007 >/dev/null 2>&1; then
+            die "MAME: hex dumper output strstr lookups failed"
+        fi
+        rm -f "$cHdFile" "$oHdFile" "$binHdFile"
+
+        # Real-world: JSON tokenizer.  Walks a literal JSON string,
+        # producing token-type counts.  Exercises a state machine
+        # over char-by-char input, mixed string/number/keyword
+        # parsing, strncmp on keywords, and 16-bit globals.  ~50
+        # lines of code, ~10 distinct token types.
+        log "check: MAME runs JSON tokenizer (state machine + strncmp)"
+        cJsFile="$(mktemp --suffix=.c)"
+        oJsFile="$(mktemp --suffix=.o)"
+        binJsFile="$(mktemp --suffix=.bin)"
+        cat > "$cJsFile" <<'EOF'
+extern int strncmp(const char *a, const char *b, unsigned int n);
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+enum { TOK_LBRACE, TOK_RBRACE, TOK_LBRACK, TOK_RBRACK, TOK_COMMA, TOK_COLON,
+       TOK_STRING, TOK_NUMBER, TOK_TRUE, TOK_FALSE, TOK_NULL, TOK_EOF, TOK_ERR };
+static const char *p;
+static int counts[16];
+__attribute__((noinline)) static int nextToken(void) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p == 0)   return TOK_EOF;
+    if (*p == '{') { p++; return TOK_LBRACE; }
+    if (*p == '}') { p++; return TOK_RBRACE; }
+    if (*p == '[') { p++; return TOK_LBRACK; }
+    if (*p == ']') { p++; return TOK_RBRACK; }
+    if (*p == ',') { p++; return TOK_COMMA; }
+    if (*p == ':') { p++; return TOK_COLON; }
+    if (*p == '"') {
+        p++;
+        while (*p && *p != '"') p++;
+        if (*p == '"') p++;
+        return TOK_STRING;
+    }
+    if (*p == '-' || (*p >= '0' && *p <= '9')) {
+        if (*p == '-') p++;
+        while (*p >= '0' && *p <= '9') p++;
+        return TOK_NUMBER;
+    }
+    if (strncmp(p, "true", 4) == 0)  { p += 4; return TOK_TRUE; }
+    if (strncmp(p, "false", 5) == 0) { p += 5; return TOK_FALSE; }
+    if (strncmp(p, "null", 4) == 0)  { p += 4; return TOK_NULL; }
+    return TOK_ERR;
+}
+__attribute__((noinline)) static void tokenize(const char *src) {
+    p = src;
+    int t;
+    while ((t = nextToken()) != TOK_EOF && t != TOK_ERR) {
+        if (t < 16) counts[t]++;
+    }
+}
+int main(void) {
+    static const char input[] =
+        "{\"name\": \"alice\", \"age\": 30, \"isCool\": true, \"things\": [1, 2, null]}";
+    tokenize(input);
+    int ok = 0;
+    if (counts[TOK_LBRACE] == 1) ok |= 0x01;
+    if (counts[TOK_RBRACE] == 1) ok |= 0x02;
+    if (counts[TOK_LBRACK] == 1) ok |= 0x04;
+    if (counts[TOK_RBRACK] == 1) ok |= 0x08;
+    if (counts[TOK_COMMA]  == 5) ok |= 0x10;
+    if (counts[TOK_COLON]  == 4) ok |= 0x20;
+    if (counts[TOK_STRING] == 5) ok |= 0x40;
+    if (counts[TOK_NUMBER] == 3) ok |= 0x80;
+    if (counts[TOK_TRUE]   == 1) ok |= 0x100;
+    if (counts[TOK_NULL]   == 1) ok |= 0x200;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cJsFile" -o "$oJsFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binJsFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oLibgccFile" "$oJsFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binJsFile" --check \
+                  0x025000=03ff >/dev/null 2>&1; then
+            die "MAME: JSON tokenizer count bitmap != 0x3ff"
+        fi
+        rm -f "$cJsFile" "$oJsFile" "$binJsFile"
+
         rm -f "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oQsortF" \
               "$oExtrasF" "$oStrtokF" "$oMathF" "$oSfF" "$oSdF" "$oCrt0F"
     else
@@ -3628,54 +3967,68 @@ EOF
         die "inline asm: 'inc a' missing from output"
     fi
 
+    # bench.sh runs the size-comparison harness against Calypsi.
+    # Smoke just verifies it produces a non-empty markdown table —
+    # actual ratios are reported in STATUS.
+    log "check: scripts/bench.sh runs (size vs Calypsi)"
+    benchOut="$(mktemp)"
+    bash "$PROJECT_ROOT/scripts/bench.sh" >"$benchOut" 2>/dev/null
+    if ! grep -q '^| \*\*total\*\*' "$benchOut"; then
+        die "bench.sh did not produce a totals row"
+    fi
+    rm -f "$benchOut"
+
     # iigs/toolbox.h compiles cleanly and emits the JSL $E10000 dispatch
     # for at least one wrapper.  Don't run in MAME (toolbox needs the
     # real ROM dispatcher, smoke runs in bare-CPU mode); just check
     # the codegen.
-    log "check: iigs/toolbox.h wrappers compile and emit JSL E10000"
+    # iigs/toolbox.h — autogenerated wrappers for the entire IIgs
+    # toolbox (~1300 routines from 35 tool sets, sourced from ORCA-C
+    # ORCACDefs/ via scripts/genToolbox.py).  Names match Apple's
+    # IIgs Toolbox Reference (TLStartUp, MMStartUp, NewWindow,
+    # SysBeep, ...).  Verify the header compiles, the multi-arg
+    # asm bodies in iigsToolbox.s assemble, and that linking
+    # together produces a binary that emits the JSL $E10000 (Tool
+    # Locator) and JSL $E100A8 (GS/OS) dispatchers.  Don't run in
+    # MAME (toolbox needs the real ROM dispatcher).
+    log "check: iigs/toolbox.h (autogenerated, ~1300 routines, Apple names)"
     cToolFile="$(mktemp --suffix=.c)"
     sToolFile="$(mktemp --suffix=.s)"
     trap 'rm -f "$irFile" "$sFile" "$irCallFile" "$sCallFile" "$irMaFile" "$sMaFile" "$irI8File" "$sI8File" "$cFile" "$oFile2" "$cI32File" "$oI32File" "$cFibFile" "$sFibFile" "$cMulFile" "$sMulFile" "$cAllocaFile" "$sAllocaFile" "$cStrFile" "$sStrFile" "$cIndFile" "$sIndFile" "$irCoalesceFile" "$sCoalesceFile" "$cMixFile" "$sMixFile" "$cLinkFile" "$oLinkFile" "$oLibgccFile" "$binLinkFile" "$mapLinkFile" "$cFltFile" "$oFltFile" "$oSfFile" "$binFltFile" "$mapFltFile" "$cAsmFile" "$sAsmFile" "$cToolFile" "$sToolFile"' EXIT
     cat > "$cToolFile" <<'EOF'
 #include <iigs/toolbox.h>
-void greet(void) {
-    TBoxWriteCString("Hello");
-    TBoxBeep();
+// Cover wrappers across multiple tool sets to verify the header
+// compiles and the multi-arg asm bodies in iigsToolbox.s link.
+void useToolLocator(void) {
+    TLStartUp(); TLShutDown(); TLBootInit(); TLReset();
+    unsigned short v = TLVersion(); (void)v;
 }
-// Cover all wrappers: ensures the multi-arg ones (declared extern in
-// the header, implemented in iigsToolbox.s) at least link.
-void everything(void) {
+void useMM(void) {
+    unsigned short id = MMStartUp();
+    MMShutDown(id);
+    void *h = NewHandle(1024UL, id, 0, 0UL);
+    DisposeHandle(h);
+}
+void useEvent(void) {
+    unsigned short b = Button(0); (void)b;
+    unsigned long t = TickCount(); (void)t;
+}
+void useQD(void) {
     short rect[4] = {0, 0, 100, 100};
-    char buf[20];
-    char buf2[16];
-    TBoxTLStartUp(); TBoxTLShutDown();
-    unsigned short id = TBoxMMStartUp();
-    unsigned long h = TBoxNewHandle(1024UL, id, 0, 0UL);
-    TBoxDisposeHandle(h);
-    TBoxMMShutDown(id);
-    TBoxReadAsciiTime(buf);
-    TBoxMoveTo(10, 20);
-    TBoxFrameRect(rect); TBoxPaintRect(rect); TBoxEraseRect(rect);
-    TBoxDrawString("\005hello");
-    TBoxQDStartUp(0x80, 0x1A00, id); TBoxQDShutDown();
-    TBoxEMStartUp(id); TBoxEMShutDown(); TBoxSystemTask();
-    TBoxGetNextEvent(0xFFFF, buf2);
-    void *win = TBoxNewWindow((const void *)0x5000);
-    TBoxCloseWindow(win);
-    char k = TBoxReadKey();
-    (void)k;
+    PaintRect(rect); FrameRect(rect); MoveTo(50, 50);
 }
+void useMisc(void) { SysBeep(); }
 EOF
     "$CLANG" --target=w65816 -O2 -I"$PROJECT_ROOT/runtime/include" \
         -S "$cToolFile" -o "$sToolFile"
     if ! grep -qE '\bjsl\s+0xe10000\b' "$sToolFile"; then
         die "iigs/toolbox.h: JSL \$E10000 (Tool Locator) not emitted"
     fi
-    if ! grep -qE '\bldx\s+#0x290[Bb]\b' "$sToolFile"; then
-        die "iigs/toolbox.h: WriteCString tool number 0x290B not in output"
+    # SysBeep tool number $2C03 per ORCA (function $2C of Misc Tools $03).
+    # Match case-insensitively — clang lowercases hex constants.
+    if ! grep -qiE '\bldx\s+#0x2c03\b' "$sToolFile"; then
+        die "iigs/toolbox.h: SysBeep tool number 0x2C03 not in output"
     fi
-    # Make sure the multi-arg wrappers in iigsToolbox.s assemble and
-    # linking the test object against them succeeds.
     oToolFile="$(mktemp --suffix=.o)"
     oToolboxAsm="$(mktemp --suffix=.o)"
     "$CLANG" --target=w65816 -O2 -I"$PROJECT_ROOT/runtime/include" \

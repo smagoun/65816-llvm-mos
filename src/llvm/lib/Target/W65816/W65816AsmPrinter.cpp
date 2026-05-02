@@ -107,8 +107,11 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
                                          getSubtargetInfo().getFeatureBits());
 
   // Drop a SEP that the previous LDAi8imm expansion marked redundant.
-  // The LDAi8imm peephole leaves M=8 set when its successor is a SEP
-  // #$20 — that SEP would re-set the same flag, so we elide it.
+  // The LDAi8imm peephole leaves M=8 set when its successor (or the
+  // next non-mode-neutral MI) is a SEP #$20 — that SEP would re-set
+  // the same flag, so we elide it.  Mode-neutral MIs (X-flag-only
+  // index ops, branches, transfers that don't touch A) pass through
+  // freely without invalidating the skip.
   if (SkipNextSepImm >= 0 && !MI->isDebugInstr()) {
     if (MI->getOpcode() == W65816::SEP &&
         MI->getNumOperands() >= 1 && MI->getOperand(0).isImm() &&
@@ -116,10 +119,29 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
       SkipNextSepImm = -1;
       return;  // consume the SEP, don't emit
     }
-    // Conservative: any non-debug, non-matching MI between LDAi8imm
-    // and the expected SEP invalidates the elision (it might re-clear
-    // M, observe P, etc.).  Reset and proceed normally.
-    SkipNextSepImm = -1;
+    // Check if MI is mode-neutral; if so, pass through and KEEP the skip.
+    bool isMNeutral = false;
+    if (MI->isBranch() || MI->isReturn()) isMNeutral = true;
+    else switch (MI->getOpcode()) {
+    case W65816::LDX_Imm16: case W65816::LDX_DP: case W65816::LDX_Abs:
+    case W65816::LDX_DPY:   case W65816::LDX_AbsY:
+    case W65816::LDY_Imm16: case W65816::LDY_DP: case W65816::LDY_Abs:
+    case W65816::LDY_DPX:   case W65816::LDY_AbsX:
+    case W65816::STX_DP:    case W65816::STX_Abs: case W65816::STX_DPY:
+    case W65816::STY_DP:    case W65816::STY_Abs: case W65816::STY_DPX:
+    case W65816::INX:       case W65816::DEX:
+    case W65816::INY:       case W65816::DEY:
+    case W65816::CPX_Imm16: case W65816::CPX_DP: case W65816::CPX_Abs:
+    case W65816::CPY_Imm16: case W65816::CPY_DP: case W65816::CPY_Abs:
+    case W65816::PHX:       case W65816::PHY:
+    case W65816::PLX:       case W65816::PLY:
+    case W65816::NOP:
+      isMNeutral = true; break;
+    default: break;
+    }
+    // Anything else invalidates the elision (might re-clear M, push/pop
+    // 8-bit P that observes mode, call out, etc.).
+    if (!isMNeutral) SkipNextSepImm = -1;
   }
 
   // Drop the STAabs that the LDAi16imm-0 peephole replaced with STZ.
@@ -318,8 +340,37 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     Lda.addOperand(MCOperand::createImm(Val));
     EmitToStreamer(*OutStreamer, Lda);
     bool SkipRep = false;
+    // Walk past mode-neutral MIs (X-flag-only ops, branches, transfers
+    // that don't touch A) to find the next SEP/REP — same idea as the
+    // pre-emit REP/SEP scheduler, but applied to LDAi8imm's closing
+    // REP.  If a SEP #$20 sits there, we can elide the REP+SEP pair.
+    auto isMNeutralMI = [](const MachineInstr &MI) -> bool {
+      if (MI.isDebugInstr()) return true;
+      if (MI.isBranch() || MI.isReturn()) return true;
+      unsigned O = MI.getOpcode();
+      switch (O) {
+      case W65816::LDX_Imm16: case W65816::LDX_DP: case W65816::LDX_Abs:
+      case W65816::LDX_DPY:   case W65816::LDX_AbsY:
+      case W65816::LDY_Imm16: case W65816::LDY_DP: case W65816::LDY_Abs:
+      case W65816::LDY_DPX:   case W65816::LDY_AbsX:
+      case W65816::STX_DP:    case W65816::STX_Abs: case W65816::STX_DPY:
+      case W65816::STY_DP:    case W65816::STY_Abs: case W65816::STY_DPX:
+      case W65816::INX:       case W65816::DEX:
+      case W65816::INY:       case W65816::DEY:
+      case W65816::CPX_Imm16: case W65816::CPX_DP: case W65816::CPX_Abs:
+      case W65816::CPY_Imm16: case W65816::CPY_DP: case W65816::CPY_Abs:
+      case W65816::PHX:       case W65816::PHY:
+      case W65816::PLX:       case W65816::PLY:
+      case W65816::CLC:       case W65816::SEC:
+      case W65816::PHP:       case W65816::PLP:
+      case W65816::NOP:
+        return true;
+      default:
+        return false;
+      }
+    };
     auto It = std::next(MI->getIterator());
-    while (It != MI->getParent()->end() && It->isDebugInstr()) ++It;
+    while (It != MI->getParent()->end() && isMNeutralMI(*It)) ++It;
     if (It != MI->getParent()->end() &&
         It->getOpcode() == W65816::SEP &&
         It->getNumOperands() >= 1 && It->getOperand(0).isImm() &&

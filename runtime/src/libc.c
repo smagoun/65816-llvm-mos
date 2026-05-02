@@ -167,18 +167,11 @@ int puts(const char *s) {
 
 // ---- input stubs ----
 //
-// Real input would route through GS/OS console / event handling.
-// These return EOF / NULL so user code that calls them links and
-// gets predictable end-of-input behaviour.  FILE struct is defined
-// further down (alongside fopen etc.) — forward-declare for the
-// signatures.
-struct __sFILE;
-int  getchar(void)                                 { return -1; /* EOF */ }
-int  fgetc(struct __sFILE *s)                      { (void)s; return -1; }
-char *fgets(char *b, int n, struct __sFILE *s)     {
-    (void)b; (void)n; (void)s; return (char *)0;
-}
-int  ungetc(int c, struct __sFILE *s)              { (void)c; (void)s; return -1; }
+// getchar reads from the keyboard; real input would route through
+// the IIgs Event Manager.  Returns -1 (EOF) for now.  fgetc/fgets/
+// ungetc are defined further down alongside the FILE-table-backed
+// fopen/fread/etc.
+int getchar(void) { return -1; /* EOF */ }
 
 // ---- minimal printf ----
 
@@ -621,47 +614,191 @@ clock_t clock(void) {
     return (clock_t)0;
 }
 
-// ---- FILE* abstraction (minimal) ----
+// ---- FILE* abstraction (memory-backed FS) ----
 //
-// stdin / stdout / stderr exist as opaque non-NULL pointers.  fputs /
-// fputc forward to puts/putchar (which currently no-op or hit a debug
-// hook).  fprintf forwards to printf, ignoring the stream.  fflush is
-// a no-op.  Real file I/O via GS/OS toolbox is a separate feature
-// (would need open/read/write/close + a file-descriptor table).
+// stdin / stdout / stderr are tagged as kind=STDIO and route through
+// putchar / fgetc-from-keyboard; opening a regular file allocates a
+// FILE slot and keeps a (buf, size, pos, writable) record.  Programs
+// stage files into the FS at startup via mfsRegister(name, ptr, size,
+// writable) and then use the standard fopen/fread/fwrite/fseek API.
+//
+// Why in-memory rather than GS/OS-backed: the smoke harness doesn't
+// boot ProDOS, so toolbox-FS calls would crash MAME.  An in-RAM FS
+// covers the common need (parser/printer that wants a FILE*) without
+// pulling in GS/OS init.  A future GS/OS backend can replace
+// fopenImpl/etc. without touching callers.
+//
+// FILE-table layout: 8 entries.  Slot 0..2 are stdin/stdout/stderr
+// (immutable); 3..7 are user-allocated by fopen.  Each entry has:
+//   kind (0=stdio in/out/err, 1=memory)
+//   buf  (memory buffer base)
+//   size (logical size in bytes)
+//   cap  (allocated capacity — for write-grow)
+//   pos  (current seek position)
+//   eof, err flags
+//   writable (1 if opened for "w" or "r+" or "a")
+//   ungetc holding cell (-1 = empty)
 
-typedef struct __sFILE { unsigned int magic; } FILE;
+#define FILE_KIND_STDIN  0
+#define FILE_KIND_STDOUT 1
+#define FILE_KIND_STDERR 2
+#define FILE_KIND_MEM    3
 
-static FILE __stdin_obj  = { 1 };
-static FILE __stdout_obj = { 2 };
-static FILE __stderr_obj = { 3 };
-FILE *stdin  = &__stdin_obj;
-FILE *stdout = &__stdout_obj;
-FILE *stderr = &__stderr_obj;
+typedef struct __sFILE {
+    u8           kind;
+    u8           writable;
+    u8           eof;
+    u8           err;
+    char        *buf;
+    size_t       size;
+    size_t       cap;
+    size_t       pos;
+    int          unget;        // -1 if no pushed-back char
+    const char  *path;         // borrowed from caller, NULL for stdio
+} FILE;
 
-int fputc(int c, FILE *stream) { (void)stream; return putchar(c); }
-// fputs writes the string WITHOUT appending a newline (puts does append).
-// Forwarding to puts() was a real bug — `fputs("hi", stdout)` was
-// printing "hi\n" instead of "hi".
+#define MFS_MAX_FILES 8
+static FILE __mfs[MFS_MAX_FILES] = {
+    { FILE_KIND_STDIN,  0, 0, 0, 0, 0, 0, 0, -1, 0 },
+    { FILE_KIND_STDOUT, 1, 0, 0, 0, 0, 0, 0, -1, 0 },
+    { FILE_KIND_STDERR, 1, 0, 0, 0, 0, 0, 0, -1, 0 },
+};
+
+FILE *stdin  = &__mfs[0];
+FILE *stdout = &__mfs[1];
+FILE *stderr = &__mfs[2];
+
+// Registered "files" available to fopen.  Each registration is
+// (path, buf, size, writable).  Order doesn't matter — fopen scans
+// linearly.
+typedef struct {
+    const char *path;
+    char       *buf;
+    size_t      size;
+    size_t      cap;
+    u8          writable;
+    u8          inUse;
+} MfsEntry;
+
+#define MFS_MAX_REG 16
+static MfsEntry __mfsReg[MFS_MAX_REG];
+
+// Register a memory region as a named file.  Returns 0 on success,
+// -1 if the table is full or a duplicate name exists.  `cap` may be
+// larger than `size` to allow appends without reallocation; pass
+// cap=size if writes must not grow the file.
+int mfsRegister(const char *path, void *buf, size_t size, size_t cap,
+                int writable) {
+    if (cap < size) cap = size;
+    for (int i = 0; i < MFS_MAX_REG; i++) {
+        if (__mfsReg[i].inUse && strcmp(__mfsReg[i].path, path) == 0)
+            return -1;
+    }
+    for (int i = 0; i < MFS_MAX_REG; i++) {
+        if (!__mfsReg[i].inUse) {
+            __mfsReg[i].path     = path;
+            __mfsReg[i].buf      = (char *)buf;
+            __mfsReg[i].size     = size;
+            __mfsReg[i].cap      = cap;
+            __mfsReg[i].writable = (u8)(writable != 0);
+            __mfsReg[i].inUse    = 1;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+// Drop a registration.  Returns 0 on success, -1 if not found.
+int mfsUnregister(const char *path) {
+    for (int i = 0; i < MFS_MAX_REG; i++) {
+        if (__mfsReg[i].inUse && strcmp(__mfsReg[i].path, path) == 0) {
+            __mfsReg[i].inUse = 0;
+            __mfsReg[i].path  = (const char *)0;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+int fputc(int c, FILE *stream) {
+    if (!stream) return -1;
+    if (stream->kind == FILE_KIND_STDOUT || stream->kind == FILE_KIND_STDERR)
+        return putchar(c);
+    if (stream->kind == FILE_KIND_MEM) {
+        if (!stream->writable) { stream->err = 1; return -1; }
+        if (stream->pos >= stream->cap) { stream->err = 1; return -1; }
+        stream->buf[stream->pos++] = (char)c;
+        if (stream->pos > stream->size) stream->size = stream->pos;
+        return (int)(unsigned char)c;
+    }
+    return -1;
+}
+
 int fputs(const char *s, FILE *stream) {
-    (void)stream;
-    while (*s) { putchar(*s); s++; }
+    if (!stream || !s) return -1;
+    if (stream->kind == FILE_KIND_STDOUT || stream->kind == FILE_KIND_STDERR) {
+        while (*s) { putchar(*s); s++; }
+        return 0;
+    }
+    if (stream->kind == FILE_KIND_MEM) {
+        while (*s) {
+            if (fputc(*s, stream) == -1) return -1;
+            s++;
+        }
+        return 0;
+    }
+    return -1;
+}
+
+int fflush(FILE *stream) { (void)stream; return 0; }
+
+int fclose(FILE *stream) {
+    if (!stream) return -1;
+    // Don't close stdin/stdout/stderr — they're long-lived statics.
+    if (stream->kind != FILE_KIND_MEM) return 0;
+    stream->kind = 0;
+    stream->buf  = (char *)0;
+    stream->size = 0;
+    stream->cap  = 0;
+    stream->pos  = 0;
+    stream->path = (const char *)0;
     return 0;
 }
-int fflush(FILE *stream) { (void)stream; return 0; }
-int fclose(FILE *stream) { (void)stream; return 0; }
+
+// Forward decls for routines that live in snprintf.c.
+extern int vsnprintf(char *buf, size_t n, const char *fmt, va_list ap);
+
+// Forward decl for vfprintf so fprintf can call it.
+int vfprintf(FILE *stream, const char *fmt, va_list ap);
 
 int fprintf(FILE *stream, const char *fmt, ...) {
-    (void)stream;
     va_list ap;
     __builtin_va_start(ap, fmt);
-    int r = vprintf(fmt, ap);
+    int r = vfprintf(stream, fmt, ap);
     __builtin_va_end(ap);
     return r;
 }
 
 int vfprintf(FILE *stream, const char *fmt, va_list ap) {
-    (void)stream;
-    return vprintf(fmt, ap);
+    if (!stream) return -1;
+    if (stream->kind == FILE_KIND_STDOUT || stream->kind == FILE_KIND_STDERR)
+        return vprintf(fmt, ap);
+    if (stream->kind == FILE_KIND_MEM) {
+        // Format into the file's tail.  Use the memory buffer that
+        // remains as a snprintf target.  Caller is responsible for
+        // sizing the file's buffer.
+        if (!stream->writable) { stream->err = 1; return -1; }
+        size_t remain = (stream->cap > stream->pos)
+                            ? stream->cap - stream->pos : 0;
+        if (remain == 0) { stream->err = 1; return -1; }
+        int n = vsnprintf(stream->buf + stream->pos, remain, fmt, ap);
+        if (n < 0) { stream->err = 1; return -1; }
+        size_t written = ((size_t)n < remain) ? (size_t)n : remain - 1;
+        stream->pos += written;
+        if (stream->pos > stream->size) stream->size = stream->pos;
+        return n;
+    }
+    return -1;
 }
 
 // ---- assert ----
@@ -688,56 +825,204 @@ int atexit(AtexitFn fn) {
     return 0;
 }
 
-// ---- File I/O stubs ----
+// ---- File I/O (memory-backed) ----
 //
-// A real implementation would route through the GS/OS dispatcher at
-// $E100A8 (build a class-1 parm block, push its pointer, JSL with X
-// = callNum, copy the refNum out).  fopen would maintain a small
-// FD table mapping FILE* magic values back to GS/OS refNums.
-// Until that lands, every call returns failure so code that links
-// against stdio degrades gracefully instead of trapping.
+// Backed by mfsRegister'd entries.  Mode strings:
+//   "r"  read only
+//   "w"  write, truncate to zero on open
+//   "a"  write, position at end on open
+//   "r+" read+write
+//   "w+" read+write, truncate
+// Plus optional "b" (no-op since we're memory-backed).
+//
+// Returns NULL if no registration matches `path` (or the requested
+// mode isn't compatible with the registration's writable flag).
 
 FILE *fopen(const char *path, const char *mode) {
-    (void)path; (void)mode;
-    return (FILE *)0;
+    if (!path || !mode) return (FILE *)0;
+    int wantWrite = 0;
+    int wantRead  = 1;
+    int truncate  = 0;
+    int append    = 0;
+    if (mode[0] == 'r') { wantRead = 1; wantWrite = (mode[1] == '+' || (mode[1] == 'b' && mode[2] == '+')); }
+    else if (mode[0] == 'w') { wantWrite = 1; truncate = 1; wantRead = (mode[1] == '+' || (mode[1] == 'b' && mode[2] == '+')); }
+    else if (mode[0] == 'a') { wantWrite = 1; append = 1; wantRead = (mode[1] == '+' || (mode[1] == 'b' && mode[2] == '+')); }
+    else return (FILE *)0;
+
+    // Locate registration.
+    MfsEntry *reg = (MfsEntry *)0;
+    for (int i = 0; i < MFS_MAX_REG; i++) {
+        if (__mfsReg[i].inUse && strcmp(__mfsReg[i].path, path) == 0) {
+            reg = &__mfsReg[i];
+            break;
+        }
+    }
+    if (!reg) return (FILE *)0;
+    if (wantWrite && !reg->writable) return (FILE *)0;
+
+    // Allocate a FILE slot (3..MAX-1 — 0..2 are stdin/out/err).
+    FILE *f = (FILE *)0;
+    for (int i = 3; i < MFS_MAX_FILES; i++) {
+        if (__mfs[i].kind == 0) {
+            f = &__mfs[i];
+            break;
+        }
+    }
+    if (!f) return (FILE *)0;
+
+    f->kind     = FILE_KIND_MEM;
+    f->writable = (u8)(wantWrite ? 1 : 0);
+    f->eof      = 0;
+    f->err      = 0;
+    f->buf      = reg->buf;
+    f->size     = reg->size;
+    f->cap      = reg->cap;
+    f->pos      = 0;
+    f->unget    = -1;
+    f->path     = reg->path;
+    (void)wantRead;
+
+    if (truncate) f->size = 0;
+    if (append)   f->pos  = f->size;
+    return f;
 }
 
 size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
-    (void)ptr; (void)size; (void)nmemb; (void)stream;
-    return 0;
+    if (!stream || stream->kind != FILE_KIND_MEM) return 0;
+    if (size == 0 || nmemb == 0) return 0;
+    // Avoid 32-bit overflow on size * nmemb: cap nmemb so each item
+    // (size bytes) fits in remaining 16-bit address space.
+    if (nmemb > (size_t)0xFFFE / size) nmemb = (size_t)0xFFFE / size;
+    char *out = (char *)ptr;
+    size_t items = 0;
+    while (items < nmemb) {
+        size_t b;
+        // Each item: size bytes.
+        for (b = 0; b < size; b++) {
+            if (stream->unget >= 0) {
+                *out++ = (char)stream->unget;
+                stream->unget = -1;
+                continue;
+            }
+            if (stream->pos >= stream->size) {
+                stream->eof = 1;
+                return items;
+            }
+            *out++ = stream->buf[stream->pos++];
+        }
+        items++;
+    }
+    return items;
 }
 
 size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
-    // For stdout/stderr, route through putchar so programs that use
-    // fwrite for binary output ("write %d bytes to stdout") actually
-    // produce output instead of silently dropping it.  For other
-    // streams (real file handles), still a stub returning 0.
-    if (stream == stdout || stream == stderr) {
-        // size * nmemb can overflow size_t (16-bit on this target);
-        // bail rather than silently truncate the byte count.
-        if (size != 0 && nmemb > (size_t)0xFFFF / size) return 0;
-        const u8 *p = (const u8 *)ptr;
-        size_t total = size * nmemb;
-        for (size_t i = 0; i < total; i++) putchar(p[i]);
-        return nmemb;
+    if (!stream) return 0;
+    if (size == 0 || nmemb == 0) return 0;
+    // Cap nmemb so each item (size bytes) fits in the address space
+    // — avoids 32-bit `size * nmemb` that the i32 multiply path triggers.
+    if (nmemb > (size_t)0xFFFE / size) nmemb = (size_t)0xFFFE / size;
+    const char *in = (const char *)ptr;
+    if (stream->kind == FILE_KIND_STDOUT || stream->kind == FILE_KIND_STDERR) {
+        size_t items = 0;
+        while (items < nmemb) {
+            for (size_t b = 0; b < size; b++) putchar(*in++);
+            items++;
+        }
+        return items;
     }
-    (void)ptr; (void)size; (void)nmemb;
+    if (stream->kind != FILE_KIND_MEM) return 0;
+    if (!stream->writable) { stream->err = 1; return 0; }
+    size_t items = 0;
+    while (items < nmemb) {
+        size_t b;
+        for (b = 0; b < size; b++) {
+            if (stream->pos >= stream->cap) {
+                stream->err = 1;
+                if (stream->pos > stream->size) stream->size = stream->pos;
+                return items;
+            }
+            stream->buf[stream->pos++] = *in++;
+        }
+        items++;
+    }
+    if (stream->pos > stream->size) stream->size = stream->pos;
+    return items;
+}
+
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+
+int fseek(FILE *stream, long offset, int whence) {
+    if (!stream || stream->kind != FILE_KIND_MEM) return -1;
+    long base;
+    if (whence == SEEK_SET)      base = 0;
+    else if (whence == SEEK_CUR) base = (long)stream->pos;
+    else if (whence == SEEK_END) base = (long)stream->size;
+    else return -1;
+    long target = base + offset;
+    if (target < 0 || target > (long)stream->size) return -1;
+    stream->pos = (size_t)target;
+    stream->eof = 0;
+    stream->unget = -1;
     return 0;
 }
 
-int fseek(FILE *stream, long offset, int whence) {
-    (void)stream; (void)offset; (void)whence;
+long ftell(FILE *stream) {
+    if (!stream || stream->kind != FILE_KIND_MEM) return -1L;
+    return (long)stream->pos;
+}
+
+int fgetc(FILE *stream) {
+    if (!stream) return -1;
+    if (stream->unget >= 0) {
+        int c = stream->unget;
+        stream->unget = -1;
+        return c;
+    }
+    if (stream->kind == FILE_KIND_MEM) {
+        if (stream->pos >= stream->size) { stream->eof = 1; return -1; }
+        return (int)(unsigned char)stream->buf[stream->pos++];
+    }
+    if (stream->kind == FILE_KIND_STDIN) return getchar();
     return -1;
 }
 
-long ftell(FILE *stream) {
-    (void)stream;
-    return -1L;
+char *fgets(char *buf, int n, FILE *stream) {
+    if (!buf || n <= 0 || !stream) return (char *)0;
+    int i = 0;
+    while (i < n - 1) {
+        int c = fgetc(stream);
+        if (c < 0) {
+            if (i == 0) return (char *)0;
+            break;
+        }
+        buf[i++] = (char)c;
+        if (c == '\n') break;
+    }
+    buf[i] = 0;
+    return buf;
 }
 
-int feof(FILE *stream) { (void)stream; return 1; }
-int ferror(FILE *stream) { (void)stream; return 0; }
-void clearerr(FILE *stream) { (void)stream; }
+int ungetc(int c, FILE *stream) {
+    if (!stream || c < 0) return -1;
+    if (stream->unget >= 0) return -1;  // only one slot
+    stream->unget = c & 0xFF;
+    stream->eof = 0;
+    return c & 0xFF;
+}
+
+int feof(FILE *stream) {
+    return stream ? (int)stream->eof : 1;
+}
+
+int ferror(FILE *stream) {
+    return stream ? (int)stream->err : 0;
+}
+
+void clearerr(FILE *stream) {
+    if (stream) { stream->eof = 0; stream->err = 0; }
+}
 
 // ---- locale.h stubs ----
 //
@@ -792,22 +1077,46 @@ struct lconv *localeconv(void) {
     return &__c_lconv;
 }
 
-// ---- signal.h stubs ----
+// ---- signal.h ----
 //
-// IIgs has no POSIX-style signal model.  signal() always fails (returns
-// SIG_ERR); raise() returns -1.  Code that uses these for diagnostic
-// fall-through (e.g. abort -> raise(SIGABRT) -> stub) compiles and
-// behaves as "signals disabled".
+// IIgs has no POSIX-style signal source (no kernel-delivered signals
+// from external events), but a small in-process signal table makes
+// signal()/raise() work for synchronous diagnostic use: a program
+// can install SIGABRT/SIGINT/etc. handlers and abort()-equivalent
+// code can raise(SIGABRT) to invoke them.  No async signal delivery.
+//
+// Table indexed by signal number 0..15; raise() looks up the
+// installed handler and calls it.  SIG_DFL falls through to a
+// per-signal default (SIGABRT calls abort(); others ignore).
 
 typedef void (*__sighandler_t)(int);
+#define _SIG_DFL ((__sighandler_t)0)
+#define _SIG_IGN ((__sighandler_t)1)
 #define _SIG_ERR ((__sighandler_t)-1)
 
+#define _NSIG 16
+static __sighandler_t __sigHandlers[_NSIG];
+
 __sighandler_t signal(int sig, __sighandler_t handler) {
-    (void)sig; (void)handler;
-    return _SIG_ERR;
+    if (sig < 0 || sig >= _NSIG) return _SIG_ERR;
+    __sighandler_t prev = __sigHandlers[sig];
+    if (!prev) prev = _SIG_DFL;
+    __sigHandlers[sig] = handler;
+    return prev;
 }
 
 int raise(int sig) {
-    (void)sig;
-    return -1;
+    if (sig < 0 || sig >= _NSIG) return -1;
+    __sighandler_t h = __sigHandlers[sig];
+    if (h == _SIG_IGN) return 0;
+    if (!h || h == _SIG_DFL) {
+        // Default action: SIGABRT -> abort(); SIGTERM/SIGINT -> exit;
+        // others -> ignore.
+        if (sig == 6) abort();          // SIGABRT
+        if (sig == 2 || sig == 15)      // SIGINT, SIGTERM
+            exit(128 + sig);
+        return 0;
+    }
+    h(sig);
+    return 0;
 }
