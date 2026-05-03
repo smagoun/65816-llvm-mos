@@ -3752,8 +3752,9 @@ EOF
         # C++ subset: classes, single inheritance, virtual functions,
         # polymorphism via base-class pointer arrays, virtual dtors.
         # Compiled with -fno-exceptions -fno-rtti (the supported subset
-        # — full RTTI / exceptions / multi-inheritance with virtual
-        # bases are not supported).
+        # — full RTTI dynamic_cast and exception machinery require
+        # libcxxabi which we don't ship; multi-inheritance and virtual
+        # base diamonds DO work and are exercised below).
         log "check: MAME runs C++ polymorphism (virtuals + single inheritance)"
         cppFile="$(mktemp --suffix=.cpp)"
         oCppFile="$(mktemp --suffix=.o)"
@@ -3817,6 +3818,108 @@ EOF
             die "MAME: C++ polymorphism != 0x1F (vtable / virtual call regression)"
         fi
         rm -f "$cppFile" "$oCppFile" "$binCppFile"
+
+        # C++ multiple inheritance (no virtual bases): two abstract
+        # interfaces, one concrete class implementing both.  Calls via
+        # both base pointers must dispatch correctly through their
+        # respective vtable slices (the second base lives at non-zero
+        # offset from the object's start; the cast adjusts the ptr).
+        log "check: MAME runs C++ multiple inheritance (Drawable+Movable)"
+        cppMiFile="$(mktemp --suffix=.cpp)"
+        oCppMiFile="$(mktemp --suffix=.o)"
+        binCppMiFile="$(mktemp --suffix=.bin)"
+        cat > "$cppMiFile" <<'EOF'
+extern "C" __attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+class Drawable { public: virtual int draw() const = 0; virtual ~Drawable() {} };
+class Movable  { public: virtual int move(int dx) const = 0; virtual ~Movable() {} };
+class Sprite : public Drawable, public Movable {
+    int x;
+public:
+    Sprite(int x_) : x(x_) {}
+    int draw() const override { return x * 100; }
+    int move(int dx) const override { return x + dx; }
+};
+extern "C" int main(void) {
+    Sprite s(7);
+    Drawable *d = &s;
+    Movable  *m = &s;
+    int ok = 0;
+    if (d->draw() == 700)   ok |= 1;
+    if (m->move(5) == 12)   ok |= 2;
+    if (s.draw() == 700)    ok |= 4;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    while (1) {}
+}
+EOF
+        "$PROJECT_ROOT/tools/llvm-mos-build/bin/clang++" --target=w65816 -O2 \
+            -ffunction-sections -fno-exceptions -fno-rtti \
+            -c "$cppMiFile" -o "$oCppMiFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binCppMiFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibgccFile" "$oCppMiFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binCppMiFile" --check \
+                  0x025000=0007 >/dev/null 2>&1; then
+            die "MAME: C++ multiple inheritance != 0x07 (this-adjustment regression)"
+        fi
+        rm -f "$cppMiFile" "$oCppMiFile" "$binCppMiFile"
+
+        # C++ virtual base diamond: A and B both virtually inherit from
+        # Base; Diamond inherits from both.  There must be exactly one
+        # Base subobject in Diamond (`d.b == 42`), and calls through
+        # either A* or B* must reach Diamond's override (vbase offset
+        # tables in the vtables resolve the shared subobject).
+        log "check: MAME runs C++ virtual base diamond"
+        cppVbFile="$(mktemp --suffix=.cpp)"
+        oCppVbFile="$(mktemp --suffix=.o)"
+        binCppVbFile="$(mktemp --suffix=.bin)"
+        cat > "$cppVbFile" <<'EOF'
+extern "C" __attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+class Base {
+public:
+    int b;
+    Base(int x) : b(x) {}
+    virtual int kind() const = 0;
+    virtual ~Base() {}
+};
+class A : public virtual Base { public: A(int x) : Base(x) {} int kind() const override { return 1; } };
+class B : public virtual Base { public: B(int x) : Base(x) {} int kind() const override { return 2; } };
+class Diamond : public A, public B {
+public:
+    Diamond(int x) : Base(x), A(x), B(x) {}
+    int kind() const override { return 99; }
+};
+extern "C" int main(void) {
+    Diamond d(42);
+    int ok = 0;
+    if (d.kind() == 99) ok |= 1;
+    if (d.b == 42)      ok |= 2;
+    A *a = &d;
+    B *b = &d;
+    if (a->kind() == 99) ok |= 4;
+    if (b->kind() == 99) ok |= 8;
+    if (a->b == 42)      ok |= 0x10;
+    if (b->b == 42)      ok |= 0x20;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    while (1) {}
+}
+EOF
+        "$PROJECT_ROOT/tools/llvm-mos-build/bin/clang++" --target=w65816 -O2 \
+            -ffunction-sections -fno-exceptions -fno-rtti \
+            -c "$cppVbFile" -o "$oCppVbFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binCppVbFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibgccFile" "$oCppVbFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binCppVbFile" --check \
+                  0x025000=003f >/dev/null 2>&1; then
+            die "MAME: C++ virtual base diamond != 0x3F (vbase offset regression)"
+        fi
+        rm -f "$cppVbFile" "$oCppVbFile" "$binCppVbFile"
 
         # Real-world: hex dumper using memory-backed file I/O.  Reads
         # 16 bytes from a registered "in" file, writes a hex+ASCII
@@ -3976,6 +4079,162 @@ EOF
         fi
         rm -f "$cJsFile" "$oJsFile" "$binJsFile"
 
+        # Real-world: command-driven hash-table shell.  ~250 lines
+        # of C exercising malloc/free, hash table with chaining,
+        # tokenizer state machine, mfsRegister + fopen/fprintf,
+        # and ~10 sequential commands processed against the table.
+        # Catches integration bugs that microbenchmarks miss.
+        log "check: MAME runs hash-table shell (script + memory I/O)"
+        cShFile="$(mktemp --suffix=.c)"
+        oShFile="$(mktemp --suffix=.o)"
+        binShFile="$(mktemp --suffix=.bin)"
+        cat > "$cShFile" <<'EOF'
+extern void *malloc(unsigned int n);
+extern void free(void *p);
+extern unsigned int strlen(const char *s);
+extern int strcmp(const char *a, const char *b);
+extern char *strchr(const char *s, int c);
+extern char *strstr(const char *h, const char *n);
+extern int mfsRegister(const char *path, void *buf, unsigned int size, unsigned int cap, int writable);
+extern struct __sFILE *fopen(const char *path, const char *mode);
+extern int fclose(struct __sFILE *f);
+extern int fprintf(struct __sFILE *f, const char *fmt, ...);
+__attribute__((noinline)) static void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((noinline)) static char *strdup_(const char *s) {
+    unsigned int n = strlen(s) + 1;
+    char *r = (char *)malloc(n);
+    if (r) for (unsigned int i = 0; i < n; i++) r[i] = s[i];
+    return r;
+}
+__attribute__((noinline)) static unsigned short hashKey(const char *s) {
+    unsigned short h = 5381;
+    while (*s) { h = ((h << 5) + h) + (unsigned char)*s; s++; }
+    return h;
+}
+#define HASH_BUCKETS 4
+typedef struct Entry { char *key; char *val; struct Entry *next; } Entry;
+static Entry *table[HASH_BUCKETS];
+static unsigned short totalEntries = 0;
+__attribute__((noinline)) static int dbInsert(const char *k, const char *v) {
+    unsigned short h = hashKey(k) % HASH_BUCKETS;
+    Entry *e = table[h];
+    while (e) { if (strcmp(e->key, k) == 0) { free(e->val); e->val = strdup_(v); return 0; } e = e->next; }
+    Entry *n = (Entry *)malloc(sizeof(Entry));
+    if (!n) return -1;
+    n->key = strdup_(k); n->val = strdup_(v); n->next = table[h]; table[h] = n;
+    totalEntries++; return 1;
+}
+__attribute__((noinline)) static const char *dbGet(const char *k) {
+    Entry *e = table[hashKey(k) % HASH_BUCKETS];
+    while (e) { if (strcmp(e->key, k) == 0) return e->val; e = e->next; }
+    return (const char *)0;
+}
+__attribute__((noinline)) static int dbDelete(const char *k) {
+    unsigned short h = hashKey(k) % HASH_BUCKETS;
+    Entry *e = table[h]; Entry **pp = &table[h];
+    while (e) {
+        if (strcmp(e->key, k) == 0) { *pp = e->next; free(e->key); free(e->val); free(e); totalEntries--; return 1; }
+        pp = &e->next; e = e->next;
+    }
+    return 0;
+}
+static char *skipWs(char *s) { while (*s == ' ' || *s == '\t') s++; return s; }
+__attribute__((noinline)) static char *takeToken(char *s, char **out) {
+    s = skipWs(s);
+    if (!*s) { *out = (char *)0; return s; }
+    *out = s;
+    while (*s && *s != ' ' && *s != '\t') s++;
+    if (*s) { *s = 0; s++; }
+    return s;
+}
+__attribute__((noinline)) static char *takeRest(char *s) {
+    s = skipWs(s);
+    char *end = s + strlen(s);
+    while (end > s && (end[-1] == ' ' || end[-1] == '\t')) end--;
+    *end = 0;
+    return *s ? s : (char *)0;
+}
+__attribute__((noinline)) static int dispatch(char *line, struct __sFILE *out) {
+    char *cmd; char *rest = takeToken(line, &cmd);
+    if (!cmd) return 0;
+    if (strcmp(cmd, "INSERT") == 0) {
+        char *key; char *r2 = takeToken(rest, &key); char *val = takeRest(r2);
+        if (key && val) {
+            int rc = dbInsert(key, val);
+            fprintf(out, "INSERT %s = %s -> %s\n", key, val,
+                    rc == 1 ? "added" : (rc == 0 ? "updated" : "fail"));
+        }
+        return 1;
+    }
+    if (strcmp(cmd, "GET") == 0) {
+        char *key = takeRest(rest);
+        if (key) { const char *v = dbGet(key); fprintf(out, "GET %s = %s\n", key, v ? v : "(none)"); }
+        return 1;
+    }
+    if (strcmp(cmd, "DELETE") == 0) {
+        char *key = takeRest(rest);
+        if (key) { int rc = dbDelete(key); fprintf(out, "DELETE %s -> %s\n", key, rc ? "removed" : "not found"); }
+        return 1;
+    }
+    if (strcmp(cmd, "COUNT") == 0) { fprintf(out, "COUNT = %u\n", (unsigned)totalEntries); return 1; }
+    return 0;
+}
+__attribute__((noinline)) static int runScript(const char *script, struct __sFILE *out) {
+    int n = 0;
+    char buf[64];
+    const char *p = script;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        unsigned int len = eol ? (unsigned int)(eol - p) : strlen(p);
+        if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+        for (unsigned int i = 0; i < len; i++) buf[i] = p[i];
+        buf[len] = 0;
+        n += dispatch(buf, out);
+        p += len; if (*p == '\n') p++;
+    }
+    return n;
+}
+static char outbuf[1024];
+static const char SCRIPT[] =
+    "INSERT name alice\n" "INSERT age 30\n"
+    "GET name\n" "INSERT name bob\n" "GET name\n"
+    "GET nope\n" "COUNT\n" "DELETE age\n"
+    "DELETE age\n" "COUNT\n";
+int main(void) {
+    mfsRegister("out", outbuf, 0, 1024, 1);
+    struct __sFILE *out = fopen("out", "w");
+    int cmds = runScript(SCRIPT, out);
+    fprintf(out, "ran %d cmds\n", cmds);
+    fclose(out);
+    int ok = 0;
+    if (strstr(outbuf, "INSERT name = alice -> added"))   ok |= 0x001;
+    if (strstr(outbuf, "INSERT name = bob -> updated"))   ok |= 0x002;
+    if (strstr(outbuf, "GET name = bob"))                 ok |= 0x004;
+    if (strstr(outbuf, "GET nope = (none)"))              ok |= 0x008;
+    if (strstr(outbuf, "DELETE age -> removed"))          ok |= 0x010;
+    if (strstr(outbuf, "DELETE age -> not found"))        ok |= 0x020;
+    if (strstr(outbuf, "COUNT = 2"))                      ok |= 0x040;
+    if (strstr(outbuf, "COUNT = 1"))                      ok |= 0x080;
+    if (strstr(outbuf, "ran 10 cmds"))                    ok |= 0x100;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cShFile" -o "$oShFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binShFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSnprintfF" \
+            "$oSfF" "$oSdF" "$oLibgccFile" "$oShFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binShFile" --check \
+                  0x025000=01ff >/dev/null 2>&1; then
+            die "MAME: hash-table shell bitmap != 0x1FF"
+        fi
+        rm -f "$cShFile" "$oShFile" "$binShFile"
+
         rm -f "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oQsortF" \
               "$oExtrasF" "$oStrtokF" "$oMathF" "$oSfF" "$oSdF" "$oCrt0F"
     else
@@ -4077,6 +4336,56 @@ EOF
         die "iigs/toolbox.h + iigsToolbox.s failed to link"
     fi
     rm -f "$oToolFile" "$oToolboxAsm" "$binTbx"
+
+    # iigs/gsos.h — GS/OS class-1 dispatch wrappers for fopen/etc.
+    # The wrappers can't be exercised in MAME (no ProDOS volume in
+    # the smoke harness), but we verify the header compiles and
+    # the .s wrappers link.  Build runtime objs locally since the
+    # MAME-block ones above were already rm'd.
+    log "check: iigs/gsos.h + iigsGsos.s compile and link"
+    cGsFile="$(mktemp --suffix=.c)"
+    oGsFile="$(mktemp --suffix=.o)"
+    oGsAsm="$(mktemp --suffix=.o)"
+    oGsLibc="$(mktemp --suffix=.o)"
+    oGsSnp="$(mktemp --suffix=.o)"
+    oGsSf="$(mktemp --suffix=.o)"
+    oGsSd="$(mktemp --suffix=.o)"
+    binGs="$(mktemp --suffix=.bin)"
+    cat > "$cGsFile" <<'EOF'
+#include <iigs/gsos.h>
+int main(void) {
+    GSString *p = (GSString *)0x4000;
+    OpenParm op = { 2, 0, p };
+    if (gsosOpen(&op) != 0) return 1;
+    static char buf[64];
+    IORecGS r = { 4, op.refNum, buf, 64, 0 };
+    if (gsosRead(&r) != 0) return 2;
+    RefNumRecGS c = { 1, op.refNum };
+    return gsosClose(&c);
+}
+EOF
+    "$CLANG" --target=w65816 -O2 -I"$PROJECT_ROOT/runtime/include" -ffunction-sections \
+        -c "$cGsFile" -o "$oGsFile"
+    "$PROJECT_ROOT/tools/llvm-mos-build/bin/llvm-mc" -arch=w65816 -filetype=obj \
+        "$PROJECT_ROOT/runtime/src/iigsGsos.s" -o "$oGsAsm"
+    "$CLANG" --target=w65816 -O2 -ffunction-sections \
+        -c "$PROJECT_ROOT/runtime/src/libc.c" -o "$oGsLibc" 2>/dev/null
+    "$CLANG" --target=w65816 -O2 -ffunction-sections \
+        -c "$PROJECT_ROOT/runtime/src/snprintf.c" -o "$oGsSnp" 2>/dev/null
+    "$CLANG" --target=w65816 -O2 -ffunction-sections \
+        -c "$PROJECT_ROOT/runtime/src/softFloat.c" -o "$oGsSf" 2>/dev/null
+    "$CLANG" --target=w65816 -O2 -ffunction-sections \
+        -c "$PROJECT_ROOT/runtime/src/softDouble.c" -o "$oGsSd" 2>/dev/null
+    oGsCrt0="$(mktemp --suffix=.o)"
+    "$PROJECT_ROOT/tools/llvm-mos-build/bin/llvm-mc" -arch=w65816 -filetype=obj \
+        "$PROJECT_ROOT/runtime/src/crt0.s" -o "$oGsCrt0"
+    if ! "$PROJECT_ROOT/tools/link816" -o "$binGs" --text-base 0x1000 \
+            "$oGsCrt0" "$oGsLibc" "$oGsSnp" "$oGsSf" "$oGsSd" \
+            "$oGsFile" "$oGsAsm" "$oLibgccFile" \
+            --no-gc-sections 2>&1; then
+        die "iigs/gsos.h + iigsGsos.s failed to link"
+    fi
+    rm -f "$cGsFile" "$oGsFile" "$oGsAsm" "$oGsLibc" "$oGsSnp" "$oGsSf" "$oGsSd" "$oGsCrt0" "$binGs"
 
     # stdint.h / stddef.h / limits.h / inttypes.h: standalone
     # replacements for clang's bundled versions (which try to include

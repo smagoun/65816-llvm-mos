@@ -81,11 +81,16 @@ which runs correctly under MAME (apple2gs).
   abort(), SIGINT/SIGTERM call exit(128+sig), others ignored.
 - `<locale.h>`: setlocale always returns "C"; localeconv returns
   a fixed C-locale lconv struct.
-- C++ subset: classes, single inheritance, virtual functions,
-  polymorphism via base-class pointer arrays, virtual dtors.
-  Compile with `clang++ -fno-exceptions -fno-rtti`.  Multiple
-  inheritance with virtual bases, full RTTI, exceptions are
-  out of scope.
+- C++ subset: classes, single inheritance, multiple inheritance
+  (Drawable+Movable through one Sprite), virtual base diamond
+  (A and B virtually derive Base; Diamond inherits from both
+  with one shared Base subobject), virtual functions,
+  polymorphism via base-class pointer arrays, virtual dtors,
+  this-pointer adjustment for non-leftmost bases, vbase offset
+  tables.  Compile with `clang++ -fno-exceptions -fno-rtti`.
+  Full RTTI (`dynamic_cast`, `typeid`) and exceptions remain
+  out of scope — those need libcxxabi (`__dynamic_cast`,
+  `__cxa_throw`, unwind tables, personality routine).
 
 **Toolchain:**
 
@@ -105,21 +110,24 @@ which runs correctly under MAME (apple2gs).
   image addresses.
 - `runtime/build.sh` builds crt0, libc, soft-float, soft-double,
   libgcc into linkable objects.
-- `scripts/smokeTest.sh` runs 113 end-to-end checks at -O2:
+- `scripts/smokeTest.sh` runs 120 end-to-end checks at -O2:
   scalar ops, control flow, calling conventions, MAME execution
   regressions, link816 bss-base safety + weak-symbol resolution +
   heap_end-vs-heap_start sanity, iigs/toolbox.h compile + link,
-  standalone runtime headers, AsmPrinter peepholes (STZ / PEA /
-  PEI — single-STA, shared-LDA-multi-STA, DPF0-forwarding),
-  malloc/free coalesce ordering, plus real-world coverage:
-  Conway's Game of Life blinker (2D loop + neighbour bounds),
-  binary search tree (recursive struct + malloc), function-pointer
-  dispatch table (indirect JSL via `__jsl_indir`), memory-backed
-  file I/O (mfsRegister + fopen/fread/fwrite/fseek/fprintf), C++
-  polymorphism (single inheritance + virtual functions), wchar /
-  signal core APIs, hex dumper writing through fprintf, JSON
-  tokenizer state machine, scripts/bench.sh size-vs-Calypsi
-  harness.  100% pass.
+  iigs/gsos.h compile + link, standalone runtime headers,
+  AsmPrinter peepholes (STZ / PEA / PEI — single-STA, shared-
+  LDA-multi-STA, DPF0-forwarding), malloc/free coalesce ordering,
+  plus real-world coverage: Conway's Game of Life blinker
+  (2D loop + neighbour bounds), binary search tree (recursive
+  struct + malloc), function-pointer dispatch table (indirect
+  JSL via `__jsl_indir`), memory-backed file I/O (mfsRegister +
+  fopen/fread/fwrite/fseek/fprintf), C++ polymorphism (single
+  inheritance), C++ multiple inheritance (Drawable+Movable),
+  C++ virtual base diamond, wchar / signal core APIs, hex dumper
+  writing through fprintf, JSON tokenizer state machine,
+  hash-table command shell (parser + dispatch + chained
+  collisions over fprintf-to-mfs), scripts/bench.sh size-vs-
+  Calypsi harness.  100% pass.
 
 - `scripts/bench.sh` compiles a microbenchmark suite with both
   clang (this toolchain) and Calypsi cc65816, comparing emitted
@@ -197,27 +205,24 @@ RAM through $FFFF, gaining 8KB of bank-0 space.)
 
 ## Yet to come
 
-- **GS/OS-backed `<stdio.h>` file I/O** — current FS is
-  memory-backed (programs `mfsRegister` buffers as files).  A
-  GS/OS backend would let programs see the real ProDOS volume
-  during MAME execution, but needs Tool Locator init in crt0
-  and a class-1 parm-block dispatch wrapper around $E100A8.
+- **C++ full RTTI + exceptions** — multi-inheritance and virtual
+  base diamonds work; `dynamic_cast` and `throw`/`try`/`catch`
+  do not.  Both need libcxxabi (`__dynamic_cast` walks the
+  type_info hierarchy; `__cxa_throw`/_Unwind_*/personality
+  routine drive stack unwinding).  Reasonable to defer until
+  someone wants exception-based code on the IIgs.
 
-- **C++ exceptions / RTTI / multiple inheritance with virtual
-  bases** — only the `-fno-exceptions -fno-rtti` subset is
-  supported.  `__cxa_throw` etc. would need an unwind ABI on
-  this target plus a personality routine.
+- **Close the size gap to Calypsi further** — `scripts/bench.sh`
+  shows clang at ~2.2x Calypsi text size on the microbenchmarks,
+  sumOfSquares worst at 6.45x (__mulsi3 dispatch).  Calypsi's
+  edge is structural: it uses `(sr,s),Y` for stack-relative
+  indirection where we route through DP $E0 indirect-long for
+  bank safety.  Targeted opportunities: inline 16x16→32
+  multiply for small operands; widen IMG-slot heuristic so
+  greedy reaches further before spilling.
 
-- **Close the size gap to Calypsi** — `scripts/bench.sh`
-  shows clang at ~2.2x Calypsi text size on the included
-  microbenchmarks, with sumOfSquares as the worst case (6.45x)
-  due to __mulsi3 dispatch overhead.  Targeted improvements:
-  inline 16x16->32 multiply for small operands; widen the
-  IMG slot heuristic so greedy uses them more aggressively;
-  cycle-time benchmark harness (separate from size).
-
-- **Larger/real-world end-to-end programs** — current real-world
-  smoke (Game of Life, BST, dispatch, hex dumper, JSON tokenizer)
-  exercises core idioms.  A multi-thousand-line program (e.g.
-  a small interactive shell, a text editor command loop) would
-  catch issues no smaller test reaches.
+- **GS/OS file I/O exercised under MAME** — wrappers
+  (`runtime/include/iigs/gsos.h` + `runtime/src/iigsGsos.s`)
+  compile and link, but the smoke harness can't drive them
+  (no ProDOS volume mounted).  Validating end-to-end needs a
+  2img/po/dsk launched as a MAME hard disk plus toolbox init.
