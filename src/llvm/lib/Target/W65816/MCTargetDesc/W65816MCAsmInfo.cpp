@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "W65816MCAsmInfo.h"
+#include "llvm/MC/MCDwarf.h"
 using namespace llvm;
 
 void W65816MCAsmInfo::anchor() {}
@@ -27,4 +28,12 @@ W65816MCAsmInfo::W65816MCAsmInfo(const Triple &TT) {
   UsesELFSectionDirectiveForBSS = true;
 
   SupportsDebugInformation = true;
+
+  // C++ exceptions use the SJLJ model.  Selecting SJLJ here makes
+  // TargetPassConfig::addPassesToHandleExceptions add SjLjEHPrepare,
+  // which converts invoke/landingpad/resume IR into eh.sjlj.* intrinsics
+  // + a function-context struct in the function's prologue.  The
+  // backend then lowers those intrinsics in W65816ISelLowering, and
+  // the runtime side lives in runtime/src/libcxxabiSjlj.c.
+  ExceptionsType = ExceptionHandling::SjLj;
 }

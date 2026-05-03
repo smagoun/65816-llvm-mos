@@ -146,3 +146,39 @@ void abiPureVirtual(void) {
     while (1) {
     }
 }
+
+// Fundamental typeinfo objects.  The Itanium ABI lists a fixed roster
+// of typeinfo objects for built-in types; libcxxabi normally provides
+// them.  We supply the ones likely to be thrown.  Each is a TypeInfo
+// (vptr + name) where the vptr is the fundamental-type-info vtable
+// address.  Since our personality compares typeinfo pointers directly
+// (no hierarchy walk for fundamental types), the contents only need
+// to be stable addresses.
+const void *abiFundTypeInfoVtable[3] __asm__("_ZTVN10__cxxabiv123__fundamental_type_infoE") = { 0, 0, 0 };
+
+// Helper macro to declare one fundamental typeinfo + its name string.
+#define FUND_TI(MANGLED, NAMECHAR, NAMESTR)                                    \
+    static const char abiTSname_##NAMECHAR[] = NAMESTR;                        \
+    const TypeInfo MANGLED __asm__(#MANGLED) = {                               \
+        &abiFundTypeInfoVtable[2], abiTSname_##NAMECHAR                        \
+    }
+
+// Itanium mangling for built-in types: i=int, j=unsigned int, c=char,
+// h=unsigned char, s=short, t=unsigned short, l=long, m=unsigned long,
+// x=long long, y=unsigned long long, b=bool, v=void, Pv=void*.
+FUND_TI(_ZTIi, i, "i");
+FUND_TI(_ZTIj, j, "j");
+FUND_TI(_ZTIc, c, "c");
+FUND_TI(_ZTIh, h, "h");
+FUND_TI(_ZTIs, s, "s");
+FUND_TI(_ZTIt, t, "t");
+FUND_TI(_ZTIl, l, "l");
+FUND_TI(_ZTIm, m, "m");
+FUND_TI(_ZTIb, b, "b");
+FUND_TI(_ZTIv, v, "v");
+
+// Pointer-to-void typeinfo.  Used when throwing void* (or any pointer
+// caught as void*).  Itanium classifies it as __pointer_type_info.
+const void *abiPtrTypeInfoVtable[3] __asm__("_ZTVN10__cxxabiv119__pointer_type_infoE") = { 0, 0, 0 };
+static const char abiTSname_Pv[] = "Pv";
+const TypeInfo _ZTIPv __asm__("_ZTIPv") = { &abiPtrTypeInfoVtable[2], abiTSname_Pv };

@@ -1159,12 +1159,15 @@ longjmp:
 	sta	0xe0		; jmp_buf addr -> DP scratch
 	lda	0x4, s		; A = val (2nd arg, on stack)
 	sta	0xe2		; save val
-	; Restore SP: env[0..1] - 3 (so the upcoming PHAs land at the right slots).
+	; Restore SP: env[0..1].  TCS directly — the PHAs below consume
+	; 3 bytes (1 bank + 2 retaddr); RTL pulls them back; net post-RTL
+	; S = saved_SP.  (Earlier this subtracted 3 before TCS, leaving
+	; S = saved_SP - 3 after RTL, mangling caller's stack-relative
+	; reads — caught by an SJLJ EH test where main's locals shifted
+	; by 3 bytes after longjmp.)
 	ldy	#0
 	lda (0xe0), y		; A = saved SP (16-bit)
-	sec
-	sbc	#0x3
-	tcs			; SP = saved_SP - 3
+	tcs			; SP = saved_SP
 	; Push retaddr: bank, then 16-bit lo:hi.  RTL pulls lo, hi, bank.
 	sep	#0x20
 	ldy	#4

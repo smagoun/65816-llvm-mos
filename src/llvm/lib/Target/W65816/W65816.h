@@ -109,6 +109,13 @@ FunctionPass *createW65816NegYIndY();
 // "ran out of registers".  See W65816PreSpillCrossCall.cpp.
 FunctionPass *createW65816PreSpillCrossCall();
 
+// IR pass: finishes the SjLjEHPrepare lowering by inserting a setjmp
+// at function entry and a dispatch block, then erasing the eh.sjlj.*
+// intrinsics our backend doesn't lower natively.  Runs after
+// SjLjEHPrepare in addPassesToHandleExceptions.  See
+// W65816SjLjFinalize.cpp.
+FunctionPass *createW65816SjLjFinalize();
+
 void initializeW65816AsmPrinterPass(PassRegistry &);
 void initializeW65816DAGToDAGISelLegacyPass(PassRegistry &);
 void initializeW65816StackSlotCleanupPass(PassRegistry &);
@@ -120,6 +127,7 @@ void initializeW65816WidenAcc16Pass(PassRegistry &);
 void initializeW65816SpillToXPass(PassRegistry &);
 void initializeW65816NegYIndYPass(PassRegistry &);
 void initializeW65816PreSpillCrossCallPass(PassRegistry &);
+void initializeW65816SjLjFinalizePass(PassRegistry &);
 
 } // namespace llvm
 

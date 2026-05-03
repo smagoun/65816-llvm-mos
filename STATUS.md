@@ -114,7 +114,7 @@ which runs correctly under MAME (apple2gs).
   image addresses.
 - `runtime/build.sh` builds crt0, libc, soft-float, soft-double,
   libgcc into linkable objects.
-- `scripts/smokeTest.sh` runs 122 end-to-end checks at -O2:
+- `scripts/smokeTest.sh` runs 123 end-to-end checks at -O2:
   scalar ops, control flow, calling conventions, MAME execution
   regressions, link816 bss-base safety + weak-symbol resolution +
   heap_end-vs-heap_start sanity, iigs/toolbox.h compile + link,
@@ -219,14 +219,27 @@ RAM through $FFFF, gaining 8KB of bank-0 space.)
 
 ## Yet to come
 
-- **C++ exceptions** — `dynamic_cast` works (via libcxxabi shim,
-  see "What works"); `throw`/`try`/`catch` does not.  Implementing
-  exceptions needs the full Itanium unwind ABI: `__cxa_throw`,
-  `__cxa_allocate_exception`, `_Unwind_RaiseException`, a
-  personality routine, and DWARF `.eh_frame` data the unwinder
-  consumes to restore registers per-frame.  The 65816's lack of
-  any existing unwinder makes this a real project — defer until
-  someone needs exception-based code on the IIgs.
+- **C++ exceptions through clang `-fsjlj-exceptions`** — the SJLJ
+  runtime IS implemented (`runtime/src/libcxxabiSjlj.c` provides
+  `__cxa_throw`, `__cxa_allocate_exception`, `__cxa_begin_catch`,
+  `__cxa_end_catch`, `__cxa_rethrow`, `_Unwind_SjLj_Register/
+  Unregister/RaiseException/Resume`, plus a no-op `__gxx_personality
+  _sj0`).  The W65816 backend has SJLJ wiring: `MCAsmInfo` selects
+  `ExceptionHandling::SjLj` so clang's `SjLjEHPrepare` runs; a
+  custom `W65816SjLjFinalize` IR pass (in
+  `src/llvm/lib/Target/W65816/`) finishes the lowering by inserting
+  an actual `setjmp` + dispatch block, building a per-function
+  catch table referenced via the lsda field, and rewriting the
+  `eh.typeid.for` calls to use typeinfo addresses as selectors.
+  Throw/catch round-trip works end-to-end **when driven from
+  pure C** (smoke test "SJLJ exception runtime"); the C++
+  frontend path crashes at runtime because clang's `-O2`
+  lowering of the volatile call_site store before `__cxa_throw`
+  routes the value to the wrong stack address — a separate
+  W65816 isel bug for `store volatile i32 N, <stack-relative GEP>`
+  that needs its own debugging session.  Until that's fixed,
+  raw C code can use the SJLJ runtime directly; C++ `try/catch`
+  still requires `-fno-exceptions`.
 
 - **GS/OS validated against a real ProDOS volume** — the wrapper
   contract (PHA + PEA 0 + LDX + JSL $E100A8 + post-call SP fixup)

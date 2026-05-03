@@ -3996,6 +3996,81 @@ EOF
         fi
         rm -f "$cppRttiFile" "$oCppRttiFile" "$oCxxAbiFile" "$binCppRttiFile"
 
+        # SJLJ exception runtime end-to-end via pure C.  Drives the
+        # libcxxabiSjlj runtime directly (manual fn_ctx setup + setjmp
+        # + __cxa_throw + __cxa_begin_catch) since the C++ frontend
+        # path through clang's `-fsjlj-exceptions` lowering currently
+        # mis-routes the volatile call_site store at -O2 (separate
+        # backend isel issue, see STATUS "Yet to come").  This test
+        # exercises every runtime function and is also the canary for
+        # the longjmp SP-restore fix (subtracting #3 before TCS left
+        # caller's S 3 bytes off; locals shifted across the longjmp).
+        log "check: MAME runs SJLJ exception runtime (throw/catch round-trip)"
+        cSjeFile="$(mktemp --suffix=.c)"
+        oSjeFile="$(mktemp --suffix=.o)"
+        oSjeRt="$(mktemp --suffix=.o)"
+        oSjeAbi="$(mktemp --suffix=.o)"
+        binSjeFile="$(mktemp --suffix=.bin)"
+        cat > "$cSjeFile" <<'EOF'
+extern void *__cxa_allocate_exception(unsigned int);
+extern void __cxa_throw(void *, const void *, void (*)(void *)) __attribute__((noreturn));
+extern void *__cxa_begin_catch(void *);
+extern void __cxa_end_catch(void);
+extern int  setjmp(void *jb);
+extern const char _ZTIi[];
+typedef struct FnCtx {
+    struct FnCtx *prev;
+    unsigned int  call_site_lo, call_site_hi;
+    unsigned int  data[8];
+    void         *personality;
+    void         *lsda;
+    char          jbuf[10];
+} FnCtx;
+extern void _Unwind_SjLj_Register(FnCtx *);
+static unsigned short ctab[4];
+int main(void) {
+    ctab[0] = 1;
+    ctab[1] = (unsigned short)(unsigned long)_ZTIi;
+    ctab[2] = 0;
+    ctab[3] = 0;
+    *(volatile unsigned short *)0x5000 = 0xa1a1;
+    FnCtx ctx;
+    ctx.personality = 0;
+    ctx.lsda = (void *)ctab;
+    _Unwind_SjLj_Register(&ctx);
+    volatile int r = setjmp(ctx.jbuf);
+    if (r == 0) {
+        ctx.call_site_lo = 1;
+        void *p = __cxa_allocate_exception(2);
+        *(int *)p = 42;
+        __cxa_throw(p, _ZTIi, 0);
+    }
+    void *u = __cxa_begin_catch((void *)ctx.data[0]);
+    *(volatile unsigned short *)0x5002 = (unsigned short)*(int *)u;
+    __cxa_end_catch();
+    *(volatile unsigned short *)0x5004 = 0xc1c1;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections \
+            -I"$PROJECT_ROOT/runtime/include" \
+            -c "$PROJECT_ROOT/runtime/src/libcxxabiSjlj.c" -o "$oSjeRt"
+        "$CLANG" --target=w65816 -O2 -ffunction-sections \
+            -I"$PROJECT_ROOT/runtime/include" \
+            -c "$PROJECT_ROOT/runtime/src/libcxxabi.c" -o "$oSjeAbi"
+        "$CLANG" --target=w65816 -O2 -ffunction-sections \
+            -I"$PROJECT_ROOT/runtime/include" \
+            -c "$cSjeFile" -o "$oSjeFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binSjeFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibgccFile" "$oLibcF" \
+            "$oSjeAbi" "$oSjeRt" "$oSjeFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binSjeFile" --check \
+                  0x005000=a1a1 0x005002=002a 0x005004=c1c1 >/dev/null 2>&1; then
+            die "MAME: SJLJ throw/catch round-trip failed (libcxxabiSjlj or longjmp regression)"
+        fi
+        rm -f "$cSjeFile" "$oSjeFile" "$oSjeRt" "$oSjeAbi" "$binSjeFile"
+
         # Real-world: hex dumper using memory-backed file I/O.  Reads
         # 16 bytes from a registered "in" file, writes a hex+ASCII
         # dump to a registered "out" file via fprintf.  Verifies the

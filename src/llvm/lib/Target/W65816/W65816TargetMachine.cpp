@@ -47,6 +47,7 @@ LLVMInitializeW65816Target() {
   initializeW65816SpillToXPass(PR);
   initializeW65816NegYIndYPass(PR);
   initializeW65816PreSpillCrossCallPass(PR);
+  initializeW65816SjLjFinalizePass(PR);
 
   // Default IndVarSimplify's exit-value rewriter to "never".  The
   // closed-form replacement frequently widens an i16 induction var
@@ -100,6 +101,7 @@ public:
   void addPostRegAlloc() override;
   void addPreEmitPass() override;
   void addMachineSSAOptimization() override;
+  void addISelPrepare() override;
 
   // W65816's only 16-bit ALU register is A.  At -O1+ we use BASIC
   // regalloc instead of greedy: greedy fails ("ran out of registers
@@ -125,6 +127,16 @@ public:
 
 TargetPassConfig *W65816TargetMachine::createPassConfig(PassManagerBase &PM) {
   return new W65816PassConfig(*this, PM);
+}
+
+void W65816PassConfig::addISelPrepare() {
+  // SjLjEHPrepare ran in addPassesToHandleExceptions just before this;
+  // our finalize pass inserts an actual setjmp at function entry +
+  // a switch-on-call_site dispatch block, and erases the eh.sjlj.*
+  // intrinsics our backend doesn't natively lower.  Must run BEFORE
+  // the base ISelPrepare passes so isel sees the cleaned IR.
+  addPass(createW65816SjLjFinalize());
+  TargetPassConfig::addISelPrepare();
 }
 
 void W65816PassConfig::addMachineSSAOptimization() {

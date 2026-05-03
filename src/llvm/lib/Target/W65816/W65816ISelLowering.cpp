@@ -92,6 +92,31 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::VACOPY,  MVT::Other, Expand);
   setOperationAction(ISD::VAEND,   MVT::Other, Expand);
 
+  // C++ exceptions (SJLJ model) — clang lowers exception machinery into
+  // these intrinsics via SjLjEHPrepare.  We don't have native handling
+  // for any of them on this target; mark Expand so LegalizeDAG falls
+  // back to its no-op stubs (setjmp returns 0, longjmp is a no-op,
+  // setup_dispatch is a chain pass-through).  The actual EH semantics
+  // are provided at runtime by libcxxabi (__cxa_throw etc.) calling
+  // _Unwind_SjLj_RaiseException, which in turn longjmps via the
+  // function context the prologue prepared.  See
+  // runtime/src/libcxxabiSjlj.c for the runtime side.
+  setOperationAction(ISD::EH_SJLJ_SETJMP,         MVT::i32,   Expand);
+  setOperationAction(ISD::EH_SJLJ_LONGJMP,        MVT::Other, Expand);
+  setOperationAction(ISD::EH_SJLJ_SETUP_DISPATCH, MVT::Other, Custom);
+  // stacksave / stackrestore — used by SjLjEHPrepare to save/restore SP
+  // around invoke calls.  The jmp_buf already captures SP via TSC in
+  // our setjmp implementation, so these are redundant here.  Lower
+  // stacksave to a constant 0 (the value is stored into the function
+  // context but never used for restoration on our target) and
+  // stackrestore to a chain pass-through (no-op).
+  setOperationAction(ISD::STACKSAVE,    MVT::Other, Expand);
+  setOperationAction(ISD::STACKRESTORE, MVT::Other, Expand);
+  setOperationAction(ISD::FRAMEADDR,              MVT::i16,   Expand);
+  setOperationAction(ISD::RETURNADDR,             MVT::i16,   Expand);
+  setOperationAction(ISD::FRAME_TO_ARGS_OFFSET,   MVT::i16,   Expand);
+  setOperationAction(ISD::EH_DWARF_CFA,           MVT::i16,   Expand);
+
   // The 65816 has no hardware multiplier or divider.  Multiply by a
   // power-of-two constant is auto-rewritten to shifts by the DAG
   // combiner; arbitrary multiply / divide / mod go through libcalls
@@ -490,6 +515,12 @@ SDValue W65816TargetLowering::LowerOperation(SDValue Op,
   case ISD::SHL:
   case ISD::SRL:
   case ISD::SRA:            return LowerShift(Op, DAG);
+  // SJLJ EH: setup_dispatch is a no-op on this target — the dispatcher
+  // logic lives entirely in the SJLJ runtime (_Unwind_SjLj_Resume +
+  // longjmp into the function context's jmp_buf).  The isel layer
+  // doesn't need to emit any code; just thread the chain through.
+  case ISD::EH_SJLJ_SETUP_DISPATCH:
+    return Op.getOperand(0);
   case ISD::DYNAMIC_STACKALLOC: return LowerDynamicStackalloc(Op, DAG);
   default:
     llvm_unreachable("W65816: unexpected operation in LowerOperation");
