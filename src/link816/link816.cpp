@@ -626,13 +626,16 @@ struct Linker {
             L.initBase + L.initSize > 0xC000) {
             L.initBase = 0xD000;
         }
-        // After all skips, sanity-check we haven't gone past the LC1
-        // ceiling or wrapped.
-        if (L.initBase + L.initSize > 0xE000) {
+        // After all skips, sanity-check we haven't gone past the LC
+        // ceiling.  The IIgs LC area is $D000-$FFFF (12KB usable when
+        // bank 1 is selected; the $E000-$FFFF chunk is common to both
+        // banks).  crt0's `lda $C083` read-twice enables RAM read+write
+        // for the entire LC range, so we can use through $FFFF.
+        if (L.initBase + L.initSize > 0x10000u) {
             char msg[160];
             std::snprintf(msg, sizeof(msg),
-                "rodata + init_array [0x%X+%u] exceeds bank-0 LC1 "
-                "ceiling 0xE000 — shrink the runtime or split into bank 1",
+                "rodata + init_array [0x%X+%u] exceeds bank-0 LC "
+                "ceiling 0x10000 — shrink the runtime or split into bank 1",
                 L.rodataBase,
                 (unsigned)(L.initBase + L.initSize - L.rodataBase));
             die(msg);
@@ -666,10 +669,10 @@ struct Linker {
                 L.bssBase = 0xD000;
             }
         }
-        if (L.bssBase + L.bssSize > 0xE000) {
+        if (L.bssBase + L.bssSize > 0x10000u) {
             char msg[160];
             std::snprintf(msg, sizeof(msg),
-                "bss [0x%X+%u] exceeds bank-0 LC1 ceiling 0xE000 — "
+                "bss [0x%X+%u] exceeds bank-0 LC ceiling 0x10000 — "
                 "shrink the runtime or split into bank 1",
                 L.bssBase, L.bssSize);
             die(msg);
@@ -701,12 +704,12 @@ struct Linker {
         globalSyms["__heap_start"] = heapStart;
         if (heapStart < 0xC000) {
             globalSyms["__heap_end"] = 0xBF00;
-        } else if (heapStart < 0xE000) {
-            // Heap in LC1 ($D000-$DFFF); cap at $E000 (LC1 ceiling).
-            globalSyms["__heap_end"] = 0xE000;
+        } else if (heapStart < 0x10000u) {
+            // Heap in LC area ($D000-$FFFF, 12KB usable).  crt0's
+            // $C083 read-twice enables read+write for the whole range.
+            globalSyms["__heap_end"] = 0x10000u;
         } else {
-            // Should be unreachable — earlier `bssBase + bssSize >
-            // 0xE000` check would have died first.
+            // Unreachable — bssBase + bssSize > 0x10000 check above.
             globalSyms["__heap_end"] = heapStart;
         }
 

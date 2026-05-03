@@ -130,7 +130,13 @@ which runs correctly under MAME (apple2gs).
 
 **Backend register allocation:**
 
-- Greedy regalloc as default at -O1+; fast at -O0/optnone.
+- Basic regalloc as default at -O1+; fast at -O0/optnone.  We use
+  basic instead of greedy because greedy fails ("ran out of
+  registers during register allocation") on functions with many
+  cross-call Acc16 vregs (the `ok |= bit; helper(); ok |= bit;`
+  pattern across many if-blocks).  Basic handles those cleanly
+  with negligible code-size overhead vs greedy on the bench
+  suite (~0.6%).
 - Pre-RA passes: `WidenAcc16` (Acc16→Wide16 promotion, lets
   greedy spread i16 pressure across A and 16 IMG slots);
   `TiedDefSpill` (handles tied-def-multi-use hazard);
@@ -179,39 +185,15 @@ which runs correctly under MAME (apple2gs).
 
 ## In flight
 
-- **Greedy regalloc fails on long-arg call chains** — a function
-  that strings ~7+ independent `helper(longArg1, longArg2)` calls
-  overflows greedy at -O1+ with "ran out of registers during
-  register allocation".  IMG slot expansion (8→16) raised the
-  threshold; most "normal-looking" mixed-arity workloads now
-  compile, but pathological pressure (many i32+ args + bitmask
-  SETCC chain in one function) still fails.  Workarounds: mark
-  the heaviest helper `__attribute__((noinline))`; or
-  `-mllvm -regalloc=fast` for that TU; or `__attribute__((optnone))`
-  on the affected function.  Proper fix needs either a custom
-  greedy→fast fallback in
-  `W65816TargetMachine::createTargetRegisterAllocator` or a
-  smarter spill-placement pre-RA pass.
-
-- **`time()` / `clock()` are stubs** returning 0.  ReadTimeHex
-  (Misc Tool $0D03) needs the Tool Locator initialised in crt0
-  to not crash MAME; the VBL counter at $E1006B needs 24-bit
-  far-pointer support that the backend doesn't yet model.
-
-- **`(d,s),y / (sr,s),y` addressing wraps the bank** when Y is
-  negative as 16-bit unsigned.  Worked around by `W65816NegYIndY`
-  rewriting the affected ops to `TAX ; LDA/STA $0000,X`.  The
-  workaround stays correct for negative offsets like `arr[i-1]`
-  but the underlying issue is unfixed at the addressing-mode
-  level.
-
-- **Bank-0 size limit (~48KB)** — the runtime + program must fit
-  in $1000-$BFFF (text+rodata) plus $D000-$DFFF (LC1 for rodata-
-  spill and BSS).  Past that, link816 hard-fails because text
-  would cross the IO window.  In practice rarely hit thanks to
-  `--gc-sections`, but programs that genuinely use most of the
-  runtime can still trip it.  Future work: enable LC2 / shadow
-  RAM via crt0 to add ~16KB more.
+(Nothing currently — the four previous in-flight items all
+landed: basic-regalloc-by-default replaced greedy and resolved
+the long-arg-chain failure; `time()` reads ReadTimeHex when the
+program has called `iigsToolboxInit()` and `clock()` reads the
+VBL counter via 24-bit absolute load; the (sr,s),Y bank-wrap
+addressing is no longer emitted by any inserter and the
+`W65816NegYIndY` workaround is disabled; LC ceiling extended
+from $E000 to $10000 since crt0's `lda $C083` read-twice enables
+RAM through $FFFF, gaining 8KB of bank-0 space.)
 
 ## Yet to come
 

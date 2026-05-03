@@ -587,31 +587,136 @@ void perror(const char *prefix) {
 
 // ---- time.h ----
 //
-// time() and clock() are stubs returning 0.  A real implementation
-// could either:
-//  - Use ReadTimeHex (Misc Tool $0D03) — but this requires the GS
-//    Tool Locator to be initialised (TLStartUp from iigs/toolbox.h)
-//    in the crt0, otherwise the JSL $E10000 dispatcher reads
-//    uninitialised state and crashes.  Smoke verified that the
-//    direct toolbox call segfaults MAME without prior init.
-//  - Use the IIgs vertical-blank counter at $00/E1/006B (24-bit
-//    address, needs long-pointer access via inline asm — the C
-//    pointer type is 16-bit on this target, so a literal 0xE1006B
-//    silently truncates to $006B in zero page).
+// time() reads the IIgs RTC via ReadTimeHex (Misc Tool $0D03) and
+// converts the broken-down date/time to seconds since 1970-01-01.
+// Requires `iigsToolboxInit()` to have run at least once — without
+// the Tool Locator initialised, JSL $E10000 crashes.  Programs
+// that need real time() should call iigsToolboxInit() early from
+// main; otherwise time() returns 0 (no crash, but no clock).
 //
-// We leave both as stubs until the runtime has a Tool-Locator-
-// init crt0 path or proper 24-bit far-pointer support.
+// clock() reads the IIgs vertical-blank counter at $00/E1/006B (1
+// byte that increments every VBL ~= 60 Hz) via inline asm with a
+// 24-bit absolute load — works with or without toolbox init since
+// the VBL counter is just a memory location updated by the IRQ
+// handler.  Wraparound tracked in a u32 static so the counter can
+// span days.  CLOCKS_PER_SEC is 60 (defined in time.h).
+
+// Toolbox-init flag, set by iigsToolboxInit().  time() guards on it.
+// volatile to dodge the i1-narrowing isel bug on bool flag globals.
+static volatile unsigned short __toolboxInited = 0;
+
+void iigsToolboxInit(void) {
+    if (__toolboxInited) return;
+    __asm__ volatile (
+        "rep #0x30\n"
+        "ldx #0x0201\n"           // TLStartUp
+        "jsl 0xe10000\n"
+        "sei\n"                   // re-disable IRQ that the dispatcher may re-enable
+        "rep #0x30\n"
+        :
+        :
+        : "a", "x", "y", "memory"
+    );
+    __toolboxInited = 1;
+}
 
 typedef long          time_t;
 typedef unsigned long clock_t;
 
-time_t time(time_t *t) {
-    if (t) *t = 0;
-    return 0;
+// ReadTimeHex returns 8 bytes via a parameter block: second, minute,
+// hour, (unused), year-1900, day, month, weekday.  Push a 4-word
+// result-area on the stack, JSL X=$0D03, pop the words back into
+// DP scratch ($E0..$E7), then memcpy out.  We can't use "=g"
+// constraints (W65816 backend rejects memory operands in inline
+// asm), so the data path runs through known DP addresses.
+__attribute__((noinline))
+static void readTimeHex(unsigned char buf[8]) {
+    __asm__ volatile (
+        "pea 0\n"
+        "pea 0\n"
+        "pea 0\n"
+        "pea 0\n"
+        "ldx #0x0D03\n"
+        "jsl 0xe10000\n"
+        "pla\n"
+        "sta 0xe0\n"
+        "pla\n"
+        "sta 0xe2\n"
+        "pla\n"
+        "sta 0xe4\n"
+        "pla\n"
+        "sta 0xe6\n"
+        :
+        :
+        : "a", "x", "y", "memory"
+    );
+    // Read DP $E0..$E7 via known-good direct page accesses.  We're
+    // in M=16 by ABI so each `lda` reads 2 bytes — split into bytes.
+    volatile unsigned char *dp = (volatile unsigned char *)0xE0;
+    for (int i = 0; i < 8; i++) buf[i] = dp[i];
 }
 
+// Days at start of each month (non-leap).
+static const unsigned short __monthDays[12] = {
+    0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334
+};
+
+static int __isLeap(int y) {
+    return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+}
+
+time_t time(time_t *t) {
+    if (!__toolboxInited) {
+        if (t) *t = 0;
+        return 0;
+    }
+    unsigned char b[8];
+    readTimeHex(b);
+    int sec   = b[0];
+    int min   = b[1];
+    int hour  = b[2];
+    int year  = 1900 + b[4];
+    int day   = b[5];
+    int month = b[6];
+    if (year < 1970 || month > 11) {
+        if (t) *t = 0;
+        return 0;
+    }
+    long days = 0;
+    for (int y = 1970; y < year; y++) {
+        days += __isLeap(y) ? 366 : 365;
+    }
+    days += __monthDays[month];
+    if (month > 1 && __isLeap(year)) days++;
+    days += day;
+    long secs = days * 86400L + (long)hour * 3600 + (long)min * 60 + sec;
+    if (t) *t = secs;
+    return secs;
+}
+
+// VBL counter at $00/E1/006B (1 byte).  C `*p` deref where p is a
+// 16-bit pointer can't reach $E1006B (would truncate to $006B in
+// zero page), so we use inline asm with `lda 0xe1006b` (4-byte
+// absolute-long, opcode 0xAF).
+static unsigned long __vblBase = 0;
+static unsigned char __vblPrev = 0;
+
 clock_t clock(void) {
-    return (clock_t)0;
+    unsigned char now;
+    __asm__ volatile (
+        "sep #0x20\n"
+        "lda 0xe1006b\n"     // 24-bit absolute
+        "rep #0x20\n"
+        "and #0x00ff\n"
+        : "=a"(now)
+        :
+        : "memory"
+    );
+    if (now < __vblPrev) {
+        __vblBase += 256;
+    }
+    __vblPrev = now;
+    return (clock_t)(__vblBase + now);
 }
 
 // ---- FILE* abstraction (memory-backed FS) ----

@@ -45,6 +45,7 @@ LLVMInitializeW65816Target() {
   initializeW65816WidenAcc16Pass(PR);
   initializeW65816SpillToXPass(PR);
   initializeW65816NegYIndYPass(PR);
+  initializeW65816PreSpillCrossCallPass(PR);
 }
 
 static Reloc::Model getEffectiveRelocModel(std::optional<Reloc::Model> RM) {
@@ -85,16 +86,22 @@ public:
   void addPreEmitPass() override;
   void addMachineSSAOptimization() override;
 
-  // W65816's only 16-bit ALU register is A.  Greedy at -O1+ produces
-  // tight code; at -O0 (where optnone disables coalescing/CSE), greedy
-  // leaves spurious COPY pseudos that lower to STA dp / LDA dp pairs
-  // around modify-in-place ops (e.g. INA), miscompiling a + 1.  Use
-  // fast regalloc when the target framework signals unoptimized.
+  // W65816's only 16-bit ALU register is A.  At -O1+ we use BASIC
+  // regalloc instead of greedy: greedy fails ("ran out of registers
+  // during register allocation") on functions with many cross-call
+  // Acc16 vregs (the "ok |= bit; helper(); ok |= bit;" pattern
+  // repeated across many if-blocks).  Basic regalloc handles that
+  // pattern cleanly, with negligible code-size overhead vs greedy
+  // (~0.7% on the bench suite).
+  //
+  // At -O0 / optnone (Optimized=false) we use FAST: greedy/basic at
+  // -O0 leave spurious COPY pseudos that lower to STA dp / LDA dp
+  // pairs around modify-in-place ops (e.g. INA), miscompiling a + 1.
+  //
   // TiedDefSpill (pre-RA) handles the tied-def-multi-use hazard for
   // the sub-pattern that's frequent enough to matter at -O1+.
-  //
   FunctionPass *createTargetRegisterAllocator(bool Optimized) override {
-    return Optimized ? createGreedyRegisterAllocator()
+    return Optimized ? createBasicRegisterAllocator()
                      : createFastRegisterAllocator();
   }
 };
@@ -119,6 +126,19 @@ void W65816PassConfig::addPreRegAlloc() {
   addPass(createW65816ABridgeViaX());
   addPass(createW65816TiedDefSpill());
   addPass(createW65816WidenAcc16());
+  // Pre-spill cross-call Acc16 vregs in high-call functions to
+  // relieve greedy regalloc pressure.  Currently disabled — the
+  // first cut creates too many fresh stack slots and overflows the
+  // stack-relative addressing range (frame > 256 bytes) on
+  // moderately-sized functions like the soft-double routines.
+  // The pass is built and ready, gated behind future tuning of:
+  //   - lower call-count threshold (currently 4)
+  //   - smarter "should we spill THIS vreg" filter
+  //   - stack slot reuse via a real liveness analysis
+  // Until then, the high-pressure failure is worked around with
+  // `__attribute__((noinline))` on the heaviest helper or with
+  // `-mllvm -regalloc=fast` for the affected TU.
+  // addPass(createW65816PreSpillCrossCall());
 }
 
 void W65816PassConfig::addPostRegAlloc() {
@@ -144,7 +164,14 @@ void W65816PassConfig::addPreEmitPass() {
   // a value parked there; without that check, the rewrite's TAX
   // would clobber spill-bridged values (caught by `addOff(p,i) {
   // p[i-1] += p[i]; }` returning p[i-1] + &p[i-1] instead of +b).
-  addPass(createW65816NegYIndY());
+  // W65816NegYIndY was a workaround for the (sr,s),Y bank-wrap on
+  // negative-Y indirect-stack-rel loads.  No current code emits
+  // LDA_StackRelIndY / STA_StackRelIndY (pointer-deref now goes
+  // through [$E0],Y indirect-long via the LDAptr / STAptr / STBptr
+  // inserter, which forces the bank byte at $E2 to 0).  Pass left
+  // in tree but disabled — re-enable if a new code path starts
+  // emitting (sr,s),Y again.
+  // addPass(createW65816NegYIndY());
   // Branch expansion runs after that so the BRA introduced for long
   // conditional branches gets seen by SepRepCleanup (which can
   // coalesce SEP/REP brackets across the new bridge MBBs).

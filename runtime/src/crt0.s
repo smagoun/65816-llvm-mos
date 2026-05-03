@@ -42,16 +42,16 @@ __start:
 	lda #0x0fff
 	tcs
 
-	; Enable Language Card 1 RAM at $D000-$DFFF for read+write.
-	; By default the IIgs maps that range to ROM (read-only).  Two
-	; reads of $C083 enable RAM-bank-1, second read also enables
-	; writes.  Without this, BSS auto-relocated past $C000 lands on
-	; ROM and globals never initialise (writes drop on the floor;
-	; reads return ROM bytes).  Caught by the expression-parser
-	; smoke test (#92) when runtime growth pushed bss past $BFFF.
-	; The reads must be 8-bit (one byte at a time) — a 16-bit M
-	; read at $C083 would also touch $C084 (a different soft
-	; switch), wiping the LC enable we just set.
+	; Enable Language Card RAM at $D000-$FFFF for read+write.  This
+	; is 12KB (4KB at $D000-$DFFF in LC bank 1, plus 8KB at
+	; $E000-$FFFF common LC area).  The IIgs LC area defaults to
+	; ROM-mapped; two reads of $C083 enable bank-1 RAM read AND
+	; write for the whole $D000-$FFFF range.  link816 may auto-
+	; relocate BSS / heap into this area when text+rodata grows
+	; past $BFFF — without this enable, writes drop on the floor
+	; and reads return ROM bytes.  The reads must be 8-bit (one
+	; byte at a time) — a 16-bit M read at $C083 would also touch
+	; $C084 (a different soft switch), wiping the LC enable.
 	sep #0x20
 	lda 0xc083
 	lda 0xc083
@@ -97,6 +97,15 @@ __start:
 	inx
 	bra .Linit_loop
 .Linit_done:
+
+	; Note: the IIgs Tool Locator (JSL $E10000 dispatch) is NOT
+	; initialised here.  We tried wiring TLStartUp into crt0 and
+	; MAME segfaulted in our specific test harness — the dispatcher
+	; appears to want some pre-setup we're missing.  Programs that
+	; need toolbox calls should call `iigsToolboxInit()` from the
+	; runtime (declared in iigs/toolbox.h), which performs the
+	; sequence in a controlled context.  time()/clock() check an
+	; in-process flag and return 0 if init hasn't been done.
 
 	; Call main.  Standard W65816 ABI: i16 first arg in A; we pass
 	; nothing.  After return, A holds the exit code.

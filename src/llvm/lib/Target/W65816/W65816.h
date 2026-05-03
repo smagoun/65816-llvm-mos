@@ -103,6 +103,12 @@ FunctionPass *createW65816SpillToX();
 // so signed-negative Y crosses bank boundaries.  See W65816NegYIndY.cpp.
 FunctionPass *createW65816NegYIndY();
 
+// Pre-RA pass: pre-spill Acc16 vregs whose live range crosses a JSL
+// call site, in functions with > 5 calls.  Drops greedy regalloc
+// pressure for high-call-count functions that would otherwise hit
+// "ran out of registers".  See W65816PreSpillCrossCall.cpp.
+FunctionPass *createW65816PreSpillCrossCall();
+
 void initializeW65816AsmPrinterPass(PassRegistry &);
 void initializeW65816DAGToDAGISelLegacyPass(PassRegistry &);
 void initializeW65816StackSlotCleanupPass(PassRegistry &);
@@ -113,6 +119,7 @@ void initializeW65816ABridgeViaXPass(PassRegistry &);
 void initializeW65816WidenAcc16Pass(PassRegistry &);
 void initializeW65816SpillToXPass(PassRegistry &);
 void initializeW65816NegYIndYPass(PassRegistry &);
+void initializeW65816PreSpillCrossCallPass(PassRegistry &);
 
 } // namespace llvm
 

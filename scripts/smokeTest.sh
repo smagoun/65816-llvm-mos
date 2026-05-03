@@ -3713,6 +3713,42 @@ EOF
         fi
         rm -f "$cWsFile" "$oWsFile" "$binWsFile"
 
+        # clock() reads the IIgs VBL counter at $E1006B (24-bit
+        # absolute load).  Works without toolbox init.  time()
+        # without iigsToolboxInit() returns 0 (no crash).
+        log "check: MAME runs clock() (VBL counter at \$E1006B)"
+        cTcFile="$(mktemp --suffix=.c)"
+        oTcFile="$(mktemp --suffix=.o)"
+        binTcFile="$(mktemp --suffix=.bin)"
+        cat > "$cTcFile" <<'EOF'
+#include <time.h>
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+int main(void) {
+    clock_t c = clock();      // should not crash
+    long t = 7;
+    long r = time(&t);        // returns 0 without init; *t set to 0
+    int ok = 0;
+    if (r == 0 && t == 0) ok |= 1;        // time() without init
+    (void)c;
+    ok |= 2;                              // clock() didn't crash
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -I"$PROJECT_ROOT/runtime/include" -c \
+            "$cTcFile" -o "$oTcFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binTcFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oLibgccFile" "$oTcFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binTcFile" --check \
+                  0x025000=0003 >/dev/null 2>&1; then
+            die "MAME: clock()/time()-without-init smoke != 0x03"
+        fi
+        rm -f "$cTcFile" "$oTcFile" "$binTcFile"
+
         # C++ subset: classes, single inheritance, virtual functions,
         # polymorphism via base-class pointer arrays, virtual dtors.
         # Compiled with -fno-exceptions -fno-rtti (the supported subset
@@ -4259,25 +4295,43 @@ EOF
     fi
     rm -f "$cBigFile" "$oBigFile" "$binBssAutoFile" "$mapBssAutoFile"
 
-    log "check: link816 hard-fails when BSS would exceed LC1 ceiling (\$E000)"
-    # Force BSS to land past $E000 — link must reject with the LC1
-    # ceiling diagnostic (without crt0's LC2 RAM enable, that range
-    # silently corrupts).
+    log "check: link816 hard-fails when BSS would exceed LC ceiling (\$10000)"
+    # The LC ceiling is $10000 (top of bank 0).  crt0's $C083 read-twice
+    # enables RAM through $FFFF; BSS at $E100 IS valid.  Force a bss-base
+    # at $FF00 with a 0x200 BSS load to push past $10000 and trigger the
+    # ceiling diagnostic.
     cBigFile="$(mktemp --suffix=.c)"
     oBigFile="$(mktemp --suffix=.o)"
     binBssOFile="$(mktemp --suffix=.bin)"
     cat > "$cBigFile" <<'EOF'
-int main(void) { return 0; }
+char big[0x200];                   // extern visibility so gc-sections keeps it
+int main(void) { big[0] = 1; return big[0]; }
 EOF
     "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cBigFile" -o "$oBigFile"
     if "$PROJECT_ROOT/tools/link816" -o "$binBssOFile" --text-base 0x1000 \
-            --bss-base 0xE100 "$oBigFile" "$oLibgccFile" 2>/tmp/bsslink.err; then
-        die "link816 should have rejected --bss-base 0xE100 (above LC1 ceiling)"
+            --bss-base 0xFF00 "$oBigFile" "$oLibgccFile" 2>/tmp/bsslink.err; then
+        die "link816 should have rejected --bss-base 0xFF00 + 0x200 bss (above LC ceiling)"
     fi
-    if ! grep -q 'exceeds bank-0 LC1 ceiling' /tmp/bsslink.err; then
-        die "link816 LC1-ceiling diagnostic missing: $(cat /tmp/bsslink.err)"
+    if ! grep -q 'exceeds bank-0 LC ceiling' /tmp/bsslink.err; then
+        die "link816 LC-ceiling diagnostic missing: $(cat /tmp/bsslink.err)"
     fi
     rm -f "$cBigFile" "$oBigFile" "$binBssOFile" /tmp/bsslink.err
+
+    log "check: link816 ACCEPTS BSS in extended LC area (\$E000-\$FFFF)"
+    # Same shape but lower bss-base — should succeed since the LC area
+    # extends to $FFFF.
+    cBigFile="$(mktemp --suffix=.c)"
+    oBigFile="$(mktemp --suffix=.o)"
+    binBssOkFile="$(mktemp --suffix=.bin)"
+    cat > "$cBigFile" <<'EOF'
+int main(void) { return 0; }
+EOF
+    "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cBigFile" -o "$oBigFile"
+    if ! "$PROJECT_ROOT/tools/link816" -o "$binBssOkFile" --text-base 0x1000 \
+            --bss-base 0xE100 "$oBigFile" "$oLibgccFile" 2>&1 >/dev/null; then
+        die "link816 incorrectly rejected --bss-base 0xE100 (now in usable LC area)"
+    fi
+    rm -f "$cBigFile" "$oBigFile" "$binBssOkFile"
 
     # When BSS lands in LC1 ($D000+), __heap_end must be set above
     # heap_start (extending into LC1 ceiling at $E000) so malloc has
