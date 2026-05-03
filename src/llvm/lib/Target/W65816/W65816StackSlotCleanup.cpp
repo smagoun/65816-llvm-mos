@@ -148,6 +148,13 @@ static bool tryEliminateDeadStore(MachineBasicBlock &MBB,
       !StaMI.getOperand(1).isFI() ||
       !StaMI.getOperand(2).isImm() || StaMI.getOperand(2).getImm() != 0)
     return false;
+  // Never eliminate a volatile store — its observability is the
+  // whole point of marking it volatile.  Caught by the SJLJ EH path
+  // where SjLjEHPrepare emits `store volatile i32 N, fn_ctx.call_site`
+  // before each invoke; without this check the call_site never gets
+  // written and the personality routine can't pick the landing pad.
+  if (StaMI.hasOrderedMemoryRef())
+    return false;
   int StoredFI = StaMI.getOperand(1).getIndex();
 
   // Don't try to kill a store to a fixed (arg) slot — those are
@@ -252,6 +259,10 @@ static bool tryEliminateLoadAfterStore(MachineBasicBlock &MBB,
         MI.getOperand(2).isImm() && MI.getOperand(2).getImm() == 0 &&
         MI.getOperand(0).isReg() &&
         MI.getOperand(0).getReg() == StoredReg) {
+      // A volatile load is observable — never elide, even if the
+      // value is provably the same as the prior store.
+      if (MI.hasOrderedMemoryRef() || StaMI.hasOrderedMemoryRef())
+        return false;
       MI.eraseFromParent();
       return true;
     }
@@ -1507,6 +1518,13 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
     }
     for (MachineInstr *Sta : Stores) {
       if (Sta->getNumOperands() < 2 || !Sta->getOperand(1).isFI()) continue;
+      // Volatile stores are observable side effects — never elide.
+      // Caught by SJLJ EH: SjLjEHPrepare emits `store volatile i32 N,
+      // fn_ctx.call_site` before each invoke; the function context's
+      // call_site field is "never read" within main but IS read by
+      // the runtime via gActive — Pass 2a's local liveness can't see
+      // that, so volatile is the right gate.
+      if (Sta->hasOrderedMemoryRef()) continue;
       int FI = Sta->getOperand(1).getIndex();
       if (Reads.count(FI) == 0 && Writes[FI] >= 1) {
         Sta->eraseFromParent();
