@@ -87,10 +87,14 @@ which runs correctly under MAME (apple2gs).
   with one shared Base subobject), virtual functions,
   polymorphism via base-class pointer arrays, virtual dtors,
   this-pointer adjustment for non-leftmost bases, vbase offset
-  tables.  Compile with `clang++ -fno-exceptions -fno-rtti`.
-  Full RTTI (`dynamic_cast`, `typeid`) and exceptions remain
-  out of scope — those need libcxxabi (`__dynamic_cast`,
-  `__cxa_throw`, unwind tables, personality routine).
+  tables.  RTTI / `dynamic_cast` works (downcast, MI cross-cast,
+  virtual-base sibling cast) via a minimal libcxxabi shim
+  (`runtime/src/libcxxabi.c`) that provides `__dynamic_cast` +
+  the three typeinfo class vtables (`__class_type_info`,
+  `__si_class_type_info`, `__vmi_class_type_info`) + sized
+  `operator delete` + `__cxa_pure_virtual`.  Compile with
+  `clang++ -fno-exceptions` (RTTI can stay on; exceptions
+  remain out of scope — see "Yet to come").
 
 **Toolchain:**
 
@@ -110,7 +114,7 @@ which runs correctly under MAME (apple2gs).
   image addresses.
 - `runtime/build.sh` builds crt0, libc, soft-float, soft-double,
   libgcc into linkable objects.
-- `scripts/smokeTest.sh` runs 120 end-to-end checks at -O2:
+- `scripts/smokeTest.sh` runs 122 end-to-end checks at -O2:
   scalar ops, control flow, calling conventions, MAME execution
   regressions, link816 bss-base safety + weak-symbol resolution +
   heap_end-vs-heap_start sanity, iigs/toolbox.h compile + link,
@@ -123,18 +127,28 @@ which runs correctly under MAME (apple2gs).
   JSL via `__jsl_indir`), memory-backed file I/O (mfsRegister +
   fopen/fread/fwrite/fseek/fprintf), C++ polymorphism (single
   inheritance), C++ multiple inheritance (Drawable+Movable),
-  C++ virtual base diamond, wchar / signal core APIs, hex dumper
-  writing through fprintf, JSON tokenizer state machine,
-  hash-table command shell (parser + dispatch + chained
-  collisions over fprintf-to-mfs), scripts/bench.sh size-vs-
-  Calypsi harness.  100% pass.
+  C++ virtual base diamond, C++ dynamic_cast (SI + MI cross-cast +
+  virtual-base sibling cast through libcxxabi shim), GS/OS wrapper
+  round-trip via stub dispatcher pre-loaded at $E100A8 (validates
+  PHA + PEA 0 + JSL + post-call SP-fixup contract end-to-end),
+  wchar / signal core APIs, hex dumper writing through fprintf,
+  JSON tokenizer state machine, hash-table command shell (parser
+  + dispatch + chained collisions over fprintf-to-mfs),
+  scripts/bench.sh size-vs-Calypsi harness.  100% pass.
 
 - `scripts/bench.sh` compiles a microbenchmark suite with both
   clang (this toolchain) and Calypsi cc65816, comparing emitted
-  text-section size.  Current ratio: ~2.2x (clang generates more
-  bytes than Calypsi on average; sumOfSquares is the worst case
-  at 6.45x because of __mulsi3 dispatch).  Eight benchmarks
-  shipped under `benchmarks/`.
+  text-section size.  Current ratio: ~1.9x (down from 2.2x once
+  the W65816 target started overriding `replexitval` to "never"
+  by default in `LLVMInitializeW65816Target`; SCEV's closed-form
+  rewrite was promoting i16 induction expressions to i64 and
+  hitting `__muldi3`, which on a 16-bit target is dramatically
+  bigger than the loop it replaces).  sumOfSquares went 335B →
+  128B, a 2.6x shrink with no other benchmark affected.  Eight
+  benchmarks shipped under `benchmarks/`.  Remaining gap is
+  structural: Calypsi uses `(sr,s),Y` for stack-relative
+  pointer indirection where we route through DP $E0 indirect-
+  long for bank safety.
 
 **Backend register allocation:**
 
@@ -205,24 +219,19 @@ RAM through $FFFF, gaining 8KB of bank-0 space.)
 
 ## Yet to come
 
-- **C++ full RTTI + exceptions** — multi-inheritance and virtual
-  base diamonds work; `dynamic_cast` and `throw`/`try`/`catch`
-  do not.  Both need libcxxabi (`__dynamic_cast` walks the
-  type_info hierarchy; `__cxa_throw`/_Unwind_*/personality
-  routine drive stack unwinding).  Reasonable to defer until
-  someone wants exception-based code on the IIgs.
+- **C++ exceptions** — `dynamic_cast` works (via libcxxabi shim,
+  see "What works"); `throw`/`try`/`catch` does not.  Implementing
+  exceptions needs the full Itanium unwind ABI: `__cxa_throw`,
+  `__cxa_allocate_exception`, `_Unwind_RaiseException`, a
+  personality routine, and DWARF `.eh_frame` data the unwinder
+  consumes to restore registers per-frame.  The 65816's lack of
+  any existing unwinder makes this a real project — defer until
+  someone needs exception-based code on the IIgs.
 
-- **Close the size gap to Calypsi further** — `scripts/bench.sh`
-  shows clang at ~2.2x Calypsi text size on the microbenchmarks,
-  sumOfSquares worst at 6.45x (__mulsi3 dispatch).  Calypsi's
-  edge is structural: it uses `(sr,s),Y` for stack-relative
-  indirection where we route through DP $E0 indirect-long for
-  bank safety.  Targeted opportunities: inline 16x16→32
-  multiply for small operands; widen IMG-slot heuristic so
-  greedy reaches further before spilling.
-
-- **GS/OS file I/O exercised under MAME** — wrappers
-  (`runtime/include/iigs/gsos.h` + `runtime/src/iigsGsos.s`)
-  compile and link, but the smoke harness can't drive them
-  (no ProDOS volume mounted).  Validating end-to-end needs a
-  2img/po/dsk launched as a MAME hard disk plus toolbox init.
+- **GS/OS validated against a real ProDOS volume** — the wrapper
+  contract (PHA + PEA 0 + LDX + JSL $E100A8 + post-call SP fixup)
+  is verified end-to-end in MAME against a stub dispatcher
+  (`scripts/runInMameWithGsosStub.sh`).  Validating against an
+  actual GS/OS-loaded volume needs a bootable system disk image
+  attached as a MAME smartport hard disk and Tool Locator init —
+  out of scope for an automated CI smoke.

@@ -3921,6 +3921,81 @@ EOF
         fi
         rm -f "$cppVbFile" "$oCppVbFile" "$binCppVbFile"
 
+        # C++ dynamic_cast across all three inheritance shapes.  Links
+        # in our minimal libcxxabi shim (runtime/src/libcxxabi.c) which
+        # provides __dynamic_cast + the three typeinfo class vtables
+        # (__class_type_info / __si_class_type_info / __vmi_class_type
+        # _info).  Compile WITHOUT -fno-rtti so clang emits typeinfo
+        # objects.  Exception support is still excluded (-fno-exceptions
+        # required — DWARF unwinder + personality routine are not
+        # implemented for this target).
+        log "check: MAME runs C++ dynamic_cast (SI + MI + virtual base)"
+        cppRttiFile="$(mktemp --suffix=.cpp)"
+        oCppRttiFile="$(mktemp --suffix=.o)"
+        oCxxAbiFile="$(mktemp --suffix=.o)"
+        binCppRttiFile="$(mktemp --suffix=.bin)"
+        "$CLANG" --target=w65816 -O2 -ffunction-sections \
+            -I"$PROJECT_ROOT/runtime/include" \
+            -c "$PROJECT_ROOT/runtime/src/libcxxabi.c" -o "$oCxxAbiFile"
+        cat > "$cppRttiFile" <<'EOF'
+extern "C" __attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+class Animal { public: virtual ~Animal() {} virtual int kind() = 0; };
+class Dog    : public Animal { public: int kind() override { return 1; } };
+class Cat    : public Animal { public: int kind() override { return 2; } };
+class Drawable { public: virtual int draw() = 0; virtual ~Drawable() {} };
+class Movable  { public: virtual int move() = 0; virtual ~Movable() {} };
+class Sprite   : public Drawable, public Movable {
+public:
+    int draw() override { return 1; }
+    int move() override { return 2; }
+};
+class Base { public: int b; Base(int x):b(x){} virtual int who() = 0; virtual ~Base() {} };
+class A : public virtual Base { public: A(int x):Base(x){} int who() override { return 10; } };
+class B : public virtual Base { public: B(int x):Base(x){} int who() override { return 20; } };
+class Diamond : public A, public B {
+public:
+    Diamond(int x) : Base(x), A(x), B(x) {}
+    int who() override { return 99; }
+};
+extern "C" int main(void) {
+    Dog dog; Cat cat;
+    Animal *a = &dog;
+    int ok = 0;
+    if (dynamic_cast<Dog *>(a) != 0) ok |= 0x001;
+    if (dynamic_cast<Cat *>(a) == 0) ok |= 0x002;
+    a = &cat;
+    if (dynamic_cast<Cat *>(a) != 0) ok |= 0x004;
+    if (dynamic_cast<Dog *>(a) == 0) ok |= 0x008;
+    Sprite s;
+    Drawable *d = &s;
+    if (dynamic_cast<Sprite *>(d) != 0) ok |= 0x010;
+    if (dynamic_cast<Movable *>(d) != 0) ok |= 0x020;
+    Diamond di(42);
+    A *ap = &di;
+    if (dynamic_cast<Diamond *>(ap) != 0) ok |= 0x040;
+    if (dynamic_cast<B *>(ap) != 0)       ok |= 0x080;
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    while (1) {}
+}
+EOF
+        "$PROJECT_ROOT/tools/llvm-mos-build/bin/clang++" --target=w65816 -O2 \
+            -ffunction-sections -fno-exceptions \
+            -c "$cppRttiFile" -o "$oCppRttiFile" 2>/dev/null
+        # libc/extras pulled in for free() (operator delete routes there
+        # for virtual-dtor sites).
+        "$PROJECT_ROOT/tools/link816" -o "$binCppRttiFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibgccFile" "$oLibcF" \
+            "$oCxxAbiFile" "$oCppRttiFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binCppRttiFile" --check \
+                  0x025000=00ff >/dev/null 2>&1; then
+            die "MAME: dynamic_cast != 0xFF (libcxxabi __dynamic_cast regression)"
+        fi
+        rm -f "$cppRttiFile" "$oCppRttiFile" "$oCxxAbiFile" "$binCppRttiFile"
+
         # Real-world: hex dumper using memory-backed file I/O.  Reads
         # 16 bytes from a registered "in" file, writes a hex+ASCII
         # dump to a registered "out" file via fprintf.  Verifies the
@@ -4386,6 +4461,55 @@ EOF
         die "iigs/gsos.h + iigsGsos.s failed to link"
     fi
     rm -f "$cGsFile" "$oGsFile" "$oGsAsm" "$oGsLibc" "$oGsSnp" "$oGsSf" "$oGsSd" "$oGsCrt0" "$binGs"
+
+    # GS/OS wrapper round-trip in MAME against a stub dispatcher
+    # pre-loaded at $E100A8.  The stub writes byte $42 to *parm and
+    # returns A=0; the test calls gsosOpen with parm pointing at a
+    # 1-byte slot in BSS and verifies the byte was written and A
+    # returned correctly.  This is the smallest possible end-to-end
+    # check that the full wrapper-to-dispatcher contract works (PHA
+    # of parm low, PEA 0 of bank, JSL $E100A8, AND the wrapper's
+    # post-call SP fixup that pops the 4-byte parm pointer before
+    # RTL — without that fixup the RTL pops parm bytes as a return
+    # address and the CPU jumps into garbage).
+    log "check: MAME runs GS/OS wrapper round-trip via stub dispatcher"
+    cGsRtFile="$(mktemp --suffix=.c)"
+    oGsRtFile="$(mktemp --suffix=.o)"
+    oGsRtCrt0="$(mktemp --suffix=.o)"
+    oGsRtLibgcc="$(mktemp --suffix=.o)"
+    oGsRtAsm="$(mktemp --suffix=.o)"
+    binGsRt="$(mktemp --suffix=.bin)"
+    cat > "$cGsRtFile" <<'EOF'
+extern unsigned short gsosOpen(void *p);
+__attribute__((noinline)) static void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+static unsigned char parm[1] = { 0 };
+int main(void) {
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = 0xaaaa;
+    unsigned short rc = gsosOpen(parm);
+    *(volatile unsigned short *)0x5002 = 0xbbbb;
+    *(volatile unsigned short *)0x5004 = rc;
+    *(volatile unsigned short *)0x5006 = (unsigned short)parm[0];
+    while (1) {}
+}
+EOF
+    "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cGsRtFile" -o "$oGsRtFile"
+    "$PROJECT_ROOT/tools/llvm-mos-build/bin/llvm-mc" -arch=w65816 -filetype=obj \
+        "$PROJECT_ROOT/runtime/src/crt0.s" -o "$oGsRtCrt0"
+    "$PROJECT_ROOT/tools/llvm-mos-build/bin/llvm-mc" -arch=w65816 -filetype=obj \
+        "$PROJECT_ROOT/runtime/src/libgcc.s" -o "$oGsRtLibgcc"
+    "$PROJECT_ROOT/tools/llvm-mos-build/bin/llvm-mc" -arch=w65816 -filetype=obj \
+        "$PROJECT_ROOT/runtime/src/iigsGsos.s" -o "$oGsRtAsm"
+    "$PROJECT_ROOT/tools/link816" -o "$binGsRt" --text-base 0x1000 \
+        "$oGsRtCrt0" "$oGsRtLibgcc" "$oGsRtAsm" "$oGsRtFile" \
+        >/dev/null 2>&1
+    if ! bash "$PROJECT_ROOT/scripts/runInMameWithGsosStub.sh" "$binGsRt" --check \
+              0x025000=aaaa 0x025002=bbbb 0x025004=0000 0x025006=0042 >/dev/null 2>&1; then
+        die "MAME: GS/OS wrapper round-trip failed (wrapper SP-fixup or stub regression)"
+    fi
+    rm -f "$cGsRtFile" "$oGsRtFile" "$oGsRtCrt0" "$oGsRtLibgcc" "$oGsRtAsm" "$binGsRt"
 
     # stdint.h / stddef.h / limits.h / inttypes.h: standalone
     # replacements for clang's bundled versions (which try to include

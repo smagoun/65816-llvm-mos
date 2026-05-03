@@ -41,6 +41,8 @@ cc  "$SRC/extras.c"
 cc  "$SRC/strtok.c"
 cc  "$SRC/math.c"
 cc  "$SRC/softFloat.c"
+cc  "$SRC/libcxxabi.c"
+asm "$SRC/iigsGsos.s"
 # softDouble.c builds at -O1: __muldf3's u64 live-range pressure
 # overflows the greedy allocator at -O2.  dpack is already noinline
 # to reduce pressure, but dclass MUST stay inline (its pointer-arg

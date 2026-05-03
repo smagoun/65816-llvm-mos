@@ -19,6 +19,7 @@
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Compiler.h"
 #include <optional>
 
@@ -46,6 +47,20 @@ LLVMInitializeW65816Target() {
   initializeW65816SpillToXPass(PR);
   initializeW65816NegYIndYPass(PR);
   initializeW65816PreSpillCrossCallPass(PR);
+
+  // Default IndVarSimplify's exit-value rewriter to "never".  The
+  // closed-form replacement frequently widens an i16 induction var
+  // expression to i64 to avoid overflow proofs, then lowers the
+  // multiply to __muldi3.  On a 16-bit target the libcall costs
+  // dramatically more than the natural loop it replaces — sumOfSquares
+  // shrinks from 335B (with __muldi3) to 128B (with __mulsi3 in the
+  // loop) just by suppressing this rewrite, with no other benchmark
+  // affected.  We do this by name through the cl::opt registry so
+  // it doesn't require patching upstream llvm-mos.
+  auto &Opts = cl::getRegisteredOptions();
+  if (auto *Opt = Opts.lookup("replexitval")) {
+    Opt->addOccurrence(0, "replexitval", "never");
+  }
 }
 
 static Reloc::Model getEffectiveRelocModel(std::optional<Reloc::Model> RM) {
