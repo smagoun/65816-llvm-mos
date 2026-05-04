@@ -26,13 +26,20 @@ double  difftime(time_t end, time_t start);
 // Calendar conversions. gmtime and localtime are identical here —
 // no timezone support; "local" is treated as UTC.
 //
-// ⚠ gmtime/localtime are CURRENTLY KNOWN-BROKEN: the year-decomposition
-// loop hits a W65816 backend codegen issue that mis-iterates and
-// returns year=1970 regardless of input. Workaround: build the
-// struct tm by hand and call mktime/asctime/strftime, all of which
-// work correctly on a user-supplied struct tm.
+// ⚠ gmtime/localtime are KNOWN-BROKEN under the GS/OS Loader.  The
+// interface returns a pointer to a static global; user code reads
+// `r->tm_field` via [dp],Y bank=0 but the global lives in the user's
+// bank (cRELOC patches its IMM16 reference for the user bank, not
+// bank 0).  Use gmtime_r / localtime_r below — they take a caller-
+// supplied buffer (a stack local works) which is reachable
+// consistently in either environment.
+//
+// Under runInMame (DBR=0) plain gmtime/localtime work for sec/min/hour
+// only; date fields stay at the 1970-01-01 sentinel.
 struct tm *gmtime   (const time_t *t);
 struct tm *localtime(const time_t *t);
+struct tm *gmtime_r   (const time_t *t, struct tm *out);
+struct tm *localtime_r(const time_t *t, struct tm *out);
 time_t     mktime   (struct tm *tm);
 
 // Text formatting. asctime returns "Sun Jan  1 00:00:00 1970\n" form.

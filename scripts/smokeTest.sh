@@ -503,24 +503,27 @@ EOF
     :
 fi
 
-# 11g+. i8 store via constant-int address (MMIO style) lowers to STA8long
-# (sta long, 0x8F) — bank-explicit, NOT [dp],Y or DBR-relative `sta abs`.
-# Required so `*(uint8*)0xC035 = v` works under GS/OS Loader where DBR != 0.
+# 11g+. i8 store / load via constant-int address (MMIO style) lower to
+# STA8long / LDA8long (sta long 0x8F, lda long 0xAF) — bank-explicit, NOT
+# [dp],Y or DBR-relative.  Required so `*(uint8*)0xC035 = v` and
+# `*(uint8*)0xC035` reads work under GS/OS Loader where DBR != 0.
 # See feedback_const_addr_byte_store.md for the rationale.
 if [ -x "$CLANG" ]; then
-    log "check: i8 store to const-int address lowers to sta long (bank-explicit)"
+    log "check: i8 store/load to const-int address lower to sta/lda long (bank-explicit)"
     cFileC="$(mktemp --suffix=.c)"
     sFileC="$(mktemp --suffix=.s)"
     cat > "$cFileC" <<'EOF'
-void mmio(unsigned char v) { *(volatile unsigned char *)0xC035 = v; }
+void mmioStore(unsigned char v) { *(volatile unsigned char *)0xC035 = v; }
+unsigned char mmioLoad(void)    { return *(volatile unsigned char *)0xC035; }
 EOF
     "$CLANG" --target=w65816 -O2 -S "$cFileC" -o "$sFileC"
-    # Must contain `sta 0xc035` (assembler picks long form for 24-bit addr).
-    # Must NOT contain `sta [` (the old [dp],Y route).
+    # Must contain `sta 0xc035` AND `lda 0xc035` (long form chosen by addr).
+    # Must NOT contain `sta [` or `lda [` (the old [dp],Y route).
     if ! grep -qE 'sta	0xc035' "$sFileC" \
-       || grep -qE 'sta	\[' "$sFileC"; then
+       || ! grep -qE 'lda	0xc035' "$sFileC" \
+       || grep -qE '(sta|lda)	\[' "$sFileC"; then
         cat "$sFileC" >&2
-        die "i8 const-addr store: expected STA8long (sta long), got [dp],Y route"
+        die "i8 const-addr store/load: expected STA8long/LDA8long, got [dp],Y route"
     fi
     rm -f "$cFileC" "$sFileC"
 fi
@@ -5121,6 +5124,71 @@ if errs: print('FAIL:', '; '.join(errs)); sys.exit(1)
 print('OK')
 " || die "omfEmit --expressload structure validation failed"
     rm -f "$cElFile" "$oElFile" "$binEl" "$mapEl" "$omfEl"
+
+    # ExpressLoad + cRELOC: when the user supplies --relocs, the
+    # reloc-offset/length fields in the ExpressLoad header info MUST
+    # point at the cRELOC bytes embedded after the LCONST data — otherwise
+    # the Loader skips its body walk (the whole point of ExpressLoad)
+    # and never applies the relocations.  Caught when the Loader
+    # silently failed to JSL into our text under bank-2 placement.
+    log "check: omfEmit --expressload + --relocs records cRELOC offset/length"
+    cElrFile="$(mktemp --suffix=.c)"
+    oElrFile="$(mktemp --suffix=.o)"
+    binElr="$(mktemp --suffix=.bin)"
+    mapElr="$(mktemp --suffix=.map)"
+    relElr="$(mktemp --suffix=.reloc)"
+    omfElr="$(mktemp --suffix=.omf)"
+    cat > "$cElrFile" <<'EOF'
+__attribute__((noinline)) static int helper(int x) { return x + 1; }
+void main(void) { *(volatile unsigned char *)0x70 = (unsigned char)helper(0x40); }
+EOF
+    "$CLANG" --target=w65816 -O2 -c "$cElrFile" -o "$oElrFile"
+    "$PROJECT_ROOT/tools/link816" -o "$binElr" --text-base 0x1000 \
+        --map "$mapElr" --reloc-out "$relElr" --no-gc-sections \
+        "$PROJECT_ROOT/runtime/crt0Gsos.o" "$oElrFile" \
+        "$PROJECT_ROOT/runtime/libgcc.o" >/dev/null 2>&1
+    "$PROJECT_ROOT/tools/omfEmit" --input "$binElr" --map "$mapElr" \
+        --base 0x1000 --entry __start --output "$omfElr" \
+        --name HELLO --relocs "$relElr" --expressload >/dev/null 2>&1
+    if [ ! -s "$omfElr" ]; then
+        die "omfEmit --expressload --relocs produced empty/missing OMF"
+    fi
+    python3 -c "
+import struct, sys
+b = open('$omfElr','rb').read()
+r = open('$relElr','rb').read()
+nRel = struct.unpack_from('<I', r, 0)[0]
+seg1_bytecnt = struct.unpack_from('<I', b, 0)[0]
+el_data_start = 0x48  # ExpressLoad LCONST data start (header bytes 0..0x47)
+# Segment table entry 0 -> headerinfo offset
+sr = struct.unpack_from('<H', b, el_data_start + 6)[0]
+hdrinfo_off = el_data_start + 6 + sr
+reloc_off = struct.unpack_from('<I', b, hdrinfo_off + 8)[0]
+reloc_len = struct.unpack_from('<I', b, hdrinfo_off + 12)[0]
+expected_len = 7 * nRel  # 7 bytes per cRELOC opcode
+if nRel == 0:
+    print(f'FAIL: expected reloc sites in test program'); sys.exit(1)
+if reloc_off == 0 or reloc_len == 0:
+    print(f'FAIL: ExpressLoad reloc fields zero — Loader will skip relocs'); sys.exit(1)
+if reloc_len != expected_len:
+    print(f'FAIL: reloc_len {reloc_len} != expected {expected_len} ({nRel} sites)'); sys.exit(1)
+# Verify the bytes at reloc_off start with 0xF5 (cRELOC opcode).
+if b[reloc_off] != 0xF5:
+    print(f'FAIL: byte at reloc_off {reloc_off:#x} = {b[reloc_off]:#x} != 0xF5'); sys.exit(1)
+print(f'OK: ExpressLoad header points at {nRel} cRELOC sites')
+" || die "ExpressLoad reloc-table validation failed"
+    rm -f "$cElrFile" "$oElrFile" "$binElr" "$mapElr" "$relElr" "$omfElr"
+
+    # Toolbox void-arg generator must NOT push a phantom arg0.  Earlier
+    # GetTick() (tool 0x2503, void return-2-words void-args) shipped
+    # with `pha` of garbage A; under GS/OS Loader the corrupted stack
+    # frame caused the dispatcher to return into bad code, hanging the
+    # program before main reached its sentinel store.
+    log "check: genToolbox emits no phantom arg0 push for void-arg routines"
+    if grep -A 2 "^GetTick:" "$PROJECT_ROOT/runtime/src/iigsToolbox.s" | \
+            grep -q "stash arg0"; then
+        die "GetTick has 'stash arg0' but takes no args (regenerate iigsToolbox.s)"
+    fi
 
     # link816 --reloc-out + omfEmit --relocs round-trip: emit IMM24
     # site list, decode it, verify cRELOC opcodes appear at the end of

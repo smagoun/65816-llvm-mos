@@ -243,6 +243,13 @@ def EORi8imm : W65816Pseudo<(outs Acc8:$dst),
 let mayLoad = 1, hasSideEffects = 0, mayStore = 0 in {
 def LDA8abs : W65816Pseudo<(outs Acc8:$dst), (ins i32imm:$addr),
                            "# LDA8abs $dst, $addr", []>;
+// LDA8long: companion to STA8long.  Bank-explicit i8 load via LDA_Long
+// (0xAF).  Used for `*(uint8*)0xC035` reads — LDA_Abs (0xAD) is
+// DBR-relative and would land in the wrong bank under GS/OS Loader.
+// Pattern that ROUTES const-int loads here lives at the ANDi16imm
+// section (must appear after ANDi16imm is defined).
+def LDA8long : W65816Pseudo<(outs Acc8:$dst), (ins i32imm:$addr),
+                            "# LDA8long $dst, $addr", []>;
 }
 let mayStore = 1, hasSideEffects = 0, mayLoad = 0 in {
 def STA8abs : W65816Pseudo<(outs), (ins Acc8:$src, i32imm:$addr),
@@ -566,6 +573,25 @@ def EORi16imm : W65816Pseudo<(outs Acc16:$dst),
                              "# EORi16imm $dst, $src, $imm",
                              [(set Acc16:$dst,
                                    (xor Acc16:$src, imm:$imm))]>;
+}
+
+// Bank-explicit i8 loads from a constant-int address (`*(uint8*)0xC035`).
+// The default lowering goes through LDAptr ([dp],Y indirect-long) — 22 B /
+// 35 cyc — because LDAptr's pattern `(load Wide16:$ptr)` matches once the
+// matcher materialises the const into Wide16.  These patterns shortcut to
+// LDA8long (sta long, 0xAF, 6 B / 10 cyc) and run BEFORE that materialisation
+// because the explicit imm leaf has higher AddedComplexity.  Only the
+// `(zextloadi8 imm)` form actually appears in real IR (i8 loads are
+// always i16-extended at SDAG time on this 16-bit target); kept the
+// raw `(load imm)` form too for symmetry with the store side.
+let AddedComplexity = 50 in {
+def : Pat<(i8 (load (iPTR imm:$addr))),
+          (LDA8long (i32 imm:$addr))>;
+def : Pat<(i16 (zextloadi8 (iPTR imm:$addr))),
+          (ANDi16imm (COPY_TO_REGCLASS (LDA8long (i32 imm:$addr)), Acc16),
+                     0xFF)>;
+def : Pat<(i16 (extloadi8 (iPTR imm:$addr))),
+          (COPY_TO_REGCLASS (LDA8long (i32 imm:$addr)), Acc16)>;
 }
 let Constraints = "$src = $dst",
     hasSideEffects = 0, mayLoad = 1, mayStore = 0 in {

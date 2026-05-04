@@ -339,8 +339,23 @@ static std::vector<uint8_t> emitOmfExpressLoad(
     // Header info entry for the user segment.
     put32(elData, userDataOff);                    // data offset in file
     put32(elData, (uint32_t)image.size());         // data length
-    put32(elData, 0);                              // reloc offset (0 = no relocs)
-    put32(elData, 0);                              // reloc length
+    // cRELOC opcodes (if any) are emitted by emitOneSeg directly after
+    // the LCONST data and before the END opcode.  Tell ExpressLoad
+    // where they live so the Loader can apply them — without this the
+    // Loader skips the body walk and intra-segment IMM24 references
+    // (every JSL into our text) point at bank 0 even after relocation.
+    if (gReloc24Sites.empty()) {
+        put32(elData, 0);                          // reloc offset
+        put32(elData, 0);                          // reloc length
+    } else {
+        const uint32_t crelocBytesPerSite = 7;     // 0xF5 + 1+1+2+2
+        const uint32_t crelocOff =
+            userDataOff + (uint32_t)image.size();
+        const uint32_t crelocLen =
+            crelocBytesPerSite * (uint32_t)gReloc24Sites.size();
+        put32(elData, crelocOff);
+        put32(elData, crelocLen);
+    }
 
     // Header copy: bytes [12..43] of user segment header, DISPDATA → 0.
     if (userSeg.size() < HDR_SIZE) die("internal: user seg too small");

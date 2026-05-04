@@ -526,17 +526,23 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     EmitToStreamer(*OutStreamer, Rep);
     return;
   }
-  case W65816::LDA8abs: {
-    // i8 absolute load — same byte sequence as LDA_Abs in M=0, but
-    // semantically loads 1 byte not 2.  Need M=1 wrap so we don't
-    // also pull in the byte at addr+1 (often another global, which is
-    // harmless to read but corrupts A_hi for any consumer that cares).
+  case W65816::LDA8abs:
+  case W65816::LDA8long: {
+    // i8 absolute load — same M=8 wrap as LDA_Abs; LDA8long uses
+    // LDA_Long (0xAF, bank-explicit) for const-int MMIO addresses.
+    bool IsLong = MI->getOpcode() == W65816::LDA8long;
     MCInst Sep; Sep.setOpcode(W65816::SEP);
     Sep.addOperand(MCOperand::createImm(0x20));
     EmitToStreamer(*OutStreamer, Sep);
     MCInst Lda;
-    Lda.setOpcode(W65816::LDA_Abs);
-    Lda.addOperand(lowerOperand(MI->getOperand(1), MCInstLowering));
+    Lda.setOpcode(IsLong ? W65816::LDA_Long : W65816::LDA_Abs);
+    MCOperand Addr = lowerOperand(MI->getOperand(1), MCInstLowering);
+    if (IsLong && Addr.isImm()) {
+      // 16-bit pointer sign-extended into i32 imm — mask back to 16 bits
+      // so the encoded bank byte is 0.  See STA8long for the rationale.
+      Addr = MCOperand::createImm(Addr.getImm() & 0xFFFFu);
+    }
+    Lda.addOperand(Addr);
     EmitToStreamer(*OutStreamer, Lda);
     MCInst Rep; Rep.setOpcode(W65816::REP);
     Rep.addOperand(MCOperand::createImm(0x20));

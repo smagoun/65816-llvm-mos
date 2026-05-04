@@ -306,12 +306,16 @@ def emit(decls):
             firstArgIs32 = argInfo and argInfo[0][0] == 4
             stackArgStart = 4  # offset to first stack-passed arg after JSL retaddr
 
-            # Stash arg0.  i16: 'sta scratch'.  i32: 'sta scratch; stx scratch+2'.
+            # Stash arg0 if any args exist.  i16: 'sta scratch'.  i32: 'sta
+            # scratch; stx scratch+2'.  void-arg functions skip this entirely
+            # — emitting a phantom `pha` for arg0 corrupts the dispatcher's
+            # stack frame (caught when GetTick crashed under Loader).
             scratchDP = 0xE0  # libcall scratch zone
-            sLines.append(f"\t; --- stash arg0 (in A{'/X' if firstArgIs32 else ''}) ---")
-            sLines.append(f"\tsta 0x{scratchDP:02X}")
-            if firstArgIs32:
-                sLines.append(f"\tstx 0x{scratchDP + 2:02X}")
+            if argInfo:
+                sLines.append(f"\t; --- stash arg0 (in A{'/X' if firstArgIs32 else ''}) ---")
+                sLines.append(f"\tsta 0x{scratchDP:02X}")
+                if firstArgIs32:
+                    sLines.append(f"\tstx 0x{scratchDP + 2:02X}")
 
             # Push result space (toolbox order: result is highest on stack).
             if retSize > 0:
@@ -325,15 +329,16 @@ def emit(decls):
             # caller-stack so all stack-arg loads need to add (pushed) to
             # their original offset.
             pushedBytes = (retSize + 1) // 2 * 2  # result space rounded up to word
-            # arg0 first.
-            sLines.append(f"\t; --- arg0 ---")
-            sLines.append(f"\tlda 0x{scratchDP:02X}")
-            sLines.append(f"\tpha")
-            pushedBytes += 2
-            if firstArgIs32:
-                sLines.append(f"\tlda 0x{scratchDP + 2:02X}")
+            # arg0 first (if any args).
+            if argInfo:
+                sLines.append(f"\t; --- arg0 ---")
+                sLines.append(f"\tlda 0x{scratchDP:02X}")
                 sLines.append(f"\tpha")
                 pushedBytes += 2
+                if firstArgIs32:
+                    sLines.append(f"\tlda 0x{scratchDP + 2:02X}")
+                    sLines.append(f"\tpha")
+                    pushedBytes += 2
 
             # arg1, arg2, ... — each loaded from caller stack at original
             # offset + pushedBytes.

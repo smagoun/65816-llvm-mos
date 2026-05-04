@@ -1199,9 +1199,8 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     // then accesses via [$E0],Y with Y=0.  We can't fold into Y
     // because [dp],Y on the W65816 adds Y to the full 24-bit pointer
     // — for a negative Y like 0xFFFE (= -2 signed), the addition
-    // crosses into bank 1 (e.g. ptr=0x4000 + Y=0xFFFE → 0x13FFE).
-    // Folding into the pointer keeps the add at 16-bit (in A) so the
-    // bank byte stays 0.
+    // crosses into bank 1.  Folding into the pointer keeps the add
+    // at 16-bit (in A) so the bank byte stays 0.
     //
     // DBR-independent — see LDAptr/STAptr/STBptr.
     MachineFunction *MF = BB->getParent();
@@ -1267,16 +1266,24 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     //   LDY #0
     //   LDA [$E0], Y      ; bank 0:ptr + 0
     //   STA [$E0], Y
-    // The bank byte is forced to 0, so the access ignores DBR — the
-    // whole point.  The previous lowering used (slot,S),Y indirect
-    // (opcode 0x91 / 0x93), but (sr,s),Y is DBR-relative — when the
-    // caller had set DBR != 0 (e.g. via `pha;plb` to bank 2 to reach
-    // IIgs hardware), the deref silently wrote to the wrong bank.
+    // Bank-explicit ZERO — DBR-independent.  Both the runInMame stack
+    // ($00:0FFF down) and BSS / heap globals (placed at $00:xxxx) live
+    // in bank 0, so pointer-derefs always reach the right memory even
+    // when the user has switched DBR for a bank-2 store via `pha;plb`.
+    //
+    // Trade-off: under GS/OS Loader the user's data lives in their bank
+    // (not bank 0), so library functions that write directly to globals
+    // via `sta abs` (DBR-relative, lands in user bank) and user code that
+    // reads via pointer-deref (lands in bank 0 by this lowering) get
+    // INCONSISTENT results — silent miscompile.  gmtime hit this with
+    // its __gmtimeBuf static.  Workaround for affected library code:
+    // launder the buffer pointer through inline asm (see gmtime in
+    // runtime/src/timeExt.c) so clang doesn't IPSCCP-fold it; the writes
+    // then go via [dp],Y too and match the user reads.
     //
     // Const-int pointers (`*(volatile uint16 *)0x5000 = v`) are NOT
-    // lowered through this pseudo — there's a TableGen pattern that
-    // takes them straight to STAabs (DBR-relative), which preserves
-    // the IIgs MMIO + bank-switch idiom that the smoke tests use.
+    // lowered through this pseudo — TableGen patterns route them to
+    // STAlong / STA8long / STAabs by type.  See InstrInfo.td.
     //
     // We use $E0..$E2 in libcall-scratch DP — safe because the
     // pseudo expansion is a leaf (no calls between SEP and STA),
@@ -1319,8 +1326,6 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
 
     BuildMI(*BB, MI.getIterator(), DL,
             TII.get(W65816::STA_DP)).addImm(0xE0);
-    // Bank byte at $E2 = 0.  STZ in M=16 writes 2 bytes ($E2..$E3);
-    // $E3 is junk-clobbered, OK (libcall scratch is caller-saved).
     BuildMI(*BB, MI.getIterator(), DL,
             TII.get(W65816::STZ_DP)).addImm(0xE2);
 
@@ -1334,7 +1339,6 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
               TII.get(TargetOpcode::COPY), Dst).addReg(W65816::A);
     } else {
       Register Val = MI.getOperand(0).getReg();
-      // Load val into A.
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(TargetOpcode::COPY), W65816::A).addReg(Val);
       BuildMI(*BB, MI.getIterator(), DL,

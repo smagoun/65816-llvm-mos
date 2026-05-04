@@ -594,14 +594,9 @@ GetCtlValue:
 ; tool 0x1E10, set 0x10 (ControlManager)
 	.globl GrowSize
 GrowSize:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x1E10
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -1003,14 +998,9 @@ CMReleaseResource:
 ; tool 0x2610, set 0x10 (ControlManager)
 	.globl FindTargetCtl
 FindTargetCtl:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x2610
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -1087,14 +1077,9 @@ GetCtlMoreFlags:
 ; tool 0x3510, set 0x10 (ControlManager)
 	.globl GetCtlParamPtr
 GetCtlParamPtr:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x3510
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -1121,14 +1106,9 @@ InvalCtls:
 ; tool 0x2710, set 0x10 (ControlManager)
 	.globl MakeNextCtlTarget
 MakeNextCtlTarget:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x2710
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -1514,14 +1494,9 @@ CloseNDAByWinPtr:
 ; tool 0x1405, set 0x05 (DeskManager)
 	.globl GetDAStrPtr
 GetDAStrPtr:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x1405
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -2876,14 +2851,9 @@ FlushEvents:
 ; tool 0x1206, set 0x06 (EventManager)
 	.globl GetCaretTime
 GetCaretTime:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x1206
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -2894,14 +2864,9 @@ GetCaretTime:
 ; tool 0x1106, set 0x06 (EventManager)
 	.globl GetDblTime
 GetDblTime:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x1106
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -3012,14 +2977,9 @@ PostEvent:
 ; tool 0x1006, set 0x06 (EventManager)
 	.globl TickCount
 TickCount:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x1006
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -3199,14 +3159,9 @@ FixFontMenu:
 ; tool 0x1A1B, set 0x1B (FontManager)
 	.globl FMGetCurFID
 FMGetCurFID:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x1A1B
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -3217,14 +3172,9 @@ FMGetCurFID:
 ; tool 0x191B, set 0x1B (FontManager)
 	.globl FMGetSysFID
 FMGetSysFID:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x191B
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -5526,14 +5476,9 @@ LEPaste:
 ; tool 0x1B14, set 0x14 (LineEdit)
 	.globl LEScrapHandle
 LEScrapHandle:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x1B14
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -5719,14 +5664,9 @@ LEUpdate:
 ; tool 0x2414, set 0x14 (LineEdit)
 	.globl GetLEDefProc
 GetLEDefProc:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x2414
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -5803,14 +5743,9 @@ DrawMember:
 ; tool 0x0E1C, set 0x1C (ListManager)
 	.globl GetListDefProc
 GetListDefProc:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x0E1C
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -6299,14 +6234,9 @@ UserShutDown:
 ; tool 0x1111, set 0x11 (Loader)
 	.globl GetPathname
 GetPathname:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x1111
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -6317,14 +6247,9 @@ GetPathname:
 ; tool 0x2211, set 0x11 (Loader)
 	.globl GetPathname2
 GetPathname2:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x2211
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -6467,14 +6392,9 @@ RestoreTextState:
 ; tool 0x1301, set 0x01 (ToolLocator)
 	.globl SaveTextState
 SaveTextState:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x1301
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -7382,14 +7302,9 @@ FindHandle:
 ; tool 0x1B02, set 0x02 (MemoryManager)
 	.globl FreeMem
 FreeMem:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x1B02
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -7505,14 +7420,9 @@ HUnlock:
 ; tool 0x1C02, set 0x02 (MemoryManager)
 	.globl MaxBlock
 MaxBlock:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x1C02
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -7700,14 +7610,9 @@ SetPurgeAll:
 ; tool 0x1D02, set 0x02 (MemoryManager)
 	.globl TotalMem
 TotalMem:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x1D02
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -7734,14 +7639,9 @@ AddToOOMQueue:
 ; tool 0x2F02, set 0x02 (MemoryManager)
 	.globl RealFreeMem
 RealFreeMem:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x2F02
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -7856,14 +7756,9 @@ DisposeMenu:
 ; tool 0x180F, set 0x0F (MenuManager)
 	.globl GetBarColors
 GetBarColors:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x180F
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -7874,14 +7769,9 @@ GetBarColors:
 ; tool 0x0A0F, set 0x0F (MenuManager)
 	.globl GetMenuBar
 GetMenuBar:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x0A0F
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -7892,14 +7782,9 @@ GetMenuBar:
 ; tool 0x1B0F, set 0x0F (MenuManager)
 	.globl GetMenuMgrPort
 GetMenuMgrPort:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x1B0F
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -7982,14 +7867,9 @@ GetMItemStyle:
 ; tool 0x110F, set 0x0F (MenuManager)
 	.globl GetSysBar
 GetSysBar:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x110F
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -8380,14 +8260,9 @@ SetSysBar:
 ; tool 0x3B0F, set 0x0F (MenuManager)
 	.globl GetPopUpDefProc
 GetPopUpDefProc:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x3B0F
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -8824,14 +8699,9 @@ MidiWritePacket:
 ; tool 0x0423, set 0x23 (MediaControl)
 	.globl MSVersion
 MSVersion:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x0423
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -8842,14 +8712,9 @@ MSVersion:
 ; tool 0x0623, set 0x23 (MediaControl)
 	.globl MSStatus
 MSStatus:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x0623
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -9347,14 +9212,9 @@ GetAddr:
 ; tool 0x2503, set 0x03 (MiscTools)
 	.globl GetTick
 GetTick:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x2503
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -9634,14 +9494,9 @@ DeleteFromQueue:
 ; tool 0x3403, set 0x03 (MiscTools)
 	.globl GetCodeResConverter
 GetCodeResConverter:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x3403
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -10264,14 +10119,9 @@ PrValidate:
 ; tool 0x3613, set 0x13 (PrintManager)
 	.globl PrGetDocName
 PrGetDocName:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x3613
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -10301,14 +10151,9 @@ PrGetPgOrientation:
 ; tool 0x1813, set 0x13 (PrintManager)
 	.globl PrGetPrinterSpecs
 PrGetPrinterSpecs:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x1813
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -10335,14 +10180,9 @@ PrSetDocName:
 ; tool 0x2B13, set 0x13 (PrintManager)
 	.globl PrGetNetworkName
 PrGetNetworkName:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x2B13
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -10353,14 +10193,9 @@ PrGetNetworkName:
 ; tool 0x2913, set 0x13 (PrintManager)
 	.globl PrGetPortDvrName
 PrGetPortDvrName:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x2913
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -10371,14 +10206,9 @@ PrGetPortDvrName:
 ; tool 0x2813, set 0x13 (PrintManager)
 	.globl PrGetPrinterDvrName
 PrGetPrinterDvrName:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x2813
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -10389,14 +10219,9 @@ PrGetPrinterDvrName:
 ; tool 0x2A13, set 0x13 (PrintManager)
 	.globl PrGetUserName
 PrGetUserName:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x2A13
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -10407,14 +10232,9 @@ PrGetUserName:
 ; tool 0x2513, set 0x13 (PrintManager)
 	.globl PrGetZoneName
 PrGetZoneName:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x2513
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -11590,14 +11410,9 @@ GetBackPat:
 ; tool 0xD504, set 0x04 (QuickDraw)
 	.globl GetCharExtra
 GetCharExtra:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0xD504
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -11624,14 +11439,9 @@ GetClip:
 ; tool 0xC704, set 0x04 (QuickDraw)
 	.globl GetClipHandle
 GetClipHandle:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0xC704
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -11679,14 +11489,9 @@ GetColorTable:
 ; tool 0x8F04, set 0x04 (QuickDraw)
 	.globl GetCursorAdr
 GetCursorAdr:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x8F04
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -11697,14 +11502,9 @@ GetCursorAdr:
 ; tool 0x9504, set 0x04 (QuickDraw)
 	.globl GetFont
 GetFont:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x9504
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -11731,14 +11531,9 @@ GetFontGlobals:
 ; tool 0xD104, set 0x04 (QuickDraw)
 	.globl GetFontID
 GetFontID:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0xD104
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -11787,14 +11582,9 @@ GetFontLore:
 ; tool 0x4504, set 0x04 (QuickDraw)
 	.globl GetGrafProcs
 GetGrafProcs:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x4504
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -11885,14 +11675,9 @@ GetPenState:
 ; tool 0x3F04, set 0x04 (QuickDraw)
 	.globl GetPicSave
 GetPicSave:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x3F04
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -11922,14 +11707,9 @@ GetPixel:
 ; tool 0x4304, set 0x04 (QuickDraw)
 	.globl GetPolySave
 GetPolySave:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x4304
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -11940,14 +11720,9 @@ GetPolySave:
 ; tool 0x1C04, set 0x04 (QuickDraw)
 	.globl GetPort
 GetPort:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x1C04
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -11990,14 +11765,9 @@ GetPortRect:
 ; tool 0x4104, set 0x04 (QuickDraw)
 	.globl GetRgnSave
 GetRgnSave:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x4104
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -12040,14 +11810,9 @@ GetRomFont:
 ; tool 0x9F04, set 0x04 (QuickDraw)
 	.globl GetSpaceExtra
 GetSpaceExtra:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x9F04
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -12058,14 +11823,9 @@ GetSpaceExtra:
 ; tool 0x4904, set 0x04 (QuickDraw)
 	.globl GetSysField
 GetSysField:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x4904
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -12076,14 +11836,9 @@ GetSysField:
 ; tool 0xB304, set 0x04 (QuickDraw)
 	.globl GetSysFont
 GetSysFont:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0xB304
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -12094,14 +11849,9 @@ GetSysFont:
 ; tool 0x9B04, set 0x04 (QuickDraw)
 	.globl GetTextFace
 GetTextFace:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x9B04
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -12112,14 +11862,9 @@ GetTextFace:
 ; tool 0x4704, set 0x04 (QuickDraw)
 	.globl GetUserField
 GetUserField:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x4704
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -12130,14 +11875,9 @@ GetUserField:
 ; tool 0xC904, set 0x04 (QuickDraw)
 	.globl GetVisHandle
 GetVisHandle:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0xC904
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -12596,14 +12336,9 @@ MoveTo:
 ; tool 0x6704, set 0x04 (QuickDraw)
 	.globl NewRgn
 NewRgn:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x6704
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -12699,14 +12434,9 @@ OffsetRgn:
 ; tool 0xC104, set 0x04 (QuickDraw)
 	.globl OpenPoly
 OpenPoly:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0xC104
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -13981,14 +13711,9 @@ XorRgn:
 ; tool 0xDA04, set 0x04 (QuickDraw)
 	.globl Get640Colors
 Get640Colors:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0xDA04
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -14702,14 +14427,9 @@ GetScrapHandle:
 ; tool 0x1016, set 0x16 (ScrapManager)
 	.globl GetScrapPath
 GetScrapPath:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x1016
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -14837,14 +14557,9 @@ FFStartSound:
 ; tool 0x0B08, set 0x08 (SoundManager)
 	.globl GetTableAddress
 GetTableAddress:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x0B08
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -15607,14 +15322,9 @@ TEDeactivate:
 ; tool 0x2222, set 0x22 (TextEdit)
 	.globl TEGetDefProc
 TEGetDefProc:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x2222
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -15625,14 +15335,9 @@ TEGetDefProc:
 ; tool 0x2622, set 0x22 (TextEdit)
 	.globl TEGetInternalProc
 TEGetInternalProc:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x2622
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -16308,14 +16013,9 @@ ErrWriteString:
 ; tool 0x0E0C, set 0x0C (TextTools)
 	.globl GetErrGlobals
 GetErrGlobals:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x0E0C
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -16326,14 +16026,9 @@ GetErrGlobals:
 ; tool 0x0C0C, set 0x0C (TextTools)
 	.globl GetInGlobals
 GetInGlobals:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x0C0C
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -16344,14 +16039,9 @@ GetInGlobals:
 ; tool 0x0D0C, set 0x0C (TextTools)
 	.globl GetOutGlobals
 GetOutGlobals:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x0D0C
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -16865,14 +16555,9 @@ FindWindow:
 ; tool 0x150E, set 0x0E (WindowManager)
 	.globl FrontWindow
 FrontWindow:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x150E
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -16988,14 +16673,9 @@ GetDefProc:
 ; tool 0x520E, set 0x0E (WindowManager)
 	.globl GetFirstWindow
 GetFirstWindow:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x520E
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -17294,14 +16974,9 @@ GetWKind:
 ; tool 0x200E, set 0x0E (WindowManager)
 	.globl GetWMgrPort
 GetWMgrPort:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x200E
 	jsl 0xe10000
 	pla              ; result lo -> A
@@ -18299,14 +17974,9 @@ ErrorWindow:
 ; tool 0x580E, set 0x0E (WindowManager)
 	.globl GetWindowMgrGlobals
 GetWindowMgrGlobals:
-	; --- stash arg0 (in A) ---
-	sta 0xE0
 	; --- result space (4 bytes) ---
 	pea 0
 	pea 0
-	; --- arg0 ---
-	lda 0xE0
-	pha
 	ldx #0x580E
 	jsl 0xe10000
 	pla              ; result lo -> A

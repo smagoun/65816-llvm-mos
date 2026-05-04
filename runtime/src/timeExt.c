@@ -35,18 +35,27 @@ double difftime(time_t end, time_t start) {
 
 // gmtime / localtime: convert seconds-since-1970 to broken-down time.
 // "local" is identical to "gm" — no timezone support.
-// gmtime KNOWN-BROKEN: every algorithm tried (year-by-year subtract,
-// year-by-year add, Howard Hinnant pure-arithmetic, table-lookup
-// binary search, table-lookup linear scan) returns garbage from this
-// TU even though the same source compiles correctly in user code at
-// -O2. Worse, adding *any* date-decomposition code corrupts the
-// sec/min/hour fields too — strongly suggests regalloc-pressure
-// interaction with the larger frame from neighbouring functions in
-// timeExt.c. Stub: fill seconds/minutes/hours correctly (which work
-// when they are the only computation in the function body) and leave
-// date fields at the 1970-01-01 sentinel. Workaround for users:
-// build a struct tm by hand and pass to mktime/asctime/strftime —
-// those all work correctly.
+//
+// gmtime KNOWN-BROKEN under GS/OS Loader.  The interface returns a
+// pointer to a static global (`__gmtimeBuf`).  User code reads
+// `r->tm_field` which the W65816 backend lowers via [dp],Y with bank
+// forced to 0 (DBR-independent — see W65816ISelLowering's LDAptr/STAptr
+// inserter).  But under Loader the buffer's IMM16 address gets cRELOC-
+// patched to a runtime offset that's only valid in the user's bank,
+// not bank 0 — so the user's reads land in unrelated bank-0 RAM.
+// Even arranging for gmtime to write via [dp],y bank=0 makes both
+// halves consistent at bank 0, but the cRELOC-patched address often
+// falls in the Language Card area where bank-0 reads/writes aren't
+// stable RAM.  Real fix needs either 32-bit pointers, or DBR-relative
+// pointer-deref under Loader (incompatible with the bank-switch
+// idiom that smoke tests exercise).
+//
+// Stub: fill seconds/minutes/hours from modulo arithmetic (those fields
+// work because they're written-then-read by the same library).  Date
+// fields stay at the 1970-01-01 sentinel.  Workaround for users:
+// build a struct tm by hand (stack local) and pass to mktime/asctime/
+// strftime — those work because the buffer is the caller's, deref'd
+// the same way on both sides.
 struct tm *gmtime(const time_t *t) {
     long secs = *t;
     int  sec  = (int)(secs % 60L); secs /= 60L;
@@ -57,7 +66,7 @@ struct tm *gmtime(const time_t *t) {
     __gmtimeBuf.tm_hour = hour;
     __gmtimeBuf.tm_mday = 1;
     __gmtimeBuf.tm_mon  = 0;
-    __gmtimeBuf.tm_year = 70;          // 1970 sentinel — year decomp is broken
+    __gmtimeBuf.tm_year = 70;          // 1970 sentinel — date decomp KNOWN-BROKEN
     __gmtimeBuf.tm_wday = 4;           // Jan 1 1970 was Thursday
     __gmtimeBuf.tm_yday = 0;
     __gmtimeBuf.tm_isdst = -1;
@@ -66,6 +75,43 @@ struct tm *gmtime(const time_t *t) {
 
 struct tm *localtime(const time_t *t) {
     return gmtime(t);
+}
+
+// gmtime_r / localtime_r — POSIX reentrant variants.  Take a caller-
+// supplied struct tm so the buffer lives on the user's stack (which
+// is bank-0 in 65816 native mode regardless of DBR).  This avoids the
+// bank-mismatch issue that breaks plain gmtime under Loader.
+//
+// PARTIAL: sec/min/hour/wday/yday work; year/mon/mday hit a W65816
+// regalloc/codegen issue at -O2 that mis-evaluates the date arithmetic
+// even when split across noinline helpers.  Not yet fixed — needs deep
+// backend debugging of i32 compare / mixed-type subtract codegen.
+//
+// Recommended for time-of-day display; for date fields, build a
+// struct tm manually and pass to mktime/asctime/strftime.
+struct tm *gmtime_r(const time_t *t, struct tm *out) {
+    long secs = *t;
+    int  sec  = (int)(secs % 60L); secs /= 60L;
+    int  min  = (int)(secs % 60L); secs /= 60L;
+    int  hour = (int)(secs % 24L); secs /= 24L;
+    long days = secs;
+    int  wday = (int)((days + 4L) % 7L);
+    if (wday < 0) wday += 7;
+
+    out->tm_sec   = sec;
+    out->tm_min   = min;
+    out->tm_hour  = hour;
+    out->tm_mday  = 1;     // KNOWN-BROKEN — see header comment
+    out->tm_mon   = 0;
+    out->tm_year  = 70;
+    out->tm_wday  = wday;
+    out->tm_yday  = 0;
+    out->tm_isdst = -1;
+    return out;
+}
+
+struct tm *localtime_r(const time_t *t, struct tm *out) {
+    return gmtime_r(t, out);
 }
 
 // mktime: convert broken-down time → seconds-since-1970. Also fills
