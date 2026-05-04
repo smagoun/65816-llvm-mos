@@ -36,8 +36,12 @@ WORK=$(mktemp -d -t finderlaunch.XXXXXX)
 trap 'rm -rf "$WORK"' EXIT
 
 cp "$SYSDISK" "$WORK/disk.po"
-cp "$OMF"    "$WORK/HELLO#B30000"
-"$CADIUS" ADDFILE "$WORK/disk.po" /SYSTEM.DISK "$WORK/HELLO#B30000" >/dev/null
+# Create a separate 800K data disk and put HELLO on it. Keeps the
+# boot disk untouched (and avoids the "20K free" limit on sys602.po
+# that fails for OMFs > ~15K).
+"$CADIUS" CREATEVOLUME "$WORK/data.po" DATA 800KB >/dev/null
+cp "$OMF" "$WORK/HELLO#B30000"
+"$CADIUS" ADDFILE "$WORK/data.po" /DATA "$WORK/HELLO#B30000" >/dev/null
 
 LUA_CHECKS=""
 EXPECTS=()
@@ -65,9 +69,9 @@ local key_cmd = get_field(":macadb:KEY3", "Command / Open Apple")
 local function press(f)   if f then f:set_value(1) end end
 local function release(f) if f then f:set_value(0) end end
 
--- Keystroke timeline: open System.Disk, then launch HELLO.
+-- Keystroke timeline: open DATA volume (the second disk), then launch HELLO.
 local steps = {
-    {3300, function() nat:post("S") end},     -- select System.Disk
+    {3300, function() nat:post("D") end},     -- select Data
     {3540, function() press(key_cmd) end},
     {3546, function() nat:post("o") end},     -- Cmd-O opens volume
     {3600, function() release(key_cmd) end},
@@ -75,7 +79,7 @@ local steps = {
     {4500, function() press(key_cmd) end},
     {4506, function() nat:post("o") end},     -- Cmd-O launches
     {4560, function() release(key_cmd) end},
-    {5400, function()
+    {6000, function()
 $LUA_CHECKS
         manager.machine:exit()
     end},
@@ -89,9 +93,9 @@ emu.register_frame_done(function()
 end)
 LUA
 
-OUT=$(timeout 130 mame apple2gs -rompath "$PROJECT_ROOT/tools/mame/roms" \
+OUT=$(timeout 150 mame apple2gs -rompath "$PROJECT_ROOT/tools/mame/roms" \
     -window -nothrottle -sound none \
-    -seconds_to_run 110 -flop3 "$WORK/disk.po" \
+    -seconds_to_run 130 -flop3 "$WORK/disk.po" -flop4 "$WORK/data.po" \
     -autoboot_script "$WORK/finder.lua" </dev/null 2>&1)
 
 # Verify each expected value.

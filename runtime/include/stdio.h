@@ -47,6 +47,14 @@ char *fgets(char *buf, int n, FILE *stream);
 int   ungetc(int c, FILE *stream);
 #define getc(s) fgetc(s)
 
+// scanf family — only sscanf and vsscanf are implemented (parsing
+// from a string buffer). scanf/fscanf would need a reliable byte-at-
+// a-time stdin which we don't have. Supports %d %i %u %x %X %o %s
+// %c %% with optional `l` long modifier.
+int sscanf (const char *str, const char *fmt, ...);
+int vsscanf(const char *str, const char *fmt, va_list ap);
+void  rewind(FILE *stream);  // = fseek(s, 0, SEEK_SET) + clearerr
+
 // Memory-backed FS: register a memory region as a named file so
 // fopen can open it.  `cap` should be >= size; use cap > size for
 // files that may grow on write.  `writable` controls whether

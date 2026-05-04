@@ -131,6 +131,19 @@ int tolower(int c) { return isupper(c) ? c + 32 : c; }
 int abs(int n)        { return n < 0 ? -n : n; }
 long labs(long n)     { return n < 0 ? -n : n; }
 
+// div/ldiv/lldiv: return both quotient and remainder in one struct.
+// Useful for code that wants a single libcall instead of paired / and %.
+// Per C99: quot is integer division truncated toward zero; rem has the
+// same sign as the numerator.
+
+typedef struct { int       quot, rem; } div_t;
+typedef struct { long      quot, rem; } ldiv_t;
+typedef struct { long long quot, rem; } lldiv_t;
+
+div_t   div  (int       n, int       d) { div_t   r; r.quot = n/d; r.rem = n%d; return r; }
+ldiv_t  ldiv (long      n, long      d) { ldiv_t  r; r.quot = n/d; r.rem = n%d; return r; }
+lldiv_t lldiv(long long n, long long d) { lldiv_t r; r.quot = n/d; r.rem = n%d; return r; }
+
 int atoi(const char *s) {
     int sign = 1;
     while (isspace(*s)) s++;
@@ -362,6 +375,59 @@ char *strstr(const char *haystack, const char *needle) {
         haystack++;
     }
     return 0;
+}
+
+// Forward declarations for strdup/strndup; the actual definitions
+// live further down in the file (malloc and strnlen are below).
+extern void *malloc(size_t);
+extern size_t strnlen(const char *, size_t);
+
+// strdup/strndup — POSIX, super common in real-world code.
+// Both allocate via malloc; caller frees.
+char *strdup(const char *s) {
+    size_t n = strlen(s);
+    char *r = (char *)malloc(n + 1);
+    if (!r) return 0;
+    memcpy(r, s, n + 1);
+    return r;
+}
+
+char *strndup(const char *s, size_t maxlen) {
+    size_t n = strnlen(s, maxlen);
+    char *r = (char *)malloc(n + 1);
+    if (!r) return 0;
+    memcpy(r, s, n);
+    r[n] = 0;
+    return r;
+}
+
+// memccpy — copy until either `n` bytes done OR byte `c` was copied.
+// Returns ptr to byte after the copied `c`, or NULL if `c` not found.
+void *memccpy(void *dst, const void *src, int c, size_t n) {
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    while (n--) {
+        unsigned char v = *s++;
+        *d++ = v;
+        if (v == (unsigned char)c) return d;
+    }
+    return 0;
+}
+
+// stpcpy — like strcpy but returns ptr to terminating NUL of dst.
+char *stpcpy(char *dst, const char *src) {
+    while ((*dst = *src) != 0) { dst++; src++; }
+    return dst;
+}
+
+// stpncpy — like strncpy but returns ptr to terminator (or to dst+n
+// if no terminator was copied).
+char *stpncpy(char *dst, const char *src, size_t n) {
+    char *p = dst;
+    while (n && (*p = *src) != 0) { p++; src++; n--; }
+    char *end = p;
+    while (n--) *p++ = 0;
+    return end;
 }
 
 // ---- malloc/free — first-fit allocator with coalescing-on-free ----
@@ -1129,6 +1195,14 @@ void clearerr(FILE *stream) {
     if (stream) { stream->eof = 0; stream->err = 0; }
 }
 
+// rewind — convenience wrapper: seek to start + clear error/EOF.
+void rewind(FILE *stream) {
+    if (!stream) return;
+    fseek(stream, 0L, 0 /* SEEK_SET */);
+    stream->eof = 0;
+    stream->err = 0;
+}
+
 // ---- locale.h stubs ----
 //
 // No real locale support — IIgs is single-locale.  setlocale always
@@ -1225,3 +1299,5 @@ int raise(int sig) {
     h(sig);
     return 0;
 }
+
+

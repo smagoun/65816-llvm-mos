@@ -4610,8 +4610,10 @@ EOF
     oGsCrt0="$(mktemp --suffix=.o)"
     "$PROJECT_ROOT/tools/llvm-mos-build/bin/llvm-mc" -arch=w65816 -filetype=obj \
         "$PROJECT_ROOT/runtime/src/crt0.s" -o "$oGsCrt0"
+    # extras.o supplies strnlen (used by libc.c's strdup wrapper).
     if ! "$PROJECT_ROOT/tools/link816" -o "$binGs" --text-base 0x1000 \
             "$oGsCrt0" "$oGsLibc" "$oGsSnp" "$oGsSf" "$oGsSd" \
+            "$PROJECT_ROOT/runtime/extras.o" \
             "$oGsFile" "$oGsAsm" "$oLibgccFile" \
             --no-gc-sections 2>&1; then
         die "iigs/gsos.h + iigsGsos.s failed to link"
@@ -5148,7 +5150,8 @@ while post < bytecnt:
     op = b[post]
     if op == 0xF5:
         # 1 + 1 (ByteCnt) + 1 (BitShift) + 2 (OffsetPatch) + 2 (OffsetReference) = 7 bytes
-        if b[post+1] != 3: print(f'FAIL: cRELOC ByteCnt {b[post+1]} != 3'); sys.exit(1)
+        # ByteCnt 2 = IMM16 (data refs), 3 = IMM24 (JSL/JML/STAlong).
+        if b[post+1] not in (2, 3): print(f'FAIL: cRELOC ByteCnt {b[post+1]} not in {{2,3}}'); sys.exit(1)
         nCreloc += 1
         post += 7
     elif op == 0x00:

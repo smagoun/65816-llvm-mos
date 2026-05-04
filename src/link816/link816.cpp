@@ -313,14 +313,15 @@ struct Layout {
     std::vector<TextSeg> segments;
 };
 
-// One IMM24 (3-byte absolute) relocation site, recorded for OMF
-// cRELOC emission. The Loader will rewrite the 3 bytes at `patchOff`
-// to be (segPlacedBase + offsetRef) when the segment is placed at
-// runtime — this is what makes our compiled C runnable from Finder
-// when the segment lands at e.g. bank $1F instead of bank 0.
+// One IMM-N relocation site (N=2 or 3), recorded for OMF cRELOC
+// emission. The Loader rewrites the N bytes at `patchOff` to be
+// (segPlacedBase + offsetRef) when the segment is placed at runtime
+// — this fixes both 24-bit JSL/JML/STAlong AND 16-bit absolute data
+// references when the segment doesn't land at link-time-base.
 struct Imm24Site {
     uint32_t patchOff;   // offset within text image (== patchAddr - textBase)
     uint32_t offsetRef;  // offset within text image of target symbol
+    uint8_t  byteCnt;    // 2 = IMM16, 3 = IMM24
 };
 static std::vector<Imm24Site> gImm24Sites;
 static uint32_t gTextBaseForSites = 0;
@@ -346,6 +347,25 @@ static void applyReloc(std::vector<uint8_t> &buf, uint32_t off,
         // caller's DBR points at the target's bank.
         buf[off]     = static_cast<uint8_t>(target & 0xFF);
         buf[off + 1] = static_cast<uint8_t>((target >> 8) & 0xFF);
+        // Record for cRELOC emission so the Loader patches this
+        // 2-byte operand to (segPlacedBase + offsetRef) at load
+        // time. Without this, `lda absConst` reads from the wrong
+        // address when the segment doesn't land at link-time-base
+        // (e.g., link-time-base=0x1000 but Loader places at bank:0).
+        if (gRecordSites) {
+            uint32_t targetBank = target & 0xFF0000;
+            uint32_t baseBank   = gTextBaseForSites & 0xFF0000;
+            if (targetBank == baseBank) {
+                Imm24Site s;
+                s.patchOff  = patchAddr - gTextBaseForSites;
+                s.offsetRef = target    - gTextBaseForSites;
+                // Use type field width = 2 to distinguish from IMM24
+                // (3). Imm24Site struct is reused — emitOmf will
+                // emit cRELOC ByteCnt=2 for this.
+                s.byteCnt   = 2;
+                gImm24Sites.push_back(s);
+            }
+        }
         break;
     case R_W65816_IMM24:
         if (target > 0xFFFFFF)
@@ -368,6 +388,7 @@ static void applyReloc(std::vector<uint8_t> &buf, uint32_t off,
                 Imm24Site s;
                 s.patchOff  = patchAddr - gTextBaseForSites;
                 s.offsetRef = target    - gTextBaseForSites;
+                s.byteCnt   = 3;
                 gImm24Sites.push_back(s);
             }
         }
@@ -1361,20 +1382,23 @@ int main(int argc, char **argv) {
     if (!mapPath.empty()) linker.writeMap(mapPath);
     if (!debugOutPath.empty()) linker.writeDebugSidecar(debugOutPath);
     if (!relocOutPath.empty()) {
-        // Sidecar binary format:
+        // Sidecar binary format (v2):
         //   u32 count
-        //   { u32 patchOff; u32 offsetRef; } × count
+        //   { u32 patchOff; u32 offsetRef; u8 byteCnt; u8 pad[3]; } × count
         // Both offsets are within the segment image (== link-time addr
-        // minus textBase).  Consumed by omfEmit --relocs to emit cRELOC
-        // opcodes after the LCONST data.
+        // minus textBase).  byteCnt = 2 for IMM16, 3 for IMM24.
+        // Consumed by omfEmit --relocs to emit cRELOC opcodes.
         std::ofstream rf(relocOutPath, std::ios::binary);
         if (!rf) die("cannot open '" + relocOutPath + "' for writing");
         uint32_t count = (uint32_t)gImm24Sites.size();
         rf.write(reinterpret_cast<const char *>(&count), 4);
         for (const auto &s : gImm24Sites) {
             uint32_t po = s.patchOff, off = s.offsetRef;
+            uint8_t  bc = s.byteCnt, pad[3] = {0, 0, 0};
             rf.write(reinterpret_cast<const char *>(&po), 4);
             rf.write(reinterpret_cast<const char *>(&off), 4);
+            rf.write(reinterpret_cast<const char *>(&bc), 1);
+            rf.write(reinterpret_cast<const char *>(pad), 3);
         }
     }
     // Multi-segment: write per-segment images + manifest if there's

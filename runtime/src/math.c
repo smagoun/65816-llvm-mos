@@ -503,3 +503,251 @@ double tanh(double x) {
 float tanhf(float x) {
     return (float)tanh((double)x);
 }
+
+
+// ---- Classification ------------------------------------------------
+//
+// Implemented as functions rather than the C99 macros so they can be
+// referenced from outside math.h. The math.h header also exposes them
+// as macros that expand to these calls.
+
+int __isnan_d(double x) {
+    uint64_t b = dToBits(x);
+    return ((b >> 52) & 0x7FF) == 0x7FF && (b & 0xFFFFFFFFFFFFFULL) != 0;
+}
+
+
+int __isinf_d(double x) {
+    uint64_t b = dToBits(x);
+    return ((b >> 52) & 0x7FF) == 0x7FF && (b & 0xFFFFFFFFFFFFFULL) == 0;
+}
+
+
+int __isfinite_d(double x) {
+    return ((dToBits(x) >> 52) & 0x7FF) != 0x7FF;
+}
+
+
+int __signbit_d(double x) {
+    return (int)(dToBits(x) >> 63);
+}
+
+
+// ---- Rounding ------------------------------------------------------
+
+// trunc: round toward zero. = floor for positive, ceil for negative.
+double trunc(double x) {
+    return (dToBits(x) >> 63) ? ceil(x) : floor(x);
+}
+
+
+float truncf(float x) {
+    return (float)trunc((double)x);
+}
+
+
+// round: round half away from zero.
+double round(double x) {
+    return (dToBits(x) >> 63) ? -floor(-x + 0.5) : floor(x + 0.5);
+}
+
+
+float roundf(float x) {
+    return (float)round((double)x);
+}
+
+
+// ---- Min / max / positive difference -------------------------------
+
+double fmax(double x, double y) {
+    if (__isnan_d(x)) return y;
+    if (__isnan_d(y)) return x;
+    return x > y ? x : y;
+}
+
+
+double fmin(double x, double y) {
+    if (__isnan_d(x)) return y;
+    if (__isnan_d(y)) return x;
+    return x < y ? x : y;
+}
+
+
+double fdim(double x, double y) {
+    return x > y ? x - y : 0.0;
+}
+
+
+float fmaxf(float x, float y) { return (float)fmax((double)x, (double)y); }
+float fminf(float x, float y) { return (float)fmin((double)x, (double)y); }
+float fdimf(float x, float y) { return (float)fdim((double)x, (double)y); }
+
+
+// ---- FP decomposition ----------------------------------------------
+
+// ldexp(x, n) = x * 2^n. Implemented by adjusting the exponent field
+// in place. Handles subnormals and overflow only crudely (overflow →
+// infinity; underflow → zero).
+double ldexp(double x, int n) {
+    uint64_t b = dToBits(x);
+    int e = (int)((b >> 52) & 0x7FF);
+    if (e == 0 || e == 0x7FF) {
+        // 0 or denorm or inf/nan — return as-is for inf/nan, else
+        // fall back to multiplication (handles subnormals correctly
+        // enough for typical use).
+        if (e == 0x7FF) return x;
+        // For zero / subnormal, multiply by 2^n via repeated *2.
+        if (n > 0) {
+            while (n--) x *= 2.0;
+            return x;
+        }
+        if (n < 0) {
+            while (n++) x *= 0.5;
+            return x;
+        }
+        return x;
+    }
+    int newE = e + n;
+    if (newE >= 0x7FF) {
+        // Overflow → ±infinity.
+        return (b >> 63) ? -1e308 * 1e308 : 1e308 * 1e308;
+    }
+    if (newE <= 0) {
+        // Underflow → ±0 (skip subnormal handling).
+        return (b >> 63) ? -0.0 : 0.0;
+    }
+    b = (b & 0x800FFFFFFFFFFFFFULL) | ((uint64_t)newE << 52);
+    return dFromBits(b);
+}
+
+
+float ldexpf(float x, int n) {
+    return (float)ldexp((double)x, n);
+}
+
+
+// frexp(x, *e): split x into normalized fraction in [0.5, 1) (or 0)
+// and integer exponent. x = frac * 2^e.
+double frexp(double x, int *eOut) {
+    uint64_t b = dToBits(x);
+    int e = (int)((b >> 52) & 0x7FF);
+    if (e == 0) { *eOut = 0; return x; }       // zero or subnormal
+    if (e == 0x7FF) { *eOut = 0; return x; }   // inf or nan
+    *eOut = e - 1022;                          // bias adjustment for [0.5,1)
+    // Force exponent to 1022 (so result is in [0.5, 1)).
+    b = (b & 0x800FFFFFFFFFFFFFULL) | ((uint64_t)1022 << 52);
+    return dFromBits(b);
+}
+
+
+float frexpf(float x, int *eOut) {
+    double r = frexp((double)x, eOut);
+    return (float)r;
+}
+
+
+// modf(x, *iptr): split into integer and fractional parts, both with
+// the same sign as x.
+double modf(double x, double *iptr) {
+    double ip = trunc(x);
+    *iptr = ip;
+    return x - ip;
+}
+
+
+float modff(float x, float *iptr) {
+    double ipd;
+    double frac = modf((double)x, &ipd);
+    *iptr = (float)ipd;
+    return (float)frac;
+}
+
+
+// ---- log10 / log2 / exp2 -------------------------------------------
+//
+// All routed through log() / exp() with the conversion constant.
+
+double log10(double x) {
+    // 1 / ln(10) = 0.43429448190325182765112891891660508229439700580366
+    return log(x) * 0.43429448190325182765;
+}
+
+
+double log2(double x) {
+    // 1 / ln(2) = 1.4426950408889634073599246810018921374266459541530
+    return log(x) * 1.4426950408889634074;
+}
+
+
+double exp2(double x) {
+    // ln(2) = 0.69314718055994530941723212145817656807550013436026
+    return exp(x * 0.69314718055994530942);
+}
+
+
+float log10f(float x) { return (float)log10((double)x); }
+float log2f(float x)  { return (float)log2((double)x); }
+float exp2f(float x)  { return (float)exp2((double)x); }
+
+
+// log1p(x) = log(1 + x).  For |x| small the naive form loses precision;
+// we accept that for now since this is a standalone runtime, not a
+// numerics library.
+double log1p(double x) { return log(1.0 + x); }
+float  log1pf(float x) { return (float)log1p((double)x); }
+
+
+// expm1(x) = exp(x) - 1.  Same loss-of-precision caveat near 0.
+double expm1(double x) { return exp(x) - 1.0; }
+float  expm1f(float x) { return (float)expm1((double)x); }
+
+
+// ---- hypot ---------------------------------------------------------
+//
+// hypot(x, y) = sqrt(x*x + y*y).  This implementation does NOT scale
+// to avoid overflow — for |x|, |y| < ~1e150 the naive form is fine,
+// past that you'd want the standard scale-by-max trick.
+
+// hypot — naive sqrt(x*x + y*y). NO `volatile` on the temps —
+// clang's codegen for volatile-double locals on this target generates
+// stack-relative loads/stores that crash under the GS/OS Loader (the
+// chain executes correctly under runInMame but not via Finder). The
+// volatile-free version works in both contexts.
+__attribute__((noinline))
+double hypot(double x, double y) {
+    double xx = x * x;
+    double yy = y * y;
+    double s  = xx + yy;
+    return sqrt(s);
+}
+
+
+float hypotf(float x, float y) {
+    return (float)hypot((double)x, (double)y);
+}
+
+
+// ---- cbrt ----------------------------------------------------------
+//
+// Newton-Raphson for cube root: r_{n+1} = (2*r_n + a/r_n²) / 3.
+// Converges quadratically; 30 iters more than enough for double.
+// Implemented WITHOUT calling pow because clang treats pow as a
+// known builtin and either inlines it (with bad fold of pow(x,1/3))
+// or DCEs the call entirely (cbrt body collapses to "return 0").
+// This implementation has no pow dependency and is immune.
+__attribute__((noinline))
+double cbrt(double x) {
+    if (x == 0.0) return x;
+    int neg = (int)(dToBits(x) >> 63) & 1;
+    double a = neg ? -x : x;
+    double r = a;                        // crude initial guess
+    for (int i = 0; i < 30; i++) {
+        r = (2.0 * r + a / (r * r)) * (1.0 / 3.0);
+    }
+    return neg ? -r : r;
+}
+
+
+float cbrtf(float x) {
+    return (float)cbrt((double)x);
+}

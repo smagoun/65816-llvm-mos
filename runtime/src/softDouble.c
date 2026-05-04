@@ -377,3 +377,24 @@ s32 __fixdfsi(u64 x) {
     if (shift >= 0) m >>= shift; else m <<= -shift;
     return sign ? -(s32)m : (s32)m;
 }
+
+
+// __fixunsdfsi: unsigned double → uint32. Saturates to 0 for negative
+// inputs, to 0xFFFFFFFF for inputs >= 2^32. Used by clang when casting
+// double values to unsigned integer types.
+u32 __fixunsdfsi(u64 x) {
+    if (x & DSIGN_BIT) return 0;                 // negative → 0
+    u16 e = (u16)((x >> DEXP_SHIFT) & 0x7FF);
+    if (e == 0) return 0;
+    if (e == 0x7FF) return 0xFFFFFFFF;
+    s16 unbiased = (s16)e - DEXP_BIAS;
+    if (unbiased < 0) return 0;
+    if (unbiased > 31) return 0xFFFFFFFF;
+    u64 m = (x & DMANT_MASK) | DMANT_LEAD;
+    if (unbiased >= 52) {
+        m <<= (unbiased - 52);
+    } else {
+        m >>= (52 - unbiased);
+    }
+    return (u32)m;
+}

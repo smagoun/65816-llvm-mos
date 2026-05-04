@@ -10,12 +10,25 @@ void   free(void *p);
 
 int    abs(int n);
 long   labs(long n);
+long long llabs(long long n);
 int    atoi(const char *s);
 long   atol(const char *s);
-long   long llabs(long long n);
+long long atoll(const char *s);
+double atof(const char *s);
 
-long   strtol (const char *nptr, char **endptr, int base);
-unsigned long strtoul(const char *nptr, char **endptr, int base);
+typedef struct { int       quot, rem; } div_t;
+typedef struct { long      quot, rem; } ldiv_t;
+typedef struct { long long quot, rem; } lldiv_t;
+div_t   div  (int       n, int       d);
+ldiv_t  ldiv (long      n, long      d);
+lldiv_t lldiv(long long n, long long d);
+
+long           strtol  (const char *nptr, char **endptr, int base);
+unsigned long  strtoul (const char *nptr, char **endptr, int base);
+long long      strtoll (const char *nptr, char **endptr, int base);
+unsigned long long strtoull(const char *nptr, char **endptr, int base);
+double         strtod  (const char *nptr, char **endptr);
+float          strtof  (const char *nptr, char **endptr);
 
 typedef int (*__cmp_fn)(const void *, const void *);
 void   qsort  (void *base, size_t nmemb, size_t size, __cmp_fn cmp);

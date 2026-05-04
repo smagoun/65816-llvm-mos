@@ -37,9 +37,14 @@ asm "$SRC/libgcc.s"
 cc  "$SRC/libc.c"
 cc  "$SRC/strtol.c"
 cc  "$SRC/snprintf.c"
+cc  "$SRC/sscanf.c"
 cc  "$SRC/qsort.c"
 cc  "$SRC/extras.c"
 cc  "$SRC/strtok.c"
+cc  "$SRC/timeExt.c" -O1
+# timeExt.c at -O1: -O2 generates code where strftime's directive
+# switch overflows the W65816's 8-bit signed stack-relative offset
+# range. -O1 keeps the per-function frame small enough.
 cc  "$SRC/math.c"
 cc  "$SRC/softFloat.c"
 cc  "$SRC/libcxxabi.c"

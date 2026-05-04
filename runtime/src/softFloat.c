@@ -220,6 +220,15 @@ s16 __gtsf2(u32 a, u32 b) { return __cmpsf2(a, b);     }
 s16 __lesf2(u32 a, u32 b) { return __cmpsf2(a, b);     }
 s16 __gesf2(u32 a, u32 b) { return __cmpsf2(a, b);     }
 
+// __unordsf2: 1 if either arg is NaN, else 0. Used for IEEE 754
+// unordered comparisons (a < b is false if either is NaN, etc.).
+s16 __unordsf2(u32 a, u32 b) {
+    u32 ax = a & 0x7FFFFFFFUL;
+    u32 bx = b & 0x7FFFFFFFUL;
+    // NaN: exp=0xFF, mantissa != 0  →  ax > 0x7F800000
+    return (ax > 0x7F800000UL) || (bx > 0x7F800000UL) ? 1 : 0;
+}
+
 u32 __floatsisf(s32 i) {
     if (i == 0) return 0;
     u32 sign = 0;

@@ -38,11 +38,17 @@ namespace {
 }
 
 // Populated by --relocs from a link816 sidecar.  Each entry is
-// (OffsetPatch, OffsetReference) — the in-segment offset to patch
-// (3 bytes wide) and the in-segment offset of the target. Consumed
-// by emitOneSeg to write cRELOC opcodes between LCONST and END.
+// (OffsetPatch, OffsetReference, ByteCnt) — the in-segment offset
+// to patch, the in-segment offset of the target, and the byte width
+// of the patch (2 for IMM16, 3 for IMM24). Consumed by emitOneSeg
+// to write cRELOC opcodes between LCONST and END.
+struct RelocSite {
+    uint16_t patchOff;
+    uint16_t offsetRef;
+    uint8_t  byteCnt;
+};
 } // close namespace
-std::vector<std::pair<uint16_t, uint16_t>> gReloc24Sites;
+std::vector<RelocSite> gReloc24Sites;
 namespace {
 
 static std::vector<uint8_t> readFile(const std::string &path) {
@@ -128,10 +134,10 @@ static std::vector<uint8_t> emitOneSeg(const std::vector<uint8_t> &image,
     // the Loader places us at non-zero bank.
     for (const auto &s : ::gReloc24Sites) {
         body.push_back(0xF5);
-        body.push_back(3);                          // ByteCnt
+        body.push_back(s.byteCnt);                  // ByteCnt (2 or 3)
         body.push_back(0);                          // BitShift
-        put16(body, s.first);                       // OffsetPatch
-        put16(body, s.second);                      // OffsetReference
+        put16(body, s.patchOff);                    // OffsetPatch
+        put16(body, s.offsetRef);                   // OffsetReference
     }
     body.push_back(0x00);                           // END opcode
 
@@ -550,26 +556,36 @@ int main(int argc, char **argv) {
     }
     if (output.empty()) usage(argv[0]);
 
-    // Load IMM24 reloc list, if provided.
+    // Load reloc list, if provided.
+    // Sidecar v2 layout: u32 count + 12 bytes per entry
+    //   { u32 patchOff; u32 offsetRef; u8 byteCnt; u8 pad[3]; }
     if (!relocFile.empty()) {
         auto raw = readFile(relocFile);
         if (raw.size() < 4) die("--relocs file too small");
         uint32_t cnt = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8)
                      | ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
-        if (raw.size() != 4 + 8 * cnt)
+        const size_t entrySize = 12;
+        if (raw.size() != 4 + entrySize * cnt)
             die("--relocs file size mismatch: count=" + std::to_string(cnt)
-                + " expected " + std::to_string(4 + 8*cnt) + " bytes, got "
+                + " expected " + std::to_string(4 + entrySize*cnt) + " bytes, got "
                 + std::to_string(raw.size()));
         gReloc24Sites.reserve(cnt);
         for (uint32_t k = 0; k < cnt; k++) {
-            size_t off = 4 + k * 8;
+            size_t off = 4 + k * entrySize;
             uint32_t patchOff = (uint32_t)raw[off]   | ((uint32_t)raw[off+1] << 8)
                               | ((uint32_t)raw[off+2] << 16) | ((uint32_t)raw[off+3] << 24);
             uint32_t offRef   = (uint32_t)raw[off+4] | ((uint32_t)raw[off+5] << 8)
                               | ((uint32_t)raw[off+6] << 16) | ((uint32_t)raw[off+7] << 24);
+            uint8_t  byteCnt  = raw[off+8];
             if (patchOff > 0xFFFF || offRef > 0xFFFF)
                 die("reloc site out of 16-bit range — segment too large?");
-            gReloc24Sites.emplace_back((uint16_t)patchOff, (uint16_t)offRef);
+            if (byteCnt != 2 && byteCnt != 3)
+                die("reloc site byteCnt=" + std::to_string(byteCnt) + " (must be 2 or 3)");
+            RelocSite s;
+            s.patchOff  = (uint16_t)patchOff;
+            s.offsetRef = (uint16_t)offRef;
+            s.byteCnt   = byteCnt;
+            gReloc24Sites.push_back(s);
         }
     }
 

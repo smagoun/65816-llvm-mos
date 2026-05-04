@@ -26,6 +26,14 @@
 
 	.globl __start
 __start:
+	; Set DBR := PBR so absolute (DBR-relative) loads/stores reach
+	; symbols within our segment. The Loader's documented contract is
+	; "DBR set to your bank" but verified empirically NOT always true
+	; for KIND=0x1000 segments — `lda absConst` was reading from the
+	; wrong bank without this. PHK + PLB copies PBR into DBR.
+	phk
+	plb
+
 	; Set DP=0. The C compiler assumes DP=0 for all `sta dp` and
 	; `[dp],y`-style accesses; GS/OS hands us a Memory-Manager-
 	; allocated DP page that we discard.
