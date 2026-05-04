@@ -503,6 +503,28 @@ EOF
     :
 fi
 
+# 11g+. i8 store via constant-int address (MMIO style) lowers to STA8long
+# (sta long, 0x8F) — bank-explicit, NOT [dp],Y or DBR-relative `sta abs`.
+# Required so `*(uint8*)0xC035 = v` works under GS/OS Loader where DBR != 0.
+# See feedback_const_addr_byte_store.md for the rationale.
+if [ -x "$CLANG" ]; then
+    log "check: i8 store to const-int address lowers to sta long (bank-explicit)"
+    cFileC="$(mktemp --suffix=.c)"
+    sFileC="$(mktemp --suffix=.s)"
+    cat > "$cFileC" <<'EOF'
+void mmio(unsigned char v) { *(volatile unsigned char *)0xC035 = v; }
+EOF
+    "$CLANG" --target=w65816 -O2 -S "$cFileC" -o "$sFileC"
+    # Must contain `sta 0xc035` (assembler picks long form for 24-bit addr).
+    # Must NOT contain `sta [` (the old [dp],Y route).
+    if ! grep -qE 'sta	0xc035' "$sFileC" \
+       || grep -qE 'sta	\[' "$sFileC"; then
+        cat "$sFileC" >&2
+        die "i8 const-addr store: expected STA8long (sta long), got [dp],Y route"
+    fi
+    rm -f "$cFileC" "$sFileC"
+fi
+
 # 11h. i8 global access stays in 8-bit M (no over-read).  bump_gb must
 # get the SEP #$20 prologue and emit a single-byte lda/inc/sta sequence.
 if [ -x "$CLANG" ]; then

@@ -247,6 +247,13 @@ def LDA8abs : W65816Pseudo<(outs Acc8:$dst), (ins i32imm:$addr),
 let mayStore = 1, hasSideEffects = 0, mayLoad = 0 in {
 def STA8abs : W65816Pseudo<(outs), (ins Acc8:$src, i32imm:$addr),
                            "# STA8abs $src, $addr", []>;
+// STA8long: 8-bit absolute-long store.  Same pattern as STA8abs but
+// the AsmPrinter emits STA_Long (0x8F) — a true 24-bit bank-explicit
+// store — instead of STA_Abs (0x8D, DBR-relative).  Used for MMIO via
+// a constant integer address; the i32imm carries the full 24-bit
+// physical address.  See the (store Acc8, (iPTR imm)) pattern.
+def STA8long : W65816Pseudo<(outs), (ins Acc8:$src, i32imm:$addr),
+                            "# STA8long $src, $addr", []>;
 }
 def : Pat<(i8 (load (W65816Wrapper tglobaladdr:$g))),
           (LDA8abs tglobaladdr:$g)>;
@@ -256,6 +263,16 @@ def : Pat<(store Acc8:$src, (W65816Wrapper tglobaladdr:$g)),
           (STA8abs Acc8:$src, tglobaladdr:$g)>;
 def : Pat<(store Acc8:$src, (W65816Wrapper texternalsym:$s)),
           (STA8abs Acc8:$src, texternalsym:$s)>;
+// Byte store via a constant-int address (MMIO-style: `*(volatile uint8 *)0x70
+// = v`).  Without this, the i8 store falls through to STBptr ([dp],Y), which
+// is 16 B / 30 cyc.  We route through STA8long (sta abs-long, opcode 0x8F)
+// rather than STA8abs because a const-int address is a physical 24-bit
+// pointer and must NOT track DBR — under the GS/OS Loader the data bank is
+// non-zero, so DBR-relative `sta abs` would land in the wrong bank.
+def : Pat<(store Acc8:$src, (iPTR imm:$addr)),
+          (STA8long Acc8:$src, (i32 imm:$addr))>;
+def : Pat<(truncstorei8 Acc16:$src, (iPTR imm:$addr)),
+          (STA8long (COPY_TO_REGCLASS Acc16:$src, Acc8), (i32 imm:$addr))>;
 
 // Load 16 bits via a 16-bit absolute address.  Currently only matches
 // loads from a Wrapper(global); direct constant-pointer loads come once
@@ -278,10 +295,15 @@ def : Pat<(store Acc16:$src, (W65816Wrapper tglobaladdr:$g)),
           (STAabs Acc16:$src, tglobaladdr:$g)>;
 def : Pat<(store Acc16:$src, (W65816Wrapper texternalsym:$s)),
           (STAabs Acc16:$src, texternalsym:$s)>;
-// Store via a constant-int address (MMIO-style fixed pointer like
-// `*(volatile uint16 *)0x5000 = v`).  Lower to STAabs (DBR-relative,
-// opcode 0x8D) — keeps the access shorter than going through STAptr
-// (which would also be DBR-relative via (sr,s),Y, but 4-5 bytes longer).
+// Store via a constant-int address (`*(volatile uint16 *)0x5000 = v`).
+// Lowers to STAabs (0x8D, DBR-relative) — DELIBERATELY asymmetric with the
+// i8 case (STA8long, bank-explicit).  Rationale: most 65816 MMIO is i8
+// (e.g. `*(uint8*)0xC035`) where users expect bank=0 always.  Const-int
+// i16 is mostly used as a DBR-relative idiom in test code that switches
+// DBR and verifies a write lands in the new bank.  Switching i16 to
+// bank-explicit broke 10+ existing tests with no real-world i16 MMIO
+// use case to justify it.  Users who need bank-explicit i16 should
+// declare a global or split into two i8 stores.
 def : Pat<(store Acc16:$src, (iPTR imm:$addr)),
           (STAabs Acc16:$src, (i32 imm:$addr))>;
 

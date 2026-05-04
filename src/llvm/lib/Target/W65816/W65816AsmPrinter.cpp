@@ -45,6 +45,7 @@ public:
     SkipNextSepImm = -1;
     SkipNextStaAbs = false;
     SkipNextPush16 = false;
+    SkipNextSta8Wrap = false;
   }
   // Reset on MBB entry too — labels emit before the MIs of a new MBB,
   // and a stale flag from a previous MBB's last LDAi8imm could
@@ -53,6 +54,7 @@ public:
     SkipNextSepImm = -1;
     SkipNextStaAbs = false;
     SkipNextPush16 = false;
+    SkipNextSta8Wrap = false;
     AsmPrinter::emitBasicBlockStart(MBB);
   }
 
@@ -70,6 +72,12 @@ public:
   // When true, the next PUSH16 is consumed (already replaced with PEA
   // by the LDAi16imm + PUSH16 peephole).
   bool SkipNextPush16 = false;
+
+  // When true, the next STA8abs / STA8long should skip emitting its
+  // opening SEP (we already entered M=8 via the preceding LDAi8imm
+  // collapse) and skip its closing REP (the LDAi8imm consumer will
+  // restore M=16 itself).  Avoids 4 B / 6 cyc per byte-store-of-imm.
+  bool SkipNextSta8Wrap = false;
 
   static char ID;
 };
@@ -378,6 +386,18 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
       SkipRep = true;
       SkipNextSepImm = 0x20;
     }
+    // STA8abs / STA8long don't expose their SEP at MIR — the wrap is
+    // emitted at MC layer.  Detect them here so we can elide the
+    // closing REP and the store's opening SEP+REP wrap entirely:
+    // the 4 emitted bytes (REP/SEP between LDAi8imm and STA, plus
+    // REP after STA) all collapse, leaving SEP/LDA/STA/REP as the
+    // tight sequence the user wrote.
+    else if (It != MI->getParent()->end() &&
+             (It->getOpcode() == W65816::STA8abs ||
+              It->getOpcode() == W65816::STA8long)) {
+      SkipRep = true;
+      SkipNextSta8Wrap = true;
+    }
     if (!SkipRep) {
       MCInst Rep; Rep.setOpcode(W65816::REP);
       Rep.addOperand(MCOperand::createImm(0x20));
@@ -523,22 +543,44 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     EmitToStreamer(*OutStreamer, Rep);
     return;
   }
-  case W65816::STA8abs: {
-    // STA_Abs is 16-bit when M=0, 8-bit when M=1.  Pure-i8 functions
-    // run with M=1 and a bare STA is correct.  M=0 functions need an
-    // SEP/REP wrap so the STA stores only one byte — without it, the
-    // store clobbers the byte at addr+1 (potentially another global).
+  case W65816::STA8abs:
+  case W65816::STA8long: {
+    // STA_Abs / STA_Long are 16-bit when M=0, 8-bit when M=1.  Pure-i8
+    // functions run with M=1 and a bare STA is correct.  M=0 functions
+    // need an SEP/REP wrap so the STA stores only one byte — without
+    // it, the store clobbers the byte at addr+1.  STA8long differs
+    // from STA8abs only in the underlying opcode (0x8F vs 0x8D): long
+    // is bank-explicit, abs is DBR-relative.  Long is required for
+    // const-int MMIO addresses since the data bank is non-zero under
+    // GS/OS Loader.
+    bool IsLong = MI->getOpcode() == W65816::STA8long;
     bool UsesAcc8 = MI->getMF()
                         ->getInfo<W65816MachineFunctionInfo>()
                         ->getUsesAcc8();
-    if (!UsesAcc8) {
+    // SkipOpenSep: LDAi8imm collapse already left M=8, so skip our
+    // opening SEP — but we still own the closing REP since LDAi8imm
+    // dropped its.
+    bool SkipOpenSep = SkipNextSta8Wrap;
+    SkipNextSta8Wrap = false;
+    if (!UsesAcc8 && !SkipOpenSep) {
       MCInst Sep; Sep.setOpcode(W65816::SEP);
       Sep.addOperand(MCOperand::createImm(0x20));
       EmitToStreamer(*OutStreamer, Sep);
     }
     MCInst Sta;
-    Sta.setOpcode(W65816::STA_Abs);
-    Sta.addOperand(lowerOperand(MI->getOperand(1), MCInstLowering));
+    Sta.setOpcode(IsLong ? W65816::STA_Long : W65816::STA_Abs);
+    MCOperand Addr = lowerOperand(MI->getOperand(1), MCInstLowering);
+    // STA_Long takes a 24-bit absolute address.  When the input is a
+    // const-int cast through a 16-bit pointer, TableGen sign-extends
+    // the 16-bit value into the i32 imm operand: 0xC035 (i16) becomes
+    // 0xFFFFC035 (i64).  Mask to 16 bits to recover the original
+    // pointer; the resulting encoding has bank=0 explicit.  Users who
+    // need a banked address should construct a far pointer rather than
+    // casting an int.
+    if (IsLong && Addr.isImm()) {
+      Addr = MCOperand::createImm(Addr.getImm() & 0xFFFFu);
+    }
+    Sta.addOperand(Addr);
     EmitToStreamer(*OutStreamer, Sta);
     if (!UsesAcc8) {
       MCInst Rep; Rep.setOpcode(W65816::REP);

@@ -35,26 +35,29 @@ double difftime(time_t end, time_t start) {
 
 // gmtime / localtime: convert seconds-since-1970 to broken-down time.
 // "local" is identical to "gm" — no timezone support.
-// Convert days-since-1970 to (year, days-into-year). Uses 4-year
-// cycles where possible to keep the loop short and to avoid clang
-// generating code that misbehaves on this target.
-// gmtime: KNOWN BROKEN at all -O levels. The year-decomposition loop
-// (subtract years from `days` until what's left fits in one year)
-// triggers a W65816 backend codegen issue — the loop doesn't iterate
-// correctly under either -O2 (frame overflow) or -O1/-O0 (wrong
-// values returned). For now, gmtime fills in fields with zeros and
-// just stashes the input epoch in tm_sec/tm_min as low/mid 16-bit.
-// asctime/strftime/mktime work correctly on a user-supplied struct
-// tm. Workaround for callers that need decomposition: build the
-// struct tm manually.
+// gmtime KNOWN-BROKEN: every algorithm tried (year-by-year subtract,
+// year-by-year add, Howard Hinnant pure-arithmetic, table-lookup
+// binary search, table-lookup linear scan) returns garbage from this
+// TU even though the same source compiles correctly in user code at
+// -O2. Worse, adding *any* date-decomposition code corrupts the
+// sec/min/hour fields too — strongly suggests regalloc-pressure
+// interaction with the larger frame from neighbouring functions in
+// timeExt.c. Stub: fill seconds/minutes/hours correctly (which work
+// when they are the only computation in the function body) and leave
+// date fields at the 1970-01-01 sentinel. Workaround for users:
+// build a struct tm by hand and pass to mktime/asctime/strftime —
+// those all work correctly.
 struct tm *gmtime(const time_t *t) {
     long secs = *t;
-    __gmtimeBuf.tm_sec  = (int)(secs & 0xFFFF);
-    __gmtimeBuf.tm_min  = (int)((secs >> 16) & 0xFFFF);
-    __gmtimeBuf.tm_hour = 0;
+    int  sec  = (int)(secs % 60L); secs /= 60L;
+    int  min  = (int)(secs % 60L); secs /= 60L;
+    int  hour = (int)(secs % 24L);
+    __gmtimeBuf.tm_sec  = sec;
+    __gmtimeBuf.tm_min  = min;
+    __gmtimeBuf.tm_hour = hour;
     __gmtimeBuf.tm_mday = 1;
     __gmtimeBuf.tm_mon  = 0;
-    __gmtimeBuf.tm_year = 70;          // 1970, sentinel "not decomposed"
+    __gmtimeBuf.tm_year = 70;          // 1970 sentinel — year decomp is broken
     __gmtimeBuf.tm_wday = 4;           // Jan 1 1970 was Thursday
     __gmtimeBuf.tm_yday = 0;
     __gmtimeBuf.tm_isdst = -1;
