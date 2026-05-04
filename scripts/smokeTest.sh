@@ -4424,6 +4424,48 @@ EOF
         fi
         rm -f "$cShFile" "$oShFile" "$binShFile"
 
+        # Multi-segment link: --segment-cap forces >1 text segments
+        # at bank-aligned bases; mini multi-segment loader
+        # (scripts/runMultiSeg.sh) loads each + runs.  helper3(10,20)
+        # chains compute → helper1 → helper2 → helper3 across
+        # whatever segment boundaries the packer landed on; result
+        # must be 0xBF ((31+61)*2+7 = 191).  Verifies (a) text
+        # splitting at the cap, (b) bank-aligned segment placement,
+        # (c) cross-bank JSL works.
+        log "check: link816 --segment-cap splits text + cross-bank JSL works"
+        cMsegFile="$(mktemp --suffix=.c)"
+        oMsegFile="$(mktemp --suffix=.o)"
+        binMseg="$(mktemp --suffix=.bin)"
+        mfMseg="$(mktemp --suffix=.json)"
+        cat > "$cMsegFile" <<'EOF'
+__attribute__((noinline)) static void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((noinline)) static int compute(int x) { return x * 3 + 1; }
+__attribute__((noinline)) static int helper1(int a, int b) { return compute(a) + compute(b); }
+__attribute__((noinline)) static int helper2(int a, int b) { return helper1(a, b) * 2; }
+__attribute__((noinline)) static int helper3(int a, int b) { return helper2(a, b) + 7; }
+int main(void) {
+    switchToBank2();
+    int r = helper3(10, 20);
+    *(volatile unsigned short *)0x5000 = (unsigned short)r;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cMsegFile" -o "$oMsegFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binMseg" --text-base 0x1000 \
+            --segment-cap 512 --manifest "$mfMseg" \
+            "$oCrt0F" "$oLibgccFile" "$oMsegFile" >/dev/null 2>&1
+        if ! grep -q '"num": 2' "$mfMseg"; then
+            die "link816 --segment-cap 512 did not split into multiple segments"
+        fi
+        if ! bash "$PROJECT_ROOT/scripts/runMultiSeg.sh" "$mfMseg" --check \
+                  0x025000=00bf </dev/null >/dev/null 2>&1; then
+            die "MAME: multi-segment helper3(10,20) != 0xBF"
+        fi
+        rm -f "$cMsegFile" "$oMsegFile" "$binMseg" "$mfMseg" \
+              "${binMseg%.bin}".seg*.bin
+
         rm -f "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oQsortF" \
               "$oExtrasF" "$oStrtokF" "$oMathF" "$oSfF" "$oSdF" "$oCrt0F"
     else
@@ -4921,12 +4963,203 @@ EOF
     if [ ! -s "$omfFile" ]; then
         die "omfEmit produced empty/missing OMF"
     fi
-    # Sanity-check the OMF: VERSION byte at offset 15 should be 0x21
-    # (OMF v2.1).  KIND at offset 20-21 should be 0x0000 (CODE).
+    # Sanity-check the OMF.  VERSION byte at offset 15 is the OMF
+    # spec enum: 0x00=v1.0, 0x01=v2.0, 0x02=v2.1.  Real GS/OS apps
+    # all have 0x02 — it is not BCD "2.1" as some online docs suggest.
+    # KIND at offset 20-21 should be 0x1000 (CODE|PRIV) — verified
+    # via Merlin32 reference: Merlin's hello.s16 with KIND=0x1000
+    # ran successfully under MAME-Lua-driven Finder launch on real
+    # GS/OS 6.0.2 (marker bytes at $00/0078 set to $42/$99 confirmed).
+    # LABLEN must be 10 (fixed-width space-padded names) — LABLEN=0
+    # (length-prefixed) is in the spec but not Loader-launchable.
     ver=$(od -An -tx1 -N 1 -j 15 "$omfFile" | tr -d ' ')
-    if [ "$ver" != "21" ]; then
-        die "OMF version byte at offset 15 is 0x$ver (expected 0x21 = v2.1)"
+    if [ "$ver" != "02" ]; then
+        die "OMF version byte at offset 15 is 0x$ver (expected 0x02 = v2.1)"
     fi
+    lablen=$(od -An -tu1 -N 1 -j 13 "$omfFile" | tr -d ' ')
+    if [ "$lablen" != "10" ]; then
+        die "OMF LABLEN is $lablen (expected 10 = fixed-width names)"
+    fi
+    kindLo=$(od -An -tx1 -N 1 -j 20 "$omfFile" | tr -d ' ')
+    kindHi=$(od -An -tx1 -N 1 -j 21 "$omfFile" | tr -d ' ')
+    if [ "$kindLo" != "00" ] || [ "$kindHi" != "10" ]; then
+        die "OMF KIND is 0x$kindHi$kindLo (expected 0x1000 = CODE|PRIV)"
+    fi
+    # Body opcode at offset DISPDATA: should be 0xF2 (LCONST, what
+    # every real GS/OS app segment uses).
+    dispdata=$(od -An -tu2 -N 2 -j 42 "$omfFile" | tr -d ' ')
+    bodyOp=$(od -An -tx1 -N 1 -j "$dispdata" "$omfFile" | tr -d ' ')
+    if [ "$bodyOp" != "f2" ]; then
+        die "OMF body opcode at offset $dispdata is 0x$bodyOp (expected 0xF2 LCONST)"
+    fi
+
+    # omfEmit --manifest path: read a link816 multi-segment manifest
+    # and emit one OMF segment per entry.  Each segment header has
+    # KIND=0x8800 (STATIC|ABSBANK|CODE), ORG=base address, SEGNUM
+    # 1..N.  Smoke just verifies we get N>1 segments at the expected
+    # bank-aligned ORGs; the actual loader-side execution is covered
+    # by the in-tree mini-loader in the multi-segment MAME smoke
+    # check above.
+    log "check: omfEmit --manifest produces valid multi-segment OMF"
+    cMomfFile="$(mktemp --suffix=.c)"
+    oMomfFile="$(mktemp --suffix=.o)"
+    binMomf="$(mktemp --suffix=.bin)"
+    mfMomf="$(mktemp --suffix=.json)"
+    omfMomf="$(mktemp --suffix=.omf)"
+    cCrt0Momf="$(mktemp --suffix=.o)"
+    oLgMomf="$(mktemp --suffix=.o)"
+    cat > "$cMomfFile" <<'EOF'
+__attribute__((noinline)) static int compute(int x) { return x * 3 + 1; }
+__attribute__((noinline)) static int helper1(int a, int b) { return compute(a) + compute(b); }
+__attribute__((noinline)) static int helper2(int a, int b) { return helper1(a, b) * 2; }
+int main(void) { return helper2(10, 20); }
+EOF
+    "$LLVM_MC" -arch=w65816 -filetype=obj "$PROJECT_ROOT/runtime/src/crt0.s" -o "$cCrt0Momf"
+    "$LLVM_MC" -arch=w65816 -filetype=obj "$PROJECT_ROOT/runtime/src/libgcc.s" -o "$oLgMomf"
+    "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cMomfFile" -o "$oMomfFile"
+    "$PROJECT_ROOT/tools/link816" -o "$binMomf" --text-base 0x1000 \
+        --segment-cap 256 --manifest "$mfMomf" \
+        "$cCrt0Momf" "$oLgMomf" "$oMomfFile" >/dev/null 2>&1
+    "$PROJECT_ROOT/tools/omfEmit" --manifest "$mfMomf" --output "$omfMomf" >/dev/null 2>&1
+    if [ ! -s "$omfMomf" ]; then
+        die "omfEmit --manifest produced empty/missing OMF"
+    fi
+    # Walk segments, count + verify KIND + ORG.
+    nSeg=$(python3 -c "
+import struct
+data = open('$omfMomf','rb').read()
+pos = 0; n = 0; bad = 0
+while pos < len(data):
+    n += 1
+    bytecnt = struct.unpack_from('<I', data, pos)[0]
+    kind = struct.unpack_from('<H', data, pos+20)[0]
+    if kind != 0x8800: bad += 1
+    pos += bytecnt
+print(n if bad == 0 else 0)
+")
+    if [ "${nSeg:-0}" -lt 2 ]; then
+        die "omfEmit --manifest: expected >=2 segments with KIND=0x8800, got $nSeg"
+    fi
+    rm -f "$cMomfFile" "$oMomfFile" "$binMomf" "$mfMomf" "$omfMomf" \
+          "$cCrt0Momf" "$oLgMomf" "${binMomf%.bin}".seg*.bin
+
+    # omfEmit --expressload: emit a 2-segment OMF where seg 1 is
+    # ~ExpressLoad (KIND=0x8001 DATA|STATIC) and seg 2 is the user
+    # code (KIND=0x8000 CODE|STATIC).  Verifies the ExpressLoad load
+    # script structure: 8-byte header, segment list with self-rel
+    # offset, remap list, header info entry containing data offset
+    # that points exactly at user seg's LCONST data start (= body
+    # opcode offset + 5 for 0xF2 + 4-byte length).
+    log "check: omfEmit --expressload produces valid 2-seg ExpressLoad OMF"
+    cElFile="$(mktemp --suffix=.c)"
+    oElFile="$(mktemp --suffix=.o)"
+    binEl="$(mktemp --suffix=.bin)"
+    mapEl="$(mktemp --suffix=.map)"
+    omfEl="$(mktemp --suffix=.omf)"
+    cat > "$cElFile" <<'EOF'
+int main(void) { return 0; }
+EOF
+    "$CLANG" --target=w65816 -O2 -c "$cElFile" -o "$oElFile"
+    "$PROJECT_ROOT/tools/link816" -o "$binEl" --text-base 0x1000 \
+        --map "$mapEl" --no-gc-sections \
+        "$PROJECT_ROOT/runtime/crt0Gsos.o" "$oElFile" \
+        "$PROJECT_ROOT/runtime/libgcc.o" >/dev/null 2>&1
+    "$PROJECT_ROOT/tools/omfEmit" --input "$binEl" --map "$mapEl" \
+        --base 0x1000 --entry __start --output "$omfEl" \
+        --name HELLO --expressload >/dev/null 2>&1
+    if [ ! -s "$omfEl" ]; then
+        die "omfEmit --expressload produced empty/missing OMF"
+    fi
+    # Validate structure with Python.
+    python3 -c "
+import struct, sys
+b = open('$omfEl','rb').read()
+seg1_bytecnt = struct.unpack_from('<I', b, 0)[0]
+seg1_kind    = struct.unpack_from('<H', b, 20)[0]
+seg2_off     = seg1_bytecnt
+seg2_kind    = struct.unpack_from('<H', b, seg2_off+20)[0]
+seg2_dispdata = struct.unpack_from('<H', b, seg2_off+42)[0]
+seg2_body_op = b[seg2_off + seg2_dispdata]
+seg2_data_off = seg2_off + seg2_dispdata + 5
+# Walk ExpressLoad: header(6 = 4-byte reserved + 2-byte count) + segtbl entry(8) + remap(2) + offsets(16) ...
+el_data_start = 0x48  # body op @ 0x43, len bytes 4, data at 0x48
+# Segment list entry 0 starts at offset 6 in ExpressLoad data (after 6-byte header)
+sr = struct.unpack_from('<H', b, el_data_start + 6)[0]
+hdrinfo_off = el_data_start + 6 + sr
+data_off_in_hdrinfo = struct.unpack_from('<I', b, hdrinfo_off)[0]
+errs = []
+if seg1_kind != 0x8001: errs.append(f'seg1 KIND={seg1_kind:#x} (want 0x8001)')
+if seg2_kind != 0x1000: errs.append(f'seg2 KIND={seg2_kind:#x} (want 0x1000)')
+if seg2_body_op != 0xF2: errs.append(f'seg2 body op={seg2_body_op:#x} (want 0xf2)')
+if data_off_in_hdrinfo != seg2_data_off:
+    errs.append(f'ExpressLoad data_off={data_off_in_hdrinfo:#x} != seg2 data start {seg2_data_off:#x}')
+if errs: print('FAIL:', '; '.join(errs)); sys.exit(1)
+print('OK')
+" || die "omfEmit --expressload structure validation failed"
+    rm -f "$cElFile" "$oElFile" "$binEl" "$mapEl" "$omfEl"
+
+    # link816 --reloc-out + omfEmit --relocs round-trip: emit IMM24
+    # site list, decode it, verify cRELOC opcodes appear at the end of
+    # the OMF body. This is the mechanism that makes compiled C
+    # runnable under real GS/OS Loader: cRELOC tells the Loader to
+    # rewrite intra-segment 24-bit refs (JSL/JML/STAlong) when placing
+    # the segment at non-zero bank.
+    log "check: link816 --reloc-out + omfEmit --relocs emit cRELOC opcodes"
+    cR1="$(mktemp --suffix=.c)"
+    oR1="$(mktemp --suffix=.o)"
+    binR1="$(mktemp --suffix=.bin)"
+    mapR1="$(mktemp --suffix=.map)"
+    relR1="$(mktemp --suffix=.reloc)"
+    omfR1="$(mktemp --suffix=.omf)"
+    cat > "$cR1" <<'EOF'
+__attribute__((noinline)) static int helper(int x) { return x + 1; }
+void main(void) {
+    *(volatile unsigned char *)0x00007F = (unsigned char)helper(0x40);
+}
+EOF
+    "$CLANG" --target=w65816 -O2 -c "$cR1" -o "$oR1"
+    "$PROJECT_ROOT/tools/link816" -o "$binR1" --text-base 0x1000 \
+        --map "$mapR1" --reloc-out "$relR1" --no-gc-sections \
+        "$PROJECT_ROOT/runtime/crt0Gsos.o" "$oR1" \
+        "$PROJECT_ROOT/runtime/libgcc.o" >/dev/null 2>&1
+    "$PROJECT_ROOT/tools/omfEmit" --input "$binR1" --map "$mapR1" \
+        --base 0x1000 --entry __start --output "$omfR1" \
+        --name HELLO --relocs "$relR1" >/dev/null 2>&1
+    if [ ! -s "$omfR1" ] || [ ! -s "$relR1" ]; then
+        die "link816 --reloc-out / omfEmit --relocs produced empty output"
+    fi
+    python3 -c "
+import struct, sys
+b = open('$omfR1','rb').read()
+r = open('$relR1','rb').read()
+nRel = struct.unpack_from('<I', r, 0)[0]
+if nRel < 1: print(f'FAIL: expected >=1 reloc site, got {nRel}'); sys.exit(1)
+# Body opcode at DISPDATA; LCONST data length follows. Walk body and
+# count cRELOC opcodes (0xF5).
+dispdata = struct.unpack_from('<H', b, 42)[0]
+length   = struct.unpack_from('<I', b, 8)[0]
+bytecnt  = struct.unpack_from('<I', b, 0)[0]
+body_op  = b[dispdata]
+if body_op != 0xF2: print(f'FAIL: body op {body_op:#x} != 0xF2'); sys.exit(1)
+lconst_len = struct.unpack_from('<I', b, dispdata+1)[0]
+post = dispdata + 1 + 4 + lconst_len
+nCreloc = 0
+while post < bytecnt:
+    op = b[post]
+    if op == 0xF5:
+        # 1 + 1 (ByteCnt) + 1 (BitShift) + 2 (OffsetPatch) + 2 (OffsetReference) = 7 bytes
+        if b[post+1] != 3: print(f'FAIL: cRELOC ByteCnt {b[post+1]} != 3'); sys.exit(1)
+        nCreloc += 1
+        post += 7
+    elif op == 0x00:
+        break
+    else:
+        print(f'FAIL: unexpected body op {op:#x} at offset {post:#x}'); sys.exit(1)
+if nCreloc != nRel:
+    print(f'FAIL: cRELOC count {nCreloc} != reloc-sidecar count {nRel}'); sys.exit(1)
+print(f'OK: {nCreloc} cRELOC opcodes match sidecar')
+" || die "cRELOC structure validation failed"
+    rm -f "$cR1" "$oR1" "$binR1" "$mapR1" "$relR1" "$omfR1"
 fi
 
 log "all smoke checks passed"

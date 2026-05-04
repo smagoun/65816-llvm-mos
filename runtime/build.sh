@@ -32,6 +32,7 @@ cc() {
 }
 
 asm "$SRC/crt0.s"
+asm "$SRC/crt0Gsos.s"
 asm "$SRC/libgcc.s"
 cc  "$SRC/libc.c"
 cc  "$SRC/strtol.c"

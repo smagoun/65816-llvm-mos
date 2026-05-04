@@ -322,9 +322,17 @@ __mulsi3:
 	; Clear running product at $e8/$ea.
 	stz	0xe8
 	stz	0xea
-	; Loop 32 times: examine LSB of multiplier, conditionally add
-	; multiplicand to product, then shift multiplier right and
-	; multiplicand left.  Use Y as a 16-bit counter (X mode = 16).
+	; Fast path: if multiplier's high half ($e2) is 0, we only
+	; need 16 loop iterations (the full 32-iter shift-out would
+	; just shift in zeros after iter 16).  Common in C code where
+	; both source operands are zext'd from i16 — e.g. `i*i` with
+	; i a `unsigned short`.  Saves ~half the multiply cycles in
+	; that case (sumOfSquares: 80000 → ~40000 cyc/call).
+	lda	0xe2
+	bne	.Lmulsi_full
+	ldy	#0x10
+	bra	.Lmulsi_loop
+.Lmulsi_full:
 	ldy	#0x20
 .Lmulsi_loop:
 	; Test bit 0 of multiplier (lo word).

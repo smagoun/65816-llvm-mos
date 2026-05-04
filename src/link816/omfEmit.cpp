@@ -1,14 +1,25 @@
-// omfEmit — wrap a flat binary in a minimal Apple IIgs OMF v2.1
-// container so GS/OS can load and execute it.
+// omfEmit — wrap a flat binary (or a multi-segment manifest from
+// link816) in an Apple IIgs OMF v2.1 container.
 //
-// Single-segment output (CODE, kind=0), no INTERSEG opcodes (multi-
-// segment output is a follow-on).  Header layout per OMF 2.1 spec:
-// 44-byte fixed header + 10-byte LOAD_NAME + 32-byte SEG_NAME, then
-// the body (DS opcode for the payload, END opcode terminator).
+// Single-segment mode (legacy): one CODE segment with KIND=0,
+// no INTERSEG opcodes, ORG=0 (loader picks bank).  Header layout
+// per OMF 2.1 spec: 44-byte fixed header + 10-byte LOAD_NAME +
+// 32-byte SEG_NAME, then the body (DS opcode for the payload,
+// END opcode terminator).
 //
-// CLI mirrors the Python tool exactly:
 //   omfEmit --input flat.bin --map flat.map --base 0x8000
 //           --entry main --output prog.omf [--name SEG]
+//
+// Multi-segment mode: read the JSON manifest emitted by
+// `link816 --manifest`, write one OMF segment per manifest entry.
+// Each segment's ORG is set to its declared base (bank-aligned)
+// so the loader places it at the exact address the linker assumed
+// when it patched intra-segment IMM24 / IMM16 relocations.  KIND
+// uses the STATIC + ABSBANK attributes to ask the loader not to
+// move segments around — necessary because all relocs were already
+// baked in at link time (no INTERSEG opcodes emitted yet).
+//
+//   omfEmit --manifest manifest.json --output prog.omf
 
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +36,14 @@ namespace {
     std::fprintf(stderr, "omfEmit: %s\n", msg.c_str());
     std::exit(1);
 }
+
+// Populated by --relocs from a link816 sidecar.  Each entry is
+// (OffsetPatch, OffsetReference) — the in-segment offset to patch
+// (3 bytes wide) and the in-segment offset of the target. Consumed
+// by emitOneSeg to write cRELOC opcodes between LCONST and END.
+} // close namespace
+std::vector<std::pair<uint16_t, uint16_t>> gReloc24Sites;
+namespace {
 
 static std::vector<uint8_t> readFile(const std::string &path) {
     std::ifstream f(path, std::ios::binary);
@@ -67,59 +86,107 @@ static void put16(std::vector<uint8_t> &v, uint16_t x) {
     v.push_back((x >> 8) & 0xFF);
 }
 
-static std::vector<uint8_t> emitOMF(const std::vector<uint8_t> &image,
-                                     uint32_t entryOffset,
-                                     const std::string &name) {
-    // Body: DS (literal data) + END.
+// Emit one OMF segment record.  Caller composes multiple records
+// back-to-back to form a multi-segment OMF file.
+//
+// `org`     : absolute load address.  0 means "loader picks" (single-
+//             segment mode).  Non-zero (typical for multi-segment)
+//             requests STATIC ABSBANK placement at that exact address.
+// `segNum`  : 1-based segment number.
+// `entryOff`: offset within this segment to the program entry point;
+//             only meaningful for the entry segment (typically 1),
+//             ignored otherwise.
+// `kind`    : OMF KIND field.  Caller picks; v1 uses 0x8800 (STATIC |
+//             ABSBANK | CODE) for multi-segment static placement, or
+//             0x0000 (CODE, dynamic) for single-segment legacy mode.
+static std::vector<uint8_t> emitOneSeg(const std::vector<uint8_t> &image,
+                                       uint32_t entryOff,
+                                       uint32_t org,
+                                       uint16_t segNum,
+                                       uint16_t kind,
+                                       const std::string &name) {
     std::vector<uint8_t> body;
     if (!image.empty()) {
-        body.push_back(0xF1);                       // DS opcode
+        // LCONST opcode 0xF2: takes a NUMLEN-byte count followed by N
+        // literal bytes. With NUMLEN=4 (standard for v2.1), the count
+        // field is 4 bytes. Verified empirically against real /SYSTEM/
+        // START on GS/OS 6.0.2: every segment uses 0xF2 + 4-byte count.
+        body.push_back(0xF2);                       // LCONST opcode
         put32(body, static_cast<uint32_t>(image.size()));
         body.insert(body.end(), image.begin(), image.end());
     }
+    // cRELOC opcodes (0xF5): one per IMM24 reloc site. Format per
+    // Merlin32's BuildOMFFile:
+    //   1B opcode (0xF5)
+    //   1B ByteCnt   (3 for IMM24)
+    //   1B BitShift  (0 = no shift)
+    //   2B OffsetPatch    (offset in segment to patch)
+    //   2B OffsetReference (in-segment offset of target)
+    // The Loader rewrites segment[OffsetPatch..OffsetPatch+2] to be
+    // (segPlacedBase + OffsetReference) at load time. This is what
+    // makes JSL/JML/STAlong/etc. with intra-segment targets work when
+    // the Loader places us at non-zero bank.
+    for (const auto &s : ::gReloc24Sites) {
+        body.push_back(0xF5);
+        body.push_back(3);                          // ByteCnt
+        body.push_back(0);                          // BitShift
+        put16(body, s.first);                       // OffsetPatch
+        put16(body, s.second);                      // OffsetReference
+    }
     body.push_back(0x00);                           // END opcode
 
-    // LOAD_NAME: 10 bytes, space-padded.
-    std::string loadName = name.substr(0, 10);
-    while (loadName.size() < 10) loadName += ' ';
-
-    // SEG_NAME: 1-byte length prefix + 31 bytes (truncated, padded with NUL).
-    std::string segNameTxt = name.substr(0, 31);
-    std::vector<uint8_t> segName;
-    segName.push_back(static_cast<uint8_t>(segNameTxt.size()));
-    for (char c : segNameTxt) segName.push_back((uint8_t)c);
-    while (segName.size() < 32) segName.push_back(0);
+    // Real OMF format (Merlin32 convention, verified GS/OS Loader-launchable):
+    //  - LABLEN = 10: both LOAD_NAME and SEG_NAME are 10 bytes wide,
+    //    space-padded. This is what Merlin32 emits and what GS/OS
+    //    Loader accepts when launching from Finder. Length-prefixed
+    //    names (LABLEN=0, what /SYSTEM/START FINDER and TOOL.SETUP
+    //    use) is documented in the OMF spec but NOT accepted by the
+    //    Loader for app launch — empirical finding: switching from
+    //    LABLEN=0 to LABLEN=10 was the key change that took our hello
+    //    from "OMF loaded but entry never JSL'd → $005C error" to
+    //    "marker $0078 = $42 set, code ran".
+    constexpr uint8_t LABLEN_VAL = 10;
+    std::vector<uint8_t> loadName(10, 0x20);        // 10 spaces
+    std::string segNameTxt = name.substr(0, 10);    // truncate to LABLEN
+    std::vector<uint8_t> segName(LABLEN_VAL, 0x20); // 10-byte field, space-padded
+    for (size_t i = 0; i < segNameTxt.size(); i++)
+        segName[i] = (uint8_t)segNameTxt[i];
 
     constexpr uint16_t DISPNAME = 44;
-    const uint16_t DISPDATA = DISPNAME + 10 + 32;
+    const uint16_t DISPDATA = static_cast<uint16_t>(
+        DISPNAME + loadName.size() + segName.size());
     const uint32_t LENGTH   = static_cast<uint32_t>(image.size());
     const uint32_t BYTECNT  = DISPDATA + static_cast<uint32_t>(body.size());
     const uint32_t RESSPC   = 0;
+    // BANKSIZE = 0x10000 — segment fits in one 64KB bank.
+    // Earlier I tried 0 (matched one decoded file) but real
+    // executable code segments use 0x10000.
     const uint32_t BANKSIZE = 0x10000;
-    const uint16_t KIND     = 0x0000;  // CODE
-    const uint32_t ORG      = 0;
     const uint32_t ALIGN    = 0;
     const uint8_t  NUMSEX   = 0;
-    const uint16_t SEGNUM   = 1;
-    const uint32_t ENTRY    = entryOffset;
 
     std::vector<uint8_t> hdr;
     put32(hdr, BYTECNT);
     put32(hdr, RESSPC);
     put32(hdr, LENGTH);
     hdr.push_back(0x00);                            // undefined
-    hdr.push_back(10);                              // LABLEN
+    hdr.push_back(LABLEN_VAL);                      // LABLEN (10 = fixed-width names)
     hdr.push_back(4);                               // NUMLEN
-    hdr.push_back(0x21);                            // VERSION 2.1
+    hdr.push_back(0x02);                            // VERSION (0x02 = OMF v2.1; 0x01 = v2.0)
+    // Earlier we used 0x21 here thinking it was BCD-encoded "2.1" —
+    // it's not.  The VERSION byte uses an enum: 0x00=v1.0, 0x01=v2.0,
+    // 0x02=v2.1.  Real GS/OS apps decoded from a system disk have
+    // 0x02 here.  GS/OS Loader rejects 0x21 with error $1102 because
+    // there's no version with that code.
     put32(hdr, BANKSIZE);
-    put16(hdr, KIND);
+    put16(hdr, kind);
     hdr.push_back(0x00); hdr.push_back(0x00);       // undefined (2 bytes)
-    put32(hdr, ORG);
+    put32(hdr, org);
     put32(hdr, ALIGN);
     hdr.push_back(NUMSEX);
     hdr.push_back(0x00);                            // undefined
-    put16(hdr, SEGNUM);
-    put32(hdr, ENTRY);
+    put16(hdr, segNum);
+    put32(hdr, entryOff);
     put16(hdr, DISPNAME);
     put16(hdr, DISPDATA);
 
@@ -131,6 +198,303 @@ static std::vector<uint8_t> emitOMF(const std::vector<uint8_t> &image,
     out.insert(out.end(), segName.begin(), segName.end());
     out.insert(out.end(), body.begin(), body.end());
     return out;
+}
+
+// Legacy single-segment wrapper.
+//
+// KIND=0x1000 (CODE | PRIV). This is what Merlin32 emits for single-
+// segment GS/OS apps and what GS/OS Loader actually launches via
+// Finder double-click. KIND=0x8000 (CODE|STATIC) was earlier hypothesis
+// based on extracting ABOUT from real FINDER, but ABOUT is a sub-
+// segment of FINDER, not a standalone app — so its KIND isn't a valid
+// model. PRIV bit signals "loaded with the rest of the app" and is the
+// reliable choice empirically validated by Merlin32-built hello.s16
+// running successfully under MAME-Lua-driven Finder launch.
+static std::vector<uint8_t> emitOMF(const std::vector<uint8_t> &image,
+                                     uint32_t entryOffset,
+                                     const std::string &name) {
+    return emitOneSeg(image, entryOffset, /*org*/0, /*segNum*/1,
+                      /*kind*/0x1000, name);
+}
+
+// Emit an ExpressLoad-able OMF wrapping a single user segment. This is
+// what real GS/OS apps look like: a `~ExpressLoad` segment as seg 1,
+// then the actual code as seg 2.
+//
+// Why we need ExpressLoad: replacing /SYSTEM/START with a single-
+// segment OMF (no ExpressLoad) makes the GS/OS Loader place our
+// segment in RAM but never JSL the entry — verified by writing a
+// marker as the first instruction of crt0Gsos and observing the
+// marker remained 0 across the entire boot.
+//
+// ExpressLoad format reverse-engineered from real /SYSTEM/START
+// (FINDER) on GS/OS 6.0.2 disk. Each ExpressLoad-able file's seg 1
+// is a `~ExpressLoad` data segment containing a load script.
+//
+// The load script (stored as the LCONST data of the ExpressLoad seg):
+//   +0..1   word     file_ref      = 0
+//   +2..3   word     reserved      = 0
+//   +4..5   word     extra         = 0  (Neil Parker's docs omit this)
+//   +6..7   word     count         = N - 2 where N = total segs
+//   +8..    8B/seg   segment list  = (N - 1) entries:
+//                       +0..1: self-rel offset to header info entry
+//                       +2..3: flags = 0
+//                       +4..7: handle = 0
+//   +Var    2B/seg   remap list    = (N - 1) words:
+//                       new segment number for old position
+//   +Var    Var/seg  header info entries:
+//                       +0..3:  data offset in file (= body op + 5)
+//                       +4..7:  data length (= seg LENGTH field)
+//                       +8..11: reloc offset in file (0 if no relocs)
+//                       +12..15: reloc length (0 if no relocs)
+//                       +16..47: header copy bytes [12..43] of the
+//                                user segment, with DISPDATA zeroed
+//                       +48..57: LOAD_NAME (10 bytes)
+//                       +58..  : SEG_NAME (length-prefixed)
+//
+// All counts use NUMLEN=4 (4-byte length on LCONST opcodes).
+static std::vector<uint8_t> emitOmfExpressLoad(
+    const std::vector<uint8_t> &image,
+    uint32_t entryOffset,
+    const std::string &userSegName) {
+
+    // Step 1: build the user segment using KIND=0x1000 (CODE|PRIV).
+    // Same KIND emitOMF uses for single-segment apps. Verified
+    // Loader-launchable via the Finder smoke path.
+    auto userSeg = emitOneSeg(image, entryOffset, /*org*/0, /*segNum*/2,
+                              /*kind*/0x1000, userSegName);
+
+    // Step 2: figure out the file offsets we'll need to bake into the
+    // load script. We don't know the ExpressLoad segment's total size
+    // yet — but we can compute it because each component is a fixed
+    // function of the user segment name length.
+    //
+    // ExpressLoad LCONST data layout (matches Merlin32 source — see
+    // BuildExpressLoadSegment in Merlin32's a65816_OMF.c):
+    //   6 bytes header (4-byte reserved DWORD + 2-byte count WORD)
+    //   8 bytes segment list (1 entry per non-ExpressLoad segment)
+    //   2 bytes remap list (1 entry per non-ExpressLoad segment)
+    //  16 bytes header info offsets (data_off, data_len, reloc_off, reloc_len)
+    //   + header_xpress: bytes [12..43] of user header (32 bytes) + LOAD_NAME (10) + SEG_NAME (1+N)
+    //   = 6 + 8 + 2 + 16 + 32 + 10 + 1 + N = 75 + N bytes
+    //
+    // KEY FIX from earlier emitter version: header is 6 bytes, NOT 8.
+    // I had written 8 bytes (file_ref WORD + reserved WORD + extra WORD +
+    // count WORD) based on misreading /SYSTEM/START's bytes. Merlin32
+    // uses (reserved DWORD + count WORD) = 6 bytes total. /SYSTEM/START
+    // has count=0 in the 6-byte interpretation which means it uses some
+    // other variant (maybe APW Express's older format), but Merlin32's
+    // format is what we know is GS/OS-loader-accepted today.
+    constexpr uint32_t HDR_SIZE = 44;
+    constexpr uint32_t LOAD_NAME_SIZE = 10;
+    constexpr uint32_t SEG_NAME_SIZE = 10;  // LABLEN=10 → fixed-width SEG_NAME
+    const uint32_t userNameLen = (uint32_t)userSegName.size();
+    const uint32_t userNameAreaSize = LOAD_NAME_SIZE + SEG_NAME_SIZE;
+
+    // ExpressLoad's own segment metrics. The name "~ExpressLoad" is 12
+    // chars and won't fit in a LABLEN=10 field, so the ExpressLoad seg
+    // uses LABLEN=0 (length-prefixed name): 1 length byte + 12 chars.
+    const std::string elName = "~ExpressLoad";
+    const uint32_t elNameAreaSize = LOAD_NAME_SIZE + 1 + (uint32_t)elName.size();
+    // header_xpress_length = (header bytes 12..43) + LOAD_NAME + SEG_NAME
+    //                     = 32 + 10 + 10 = 52 bytes
+    // Per-segment ExpressLoad data: 8 (table) + 2 (remap) + 16 (offsets) + 52 = 78 bytes
+    // Header (6 bytes) + per-segment data: 6 + 78 = 84
+    const uint32_t elDataSize = 84;
+    (void)userNameLen;  // truncated in user seg name; LABLEN=10 fixed
+    // Body size = 1 byte LCONST opcode + 4 byte length + data + 1 byte END
+    const uint32_t elBodySize = 1 + 4 + elDataSize + 1;
+    const uint32_t elSegSize = HDR_SIZE + elNameAreaSize + elBodySize;
+
+    // User segment file offsets (after ExpressLoad seg).
+    const uint32_t userSegStart = elSegSize;
+    const uint32_t userBodyOpOff = userSegStart + HDR_SIZE + userNameAreaSize;
+    const uint32_t userDataOff = userBodyOpOff + 5;  // 1 op + 4 length
+
+    // Step 3: build the ExpressLoad LCONST data.
+    std::vector<uint8_t> elData;
+    // Header (6 bytes): reserved DWORD + count WORD
+    put32(elData, 0);                              // reserved
+    put16(elData, 0);                              // count = N-2 = 0 (for 2 segs)
+
+    // Segment list (1 × 8 bytes)
+    // Self-rel offset = (header info offset within elData) - (this entry pos)
+    //                 = 16 - 6 = 10
+    constexpr uint32_t segListEntryOff = 6;
+    const uint32_t headerInfoOff = 6 + 8 + 2;       // header + segtable + remap
+    put16(elData, (uint16_t)(headerInfoOff - segListEntryOff));
+    put16(elData, 0);                              // flags
+    put32(elData, 0);                              // handle
+
+    // Remap list: old seg 1 (which would be our user seg without
+    // ExpressLoad) maps to new seg 2 (since ExpressLoad takes seg 1).
+    put16(elData, 2);
+
+    // Header info entry for the user segment.
+    put32(elData, userDataOff);                    // data offset in file
+    put32(elData, (uint32_t)image.size());         // data length
+    put32(elData, 0);                              // reloc offset (0 = no relocs)
+    put32(elData, 0);                              // reloc length
+
+    // Header copy: bytes [12..43] of user segment header, DISPDATA → 0.
+    if (userSeg.size() < HDR_SIZE) die("internal: user seg too small");
+    elData.insert(elData.end(), userSeg.begin() + 12, userSeg.begin() + HDR_SIZE);
+    // DISPDATA is at offset 42..43 of the original header; in the copy
+    // (which omits the first 12 bytes), it lands at offset 30..31.
+    elData[elData.size() - 32 + 30] = 0;
+    elData[elData.size() - 32 + 31] = 0;
+
+    // LOAD_NAME (10 bytes, space-padded — matches Merlin convention)
+    for (int i = 0; i < (int)LOAD_NAME_SIZE; i++) elData.push_back(0x20);
+    // SEG_NAME (10 bytes fixed-width, space-padded)
+    std::string truncated = userSegName.substr(0, SEG_NAME_SIZE);
+    for (size_t i = 0; i < SEG_NAME_SIZE; i++) {
+        elData.push_back(i < truncated.size() ? (uint8_t)truncated[i] : 0x20);
+    }
+
+    if (elData.size() != elDataSize)
+        die("internal: ExpressLoad data size mismatch");
+
+    // Step 4: build the ExpressLoad segment header.
+    // KIND=0x8001 (DATA|STATIC), BANKSIZE=0 (DATA segs use 0, not 0x10000).
+    std::vector<uint8_t> elHdr;
+    const uint32_t elBytecnt = HDR_SIZE + elNameAreaSize + elBodySize;
+    put32(elHdr, elBytecnt);                       // BYTECNT
+    put32(elHdr, 0);                               // RESSPC
+    put32(elHdr, elDataSize);                      // LENGTH (= LCONST data size)
+    elHdr.push_back(0);                            // undef
+    elHdr.push_back(0);                            // LABLEN
+    elHdr.push_back(4);                            // NUMLEN
+    elHdr.push_back(2);                            // VERSION (0x02 = v2.1)
+    put32(elHdr, 0);                               // BANKSIZE = 0 for DATA seg
+    put16(elHdr, 0x8001);                          // KIND = DATA|STATIC
+    elHdr.push_back(0); elHdr.push_back(0);        // undef
+    put32(elHdr, 0);                               // ORG
+    put32(elHdr, 0);                               // ALIGN
+    elHdr.push_back(0);                            // NUMSEX
+    elHdr.push_back(0);                            // undef
+    put16(elHdr, 1);                               // SEGNUM = 1
+    put32(elHdr, 0);                               // ENTRY = 0
+    put16(elHdr, (uint16_t)HDR_SIZE);              // DISPNAME = 44
+    put16(elHdr, (uint16_t)(HDR_SIZE + elNameAreaSize)); // DISPDATA
+
+    if (elHdr.size() != HDR_SIZE) die("internal: el hdr size != 44");
+
+    // Step 5: assemble the ExpressLoad segment.
+    std::vector<uint8_t> elSeg;
+    elSeg.insert(elSeg.end(), elHdr.begin(), elHdr.end());
+    for (int i = 0; i < (int)LOAD_NAME_SIZE; i++) elSeg.push_back(0);
+    elSeg.push_back((uint8_t)elName.size());
+    for (char c : elName) elSeg.push_back((uint8_t)c);
+    // Body: LCONST opcode + 4-byte length + data + END
+    elSeg.push_back(0xF2);
+    put32(elSeg, elDataSize);
+    elSeg.insert(elSeg.end(), elData.begin(), elData.end());
+    elSeg.push_back(0x00);
+
+    if (elSeg.size() != elSegSize)
+        die("internal: ExpressLoad segment size mismatch");
+
+    // Step 6: concatenate ExpressLoad + user segment.
+    std::vector<uint8_t> result;
+    result.insert(result.end(), elSeg.begin(), elSeg.end());
+    result.insert(result.end(), userSeg.begin(), userSeg.end());
+    return result;
+}
+
+// Bare-bones manifest parser.  link816's manifest is structured as
+// `{ "segments": [ { "num": N, "base": "0xHHHHHH", "size": N,
+// "image": "PATH", "entry_offset": "0xHHHH" }, ... ] }` with strict
+// formatting (one field per line, no nested whitespace tricks).  We
+// match each field with simple regex/find — good enough since we're
+// the only producer of this format.
+struct ManifestSeg {
+    uint32_t num = 0;
+    uint32_t base = 0;
+    uint32_t entryOff = 0;
+    std::string image;
+    std::string name;
+};
+
+static std::string extractStringField(const std::string &block,
+                                       const std::string &key) {
+    std::string needle = "\"" + key + "\":";
+    size_t p = block.find(needle);
+    if (p == std::string::npos) return {};
+    // Skip whitespace after the colon.  If the next non-space char
+    // isn't a quote, the value is a bare number — return empty so
+    // the caller falls through to the bare-number path (without
+    // accidentally consuming the next field's quoted string).
+    p += needle.size();
+    while (p < block.size() && std::isspace((unsigned char)block[p])) p++;
+    if (p >= block.size() || block[p] != '"') return {};
+    size_t e = block.find('"', p + 1);
+    if (e == std::string::npos) return {};
+    return block.substr(p + 1, e - p - 1);
+}
+static uint32_t extractNumberField(const std::string &block,
+                                    const std::string &key) {
+    // Number can appear bare (size: 1234) or as a hex string ("0x...").
+    std::string s = extractStringField(block, key);
+    if (!s.empty()) {
+        return static_cast<uint32_t>(std::stoul(s, nullptr, 0));
+    }
+    std::string needle = "\"" + key + "\":";
+    size_t p = block.find(needle);
+    if (p == std::string::npos) return 0;
+    p += needle.size();
+    while (p < block.size() && std::isspace((unsigned char)block[p])) p++;
+    size_t e = p;
+    while (e < block.size() &&
+           (std::isdigit((unsigned char)block[e]) ||
+            block[e] == 'x' || block[e] == 'X' ||
+            (block[e] >= 'a' && block[e] <= 'f') ||
+            (block[e] >= 'A' && block[e] <= 'F'))) e++;
+    if (e == p) return 0;
+    return static_cast<uint32_t>(std::stoul(block.substr(p, e - p),
+                                             nullptr, 0));
+}
+
+static std::vector<ManifestSeg> parseManifest(const std::string &path) {
+    std::ifstream f(path);
+    if (!f) die("cannot open '" + path + "' for reading");
+    std::string text((std::istreambuf_iterator<char>(f)),
+                      std::istreambuf_iterator<char>());
+    std::vector<ManifestSeg> segs;
+    // Find "segments": [ ... ] then split into per-segment {} blocks.
+    size_t arrStart = text.find("\"segments\"");
+    if (arrStart == std::string::npos) die("manifest missing 'segments'");
+    arrStart = text.find('[', arrStart);
+    if (arrStart == std::string::npos) die("manifest 'segments' not array");
+    size_t pos = arrStart + 1;
+    while (pos < text.size()) {
+        size_t obStart = text.find('{', pos);
+        if (obStart == std::string::npos) break;
+        // Match closing } via brace depth.
+        int depth = 1;
+        size_t obEnd = obStart + 1;
+        while (obEnd < text.size() && depth > 0) {
+            if (text[obEnd] == '{') depth++;
+            else if (text[obEnd] == '}') depth--;
+            if (depth > 0) obEnd++;
+        }
+        if (depth != 0) die("manifest segment block unterminated");
+        std::string block = text.substr(obStart, obEnd - obStart + 1);
+        ManifestSeg seg;
+        seg.num      = extractNumberField(block, "num");
+        seg.base     = extractNumberField(block, "base");
+        seg.entryOff = extractNumberField(block, "entry_offset");
+        seg.image    = extractStringField(block, "image");
+        seg.name     = extractStringField(block, "name");
+        if (seg.image.empty()) die("manifest segment missing 'image'");
+        if (seg.name.empty())  seg.name = "SEG" + std::to_string(seg.num);
+        segs.push_back(std::move(seg));
+        pos = obEnd + 1;
+        size_t closing = text.find_first_not_of(" \t\n\r,", pos);
+        if (closing != std::string::npos && text[closing] == ']') break;
+    }
+    if (segs.empty()) die("manifest has no segments");
+    return segs;
 }
 
 static uint32_t parseInt(const std::string &s) {
@@ -146,17 +510,28 @@ static uint32_t parseInt(const std::string &s) {
 static void usage(const char *argv0) {
     std::fprintf(stderr,
         "usage: %s --input FLAT --map FILE --base ADDR --entry SYM\n"
-        "           --output OMF [--name NAME]\n",
-        argv0);
+        "           --output OMF [--name NAME] [--expressload]\n"
+        "           [--relocs FILE]\n"
+        "       %s --manifest MFEST --output OMF\n"
+        "\n"
+        "  --expressload  emit ExpressLoad-able OMF (required for boot\n"
+        "                 launchers under real GS/OS Loader).\n"
+        "  --relocs FILE  read IMM24 reloc list from link816's --reloc-out\n"
+        "                 sidecar; emit cRELOC (0xF5) opcodes after LCONST\n"
+        "                 so the Loader patches intra-segment 24-bit refs\n"
+        "                 (JSL/JML/STAlong/etc.) when placing the segment.\n",
+        argv0, argv0);
     std::exit(2);
 }
 
 } // namespace
 
 int main(int argc, char **argv) {
-    std::string input, mapFile, output, entry = "main", name;
+    std::string input, mapFile, output, entry = "main", name, manifest;
+    std::string relocFile;
     uint32_t base = 0;
     bool baseSet = false;
+    bool expressload = false;
 
     int i = 1;
     while (i < argc) {
@@ -166,11 +541,70 @@ int main(int argc, char **argv) {
         else if (a == "--base") { if (++i >= argc) usage(argv[0]); base = parseInt(argv[i++]); baseSet = true; }
         else if (a == "--entry") { if (++i >= argc) usage(argv[0]); entry = argv[i++]; }
         else if (a == "--name") { if (++i >= argc) usage(argv[0]); name = argv[i++]; }
+        else if (a == "--manifest") { if (++i >= argc) usage(argv[0]); manifest = argv[i++]; }
         else if (a == "--output" || a == "-o") { if (++i >= argc) usage(argv[0]); output = argv[i++]; }
+        else if (a == "--expressload") { expressload = true; i++; }
+        else if (a == "--relocs") { if (++i >= argc) usage(argv[0]); relocFile = argv[i++]; }
         else if (a == "-h" || a == "--help") usage(argv[0]);
         else die("unknown option '" + a + "'");
     }
-    if (input.empty() || mapFile.empty() || !baseSet || output.empty())
+    if (output.empty()) usage(argv[0]);
+
+    // Load IMM24 reloc list, if provided.
+    if (!relocFile.empty()) {
+        auto raw = readFile(relocFile);
+        if (raw.size() < 4) die("--relocs file too small");
+        uint32_t cnt = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8)
+                     | ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
+        if (raw.size() != 4 + 8 * cnt)
+            die("--relocs file size mismatch: count=" + std::to_string(cnt)
+                + " expected " + std::to_string(4 + 8*cnt) + " bytes, got "
+                + std::to_string(raw.size()));
+        gReloc24Sites.reserve(cnt);
+        for (uint32_t k = 0; k < cnt; k++) {
+            size_t off = 4 + k * 8;
+            uint32_t patchOff = (uint32_t)raw[off]   | ((uint32_t)raw[off+1] << 8)
+                              | ((uint32_t)raw[off+2] << 16) | ((uint32_t)raw[off+3] << 24);
+            uint32_t offRef   = (uint32_t)raw[off+4] | ((uint32_t)raw[off+5] << 8)
+                              | ((uint32_t)raw[off+6] << 16) | ((uint32_t)raw[off+7] << 24);
+            if (patchOff > 0xFFFF || offRef > 0xFFFF)
+                die("reloc site out of 16-bit range — segment too large?");
+            gReloc24Sites.emplace_back((uint16_t)patchOff, (uint16_t)offRef);
+        }
+    }
+
+    // Multi-segment mode.
+    if (!manifest.empty()) {
+        auto segs = parseManifest(manifest);
+        std::vector<uint8_t> blob;
+        size_t totalPayload = 0;
+        for (size_t k = 0; k < segs.size(); ++k) {
+            const auto &s = segs[k];
+            auto img = readFile(s.image);
+            // Multi-segment: STATIC | ABSBANK | CODE.  STATIC tells
+            // the loader not to relocate the segment (we baked all
+            // intra-segment relocations at link time and have no
+            // INTERSEG / RELOC opcodes); ABSBANK + ORG=base pins it
+            // to a specific bank.  CODE is the default (type 0).
+            uint16_t kind = (k == 0) ? 0x8800u : 0x8800u;
+            uint32_t entryOff = (k == 0) ? s.entryOff : 0;
+            auto seg = emitOneSeg(img, entryOff, s.base,
+                                   static_cast<uint16_t>(s.num),
+                                   kind, s.name);
+            blob.insert(blob.end(), seg.begin(), seg.end());
+            totalPayload += img.size();
+        }
+        std::ofstream f(output, std::ios::binary);
+        if (!f) die("cannot open '" + output + "' for writing");
+        f.write(reinterpret_cast<const char *>(blob.data()), blob.size());
+        std::fprintf(stderr,
+            "OMF: %zu segments, %zu bytes payload -> %s (%zu bytes total)\n",
+            segs.size(), totalPayload, output.c_str(), blob.size());
+        return 0;
+    }
+
+    // Legacy single-segment mode (--input/--map/--base).
+    if (input.empty() || mapFile.empty() || !baseSet)
         usage(argv[0]);
 
     auto image = readFile(input);
@@ -193,14 +627,18 @@ int main(int argc, char **argv) {
         name = (dot == std::string::npos) ? base_n : base_n.substr(0, dot);
     }
 
-    auto blob = emitOMF(image, entryOff, name);
+    auto blob = expressload
+        ? emitOmfExpressLoad(image, entryOff, name)
+        : emitOMF(image, entryOff, name);
     std::ofstream f(output, std::ios::binary);
     if (!f) die("cannot open '" + output + "' for writing");
     f.write(reinterpret_cast<const char *>(blob.data()), blob.size());
 
     std::fprintf(stderr,
-        "OMF: 1 segment, %zu bytes payload, entry='%s' at +0x%x -> %s "
+        "OMF: %d segment%s%s, %zu bytes payload, entry='%s' at +0x%x -> %s "
         "(%zu bytes total)\n",
+        expressload ? 2 : 1, expressload ? "s" : "",
+        expressload ? " (ExpressLoad)" : "",
         image.size(), entry.c_str(), entryOff,
         output.c_str(), blob.size());
     return 0;

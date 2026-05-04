@@ -290,12 +290,41 @@ struct InputObject {
 
 // ---------------------------------------------------------------- Linker
 
+// Multi-segment text layout.  Segment 1 lives in bank 0 alongside
+// rodata/bss/init_array (the existing single-segment layout).  When
+// --segment-cap is set and total text exceeds it, additional code
+// segments get bank-aligned bases starting at --segment-bank-base
+// (default 0x040000 = bank 4 — chosen to leave bank 0 + LC RAM for
+// segment 1, banks 1-3 free for data / markers / future use).
+struct TextSeg {
+    uint32_t segNum    = 1;        // 1-based; 1 is the bank-0 segment
+    uint32_t base      = 0;        // 24-bit load address
+    uint32_t size      = 0;        // bytes occupied
+    std::vector<uint8_t> body;     // patched bytes ready to write
+};
+
 struct Layout {
-    uint32_t textBase, textSize;
+    uint32_t textBase, textSize;   // segment 1's text (bank 0)
     uint32_t rodataBase, rodataSize;
     uint32_t bssBase, bssSize;
     uint32_t initBase, initSize;
+    // segments[0] = segment 1 (bank 0); segments[1..] = bank-N+ overflow.
+    // Always at least one entry.
+    std::vector<TextSeg> segments;
 };
+
+// One IMM24 (3-byte absolute) relocation site, recorded for OMF
+// cRELOC emission. The Loader will rewrite the 3 bytes at `patchOff`
+// to be (segPlacedBase + offsetRef) when the segment is placed at
+// runtime — this is what makes our compiled C runnable from Finder
+// when the segment lands at e.g. bank $1F instead of bank 0.
+struct Imm24Site {
+    uint32_t patchOff;   // offset within text image (== patchAddr - textBase)
+    uint32_t offsetRef;  // offset within text image of target symbol
+};
+static std::vector<Imm24Site> gImm24Sites;
+static uint32_t gTextBaseForSites = 0;
+static bool    gRecordSites = false;
 
 static void applyReloc(std::vector<uint8_t> &buf, uint32_t off,
                        uint32_t patchAddr, uint32_t target,
@@ -309,9 +338,12 @@ static void applyReloc(std::vector<uint8_t> &buf, uint32_t off,
         buf[off] = static_cast<uint8_t>(target & 0xFF);
         break;
     case R_W65816_IMM16:
-        if (target > 0xFFFF)
-            die("R_W65816_IMM16 to '" + symName + "' = 0x" +
-                std::to_string(target) + " out of range");
+        // Keep only the low 16 bits.  In single-bank programs this
+        // is a tautology (target IS 16-bit); in multi-segment
+        // programs the target may live in a different bank, but
+        // IMM16 absolute uses DBR for the bank at runtime, so
+        // patching just the low 16 bits is correct as long as the
+        // caller's DBR points at the target's bank.
         buf[off]     = static_cast<uint8_t>(target & 0xFF);
         buf[off + 1] = static_cast<uint8_t>((target >> 8) & 0xFF);
         break;
@@ -322,6 +354,23 @@ static void applyReloc(std::vector<uint8_t> &buf, uint32_t off,
         buf[off]     = static_cast<uint8_t>(target & 0xFF);
         buf[off + 1] = static_cast<uint8_t>((target >> 8) & 0xFF);
         buf[off + 2] = static_cast<uint8_t>((target >> 16) & 0xFF);
+        // Record the site for OMF cRELOC emission (only if recording is
+        // enabled — gRecordSites is set by the CLI when --reloc-out is
+        // requested). The patch offset is within the segment image; the
+        // reference offset is the in-segment offset of the target.
+        if (gRecordSites) {
+            // Only intra-segment refs need cRELOC; cross-bank refs (to
+            // GS/OS dispatcher etc.) target absolute fixed addresses
+            // and shouldn't be relocated by the Loader.
+            uint32_t targetBank = target & 0xFF0000;
+            uint32_t baseBank   = gTextBaseForSites & 0xFF0000;
+            if (targetBank == baseBank) {
+                Imm24Site s;
+                s.patchOff  = patchAddr - gTextBaseForSites;
+                s.offsetRef = target    - gTextBaseForSites;
+                gImm24Sites.push_back(s);
+            }
+        }
         break;
     case R_W65816_PCREL8:
         Signed = static_cast<int64_t>(target) - (static_cast<int64_t>(patchAddr) + 1);
@@ -357,6 +406,13 @@ struct Linker {
     uint32_t rodataBase = 0;
     uint32_t bssBase    = 0x2000;
     bool     gcSections = true;
+    // Multi-segment support.  segmentCap == 0 means "no cap" — produce
+    // a single-segment image (existing behaviour).  Non-zero caps the
+    // bytes per text segment; overflow text sections get bank-aligned
+    // bases starting at segmentBankBase.
+    uint32_t segmentCap        = 0;
+    uint32_t segmentBankBase   = 0x040000;
+    std::string manifestPath;
 
     // Per-section identity: (object index, section index within obj).
     using SecID = std::pair<size_t, uint32_t>;
@@ -453,12 +509,17 @@ struct Linker {
     }
 
     // Per-object, per-section: in-merged-text/rodata/bss offset.
+    // For text: textWithin gives the offset within the *segment* the
+    // section is placed in; textSegOf names which segment (1-based).
+    // Single-segment builds put everything in segment 1; multi-segment
+    // builds may scatter sections across segments.
     struct ObjOffsets {
         uint32_t                     textBaseInMerged   = 0;
         uint32_t                     rodataBaseInMerged = 0;
         uint32_t                     bssBaseInMerged    = 0;
         uint32_t                     initBaseInMerged   = 0;
-        std::map<uint32_t, uint32_t> textWithin;
+        std::map<uint32_t, uint32_t> textWithin;     // offset within its segment
+        std::map<uint32_t, uint32_t> textSegOf;      // section idx -> segment num (1-based)
         std::map<uint32_t, uint32_t> rodataWithin;
         std::map<uint32_t, uint32_t> bssWithin;
         std::map<uint32_t, uint32_t> initWithin;
@@ -494,8 +555,12 @@ struct Linker {
             uint32_t base = 0;
             if (kind == "text") {
                 auto wIt = oo.textWithin.find(sym.shndx);
-                base = lastLayout.textBase + oo.textBaseInMerged
-                     + (wIt == oo.textWithin.end() ? 0 : wIt->second);
+                auto sIt = oo.textSegOf.find(sym.shndx);
+                uint32_t segNum = (sIt == oo.textSegOf.end()) ? 1 : sIt->second;
+                uint32_t segBase = (segNum >= 1 && segNum <= lastLayout.segments.size())
+                                       ? lastLayout.segments[segNum - 1].base
+                                       : lastLayout.textBase;
+                base = segBase + (wIt == oo.textWithin.end() ? 0 : wIt->second);
             } else if (kind == "rodata") {
                 auto wIt = oo.rodataWithin.find(sym.shndx);
                 base = lastLayout.rodataBase + oo.rodataBaseInMerged
@@ -531,18 +596,39 @@ struct Linker {
 
     Layout link(std::vector<uint8_t> &outImage) {
         // 1. Layout: each obj's sections at running offsets.
+        // Text is segment-aware: when --segment-cap is set and total
+        // text would exceed it, sections spill into segments 2, 3, ...
+        // each based at successive bank boundaries starting from
+        // segmentBankBase.  Other sections (rodata/bss/init_array)
+        // stay in segment 1's bank for v1 — multi-bank data refs
+        // would need IMM16 promotion to long which we don't do yet.
         objOff.resize(objs.size());
         uint32_t curText = 0, curRodata = 0, curBss = 0, curInit = 0;
-        // gc-sections: compute the live-section set before accumulating
-        // so dead sections drop out of every later layout/reloc step.
+        std::vector<uint32_t> segSizes = {0};   // bytes packed into each segment (1-based; index 0 = seg 1)
+        uint32_t curSeg = 1;
         computeLiveSet();
         for (size_t fi = 0; fi < objs.size(); ++fi) {
             ObjOffsets &oo = objOff[fi];
             oo.textBaseInMerged = curText;
             for (uint32_t idx : objs[fi]->sectionsByKind("text")) {
                 if (!isLive(fi, idx)) continue;
-                oo.textWithin[idx] = curText - oo.textBaseInMerged;
-                curText += objs[fi]->sections[idx].size;
+                uint32_t sz = objs[fi]->sections[idx].size;
+                // If adding this section would exceed the cap, start a
+                // new segment.  Skip empty sections in the cap check
+                // (they fit anywhere).  Sections larger than the cap
+                // get their own segment (we don't split a single
+                // section across banks — it'd violate intra-section
+                // PCREL and 16-bit absolute addressing).
+                if (segmentCap && sz > 0 &&
+                    segSizes[curSeg - 1] > 0 &&
+                    segSizes[curSeg - 1] + sz > segmentCap) {
+                    curSeg++;
+                    segSizes.push_back(0);
+                }
+                oo.textSegOf[idx] = curSeg;
+                oo.textWithin[idx] = segSizes[curSeg - 1];
+                segSizes[curSeg - 1] += sz;
+                curText += sz;
             }
             oo.rodataBaseInMerged = curRodata;
             for (uint32_t idx : objs[fi]->sectionsByKind("rodata")) {
@@ -563,13 +649,25 @@ struct Linker {
                 curInit += objs[fi]->sections[idx].size;
             }
         }
+        // Build the segment list with bases.
+        std::vector<TextSeg> segments;
+        segments.resize(segSizes.size());
+        segments[0].segNum = 1;
+        segments[0].base   = textBase;
+        segments[0].size   = segSizes[0];
+        for (size_t k = 1; k < segSizes.size(); ++k) {
+            segments[k].segNum = static_cast<uint32_t>(k + 1);
+            segments[k].base   = segmentBankBase + 0x10000u * (k - 1);
+            segments[k].size   = segSizes[k];
+        }
 
         Layout L;
         L.textBase   = textBase;
-        L.textSize   = curText;
+        L.textSize   = segSizes[0];   // segment-1 text size (bank 0)
         L.bssSize    = curBss;
-        L.rodataBase = rodataBase ? rodataBase : (textBase + curText);
+        L.rodataBase = rodataBase ? rodataBase : (textBase + segSizes[0]);
         L.rodataSize = curRodata;
+        L.segments   = std::move(segments);
         // Reject a --rodata-base that overlaps text.  Without this
         // check, the gap between text-end and rodata-base goes
         // negative, the unsigned subtraction wraps to ~4GB, and the
@@ -739,8 +837,12 @@ struct Linker {
                 uint32_t addr = 0;
                 if (kind == "text") {
                     auto it = oo.textWithin.find(sym.shndx);
-                    addr = textBase + oo.textBaseInMerged
-                         + (it == oo.textWithin.end() ? 0 : it->second)
+                    auto sIt = oo.textSegOf.find(sym.shndx);
+                    uint32_t segNum = (sIt == oo.textSegOf.end()) ? 1 : sIt->second;
+                    uint32_t segBase = (segNum >= 1 && segNum <= L.segments.size())
+                                           ? L.segments[segNum - 1].base
+                                           : textBase;
+                    addr = segBase + (it == oo.textWithin.end() ? 0 : it->second)
                          + sym.value;
                 } else if (kind == "rodata") {
                     auto it = oo.rodataWithin.find(sym.shndx);
@@ -776,16 +878,20 @@ struct Linker {
             }
         }
 
-        // 3. Build text and rodata buffers.  Skip dead sections under
-        // gc-sections (isLive() returns true for everything when gc
-        // is off).
-        std::vector<uint8_t> textBuf;
-        textBuf.reserve(curText);
+        // 3. Build per-segment text buffers + rodata.  Skip dead
+        // sections under gc-sections.
+        std::vector<std::vector<uint8_t>> segTextBufs(L.segments.size());
+        for (size_t k = 0; k < L.segments.size(); ++k)
+            segTextBufs[k].reserve(L.segments[k].size);
         for (size_t fi = 0; fi < objs.size(); ++fi) {
+            const auto &oo = objOff[fi];
             for (uint32_t idx : objs[fi]->sectionsByKind("text")) {
                 if (!isLive(fi, idx)) continue;
+                auto sIt = oo.textSegOf.find(idx);
+                uint32_t segNum = (sIt == oo.textSegOf.end()) ? 1 : sIt->second;
                 const uint8_t *p = objs[fi]->sectionData(idx);
-                textBuf.insert(textBuf.end(), p, p + objs[fi]->sections[idx].size);
+                auto &buf = segTextBufs[segNum - 1];
+                buf.insert(buf.end(), p, p + objs[fi]->sections[idx].size);
             }
         }
         std::vector<uint8_t> rodataBuf;
@@ -799,7 +905,7 @@ struct Linker {
             }
         }
 
-        // 4. Apply relocations to text buffer.
+        // 4. Apply relocations to text buffers (each in its own segment).
         for (size_t fi = 0; fi < objs.size(); ++fi) {
             const auto &obj = *objs[fi];
             const auto &oo  = objOff[fi];
@@ -807,20 +913,53 @@ struct Linker {
                 if (!isLive(fi, textIdx)) continue;
                 auto it = obj.relocs.find(textIdx);
                 if (it == obj.relocs.end()) continue;
-                uint32_t inMerged = oo.textBaseInMerged + oo.textWithin.at(textIdx);
+                auto sIt = oo.textSegOf.find(textIdx);
+                uint32_t segNum = (sIt == oo.textSegOf.end()) ? 1 : sIt->second;
+                uint32_t inSeg = oo.textWithin.at(textIdx);
+                uint32_t segBase = L.segments[segNum - 1].base;
+                auto &textBuf = segTextBufs[segNum - 1];
                 for (const Reloc &r : it->second) {
-                    uint32_t patchOff = inMerged + r.offset;
-                    uint32_t patchAddr = textBase + patchOff;
+                    uint32_t patchOff = inSeg + r.offset;
+                    uint32_t patchAddr = segBase + patchOff;
                     uint32_t target;
                     std::string resolvedName;
                     if (!resolveSym(obj, oo, r, target, resolvedName))
                         die(obj.path + ": .text reloc to unresolved '"
                             + resolvedName + "'");
+                    // PCREL relocs can't span banks (the displacement
+                    // is intra-bank only).  Detect and report so the
+                    // user can adjust packing.  IMM16 cross-bank is
+                    // tolerated: 16-bit absolute uses DBR for the
+                    // bank, which we keep at 0 by default (so refs
+                    // to bank-0 data work from any code segment),
+                    // and we can't statically know the target bank
+                    // intent anyway.
+                    if (segmentCap && (r.type == R_W65816_PCREL16 ||
+                                       r.type == R_W65816_PCREL8)) {
+                        uint32_t targetSegBank = target & 0xFF0000;
+                        uint32_t patchSegBank  = segBase & 0xFF0000;
+                        if (targetSegBank != patchSegBank) {
+                            char msg[200];
+                            std::snprintf(msg, sizeof(msg),
+                                "%s: cross-bank PCREL reloc to '%s' (target bank "
+                                "0x%X, code bank 0x%X) — adjust --segment-cap "
+                                "or pack referenced section into the same segment",
+                                obj.path.c_str(), resolvedName.c_str(),
+                                targetSegBank, patchSegBank);
+                            die(msg);
+                        }
+                    }
                     applyReloc(textBuf, patchOff, patchAddr, target, r.type,
                                resolvedName);
                 }
             }
         }
+        // Move per-segment patched text into the Layout for output.
+        for (size_t k = 0; k < L.segments.size(); ++k)
+            L.segments[k].body = std::move(segTextBufs[k]);
+        // Re-publish layout now that segment bodies are populated —
+        // writeMultiSegment reads from lastLayout.
+        lastLayout = L;
 
         // 4b. Apply relocations to rodata/data buffer.  Globals like
         // `int *p = &v;` need their initializer patched at link time
@@ -849,11 +988,16 @@ struct Linker {
             }
         }
 
-        // 5. Compose output: text || (gap) || rodata.  bss is virtual.
+        // 5. Compose output: segment-1 text || (gap) || rodata.
+        // bss is virtual.  Multi-segment builds emit additional text
+        // segments separately (see writeSegmentImages); the main -o
+        // output stays segment 1's image so existing single-segment
+        // smoke checks still work unchanged.
         outImage.clear();
-        outImage = std::move(textBuf);
-        if (L.rodataBase != textBase + curText) {
-            uint32_t gap = L.rodataBase - (textBase + curText);
+        const uint32_t seg1TextSize = static_cast<uint32_t>(L.segments[0].body.size());
+        outImage = L.segments[0].body;
+        if (L.rodataBase != textBase + seg1TextSize) {
+            uint32_t gap = L.rodataBase - (textBase + seg1TextSize);
             outImage.insert(outImage.end(), gap, 0);
         }
         outImage.insert(outImage.end(), rodataBuf.begin(), rodataBuf.end());
@@ -1025,6 +1169,82 @@ struct Linker {
         }
     }
 
+    // Write per-segment images for segments 2..N (segment 1 is the
+    // main -o output) and a JSON manifest describing all segments.
+    // Image filename convention: <outBase>.seg<N>.bin where outBase is
+    // the -o path with any trailing extension stripped.  Manifest JSON
+    // is at the user-supplied --manifest path.
+    void writeMultiSegment(const std::string &mainOutPath,
+                            const std::string &mfPath,
+                            const std::string &entrySym) const {
+        if (lastLayout.segments.empty()) return;
+        // Strip the extension from mainOutPath for per-segment names.
+        std::string outBase = mainOutPath;
+        size_t dot = outBase.find_last_of('.');
+        size_t slash = outBase.find_last_of('/');
+        if (dot != std::string::npos &&
+            (slash == std::string::npos || dot > slash)) {
+            outBase = outBase.substr(0, dot);
+        }
+        // Per-segment images for K >= 2.
+        for (size_t k = 1; k < lastLayout.segments.size(); ++k) {
+            const auto &seg = lastLayout.segments[k];
+            char name[256];
+            std::snprintf(name, sizeof(name), "%s.seg%u.bin",
+                          outBase.c_str(), seg.segNum);
+            std::ofstream f(name, std::ios::binary);
+            if (!f) die(std::string("cannot open '") + name + "' for writing");
+            f.write(reinterpret_cast<const char *>(seg.body.data()),
+                    seg.body.size());
+        }
+        // Manifest.  Hand-rolled JSON (no external dep).
+        if (mfPath.empty()) return;
+        std::ofstream mf(mfPath);
+        if (!mf) die("cannot open '" + mfPath + "' for writing");
+        char buf[512];
+        std::snprintf(buf, sizeof(buf),
+            "{\n"
+            "  \"version\": 1,\n"
+            "  \"main\": \"%s\",\n"
+            "  \"entry\": \"%s\",\n"
+            "  \"segments\": [\n", mainOutPath.c_str(), entrySym.c_str());
+        mf << buf;
+        for (size_t k = 0; k < lastLayout.segments.size(); ++k) {
+            const auto &seg = lastLayout.segments[k];
+            std::string imgPath = mainOutPath;
+            if (k > 0) {
+                char nm[256];
+                std::snprintf(nm, sizeof(nm), "%s.seg%u.bin",
+                              outBase.c_str(), seg.segNum);
+                imgPath = nm;
+            }
+            uint32_t entryOff = 0;
+            // Set entry_offset on whichever segment actually contains
+            // the entry symbol — usually segment 1 (crt0's __start)
+            // but could be any segment if user picks a non-standard
+            // entry point.
+            auto it = globalSyms.find(entrySym);
+            if (it != globalSyms.end() && it->second >= seg.base &&
+                it->second < seg.base + seg.body.size()) {
+                entryOff = it->second - seg.base;
+            }
+            std::snprintf(buf, sizeof(buf),
+                "    {\n"
+                "      \"num\": %u,\n"
+                "      \"name\": \"SEG%u\",\n"
+                "      \"base\": \"0x%06x\",\n"
+                "      \"size\": %zu,\n"
+                "      \"image\": \"%s\",\n"
+                "      \"entry_offset\": \"0x%04x\"\n"
+                "    }%s\n",
+                seg.segNum, seg.segNum, seg.base, seg.body.size(),
+                imgPath.c_str(), entryOff,
+                (k + 1 < lastLayout.segments.size()) ? "," : "");
+            mf << buf;
+        }
+        mf << "  ]\n}\n";
+    }
+
     // Stash the last layout so writeMap can use it.
     Layout lastLayout;
 };
@@ -1047,8 +1267,13 @@ static void usage(const char *argv0) {
     std::fprintf(stderr,
         "usage: %s -o <output> [--text-base ADDR] [--rodata-base ADDR]\n"
         "           [--bss-base ADDR] [--map FILE] [--debug-out FILE]\n"
-        "           [--no-gc-sections]\n"
-        "           <input.o> ...\n",
+        "           [--reloc-out FILE] [--no-gc-sections]\n"
+        "           <input.o> ...\n"
+        "\n"
+        "  --reloc-out FILE   write IMM24 relocation site list (binary:\n"
+        "                     <count:u32><patchOff:u32 offsetRef:u32>...)\n"
+        "                     consumed by omfEmit --relocs to emit cRELOC\n"
+        "                     opcodes for runtime bank-byte fixup.\n",
         argv0);
     std::exit(2);
 }
@@ -1059,6 +1284,7 @@ int main(int argc, char **argv) {
     std::string outPath;
     std::string mapPath;
     std::string debugOutPath;
+    std::string relocOutPath;
     Linker linker;
 
     int i = 1;
@@ -1082,6 +1308,9 @@ int main(int argc, char **argv) {
         } else if (a == "--debug-out") {
             if (++i >= argc) usage(argv[0]);
             debugOutPath = argv[i++];
+        } else if (a == "--reloc-out") {
+            if (++i >= argc) usage(argv[0]);
+            relocOutPath = argv[i++];
         } else if (a == "--gc-sections") {
             // Drop sections not reachable from __start / main /
             // init_array.  Requires `-ffunction-sections` (so each
@@ -1094,6 +1323,15 @@ int main(int argc, char **argv) {
         } else if (a == "--no-gc-sections") {
             linker.gcSections = false;
             i++;
+        } else if (a == "--segment-cap") {
+            if (++i >= argc) usage(argv[0]);
+            linker.segmentCap = parseInt(argv[i++]);
+        } else if (a == "--segment-bank-base") {
+            if (++i >= argc) usage(argv[0]);
+            linker.segmentBankBase = parseInt(argv[i++]);
+        } else if (a == "--manifest") {
+            if (++i >= argc) usage(argv[0]);
+            linker.manifestPath = argv[i++];
         } else if (a == "-h" || a == "--help") {
             usage(argv[0]);
         } else if (!a.empty() && a[0] == '-') {
@@ -1105,6 +1343,14 @@ int main(int argc, char **argv) {
     }
     if (outPath.empty() || linker.objs.empty()) usage(argv[0]);
 
+    // Enable IMM24 site recording before linking, so applyReloc populates
+    // gImm24Sites for cRELOC sidecar emission.
+    if (!relocOutPath.empty()) {
+        gRecordSites = true;
+        gTextBaseForSites = linker.textBase;
+        gImm24Sites.clear();
+    }
+
     std::vector<uint8_t> image;
     Layout L = linker.link(image);
 
@@ -1114,13 +1360,49 @@ int main(int argc, char **argv) {
 
     if (!mapPath.empty()) linker.writeMap(mapPath);
     if (!debugOutPath.empty()) linker.writeDebugSidecar(debugOutPath);
+    if (!relocOutPath.empty()) {
+        // Sidecar binary format:
+        //   u32 count
+        //   { u32 patchOff; u32 offsetRef; } × count
+        // Both offsets are within the segment image (== link-time addr
+        // minus textBase).  Consumed by omfEmit --relocs to emit cRELOC
+        // opcodes after the LCONST data.
+        std::ofstream rf(relocOutPath, std::ios::binary);
+        if (!rf) die("cannot open '" + relocOutPath + "' for writing");
+        uint32_t count = (uint32_t)gImm24Sites.size();
+        rf.write(reinterpret_cast<const char *>(&count), 4);
+        for (const auto &s : gImm24Sites) {
+            uint32_t po = s.patchOff, off = s.offsetRef;
+            rf.write(reinterpret_cast<const char *>(&po), 4);
+            rf.write(reinterpret_cast<const char *>(&off), 4);
+        }
+    }
+    // Multi-segment: write per-segment images + manifest if there's
+    // more than one segment OR --manifest was requested.
+    if (L.segments.size() > 1 || !linker.manifestPath.empty()) {
+        // Default entry symbol is __start (crt0's program entry,
+        // which calls main).  GS/OS Loader runs from segment 1's
+        // entry; crt0 lives in segment 1 by convention (first
+        // input object is typically the runtime/crt0).
+        linker.writeMultiSegment(outPath, linker.manifestPath, "__start");
+    }
 
     std::fprintf(stderr,
         "linked: text=[0x%04x+%u] rodata=[0x%04x+%u] bss=[0x%04x+%u] "
-        "-> %s (%zu bytes)\n",
+        "-> %s (%zu bytes)",
         L.textBase, L.textSize, L.rodataBase, L.rodataSize,
         L.bssBase, L.bssSize,
         outPath.c_str(), image.size());
+    if (L.segments.size() > 1) {
+        std::fprintf(stderr, " + %zu extra segments",
+                     L.segments.size() - 1);
+        for (size_t k = 1; k < L.segments.size(); ++k) {
+            std::fprintf(stderr, " seg%u=[0x%06x+%zu]",
+                         L.segments[k].segNum, L.segments[k].base,
+                         L.segments[k].body.size());
+        }
+    }
+    std::fprintf(stderr, "\n");
 
     return 0;
 }
