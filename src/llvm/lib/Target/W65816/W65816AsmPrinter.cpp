@@ -682,7 +682,8 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     EmitToStreamer(*OutStreamer, Op);
     return;
   }
-  case W65816::JSLpseudo: {
+  case W65816::JSLpseudo:
+  case W65816::JSLpseudo32: {
     MCInst Jsl;
     Jsl.setOpcode(W65816::JSL_Long);
     Jsl.addOperand(lowerOperand(MI->getOperand(0), MCInstLowering));

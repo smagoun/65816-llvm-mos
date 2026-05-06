@@ -733,7 +733,8 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
       case W65816::PHK:
       case W65816::TCS: case W65816::TXS:
       case W65816::TCD:
-      case W65816::JSLpseudo: case W65816::JSL_Long:
+      case W65816::JSLpseudo: case W65816::JSLpseudo32:
+      case W65816::JSL_Long:
       case W65816::JSR_Abs:
       case W65816::JMP_Abs:
       case W65816::BRA:

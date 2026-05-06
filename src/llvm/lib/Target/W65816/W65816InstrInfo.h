@@ -94,6 +94,24 @@ public:
   // (corrupting the return address, observed for `int eval(int a,
   // int b, int c) { return a*b + c; }` under fast regalloc).
   int getSPAdjust(const MachineInstr &MI) const override;
+
+  // Branch-control hooks — minimal stubs that opt our blocks out of
+  // BranchFolder's tail-merging pass.  Return "unanalyzable" from
+  // analyzeBranch so BranchFolder leaves the block alone; the empty
+  // remove/insertBranch stubs are required by the contract but never
+  // actually invoked in the unanalyzable path.  Pre-ptr32 the smoke
+  // never hit BranchFolder via this entry; under ptr32 it does
+  // (multi-pattern test at smoke #7).
+  bool analyzeBranch(MachineBasicBlock &MBB, MachineBasicBlock *&TBB,
+                     MachineBasicBlock *&FBB,
+                     SmallVectorImpl<MachineOperand> &Cond,
+                     bool AllowModify) const override;
+  unsigned removeBranch(MachineBasicBlock &MBB,
+                        int *BytesRemoved = nullptr) const override;
+  unsigned insertBranch(MachineBasicBlock &MBB, MachineBasicBlock *TBB,
+                        MachineBasicBlock *FBB,
+                        ArrayRef<MachineOperand> Cond, const DebugLoc &DL,
+                        int *BytesAdded = nullptr) const override;
 };
 
 } // namespace llvm

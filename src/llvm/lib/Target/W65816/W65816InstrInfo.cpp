@@ -399,6 +399,37 @@ int W65816InstrInfo::getSPAdjust(const MachineInstr &MI) const {
   return TargetInstrInfo::getSPAdjust(MI);
 }
 
+bool W65816InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
+                                    MachineBasicBlock *&TBB,
+                                    MachineBasicBlock *&FBB,
+                                    SmallVectorImpl<MachineOperand> &Cond,
+                                    bool AllowModify) const {
+  // Return "unanalyzable" — we don't decode our BR_CC pseudos here.
+  // BranchFolder treats a true return as "leave this block alone",
+  // which avoids the default insertBranch llvm_unreachable.
+  return true;
+}
+
+unsigned W65816InstrInfo::removeBranch(MachineBasicBlock &MBB,
+                                       int *BytesRemoved) const {
+  if (BytesRemoved)
+    *BytesRemoved = 0;
+  return 0;
+}
+
+unsigned W65816InstrInfo::insertBranch(MachineBasicBlock &MBB,
+                                       MachineBasicBlock *TBB,
+                                       MachineBasicBlock *FBB,
+                                       ArrayRef<MachineOperand> Cond,
+                                       const DebugLoc &DL,
+                                       int *BytesAdded) const {
+  // Should not be called: analyzeBranch returns true so BranchFolder
+  // treats blocks as unanalyzable and never asks us to insert.
+  if (BytesAdded)
+    *BytesAdded = 0;
+  return 0;
+}
+
 unsigned W65816InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   // Meta-instructions emit nothing — PHI nodes get eliminated, COPY
   // gets lowered to TXA/TYA/TAY/TAX or LDA/STA, KILL/IMPLICIT_DEF/
@@ -456,6 +487,7 @@ unsigned W65816InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
     return 1;
   // JSLpseudo: jsl is 4 bytes.
   case W65816::JSLpseudo:
+  case W65816::JSLpseudo32:
     return 4;
   default:
     break;

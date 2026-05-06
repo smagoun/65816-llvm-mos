@@ -16,6 +16,7 @@
 #include "W65816.h"
 #include "W65816FrameLowering.h"
 #include "W65816InstrInfo.h"
+#include "W65816MachineFunctionInfo.h"
 #include "W65816Subtarget.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
@@ -24,6 +25,190 @@
 #include "llvm/Support/ErrorHandling.h"
 
 using namespace llvm;
+
+// IMG slot DP addresses for STAfi's IMG-source path.
+static int imgRegToDP(Register R) {
+  switch (R) {
+  case W65816::IMG0:  return 0xD0;
+  case W65816::IMG1:  return 0xD2;
+  case W65816::IMG2:  return 0xD4;
+  case W65816::IMG3:  return 0xD6;
+  case W65816::IMG4:  return 0xD8;
+  case W65816::IMG5:  return 0xDA;
+  case W65816::IMG6:  return 0xDC;
+  case W65816::IMG7:  return 0xDE;
+  case W65816::IMG8:  return 0xC0;
+  case W65816::IMG9:  return 0xC2;
+  case W65816::IMG10: return 0xC4;
+  case W65816::IMG11: return 0xC6;
+  case W65816::IMG12: return 0xC8;
+  case W65816::IMG13: return 0xCA;
+  case W65816::IMG14: return 0xCC;
+  case W65816::IMG15: return 0xCE;
+  default: return -1;
+  }
+}
+
+// Far FI elim via DP frame-pointer ($F6/$F7).  Called when an FI's
+// effective offset exceeds 0xFF and the function reserved an FP at
+// prologue time (StackSize > 200).  Stack is always bank 0, so
+// `(F6),Y` (16-bit DP-indirect, Y-indexed, bank-0 result) is correct.
+//
+// Common skeleton (varies per opcode):
+//   PHY; LDY #FPOff; <op via ($F6),Y>; PLY
+// PHY/PLY balance, so subsequent `,S` accesses stay accurate.  PLY
+// preserves C (only N/Z), so multi-precision carry chains survive
+// the load-via-Y.
+static bool expandFarFI(MachineInstr &MI, int FPOff,
+                        const W65816InstrInfo &TII) {
+  MachineBasicBlock &MBB = *MI.getParent();
+  MachineBasicBlock::iterator II = MI.getIterator();
+  DebugLoc DL = MI.getDebugLoc();
+  unsigned Opc = MI.getOpcode();
+
+  switch (Opc) {
+  case W65816::LDAfi: {
+    Register Dst = MI.getOperand(0).getReg();
+    BuildMI(MBB, II, DL, TII.get(W65816::PHY))
+        .addReg(W65816::Y, RegState::Implicit);
+    BuildMI(MBB, II, DL, TII.get(W65816::LDY_Imm16))
+        .addImm(FPOff)
+        .addReg(W65816::Y, RegState::ImplicitDefine);
+    BuildMI(MBB, II, DL, TII.get(W65816::LDA_DPIndY))
+        .addImm(0xF6)
+        .addReg(W65816::A, RegState::ImplicitDefine)
+        .addReg(W65816::Y, RegState::Implicit);
+    BuildMI(MBB, II, DL, TII.get(W65816::PLY))
+        .addReg(W65816::Y, RegState::ImplicitDefine);
+    if (Dst == W65816::X)
+      BuildMI(MBB, II, DL, TII.get(W65816::TAX));
+    else if (Dst == W65816::Y)
+      BuildMI(MBB, II, DL, TII.get(W65816::TAY));
+    return true;
+  }
+  case W65816::STAfi: {
+    Register Src = MI.getOperand(0).getReg();
+    int srcDP = imgRegToDP(Src);
+    if (srcDP >= 0)
+      BuildMI(MBB, II, DL, TII.get(W65816::LDA_DP)).addImm(srcDP);
+    BuildMI(MBB, II, DL, TII.get(W65816::PHY))
+        .addReg(W65816::Y, RegState::Implicit);
+    BuildMI(MBB, II, DL, TII.get(W65816::LDY_Imm16)).addImm(FPOff);
+    BuildMI(MBB, II, DL, TII.get(W65816::STA_DPIndY))
+        .addImm(0xF6)
+        .addReg(W65816::A, RegState::Implicit)
+        .addReg(W65816::Y, RegState::Implicit);
+    BuildMI(MBB, II, DL, TII.get(W65816::PLY));
+    return true;
+  }
+  case W65816::STA8fi: {
+    BuildMI(MBB, II, DL, TII.get(W65816::SEP)).addImm(0x20)
+        .addReg(W65816::P, RegState::ImplicitDefine);
+    BuildMI(MBB, II, DL, TII.get(W65816::PHY))
+        .addReg(W65816::Y, RegState::Implicit);
+    BuildMI(MBB, II, DL, TII.get(W65816::LDY_Imm16)).addImm(FPOff);
+    BuildMI(MBB, II, DL, TII.get(W65816::STA_DPIndY))
+        .addImm(0xF6)
+        .addReg(W65816::A, RegState::Implicit);
+    BuildMI(MBB, II, DL, TII.get(W65816::PLY));
+    BuildMI(MBB, II, DL, TII.get(W65816::REP)).addImm(0x20)
+        .addReg(W65816::P, RegState::ImplicitDefine);
+    return true;
+  }
+  case W65816::ADCfi:
+  case W65816::ADCEfi:
+  case W65816::ANDfi:
+  case W65816::ORAfi:
+  case W65816::EORfi: {
+    // Commutative (or chained): A op M.  Save A to $E2, load M to A
+    // via (F6),Y, then op against saved A.  Order matters: PLY must
+    // come BEFORE the final op so PLY's N/Z clobber doesn't hide the
+    // op's flags from a downstream consumer.
+    BuildMI(MBB, II, DL, TII.get(W65816::STA_DP)).addImm(0xE2)
+        .addReg(W65816::A, RegState::Implicit);
+    BuildMI(MBB, II, DL, TII.get(W65816::PHY))
+        .addReg(W65816::Y, RegState::Implicit);
+    BuildMI(MBB, II, DL, TII.get(W65816::LDY_Imm16)).addImm(FPOff);
+    BuildMI(MBB, II, DL, TII.get(W65816::LDA_DPIndY)).addImm(0xF6)
+        .addReg(W65816::A, RegState::ImplicitDefine)
+        .addReg(W65816::Y, RegState::Implicit);
+    BuildMI(MBB, II, DL, TII.get(W65816::PLY))
+        .addReg(W65816::Y, RegState::ImplicitDefine);
+    unsigned OpDPOpc = 0;
+    switch (Opc) {
+    case W65816::ADCfi:
+    case W65816::ADCEfi: OpDPOpc = W65816::ADC_DP; break;
+    case W65816::ANDfi:  OpDPOpc = W65816::AND_DP; break;
+    case W65816::ORAfi:  OpDPOpc = W65816::ORA_DP; break;
+    case W65816::EORfi:  OpDPOpc = W65816::EOR_DP; break;
+    default: llvm_unreachable("unhandled commutative far-FI");
+    }
+    auto B = BuildMI(MBB, II, DL, TII.get(OpDPOpc)).addImm(0xE2)
+        .addReg(W65816::A, RegState::Implicit)
+        .addReg(W65816::A, RegState::ImplicitDefine);
+    if (OpDPOpc == W65816::ADC_DP) {
+      B.addReg(W65816::P, RegState::Implicit)
+       .addReg(W65816::P, RegState::ImplicitDefine);
+    }
+    return true;
+  }
+  case W65816::SBCfi:
+  case W65816::SBCEfi:
+  case W65816::CMPfi: {
+    // Non-commutative (A - M): we must load M into a scratch slot
+    // without losing A.  Sequence:
+    //   STA $E0       ; save original A
+    //   PHY
+    //   LDY #FPOff
+    //   LDA ($F6),Y   ; A = M (lost saved A, but $E0 still has it)
+    //   STA $E2       ; $E2 = M
+    //   LDA $E0       ; A = original
+    //   PLY           ; preserves C, clobbers N/Z (re-set by SBC/CMP)
+    //   SBC/CMP $E2
+    BuildMI(MBB, II, DL, TII.get(W65816::STA_DP)).addImm(0xE0)
+        .addReg(W65816::A, RegState::Implicit);
+    BuildMI(MBB, II, DL, TII.get(W65816::PHY))
+        .addReg(W65816::Y, RegState::Implicit);
+    BuildMI(MBB, II, DL, TII.get(W65816::LDY_Imm16)).addImm(FPOff);
+    BuildMI(MBB, II, DL, TII.get(W65816::LDA_DPIndY)).addImm(0xF6)
+        .addReg(W65816::A, RegState::ImplicitDefine)
+        .addReg(W65816::Y, RegState::Implicit);
+    BuildMI(MBB, II, DL, TII.get(W65816::STA_DP)).addImm(0xE2)
+        .addReg(W65816::A, RegState::Implicit);
+    BuildMI(MBB, II, DL, TII.get(W65816::LDA_DP)).addImm(0xE0)
+        .addReg(W65816::A, RegState::ImplicitDefine);
+    BuildMI(MBB, II, DL, TII.get(W65816::PLY))
+        .addReg(W65816::Y, RegState::ImplicitDefine);
+    if (Opc == W65816::CMPfi) {
+      BuildMI(MBB, II, DL, TII.get(W65816::CMP_DP)).addImm(0xE2)
+          .addReg(W65816::A, RegState::Implicit)
+          .addReg(W65816::P, RegState::ImplicitDefine);
+    } else {
+      BuildMI(MBB, II, DL, TII.get(W65816::SBC_DP)).addImm(0xE2)
+          .addReg(W65816::A, RegState::Implicit)
+          .addReg(W65816::A, RegState::ImplicitDefine)
+          .addReg(W65816::P, RegState::Implicit)
+          .addReg(W65816::P, RegState::ImplicitDefine);
+    }
+    return true;
+  }
+  case W65816::ADDframe: {
+    // LEA into A: A = FP + FPOff.  16-bit add, no carry chain needed.
+    BuildMI(MBB, II, DL, TII.get(W65816::LDA_DP)).addImm(0xF6)
+        .addReg(W65816::A, RegState::ImplicitDefine);
+    BuildMI(MBB, II, DL, TII.get(W65816::CLC))
+        .addReg(W65816::P, RegState::ImplicitDefine);
+    BuildMI(MBB, II, DL, TII.get(W65816::ADC_Imm16)).addImm(FPOff)
+        .addReg(W65816::A, RegState::Implicit)
+        .addReg(W65816::A, RegState::ImplicitDefine)
+        .addReg(W65816::P, RegState::Implicit)
+        .addReg(W65816::P, RegState::ImplicitDefine);
+    return true;
+  }
+  default:
+    return false;
+  }
+}
 
 #define DEBUG_TYPE "w65816-reg-info"
 
@@ -83,8 +268,20 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     int ImmOffset = MI.getOperand(FIOperandNum + 1).getImm();
     int Offset = FrameOffset + ImmOffset + (int)MFI.getStackSize() + SPAdj;
     if (FrameOffset < 0) Offset += 1;
-    if (Offset < 0 || Offset > 0xFF)
+    if (Offset < 0 || Offset > 0xFF) {
+      // Far slot.  Use FP if reserved.  FP-relative offset excludes
+      // SPAdj because $F6 captures S after prologue, before any
+      // intermediate PUSH16 inside a call sequence.
+      if (MF.getInfo<W65816MachineFunctionInfo>()->getUsesDpFP()) {
+        int FPOff = FrameOffset + ImmOffset + (int)MFI.getStackSize();
+        if (FrameOffset < 0) FPOff += 1;
+        if (expandFarFI(MI, FPOff, TII)) {
+          MI.eraseFromParent();
+          return true;
+        }
+      }
       report_fatal_error("W65816: frame offset out of stack-relative range");
+    }
     BuildMI(*MI.getParent(), II, MI.getDebugLoc(),
             TII.get(W65816::LDA_StackRel))
         .addImm(Offset)
@@ -112,8 +309,17 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     // in callee), so they don't need the skew.
     int Offset = FrameOffset + ImmOffset + (int)MFI.getStackSize() + SPAdj;
     if (FrameOffset < 0) Offset += 1;
-    if (Offset < 0 || Offset > 0xFF)
+    if (Offset < 0 || Offset > 0xFF) {
+      if (MF.getInfo<W65816MachineFunctionInfo>()->getUsesDpFP()) {
+        int FPOff = FrameOffset + ImmOffset + (int)MFI.getStackSize();
+        if (FrameOffset < 0) FPOff += 1;
+        if (expandFarFI(MI, FPOff, TII)) {
+          MI.eraseFromParent();
+          return true;
+        }
+      }
       report_fatal_error("W65816: frame offset out of stack-relative range");
+    }
     Register Src = MI.getOperand(0).getReg();
     int srcDP = -1;
     switch (Src) {
@@ -138,13 +344,18 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     if (srcDP >= 0) {
       BuildMI(*MI.getParent(), II, MI.getDebugLoc(),
               TII.get(W65816::LDA_DP)).addImm(srcDP);
+    } else if (Src == W65816::X || Src == W65816::Y) {
+      // STAfi with X/Y source: regalloc occasionally lands a Wide16
+      // vreg in $x/$y after class coalescing across an Idx16 source
+      // (typically the i32-first-arg hi-half formal arg).  Bridge
+      // through A with TXA/TYA.  Caller is responsible for ordering:
+      // an arg0_lo STAfi $a must precede this so A's spill is already
+      // saved when we clobber A.  Without this bridge, the emitted
+      // STA d,S stores stale A — observed as silent miscompile of i32
+      // ptr formal args (`writeOne(arr)` storing 99 to wrong addr).
+      unsigned XferOp = (Src == W65816::X) ? W65816::TXA : W65816::TYA;
+      BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(XferOp));
     }
-    // Note: STAfi with X or Y source is NOT supported here — adding a
-    // TXA/TYA pre-bracket would clobber A which a downstream STAfi $a
-    // may still need (the prologue stashes arg0_lo from A and arg0_ml
-    // from X via two adjacent STAfi, and putting A's STA *before* X's
-    // is the caller's responsibility).  storeRegToStackSlot already
-    // bridges X/Y → A for spills it generates.
     BuildMI(*MI.getParent(), II, MI.getDebugLoc(),
             TII.get(W65816::STA_StackRel))
         .addImm(Offset)
@@ -175,8 +386,17 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     int ImmOffset = MI.getOperand(FIOperandNum + 1).getImm();
     int Offset = FrameOffset + ImmOffset + (int)MFI.getStackSize() + SPAdj;
     if (FrameOffset < 0) Offset += 1;  // empty-descending SP skew (see STAfi)
-    if (Offset < 0 || Offset > 0xFF)
+    if (Offset < 0 || Offset > 0xFF) {
+      if (MF.getInfo<W65816MachineFunctionInfo>()->getUsesDpFP()) {
+        int FPOff = FrameOffset + ImmOffset + (int)MFI.getStackSize();
+        if (FrameOffset < 0) FPOff += 1;
+        if (expandFarFI(MI, FPOff, TII)) {
+          MI.eraseFromParent();
+          return true;
+        }
+      }
       report_fatal_error("W65816: frame offset out of stack-relative range");
+    }
     BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(W65816::SEP))
         .addImm(0x20)
         .addReg(W65816::P, RegState::ImplicitDefine);
@@ -201,6 +421,9 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     int ImmOffset = MI.getOperand(FIOperandNum + 1).getImm();
     int Disp = FrameOffset + ImmOffset + (int)MFI.getStackSize() + SPAdj;
     if (FrameOffset < 0) Disp += 1;  // empty-descending SP skew (see STAfi)
+    // ADDframe (LEA) routes through TSC + ADC.  Always works for any
+    // 16-bit Disp via TSC's full-width 16-bit transfer, so we don't
+    // need a far-FI variant here even when usesDpFP is true.
     if (Disp < 0 || Disp > 0xFFFF)
       report_fatal_error("W65816: frame offset out of i16 LEA range");
     // TSC: A = SP (implicit def of A, use of SP).
@@ -246,6 +469,22 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   if (FrameOffset < 0) Offset += 1;
 
   if (Offset < 0 || Offset > 0xFF) {
+    if (MF.getInfo<W65816MachineFunctionInfo>()->getUsesDpFP()) {
+      int FPOff = FrameOffset + ImmOffset + (int)MFI.getStackSize();
+      if (FrameOffset < 0) FPOff += 1;
+      // Emit the carry prefix (CLC/SEC) BEFORE the far-FI sequence —
+      // expandFarFI's PHY/PLY pair preserves C, so the prefix's value
+      // survives intact to the final ADC/SBC/CMP at the bottom of
+      // the expansion.
+      if (NeedsCarryPrefix) {
+        BuildMI(*MI.getParent(), II, MI.getDebugLoc(),
+                TII.get(IsSub ? W65816::SEC : W65816::CLC));
+      }
+      if (expandFarFI(MI, FPOff, TII)) {
+        MI.eraseFromParent();
+        return true;
+      }
+    }
     report_fatal_error("W65816: frame offset out of stack-relative range");
   }
 

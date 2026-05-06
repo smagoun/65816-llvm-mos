@@ -67,6 +67,9 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
   // tablegen pattern can fold them into instruction operands.
   setOperationAction(ISD::GlobalAddress,  MVT::i16, Custom);
   setOperationAction(ISD::ExternalSymbol, MVT::i16, Custom);
+  setOperationAction(ISD::GlobalAddress,  MVT::i32, Custom);
+  setOperationAction(ISD::ExternalSymbol, MVT::i32, Custom);
+  // FrameIndex i32 has its own DAG-to-DAG path in W65816ISelDAGToDAG.cpp.
 
   // BR_CC is custom-lowered to a CMP + W65816ISD::BR_CC chain so we can
   // emit the right BEQ/BNE/BCS/BCC mnemonic per condition.
@@ -136,17 +139,30 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
   // function context the prologue prepared.  See
   // runtime/src/libcxxabiSjlj.c for the runtime side.
   setOperationAction(ISD::EH_SJLJ_SETJMP,         MVT::i32,   Expand);
+  setOperationAction(ISD::EH_SJLJ_SETJMP,         MVT::i16,   Expand);
   setOperationAction(ISD::EH_SJLJ_LONGJMP,        MVT::Other, Expand);
   setOperationAction(ISD::EH_SJLJ_SETUP_DISPATCH, MVT::Other, Custom);
+  // SJLJ exception lowering uses FRAMEADDR(0) to read the current frame
+  // pointer.  We don't reserve a frame pointer in general; return the
+  // entry-SP-equivalent value (current SP read via TSC) — good enough
+  // for SJLJ's purpose of identifying the call frame.
+  setOperationAction(ISD::FRAMEADDR,              MVT::i16,   Custom);
+  setOperationAction(ISD::FRAMEADDR,              MVT::i32,   Custom);
   // stacksave / stackrestore — used by SjLjEHPrepare to save/restore SP
   // around invoke calls.  The jmp_buf already captures SP via TSC in
   // our setjmp implementation, so these are redundant here.  Lower
   // stacksave to a constant 0 (the value is stored into the function
   // context but never used for restoration on our target) and
   // stackrestore to a chain pass-through (no-op).
-  setOperationAction(ISD::STACKSAVE,    MVT::Other, Expand);
-  setOperationAction(ISD::STACKRESTORE, MVT::Other, Expand);
-  setOperationAction(ISD::FRAMEADDR,              MVT::i16,   Expand);
+  // SJLJ EH uses STACKSAVE/STACKRESTORE.  Default Expand calls
+  // CopyFromReg/$SP which fails because SP has no register class.
+  // Custom-lower to a Constant 0 (stacksave) and chain-passthrough
+  // (stackrestore) — our SJLJ runtime doesn't actually use these
+  // values; setjmp/longjmp manage SP directly via TSC/TCS.
+  setOperationAction(ISD::STACKSAVE,    MVT::Other, Custom);
+  setOperationAction(ISD::STACKRESTORE, MVT::Other, Custom);
+  // FRAMEADDR is set Custom above for SJLJ; don't set it Expand here
+  // (the second setOperationAction would override the first).
   setOperationAction(ISD::RETURNADDR,             MVT::i16,   Expand);
   setOperationAction(ISD::FRAME_TO_ARGS_OFFSET,   MVT::i16,   Expand);
   setOperationAction(ISD::EH_DWARF_CFA,           MVT::i16,   Expand);
@@ -310,6 +326,13 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
   // setTargetDAGCombine(ISD::LOAD); // bisecting pickif hang
   // SHL combine disabled while debugging the ptr32 i64-phi hang.
   // setTargetDAGCombine(ISD::SHL);
+
+  // Combine STORE / LOAD with const-int i32 pointer to a form that
+  // survives LowerI32Constant (which would otherwise split the ptr
+  // into a Wide32 reg pair and lose the const-addr fast path).
+  // See PerformDAGCombine.
+  setTargetDAGCombine(ISD::STORE);
+  setTargetDAGCombine(ISD::LOAD);
 }
 
 // Map an LLVM SETCC condition to a W65816 branch.  Returns the condition
@@ -725,6 +748,12 @@ SDValue W65816TargetLowering::LowerLoad(SDValue Op,
   EVT VT = Op.getValueType();
   SDLoc DL(Op);
 
+  // Const-int address: leave the SDAG alone so the tablegen pattern
+  // `(load (iPTR imm))` → LDA8long fires (bank-explicit).  See the
+  // mirrored short-circuit at the top of LowerStore.
+  if (isa<ConstantSDNode>(Ptr) && (VT == MVT::i8 || VT == MVT::i16))
+    return SDValue();
+
   // i32 LOAD: split into two i16 loads at offsets 0 and 2 then
   // REG_SEQUENCE the halves into a Wide32.  Address may be i16 (stack
   // slot, global) or i32 (ptr32 deref); the recursive ADD handles
@@ -954,6 +983,15 @@ SDValue W65816TargetLowering::LowerStore(SDValue Op,
   EVT MemVT = St->getMemoryVT();
   SDLoc DL(Op);
 
+  // Const-int address (`*(volatile uint8*)0xC035 = v`): leave the SDAG
+  // alone so the tablegen pattern `(store Acc8, (iPTR imm))` →
+  // STA8long fires.  Without this short-circuit the i32-pointer code
+  // below promotes the constant address into a Wide32 register pair
+  // and routes through STBptr32 ([dp],Y), which is 16 B / 30 cyc and
+  // (worse) bank-tracks DBR.
+  if (isa<ConstantSDNode>(Ptr))
+    return SDValue();
+
   // i32 STORE: split into two halves.  Critical: the per-half stores
   // MUST go through the target-specific W65816ISD::ST_PTR node and not
   // through plain ISD::STORE, otherwise the SDAG combiner's
@@ -966,6 +1004,38 @@ SDValue W65816TargetLowering::LowerStore(SDValue Op,
     SDValue Lo = extractWide32Lo(DAG, DL, Val);
     SDValue Hi = extractWide32Hi(DAG, DL, Val);
     EVT PtrVT = Ptr.getValueType();
+    // ptr32 const-i32-addr fast path: `*(uint32_t*)0x5000 = v` should
+    // lower to two STAabs (DBR-relative, 5 cyc each) instead of two
+    // [dp],Y stores via ST_PTR.  Detect Wide32-zero-hi Constant ptr,
+    // emit two i16 stores at TargetConstant:i32 addrs.  TargetConstant
+    // (not Constant) so LowerI32Constant doesn't re-fire and recreate
+    // the REG_SEQUENCE.  The STAabs timm pattern matches.
+    if (PtrVT == MVT::i32 && Ptr.getNode()->isMachineOpcode() &&
+        Ptr.getMachineOpcode() == TargetOpcode::REG_SEQUENCE) {
+      SDValue PtrLo, PtrHi;
+      for (unsigned i = 1; i + 1 < Ptr.getNumOperands(); i += 2) {
+        if (auto *CIdx = dyn_cast<ConstantSDNode>(Ptr.getOperand(i + 1))) {
+          if (CIdx->getZExtValue() == llvm::sub_lo) PtrLo = Ptr.getOperand(i);
+          else if (CIdx->getZExtValue() == llvm::sub_hi) PtrHi = Ptr.getOperand(i);
+        }
+      }
+      auto *PtrHiC = dyn_cast_or_null<ConstantSDNode>(PtrHi);
+      auto *PtrLoC = dyn_cast_or_null<ConstantSDNode>(PtrLo);
+      if (PtrLoC && PtrHiC && PtrHiC->getZExtValue() == 0) {
+        uint64_t Base = PtrLoC->getZExtValue() & 0xFFFF;
+        SDValue PLo = DAG.getTargetConstant(Base, DL, MVT::i32);
+        SDValue PHi = DAG.getTargetConstant((Base + 2) & 0xFFFF, DL, MVT::i32);
+        SDValue StLo = DAG.getStore(Chain, DL, Lo, PLo,
+                                    St->getPointerInfo(),
+                                    St->getAlign(),
+                                    St->getMemOperand()->getFlags());
+        SDValue StHi = DAG.getStore(StLo, DL, Hi, PHi,
+                                    St->getPointerInfo().getWithOffset(2),
+                                    St->getAlign(),
+                                    St->getMemOperand()->getFlags());
+        return StHi;
+      }
+    }
     SDValue Two = DAG.getConstant(2, DL, PtrVT);
     SDValue Ptr2 = DAG.getNode(ISD::ADD, DL, PtrVT, Ptr, Two);
     if (PtrVT == MVT::i32) {
@@ -1028,19 +1098,34 @@ static SDValue LowerVAARG(SDValue Op, SelectionDAG &DAG) {
   SDValue Chain   = Op.getOperand(0);
   SDValue VAListPtr = Op.getOperand(1);
   EVT VT = Op.getValueType();
-  // Load current ap.
-  SDValue Ap = DAG.getLoad(MVT::i16, DL, Chain, VAListPtr,
+  // ap (va_list) is `char *` on this target — i16 under ptr16, i32
+  // under ptr32.  Load and store it at PtrVT so we don't truncate and
+  // lose the high half (under ptr32, hi=0 so the truncation read garbage
+  // back, then the i16 store wrote i16 over the lo half but left an
+  // unrelated value in the hi — silent miscompile of every variadic
+  // call on ptr32).
+  EVT PtrVT = VAListPtr.getValueType();
+  SDValue Ap = DAG.getLoad(PtrVT, DL, Chain, VAListPtr,
                             MachinePointerInfo());
   Chain = Ap.getValue(1);
-  // Load value at ap.
-  SDValue Val = DAG.getLoad(VT, DL, Chain, Ap, MachinePointerInfo());
-  Chain = Val.getValue(1);
-  // ap += sizeof(VT) (rounded up to whole bytes — i8 takes 1, i16/i32/i64
-  // take their byte size).  No extra alignment.
+  // For the actual data deref: under ptr16 we route i16 through
+  // VAARG_LOAD (bank-0-explicit `[dp],Y`).  Under ptr32, ap is already
+  // a Wide32 ptr with hi=0 (caller set up the va_list to point into the
+  // call-frame stack-args region, bank 0); a regular load through that
+  // pointer routes to LDAptr32 / STBptr32 which already deref bank-0.
+  SDValue Val;
+  if (VT == MVT::i16 && PtrVT == MVT::i16) {
+    SDVTList VTs = DAG.getVTList(MVT::i16, MVT::Other);
+    Val = DAG.getNode(W65816ISD::VAARG_LOAD, DL, VTs, Chain, Ap);
+    Chain = Val.getValue(1);
+  } else {
+    Val = DAG.getLoad(VT, DL, Chain, Ap, MachinePointerInfo());
+    Chain = Val.getValue(1);
+  }
+  // ap += sizeof(VT) (rounded up to whole bytes).
   unsigned Size = (VT.getSizeInBits() + 7) / 8;
-  SDValue NewAp = DAG.getNode(ISD::ADD, DL, MVT::i16, Ap,
-                               DAG.getConstant(Size, DL, MVT::i16));
-  // Store new ap.
+  SDValue NewAp = DAG.getNode(ISD::ADD, DL, PtrVT, Ap,
+                               DAG.getConstant(Size, DL, PtrVT));
   Chain = DAG.getStore(Chain, DL, NewAp, VAListPtr, MachinePointerInfo());
   return DAG.getMergeValues({Val, Chain}, DL);
 }
@@ -1048,13 +1133,18 @@ static SDValue LowerVAARG(SDValue Op, SelectionDAG &DAG) {
 // VASTART: store the address of the first vararg slot (recorded by
 // LowerFormalArguments via VarArgsFrameIndex) to the va_list pointer.
 // va_list is just `i16 *next` here — minimum implementation.
-static SDValue LowerVASTART(SDValue Op, SelectionDAG &DAG) {
+static SDValue LowerVASTART(SDValue Op, SelectionDAG &DAG,
+                            const W65816TargetLowering &TLI) {
   MachineFunction &MF = DAG.getMachineFunction();
   auto *FuncInfo = MF.getInfo<W65816MachineFunctionInfo>();
   SDLoc DL(Op);
-  // Address of the first vararg slot.
+  // FrameIndex must be at PtrVT (i16 under ptr16, i32 under ptr32) so
+  // the subsequent store writes the full pointer width.  Under ptr32
+  // the i32 FI lowers via the i32 pointer-store path; the high half
+  // is implicitly 0 (stack is bank 0) and stored alongside the lo.
+  EVT PtrVT = TLI.getPointerTy(DAG.getDataLayout());
   SDValue VAFI = DAG.getFrameIndex(FuncInfo->getVarArgsFrameIndex(),
-                                   MVT::i16);
+                                   PtrVT);
   SDValue Chain = Op.getOperand(0);
   SDValue VAListPtr = Op.getOperand(1);
   const Value *SV = cast<SrcValueSDNode>(Op.getOperand(2))->getValue();
@@ -1091,7 +1181,7 @@ SDValue W65816TargetLowering::LowerOperation(SDValue Op,
   case ISD::SIGN_EXTEND:
     if (Op.getValueType() == MVT::i32) return LowerExtend(Op, DAG);
     return LowerSignExtend(Op, DAG);
-  case ISD::VASTART:        return LowerVASTART(Op, DAG);
+  case ISD::VASTART:        return LowerVASTART(Op, DAG, *this);
   case ISD::VAARG:          return LowerVAARG(Op, DAG);
   case ISD::SHL:
   case ISD::SRL:
@@ -1115,7 +1205,42 @@ SDValue W65816TargetLowering::LowerOperation(SDValue Op,
   case ISD::EH_SJLJ_SETUP_DISPATCH:
     return Op.getOperand(0);
   case ISD::DYNAMIC_STACKALLOC: return LowerDynamicStackalloc(Op, DAG);
+  case ISD::STACKSAVE: {
+    // Return Constant 0 — SJLJ stores this into the function context
+    // but our setjmp/longjmp manage SP directly, so the value is dead.
+    SDLoc DL(Op);
+    EVT VT = Op.getValueType();
+    SDValue Chain = Op.getOperand(0);
+    SDValue Result;
+    if (VT == MVT::i16)
+      Result = DAG.getConstant(0, DL, MVT::i16);
+    else
+      Result = buildWide32(DAG, DL,
+                           DAG.getConstant(0, DL, MVT::i16),
+                           DAG.getConstant(0, DL, MVT::i16));
+    return DAG.getMergeValues({Result, Chain}, DL);
+  }
+  case ISD::STACKRESTORE:
+    // No-op — pass the chain through.
+    return Op.getOperand(0);
+  case ISD::FRAMEADDR: {
+    // FRAMEADDR(N): SJLJ uses N=0 (current frame).  We don't reserve a
+    // frame pointer and SP isn't trivially CopyFromReg-able (no
+    // register class).  Return Constant 0 — SJLJ uses it as an opaque
+    // per-frame identifier; the SJLJ runtime tracks frames by jmp_buf
+    // chaining (FnCtx::prev) rather than by FRAMEADDR value, so a
+    // constant works for single-throw / non-nested-catch programs.
+    // True multi-frame SJLJ would need a TSC-based unique value.
+    SDLoc DL(Op);
+    EVT VT = Op.getValueType();
+    if (VT == MVT::i16)
+      return DAG.getConstant(0, DL, MVT::i16);
+    SDValue Lo = DAG.getConstant(0, DL, MVT::i16);
+    SDValue Hi = DAG.getConstant(0, DL, MVT::i16);
+    return buildWide32(DAG, DL, Lo, Hi);
+  }
   default:
+    Op.dump();
     llvm_unreachable("W65816: unexpected operation in LowerOperation");
   }
 }
@@ -1255,6 +1380,18 @@ SDValue W65816TargetLowering::LowerGlobalAddress(SDValue Op,
   auto *GA = cast<GlobalAddressSDNode>(Op);
   SDLoc DL(Op);
   EVT PtrVT = Op.getValueType();   // i16 in ptr16 mode, i32 in ptr32 mode
+  if (PtrVT == MVT::i32) {
+    // i32 GlobalAddress: build Wide32 from (i16 offset, i16 bank).
+    // The i16 offset goes through W65816ISD::Wrapper as before — IMM16
+    // cRELOC rewrites the offset under Loader.  The bank half is set to
+    // 0 here, but crt0Gsos's $BE-init or a future per-pointer bank
+    // relocation can be threaded through.  TODO: wire bank cRELOC.
+    SDValue OffTgt = DAG.getTargetGlobalAddress(GA->getGlobal(), DL,
+                                                MVT::i16, GA->getOffset());
+    SDValue Lo = DAG.getNode(W65816ISD::Wrapper, DL, MVT::i16, OffTgt);
+    SDValue Hi = DAG.getConstant(0, DL, MVT::i16);
+    return buildWide32(DAG, DL, Lo, Hi);
+  }
   SDValue Tgt = DAG.getTargetGlobalAddress(GA->getGlobal(), DL, PtrVT,
                                            GA->getOffset());
   return DAG.getNode(W65816ISD::Wrapper, DL, PtrVT, Tgt);
@@ -1265,6 +1402,12 @@ SDValue W65816TargetLowering::LowerExternalSymbol(SDValue Op,
   auto *ES = cast<ExternalSymbolSDNode>(Op);
   SDLoc DL(Op);
   EVT PtrVT = Op.getValueType();
+  if (PtrVT == MVT::i32) {
+    SDValue OffTgt = DAG.getTargetExternalSymbol(ES->getSymbol(), MVT::i16);
+    SDValue Lo = DAG.getNode(W65816ISD::Wrapper, DL, MVT::i16, OffTgt);
+    SDValue Hi = DAG.getConstant(0, DL, MVT::i16);
+    return buildWide32(DAG, DL, Lo, Hi);
+  }
   SDValue Tgt = DAG.getTargetExternalSymbol(ES->getSymbol(), PtrVT);
   return DAG.getNode(W65816ISD::Wrapper, DL, PtrVT, Tgt);
 }
@@ -1344,10 +1487,17 @@ SDValue W65816TargetLowering::LowerFormalArguments(
       // clobbers $a (arg0_0) before the A-spill saves it, so both
       // spill slots end up holding arg0_1.  Caused __adddf3(1.5,2.5)
       // → 1.5 because the cb-test path read TXA-corrupted A.
+      // Route the hi half through Img16 (DP-backed) for whole-i32 first
+      // args.  The Idx16 (X-only) class collapses through the W65816LowerWide32
+      // pre-RA pass to plain Acc16, after which regalloc treats both halves
+      // as competing for $a — a TXA at the top of any non-trivial function
+      // body destroys arg0_lo before it's spilled (silent miscompile of
+      // every i32-arg function with > a few uses).  Img16 forces an
+      // STX_DP at function entry, immune to A-reuse.  i64-first already
+      // did this; under ptr32 the same hazard hits any i32 arg.
       const TargetRegisterClass *VRegLoRC =
           I64FirstArg ? &W65816::Img16RegClass : &W65816::Acc16RegClass;
-      const TargetRegisterClass *VRegHiRC =
-          I64FirstArg ? &W65816::Img16RegClass : &W65816::Idx16RegClass;
+      const TargetRegisterClass *VRegHiRC = &W65816::Img16RegClass;
       Register VRegLo = MRI.createVirtualRegister(VRegLoRC);
       Register VRegHi = MRI.createVirtualRegister(VRegHiRC);
       MRI.addLiveIn(W65816::A, VRegLo);
@@ -1586,10 +1736,14 @@ W65816TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
     Glue = Chain.getValue(1);
   }
 
+  // Callee target type must match iPTR (i16 in ptr16, i32 in ptr32).
+  // The CALL SDNode's operand-type profile (SDT_W65816Call) is iPTR;
+  // hardcoding MVT::i16 here mismatches under p:32:16.
+  EVT CalleeVT = getPointerTy(DAG.getDataLayout());
   if (auto *GA = dyn_cast<GlobalAddressSDNode>(Callee))
-    Callee = DAG.getTargetGlobalAddress(GA->getGlobal(), DL, MVT::i16);
+    Callee = DAG.getTargetGlobalAddress(GA->getGlobal(), DL, CalleeVT);
   else if (auto *ES = dyn_cast<ExternalSymbolSDNode>(Callee))
-    Callee = DAG.getTargetExternalSymbol(ES->getSymbol(), MVT::i16);
+    Callee = DAG.getTargetExternalSymbol(ES->getSymbol(), CalleeVT);
 
   SmallVector<SDValue, 4> CallOps = {Chain, Callee};
   if (I32WholeFirstArg) {
@@ -1788,6 +1942,125 @@ W65816TargetLowering::PerformDAGCombine(SDNode *N,
   // legal type (Wide32 reg class for ptr32 mode), the rewrite cycles
   // against LLVM's generic `(add x, x) -> (shl x, 1)` combine in the
   // i64 → 2 i32 split path, hanging the legalizer.
+  // STORE / LOAD with ConstantSDNode ptr (e.g. `*(volatile uint8*)0xC035 = v`):
+  // wrap the immediate in a W65816ISD::WRAPPER (using a TargetGlobalAddress-
+  // like marker would be cleaner but we lack the symbol table).  Re-issue
+  // the store/load with the same ptr but the constant marked TargetConstant
+  // — TargetConstant is opaque to LowerI32Constant, so it survives intact
+  // to ISel, where the existing tablegen pattern
+  //   `(store Acc8, (iPTR imm)) -> STA8long`
+  // matches (`imm` accepts both Constant and TargetConstant).  4 B / 6 cyc
+  // bank-explicit `sta long` instead of 16 B / 30 cyc [dp],Y.
+  // Wide32-of-Wrapper-with-zero-hi → i16 Wrapper.  Under p:32:16,
+  // LowerGlobalAddress builds GlobalAddress as a Wide32 reg pair
+  // `(REG_SEQUENCE Wrapper(off_i16), 0_i16)`.  Stores/loads against
+  // this Wide32 ptr fall to the heavy [dp],Y path (16 B / 30 cyc)
+  // even when the bank half is the constant 0 — we want the cheap
+  // DBR-relative `sta g` / `lda g` (3 B / 5 cyc).  Detect the shape
+  // and recombine the ptr to its 16-bit form so the existing
+  // tablegen `(store v, (Wrapper tglob))` → STAabs / `(load (Wrapper
+  // tglob))` → LDAabs patterns fire.  Crucially, this is correct
+  // ONLY when bank=0 — under GS/OS Loader, DBR is set to our bank
+  // by crt0Gsos, so DBR-relative addressing reaches the same global.
+  // Returns either an i16 Wrapper (drop into i16 STAabs/LDAabs pattern)
+  // or a TargetConstant:i32 (for const-addr i16 stores so the timm
+  // pattern fires and produces STAabs).  TargetConstant — not regular
+  // Constant — because LowerI32Constant only matches ISD::Constant; if
+  // we returned a fresh ConstantSDNode it would re-fire LowerI32Constant
+  // and produce another Wide32 REG_SEQUENCE → infinite combine loop.
+  auto unwrapWide32WithZeroHi = [&](SDValue Ptr) -> SDValue {
+    if (Ptr.getValueType() != MVT::i32) return SDValue();
+    if (!Ptr.getNode()->isMachineOpcode()) return SDValue();
+    if (Ptr.getMachineOpcode() != TargetOpcode::REG_SEQUENCE)
+      return SDValue();
+    SDValue Lo, Hi;
+    for (unsigned i = 1; i + 1 < Ptr.getNumOperands(); i += 2) {
+      auto *CIdx = dyn_cast<ConstantSDNode>(Ptr.getOperand(i + 1));
+      if (!CIdx) continue;
+      if (CIdx->getZExtValue() == llvm::sub_lo) Lo = Ptr.getOperand(i);
+      else if (CIdx->getZExtValue() == llvm::sub_hi) Hi = Ptr.getOperand(i);
+    }
+    if (!Lo || !Hi) return SDValue();
+    auto *HiC = dyn_cast<ConstantSDNode>(Hi);
+    if (!HiC || HiC->getZExtValue() != 0) return SDValue();
+    if (Lo.getOpcode() == W65816ISD::Wrapper) return Lo;
+    if (auto *LoC = dyn_cast<ConstantSDNode>(Lo)) {
+      // Recombine into a TargetConstant:i32 so the `(store v, (iPTR
+      // timm))` STAabs pattern fires.  Returning an i16 Constant
+      // would create a malformed STORE node (Ptr type mismatch) and
+      // returning a regular Constant:i32 would re-trigger
+      // LowerI32Constant.
+      return DCI.DAG.getTargetConstant(LoC->getZExtValue(), SDLoc(Ptr),
+                                       MVT::i32);
+    }
+    return SDValue();
+  };
+  if (N->getOpcode() == ISD::STORE) {
+    auto *St = cast<StoreSDNode>(N);
+    EVT MemVT = St->getMemoryVT();
+    SDValue Ptr = St->getBasePtr();
+    // Skip i32 stores — LowerStore's i32 path has its own Wide32-zero-hi
+    // const-addr fast path that emits two i16 stores at separate
+    // TargetConstant addrs.  Unwrapping here would short-circuit that
+    // and produce a malformed ADD(TargetConstant, Constant) when the
+    // hi-half store needs Ptr+2.
+    if (MemVT != MVT::i32) {
+      if (SDValue I16Ptr = unwrapWide32WithZeroHi(Ptr)) {
+        SelectionDAG &DAG = DCI.DAG;
+        SDLoc DL(N);
+        return DAG.getTruncStore(St->getChain(), DL, St->getValue(), I16Ptr,
+                                 MemVT, St->getMemOperand());
+      }
+    }
+    // i8 const-addr → STA8long (timm pattern); i16 const-addr →
+    // STAabs (timm pattern, DBR-relative).  Wrap as TargetConstant so
+    // LowerI32Constant doesn't re-enter and break the const-pattern
+    // match.  i32 stores split into 2 i16 stores via LowerStore so they
+    // come back through this combine as MemVT==i16.
+    if (MemVT != MVT::i8 && MemVT != MVT::i16) return SDValue();
+    if (auto *C = dyn_cast<ConstantSDNode>(Ptr)) {
+      SelectionDAG &DAG = DCI.DAG;
+      SDLoc DL(N);
+      SDValue NewPtr = DAG.getTargetConstant(C->getZExtValue(), DL,
+                                             Ptr.getValueType());
+      return DAG.getTruncStore(St->getChain(), DL, St->getValue(), NewPtr,
+                               MemVT, St->getMemOperand());
+    }
+  }
+  if (N->getOpcode() == ISD::LOAD) {
+    auto *Ld = cast<LoadSDNode>(N);
+    EVT MemVT = Ld->getMemoryVT();
+    EVT VT = Ld->getValueType(0);
+    SDValue Ptr = Ld->getBasePtr();
+    // Wide32-of-Wrapper-with-zero-hi → i16 Wrapper (companion to the
+    // STORE side just above).  Lets `(load (Wrapper g))` → LDAabs fire.
+    // Skip i32 loads — LowerLoad's i32 path does its own Ptr+2 ADD
+    // arithmetic and would choke on a TargetConstant unwrap result.
+    if (MemVT != MVT::i32) {
+      if (SDValue I16Ptr = unwrapWide32WithZeroHi(Ptr)) {
+        SelectionDAG &DAG = DCI.DAG;
+        SDLoc DL(N);
+        return DAG.getExtLoad(Ld->getExtensionType(), DL, VT,
+                              Ld->getChain(), I16Ptr, MemVT,
+                              Ld->getMemOperand());
+      }
+    }
+    // Only the i8 const-addr path has dedicated tablegen patterns
+    // (LDA8long); skip i16 const-addr loads (no LDAabs imm pattern)
+    // and i32 (would re-fire on the same node with different shape).
+    if (MemVT != MVT::i8 || (VT != MVT::i8 && VT != MVT::i16))
+      return SDValue();
+    if (auto *C = dyn_cast<ConstantSDNode>(Ptr)) {
+      SelectionDAG &DAG = DCI.DAG;
+      SDLoc DL(N);
+      SDValue NewPtr = DAG.getTargetConstant(C->getZExtValue(), DL,
+                                             Ptr.getValueType());
+      return DAG.getExtLoad(Ld->getExtensionType(), DL, VT,
+                            Ld->getChain(), NewPtr, MemVT,
+                            Ld->getMemOperand());
+    }
+  }
+
   if (N->getOpcode() == ISD::SHL && N->getValueType(0).getSizeInBits() >= 32 &&
       !isTypeLegal(N->getValueType(0))) {
     if (auto *C = dyn_cast<ConstantSDNode>(N->getOperand(1))) {
@@ -1959,14 +2232,22 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::STAfi))
         .addReg(PtrHi).addFrameIndex(FIHi).addImm(0);
 
+    // STA_DP's tablegen def has no implicit A Use, so without an
+    // explicit kill marker between adjacent LDAfi-STA_DP-LDAfi-STA_DP
+    // pairs the fast regalloc collapses two A-loads into one (the
+    // first's value is overwritten before STA_DP can store it).  Add
+    // implicit Use of A on the STA_DP to encode the dependency.  This
+    // also helps post-RA passes track A liveness correctly.
     BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi),
             W65816::A).addFrameIndex(FILo).addImm(0);
     BuildMI(*BB, MI.getIterator(), DL,
-            TII.get(W65816::STA_DP)).addImm(0xE0);
+            TII.get(W65816::STA_DP)).addImm(0xE0)
+        .addReg(W65816::A, RegState::Implicit);
     BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi),
             W65816::A).addFrameIndex(FIHi).addImm(0);
     BuildMI(*BB, MI.getIterator(), DL,
-            TII.get(W65816::STA_DP)).addImm(0xE2);
+            TII.get(W65816::STA_DP)).addImm(0xE2)
+        .addReg(W65816::A, RegState::Implicit);
 
     if (IsLoad) {
       Register Dst = MI.getOperand(0).getReg();
@@ -2008,13 +2289,22 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     MachineFunction *MF = BB->getParent();
     const W65816Subtarget &STI = MF->getSubtarget<W65816Subtarget>();
     const W65816InstrInfo &TII = *STI.getInstrInfo();
-    const W65816RegisterInfo &TRI = TII.getRegisterInfo();
+    MachineRegisterInfo &MRI = MF->getRegInfo();
     DebugLoc DL = MI.getDebugLoc();
     bool IsLoad = MI.getOpcode() == W65816::LDAptr32;
     bool IsByteStore = MI.getOpcode() == W65816::STBptr32;
     Register Ptr = MI.getOperand(IsLoad ? 1 : 1).getReg();
-    Register PtrLo = TRI.getSubReg(Ptr, llvm::sub_lo);
-    Register PtrHi = TRI.getSubReg(Ptr, llvm::sub_hi);
+    // Extract the i16 sub-halves of the Wide32 ptr.  At custom-inserter
+    // time Ptr is still a virtual register, so `TRI.getSubReg` won't
+    // work (it's physreg-only).  Use COPY-with-subreg-index instead;
+    // the regalloc + virtreg-rewriter resolves this to the right
+    // physreg operand later.
+    Register PtrLo = MRI.createVirtualRegister(&W65816::Wide16RegClass);
+    Register PtrHi = MRI.createVirtualRegister(&W65816::Wide16RegClass);
+    BuildMI(*BB, MI.getIterator(), DL, TII.get(TargetOpcode::COPY), PtrLo)
+        .addReg(Ptr, (RegState)0, llvm::sub_lo);
+    BuildMI(*BB, MI.getIterator(), DL, TII.get(TargetOpcode::COPY), PtrHi)
+        .addReg(Ptr, (RegState)0, llvm::sub_hi);
 
     // Spill each half to a fresh slot, reload via LDAfi.  Same RA-
     // pinning rationale as the i16 LDAptr inserter.
@@ -2032,14 +2322,22 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     // — the high byte ($E3) gets sub_hi's pad byte (0 by ORCA) — but
     // only $E2 is consulted by [dp],Y so $E3 contamination is harmless
     // until something else uses $E3.
+    // STA_DP's tablegen def has no implicit A Use, so without an
+    // explicit kill marker between adjacent LDAfi-STA_DP-LDAfi-STA_DP
+    // pairs the fast regalloc collapses two A-loads into one (the
+    // first's value is overwritten before STA_DP can store it).  Add
+    // implicit Use of A on the STA_DP to encode the dependency.  This
+    // also helps post-RA passes track A liveness correctly.
     BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi),
             W65816::A).addFrameIndex(FILo).addImm(0);
     BuildMI(*BB, MI.getIterator(), DL,
-            TII.get(W65816::STA_DP)).addImm(0xE0);
+            TII.get(W65816::STA_DP)).addImm(0xE0)
+        .addReg(W65816::A, RegState::Implicit);
     BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi),
             W65816::A).addFrameIndex(FIHi).addImm(0);
     BuildMI(*BB, MI.getIterator(), DL,
-            TII.get(W65816::STA_DP)).addImm(0xE2);
+            TII.get(W65816::STA_DP)).addImm(0xE2)
+        .addReg(W65816::A, RegState::Implicit);
 
     if (IsLoad) {
       Register Dst = MI.getOperand(0).getReg();
@@ -2080,14 +2378,20 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     MachineFunction *MF = BB->getParent();
     const W65816Subtarget &STI = MF->getSubtarget<W65816Subtarget>();
     const W65816InstrInfo &TII = *STI.getInstrInfo();
-    const W65816RegisterInfo &TRI = TII.getRegisterInfo();
+    MachineRegisterInfo &MRI = MF->getRegInfo();
     DebugLoc DL = MI.getDebugLoc();
     bool IsLoad = MI.getOpcode() == W65816::LDAptr32Off;
     bool IsByteStore = MI.getOpcode() == W65816::STBptr32Off;
     Register Ptr = MI.getOperand(1).getReg();
     int64_t Off = MI.getOperand(2).getImm();
-    Register PtrLo = TRI.getSubReg(Ptr, llvm::sub_lo);
-    Register PtrHi = TRI.getSubReg(Ptr, llvm::sub_hi);
+    // See LDAptr32 inserter above: vreg sub-regs need COPY-with-subreg
+    // (TRI.getSubReg is physreg-only at custom-inserter time).
+    Register PtrLo = MRI.createVirtualRegister(&W65816::Wide16RegClass);
+    Register PtrHi = MRI.createVirtualRegister(&W65816::Wide16RegClass);
+    BuildMI(*BB, MI.getIterator(), DL, TII.get(TargetOpcode::COPY), PtrLo)
+        .addReg(Ptr, (RegState)0, llvm::sub_lo);
+    BuildMI(*BB, MI.getIterator(), DL, TII.get(TargetOpcode::COPY), PtrHi)
+        .addReg(Ptr, (RegState)0, llvm::sub_hi);
 
     int FILo = MF->getFrameInfo().CreateStackObject(2, Align(2),
                                                     /*isSpillSlot=*/false);
@@ -2217,6 +2521,7 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     return BB;
   }
   case W65816::LDAptr:
+  case W65816::LDAptrBank0:
   case W65816::STAptr:
   case W65816::STBptr: {
     // Pointer load/store via [dp],Y indirect-long (opcodes 0xB7 / 0x97):
@@ -2261,8 +2566,13 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     const W65816Subtarget &STI = MF->getSubtarget<W65816Subtarget>();
     const W65816InstrInfo &TII = *STI.getInstrInfo();
     DebugLoc DL = MI.getDebugLoc();
-    bool IsLoad = MI.getOpcode() == W65816::LDAptr;
+    bool IsLoad = MI.getOpcode() == W65816::LDAptr ||
+                  MI.getOpcode() == W65816::LDAptrBank0;
     bool IsByteStore = MI.getOpcode() == W65816::STBptr;
+    // LDAptrBank0 hardcodes bank=0 (STZ $E2) regardless of LoaderBankDeref.
+    // Used by va_arg under Loader where the deref is a stack pointer
+    // (= bank 0 always on W65816) but $BE points to our code bank.
+    bool ForceBank0 = MI.getOpcode() == W65816::LDAptrBank0;
 
     Register Ptr = MI.getOperand(1).getReg();
 
@@ -2285,7 +2595,7 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
 
     BuildMI(*BB, MI.getIterator(), DL,
             TII.get(W65816::STA_DP)).addImm(0xE0);
-    if (LoaderBankDeref) {
+    if (LoaderBankDeref && !ForceBank0) {
       // Bank byte from $BE (crt0-initialised) — Loader compat path.
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(W65816::LDA_DP)).addImm(0xBE);

@@ -23,6 +23,10 @@ static void byteSwap(unsigned char *a, unsigned char *b, size_t size) {
 }
 
 
+// optnone under ptr32: greedy regalloc runs out of registers when the
+// 32-bit pointer arithmetic puts multiple simultaneously-live Wide32
+// vregs in flight.  Fast regalloc spills liberally and gets through.
+__attribute__((optnone))
 void *bsearch(const void *key, const void *base, size_t nmemb,
               size_t size, CmpFnT cmp) {
     const unsigned char *baseP = (const unsigned char *)base;
@@ -45,6 +49,7 @@ void *bsearch(const void *key, const void *base, size_t nmemb,
 }
 
 
+__attribute__((optnone))
 void qsort(void *base, size_t nmemb, size_t size, CmpFnT cmp) {
     if (nmemb < 2 || size == 0) {
         return;

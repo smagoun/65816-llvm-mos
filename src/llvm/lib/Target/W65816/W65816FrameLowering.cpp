@@ -155,6 +155,16 @@ void W65816FrameLowering::emitPrologue(MachineFunction &MF,
       BuildMI(MBB, MBBI, DL, TII.get(W65816::SBC_Imm16))
           .addImm(StackSize);
       BuildMI(MBB, MBBI, DL, TII.get(W65816::TCS));
+      // Frames > 256 bytes can't be addressed via 8-bit `,S` displacement.
+      // Capture the post-allocation `S` into $F6/$F7 as a 16-bit DP frame
+      // pointer; eliminateFrameIndex routes far accesses through
+      // `LDA/STA ($F6),Y` (bank-0 implicit, since the stack is always
+      // bank 0).  A holds the new S right after TCS — store it before
+      // restoring A from Y.
+      if (StackSize > 200) {
+        MF.getInfo<W65816MachineFunctionInfo>()->setUsesDpFP(true);
+        BuildMI(MBB, MBBI, DL, TII.get(W65816::STA_DP)).addImm(0xF6);
+      }
       BuildMI(MBB, MBBI, DL, TII.get(W65816::TYA));
     }
   }

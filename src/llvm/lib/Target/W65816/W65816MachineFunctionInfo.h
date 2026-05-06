@@ -40,6 +40,14 @@ class W65816MachineFunctionInfo : public MachineFunctionInfo {
   /// STA8abs needs an SEP/REP wrap in M=0 to avoid a 2-byte store).
   bool UsesAcc8 = false;
 
+  /// True iff this function reserved DP $F6/$F7 as a frame pointer.
+  /// Set when the static frame size exceeds the 8-bit `,S` stack-rel
+  /// addressing range (256 bytes); the prologue stores `S` (after
+  /// local allocation) into $F6/$F7 (16-bit, bank-0 implicit), and
+  /// eliminateFrameIndex routes any FI access whose effective offset
+  /// exceeds 0xFF through `(F6),Y` indirect-indexed addressing.
+  bool UsesDpFP = false;
+
 
 public:
   W65816MachineFunctionInfo() = default;
@@ -66,6 +74,9 @@ public:
 
   bool getUsesAcc8() const { return UsesAcc8; }
   void setUsesAcc8(bool V) { UsesAcc8 = V; }
+
+  bool getUsesDpFP() const { return UsesDpFP; }
+  void setUsesDpFP(bool V) { UsesDpFP = V; }
 };
 
 } // namespace llvm

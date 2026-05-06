@@ -37,15 +37,15 @@ public:
     FloatAlign = 16;
     DoubleWidth = LongDoubleWidth = 64;
     DoubleAlign = LongDoubleAlign = 16;
-    PointerWidth = 16;
+    PointerWidth = 32;
     PointerAlign = 16;
     SuitableAlign = 16;
-    SizeType = UnsignedInt;
+    SizeType = UnsignedLong;
     IntMaxType = SignedLongLong;
-    IntPtrType = SignedInt;
-    PtrDiffType = SignedInt;
+    IntPtrType = SignedLong;
+    PtrDiffType = SignedLong;
     SigAtomicType = SignedLong;
-    resetDataLayout("e-m:e-p:16:16-i16:16-i32:16-i64:16-f32:16-f64:16-n8:16-S16");
+    resetDataLayout("e-m:e-p:32:16-i16:16-i32:16-i64:16-f32:16-f64:16-n8:16-S16");
   }
 
   void getTargetDefines(const LangOptions &Opts,

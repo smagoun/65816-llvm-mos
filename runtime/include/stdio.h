@@ -4,7 +4,7 @@
 #include <stdarg.h>
 
 typedef struct __sFILE FILE;
-typedef unsigned int   size_t;
+typedef unsigned int size_t;
 
 extern FILE *stdin;
 extern FILE *stdout;

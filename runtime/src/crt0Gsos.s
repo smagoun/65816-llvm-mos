@@ -91,6 +91,9 @@ __start:
 	phx
 	jsl __jsl_indir
 	plx
+	; Step by 4 bytes (sizeof(void*) under p:32:16).
+	inx
+	inx
 	inx
 	inx
 	bra .Linit_loop

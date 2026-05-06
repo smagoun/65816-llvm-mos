@@ -103,6 +103,15 @@ def SDT_W65816StPtr : SDTypeProfile<0, 2, [SDTCisVT<0, i16>, SDTCisVT<1, i32>]>;
 
 def W65816ldPtr  : SDNode<"W65816ISD::LD_PTR",  SDT_W65816LdPtr,
                           [SDNPHasChain, SDNPMayLoad, SDNPMemOperand]>;
+
+// va_arg's stack-pointer deref: bank-0-explicit load.  The 65816 stack
+// is hardwired to bank 0; va_arg's `ap` is always a stack pointer.
+// Under Loader, $BE points to OUR bank, but va_arg needs bank 0 — so
+// LowerVAARG emits this opcode and the pattern routes to LDAptrBank0
+// (the bank-0-hardcoded variant of LDAptr).
+def SDT_W65816VAArgLoad : SDTypeProfile<1, 1, [SDTCisVT<0, i16>, SDTCisVT<1, i16>]>;
+def W65816vaargLoad : SDNode<"W65816ISD::VAARG_LOAD", SDT_W65816VAArgLoad,
+                              [SDNPHasChain, SDNPMayLoad]>;
 def W65816stPtr  : SDNode<"W65816ISD::ST_PTR",  SDT_W65816StPtr,
                           [SDNPHasChain, SDNPMayStore, SDNPMemOperand]>;
 def W65816stbPtr : SDNode<"W65816ISD::STB_PTR", SDT_W65816StPtr,
@@ -296,10 +305,17 @@ def : Pat<(store Acc8:$src, (W65816Wrapper texternalsym:$s)),
 // rather than STA8abs because a const-int address is a physical 24-bit
 // pointer and must NOT track DBR — under the GS/OS Loader the data bank is
 // non-zero, so DBR-relative `sta abs` would land in the wrong bank.
+// `timm` matches TargetConstantSDNode — under p:32:16, a pre-isel combine
+// in W65816TargetLowering::PerformDAGCombine converts the ConstantSDNode
+// ptr to a TargetConstantSDNode so it survives LowerI32Constant intact.
 def : Pat<(store Acc8:$src, (iPTR imm:$addr)),
           (STA8long Acc8:$src, (i32 imm:$addr))>;
+def : Pat<(store Acc8:$src, (iPTR timm:$addr)),
+          (STA8long Acc8:$src, (i32 timm:$addr))>;
 def : Pat<(truncstorei8 Acc16:$src, (iPTR imm:$addr)),
           (STA8long (COPY_TO_REGCLASS Acc16:$src, Acc8), (i32 imm:$addr))>;
+def : Pat<(truncstorei8 Acc16:$src, (iPTR timm:$addr)),
+          (STA8long (COPY_TO_REGCLASS Acc16:$src, Acc8), (i32 timm:$addr))>;
 
 // Load 16 bits via a 16-bit absolute address.  Currently only matches
 // loads from a Wrapper(global); direct constant-pointer loads come once
@@ -312,6 +328,14 @@ def : Pat<(i16 (load (W65816Wrapper tglobaladdr:$g))),
           (LDAabs tglobaladdr:$g)>;
 def : Pat<(i16 (load (W65816Wrapper texternalsym:$s))),
           (LDAabs texternalsym:$s)>;
+// i16 const-int-address load: companion to the STAabs (iPTR imm) /
+// (iPTR timm) store patterns at line ~350.  `*(volatile uint16*)0x5000`
+// → LDAabs (DBR-relative).  The combine in W65816TargetLowering returns
+// a TargetConstant for the Wide32-zero-hi-Constant unwrap.
+def : Pat<(i16 (load (iPTR imm:$addr))),
+          (LDAabs (i32 imm:$addr))>;
+def : Pat<(i16 (load (iPTR timm:$addr))),
+          (LDAabs (i32 timm:$addr))>;
 
 // Store 16 bits to a 16-bit absolute address.
 let mayStore = 1, hasSideEffects = 0, mayLoad = 0 in {
@@ -333,6 +357,12 @@ def : Pat<(store Acc16:$src, (W65816Wrapper texternalsym:$s)),
 // declare a global or split into two i8 stores.
 def : Pat<(store Acc16:$src, (iPTR imm:$addr)),
           (STAabs Acc16:$src, (i32 imm:$addr))>;
+// Under ptr32 the i16/i32 const-addr stores emerge with TargetConstant
+// pointers (the PerformDAGCombine on STORE rewrites the ConstantSDNode
+// into a TargetConstant to bypass LowerI32Constant's REG_SEQUENCE
+// expansion).  Match `timm` so STAabs fires.
+def : Pat<(store Acc16:$src, (iPTR timm:$addr)),
+          (STAabs Acc16:$src, (i32 timm:$addr))>;
 
 // 16-bit ADD: expands to CLC + ADC_Imm16.  The 65816 ADC sums with the
 // carry flag, so a clean add needs CLC first.  Constraints tie the
@@ -607,11 +637,18 @@ def EORi16imm : W65816Pseudo<(outs Acc16:$dst),
 let AddedComplexity = 50 in {
 def : Pat<(i8 (load (iPTR imm:$addr))),
           (LDA8long (i32 imm:$addr))>;
+def : Pat<(i8 (load (iPTR timm:$addr))),
+          (LDA8long (i32 timm:$addr))>;
 def : Pat<(i16 (zextloadi8 (iPTR imm:$addr))),
           (ANDi16imm (COPY_TO_REGCLASS (LDA8long (i32 imm:$addr)), Acc16),
                      0xFF)>;
+def : Pat<(i16 (zextloadi8 (iPTR timm:$addr))),
+          (ANDi16imm (COPY_TO_REGCLASS (LDA8long (i32 timm:$addr)), Acc16),
+                     0xFF)>;
 def : Pat<(i16 (extloadi8 (iPTR imm:$addr))),
           (COPY_TO_REGCLASS (LDA8long (i32 imm:$addr)), Acc16)>;
+def : Pat<(i16 (extloadi8 (iPTR timm:$addr))),
+          (COPY_TO_REGCLASS (LDA8long (i32 timm:$addr)), Acc16)>;
 }
 let Constraints = "$src = $dst",
     hasSideEffects = 0, mayLoad = 1, mayStore = 0 in {
@@ -982,6 +1019,17 @@ let usesCustomInserter = 1, hasSideEffects = 1, mayLoad = 1,
 def LDAptr : W65816Pseudo<(outs Acc16:$dst), (ins Wide16:$ptr),
                           "# LDAptr $dst, $ptr",
                           [(set Acc16:$dst, (load Wide16:$ptr))]>;
+// Variant that hardcodes bank=0 for the [dp],Y deref.  Used by
+// LowerVAARG: va_arg derefs a stack pointer, and the 65816 stack is
+// always in bank 0 — but under GS/OS Loader our default $E2 source
+// ($BE = our bank when LoaderBankDeref is on) would point reads at
+// the wrong bank.  This variant always emits `STZ $E2` so the deref
+// is unambiguously bank-0.  Caught by snprintf("%d", N) under Loader
+// returning constant garbage instead of N's decimal — see
+// feedback_loader_substantial_test.md.
+def LDAptrBank0 : W65816Pseudo<(outs Acc16:$dst), (ins Wide16:$ptr),
+                               "# LDAptrBank0 $dst, $ptr",
+                               [(set Acc16:$dst, (W65816vaargLoad Wide16:$ptr))]>;
 }
 let usesCustomInserter = 1, hasSideEffects = 1, mayStore = 1,
     Defs = [Y, P] in {
@@ -1602,7 +1650,16 @@ let isCall = 1, hasSideEffects = 0, mayLoad = 0, mayStore = 0,
     Defs = [A, X, Y, DPF0] in {
 def JSLpseudo : W65816Pseudo<(outs), (ins i16imm:$dst),
                              "# JSLpseudo $dst", []>;
+// ptr32 variant — same expansion in AsmPrinter; the operand class
+// just exists so tablegen accepts an i32-typed tglobaladdr operand.
+def JSLpseudo32 : W65816Pseudo<(outs), (ins i32imm:$dst),
+                               "# JSLpseudo32 $dst", []>;
 }
 
 def : Pat<(W65816call (i16 tglobaladdr:$dst)),  (JSLpseudo tglobaladdr:$dst)>;
 def : Pat<(W65816call (i16 texternalsym:$dst)), (JSLpseudo texternalsym:$dst)>;
+// ptr32: under p:32:16, call targets are i32 (iPTR matches the pointer
+// width).  Same JSL_long instruction handles either width — the OMF
+// cRELOC opcode rewrites the offset and bank at load time.
+def : Pat<(W65816call (i32 tglobaladdr:$dst)),  (JSLpseudo32 tglobaladdr:$dst)>;
+def : Pat<(W65816call (i32 texternalsym:$dst)), (JSLpseudo32 texternalsym:$dst)>;

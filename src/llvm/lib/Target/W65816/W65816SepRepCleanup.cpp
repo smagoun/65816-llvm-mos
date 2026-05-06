@@ -105,6 +105,25 @@ static bool readsCarryOrV(const MachineInstr &MI) {
   case W65816::SBC_Imm8:
   case W65816::SBC_DP:
   case W65816::SBC_Abs:
+  // Chained-carry pseudos.  These run BEFORE AsmPrinter expansion so
+  // we must whitelist them explicitly — they're the hi-half of any
+  // multi-precision add/sub and read the lo-half's carry-out.  Without
+  // these, the INA/DEA peephole below silently rewrites a lo-half
+  // `ADCi16imm src, 2` to `INA; INA` (which DOES NOT set C), breaking
+  // the i32 ADD carry chain.  Caught as `arr[0] = arr[1]` writing to
+  // wrong bank under ptr32 because the high half got a stale C.
+  case W65816::ADCEi16imm:
+  case W65816::SBCEi16imm:
+  // The fi/abs/imm forms of ADC/SBC are also pre-AsmPrinter pseudos;
+  // each expands to a real ADC_/SBC_ opcode that reads carry.
+  case W65816::ADCi16imm:           // lo-half (CLC + ADC_Imm16)
+  case W65816::SBCi16imm:           // lo-half (SEC + SBC_Imm16)
+  case W65816::ADCfi:               // chained-carry stack form
+  case W65816::SBCfi:
+  case W65816::ADCEfi:
+  case W65816::SBCEfi:
+  case W65816::ADCabs:
+  case W65816::SBCabs:
   case W65816::ROL_A:               // rotates fold C in
   case W65816::ROR_A:
   case W65816::ROL_DP:

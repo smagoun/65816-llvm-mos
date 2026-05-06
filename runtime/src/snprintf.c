@@ -38,7 +38,7 @@
 // extra time on this backend, leaking a `buf[-1]` read.  Use the
 // forward count + index-arithmetic form instead.
 
-typedef unsigned int  size_t;
+typedef unsigned int size_t;
 typedef __builtin_va_list  va_list;
 #define va_start(ap, last) __builtin_va_start(ap, last)
 #define va_arg(ap, ty)     __builtin_va_arg(ap, ty)
@@ -222,12 +222,9 @@ static void emitDouble(double v, int prec) {
 
 
 // fmt is arg0 (A register); see banner comment for why the order matters.
-// optnone: under ptr32 the regalloc reuses the same stack spill slot for
-// both the va_list pointer `ap` and the fmt-walking pointer, so a `va_arg`
-// after several fmt-character steps reads the wrong slot and gets 0
-// instead of the actual va_arg value.  optnone forces fast regalloc which
-// keeps each vreg in its own slot.  See feedback_snprintf_va_arg_slot_alias.md.
-__attribute__((optnone))
+// Previously optnone (slot-alias bug under p:16:16; see
+// feedback_snprintf_va_arg_slot_alias.md).  Re-enabled greedy under
+// ptr32 — testing whether the bug recurs.
 static int format(const char *fmt, va_list ap) {
     while (*fmt) {
         char c = *fmt++;

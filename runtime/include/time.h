@@ -3,7 +3,7 @@
 
 typedef long          time_t;
 typedef unsigned long clock_t;
-typedef unsigned int  size_t;
+typedef unsigned int size_t;
 
 #define CLOCKS_PER_SEC 60   // IIgs vsync tick (placeholder)
 

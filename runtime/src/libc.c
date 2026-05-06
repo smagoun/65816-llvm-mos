@@ -13,7 +13,7 @@
 // memory-mapped IO port or a MAME-debug Lua hook; for now putchar
 // is provided as a weak stub that does nothing.
 
-typedef unsigned int  size_t;
+typedef unsigned int size_t;
 typedef int           ssize_t;
 typedef unsigned char u8;
 
@@ -1009,6 +1009,28 @@ int atexit(AtexitFn fn) {
 // Returns NULL if no registration matches `path` (or the requested
 // mode isn't compatible with the registration's writable flag).
 
+__attribute__((noinline))
+static void initFileMem(FILE *f, const MfsEntry *reg, int wantWrite) {
+    f->kind = FILE_KIND_MEM;
+    f->writable = (u8)(wantWrite ? 1 : 0);
+    f->eof = 0;
+    f->err = 0;
+    f->buf = reg->buf;
+    f->size = reg->size;
+    f->cap = reg->cap;
+    f->pos = 0;
+    f->unget = -1;
+    // Workaround: write path via byte-by-byte memcpy to dodge a ptr32
+    // SDAG combiner bug where the i32 ptr-store of `f->path = reg->path`
+    // (struct offset 22) ends up writing to the previously-computed
+    // `f->pos` address (offset 16), corrupting pos.
+    {
+        const unsigned char *src = (const unsigned char *)&reg->path;
+        unsigned char *dst = (unsigned char *)&f->path;
+        dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
+    }
+}
+
 FILE *fopen(const char *path, const char *mode) {
     if (!path || !mode) return (FILE *)0;
     int wantWrite = 0;
@@ -1041,16 +1063,7 @@ FILE *fopen(const char *path, const char *mode) {
     }
     if (!f) return (FILE *)0;
 
-    f->kind     = FILE_KIND_MEM;
-    f->writable = (u8)(wantWrite ? 1 : 0);
-    f->eof      = 0;
-    f->err      = 0;
-    f->buf      = reg->buf;
-    f->size     = reg->size;
-    f->cap      = reg->cap;
-    f->pos      = 0;
-    f->unget    = -1;
-    f->path     = reg->path;
+    initFileMem(f, reg, wantWrite);
     (void)wantRead;
 
     if (truncate) f->size = 0;

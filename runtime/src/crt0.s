@@ -91,8 +91,10 @@ __start:
 
 	; Run static constructors.  The linker emits
 	; __init_array_start / __init_array_end around the .init_array
-	; section; each entry is a 16-bit function pointer.  Walk and
-	; JSL each via __jsl_indir.
+	; section; under p:32:16 each entry is a 32-bit function pointer
+	; (low 16 bits = function offset, high 16 bits = bank, 0 for our
+	; single-bank programs).  Walk in 4-byte stride and JSL each via
+	; __jsl_indir using only the low half.
 	rep #0x30                ; native, 16-bit M and X
 	ldx #__init_array_start
 .Linit_loop:
@@ -105,10 +107,13 @@ __start:
 	stx 0xe0                 ; entry addr -> DP scratch
 	ldy #0
 	lda (0xe0), y            ; A = mem[X] (DP-indirect-Y, opcode 0xb1)
-	sta __indirTarget        ; __indirTarget = function pointer
+	sta __indirTarget        ; __indirTarget = function pointer (lo16)
 	phx                      ; preserve X across the call
 	jsl __jsl_indir
 	plx
+	; Step by 4 bytes (sizeof(void*) under p:32:16).
+	inx
+	inx
 	inx
 	inx
 	bra .Linit_loop

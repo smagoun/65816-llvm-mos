@@ -86,9 +86,20 @@ void *abiDynamicCast(const void *src,
     if (!src) {
         return 0;
     }
+    // Itanium ABI: vptr points to the first virtual function slot.
+    // The two entries IMMEDIATELY BEFORE the vptr are (in order):
+    //   [-2 ptrs] offset-to-top (signed integer-sized)
+    //   [-1 ptr ] RTTI (TypeInfo *)
+    // Under ptr16 a pointer is 2 bytes → RTTI at vptr-2, offset at -4.
+    // Under ptr32 a pointer is 4 bytes → RTTI at vptr-4, offset at -8.
+    // (offset-to-top is still a 16-bit signed int regardless — only the
+    // SLOT it occupies grows with pointer size.)
+    const int PTR_SZ = (int)sizeof(void *);
     const void *vptr = *(const void * const *)src;
-    const TypeInfo *mostDerivedType = *(const TypeInfo * const *)((const char *)vptr - 2);
-    int16_t offsetToTop = *(const int16_t *)((const char *)vptr - 4);
+    const TypeInfo *mostDerivedType =
+        *(const TypeInfo * const *)((const char *)vptr - PTR_SZ);
+    int16_t offsetToTop =
+        *(const int16_t *)((const char *)vptr - 2 * PTR_SZ);
     void *mostDerived = (char *)src + offsetToTop;
     return findBaseInObject(mostDerived, mostDerivedType, dstType);
 }
@@ -129,6 +140,15 @@ static void *findBaseInObject(void *obj, const TypeInfo *cur, const TypeInfo *ta
 // emits for virtual destructors on a 16-bit target.  Route to free.
 void abiOperatorDelete(void *p, unsigned int sz) __asm__("_ZdlPvj");
 void abiOperatorDelete(void *p, unsigned int sz) {
+    (void)sz;
+    free(p);
+}
+
+// operator delete(void *, unsigned long) — same as above but with the
+// long-typed size hint that clang emits under p:32:16 (size_t = unsigned
+// long).  Same implementation, different mangled name (m = unsigned long).
+void abiOperatorDeleteLong(void *p, unsigned long sz) __asm__("_ZdlPvm");
+void abiOperatorDeleteLong(void *p, unsigned long sz) {
     (void)sz;
     free(p);
 }
