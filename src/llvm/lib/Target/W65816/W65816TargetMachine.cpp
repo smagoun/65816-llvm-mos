@@ -48,6 +48,7 @@ LLVMInitializeW65816Target() {
   initializeW65816NegYIndYPass(PR);
   initializeW65816PreSpillCrossCallPass(PR);
   initializeW65816SjLjFinalizePass(PR);
+  initializeW65816LowerWide32Pass(PR);
 
   // Default IndVarSimplify's exit-value rewriter to "never".  The
   // closed-form replacement frequently widens an i16 induction var
@@ -150,6 +151,11 @@ void W65816PassConfig::addMachineSSAOptimization() {
 }
 
 void W65816PassConfig::addPreRegAlloc() {
+  // Decompose Wide32 vregs (i32 register pairs) into pairs of i16 vregs
+  // BEFORE the other Acc16-targeting pre-RA passes run.  Each later
+  // pass walks Acc16/Idx16/Img16 vregs; running this first means they
+  // see the decomposed halves uniformly.
+  addPass(createW65816LowerWide32());
   addPass(createW65816ABridgeViaX());
   addPass(createW65816TiedDefSpill());
   addPass(createW65816WidenAcc16());
@@ -176,6 +182,18 @@ void W65816PassConfig::addPostRegAlloc() {
   addPass(createW65816SpillToX());
   addPass(createW65816StackSlotCleanup());
   addPass(createW65816SpillToX());
+  // Disable MachineCopyPropagation: it eliminates `COPY $img = $a`
+  // thinking the IMG dest is dead (no explicit physreg use of $img
+  // remains after PEI expands STAfi-with-Img16-source into LDA_DP).
+  // The COPY actually expands to STA_DP $D0 — a memory store to a
+  // DP slot that libcalls (softDouble, softFloat) ALSO use as their
+  // own arg-save scratch.  When MCP drops the COPY, the subsequent
+  // LDA_DP $D0 reads stale memory.  Caught by `g = g/x` Newton loop:
+  // iter-1's saved x_ml at $D0 was never actually written, so iter-2
+  // read garbage.  The principled fix would mark IMG-targeted COPYs
+  // as memory-side-effecting, but TII doesn't expose that hook;
+  // disabling MCP loses some optimization but is safe.
+  disablePass(&llvm::MachineCopyPropagationID);
 }
 
 void W65816PassConfig::addPreEmitPass() {

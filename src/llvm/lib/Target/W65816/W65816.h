@@ -116,6 +116,15 @@ FunctionPass *createW65816PreSpillCrossCall();
 // W65816SjLjFinalize.cpp.
 FunctionPass *createW65816SjLjFinalize();
 
+// Pre-RA pass that lowers Wide32 register pairs into pairs of i16
+// vregs.  Without this, greedy/basic regalloc can't fit the pair-
+// pressure of i64-via-2-i32-via-Wide32 traffic in i64-heavy
+// functions (RegAllocBase crashes during allocatePhysRegs).  After
+// this pass, only i16 vregs reach regalloc, and the pair structure
+// lives only in the LDAptr32S / STAptr32S / STBptr32S pseudos which
+// take 2 i16 ptr operands directly.
+FunctionPass *createW65816LowerWide32();
+
 void initializeW65816AsmPrinterPass(PassRegistry &);
 void initializeW65816DAGToDAGISelLegacyPass(PassRegistry &);
 void initializeW65816StackSlotCleanupPass(PassRegistry &);
@@ -128,6 +137,7 @@ void initializeW65816SpillToXPass(PassRegistry &);
 void initializeW65816NegYIndYPass(PassRegistry &);
 void initializeW65816PreSpillCrossCallPass(PassRegistry &);
 void initializeW65816SjLjFinalizePass(PassRegistry &);
+void initializeW65816LowerWide32Pass(PassRegistry &);
 
 } // namespace llvm
 

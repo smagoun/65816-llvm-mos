@@ -57,6 +57,22 @@ __start:
 	lda 0xc083
 	rep #0x20
 
+	; Persistent "current data bank" byte at DP $BE.  The LDAptr/
+	; STAptr/STBptr inserters load this into $E2 before each [dp],Y
+	; deref so pointer-deref lands in the user's bank, matching where
+	; DBR-relative absolute stores go.  Under MAME (no Loader), DBR=0
+	; and PBR=0 here, so $BE=0 — equivalent to the prior STZ $E2
+	; behavior.  Under GS/OS Loader, crt0Gsos.s sets it to PBR.
+	;
+	; $BE chosen because it's outside both the libcall scratch range
+	; ($E0..$FF used by libgcc.s for i64 ops) and the IMG slot range
+	; ($C0..$DE).  PHK pushes 1 byte; PLA in M=8 to pull just 1 byte.
+	sep #0x20
+	phk
+	pla                       ; A's low byte = current PBR
+	sta 0xbe                  ; persistent data bank
+	rep #0x20
+
 	; Zero BSS.  X iterates from __bss_start to __bss_end; each
 	; iteration writes one byte of zero at addr X (via DP=0 +
 	; offset 0 — which is just X).  STZ in M=8 stores 1 byte and

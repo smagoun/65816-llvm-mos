@@ -71,21 +71,52 @@ void W65816DAGToDAGISel::Select(SDNode *Node) {
     return;
   }
 
-  // Custom selection: bare FrameIndex SDValue used as an i16 pointer
-  // value (e.g. `&arr[0]` for a stack-allocated array).  The
-  // auto-generated selector has no pattern for `(i16 frameindex)`
-  // because tablegen doesn't expose FrameIndex as a leaf type — so
-  // ISel fails with "Cannot select: FrameIndex" before ever reaching
-  // a load/store-context fold.  Convert it to ADDframe (FI, 0); the
-  // frame-index elimination pass turns ADDframe into TSC + CLC + ADC
-  // #(offset+stackSize), producing SP+offset in A.
+  // Custom selection: bare FrameIndex SDValue used as a pointer value
+  // (e.g. `&arr[0]` for a stack-allocated array).  The auto-generated
+  // selector has no pattern for `(i16 frameindex)` because tablegen
+  // doesn't expose FrameIndex as a leaf type — so ISel fails with
+  // "Cannot select: FrameIndex" before ever reaching a load/store-
+  // context fold.  Convert to ADDframe (FI, 0); the frame-index
+  // elimination pass turns ADDframe into TSC + CLC + ADC #(offset +
+  // stackSize), producing SP+offset in A.
+  //
+  // ptr32 mode: a `(i32 frameindex)` is `&local` typed as a 32-bit
+  // pointer (bank+addr).  Lower as REG_SEQUENCE(ADDframe, sub_lo, 0,
+  // sub_hi).  Hi=0 reflects the program-bank assumption (stack lives
+  // in bank 0 for our crt0 startup).  Without this, ISel hits
+  // "Cannot select: t# = FrameIndex<N>" and the pass crashes —
+  // observed for softDouble's __adddf3 calling dclass(a, &sa, &ea,
+  // &ma) where the latter three become i32 frameindex SDValues.
   if (Node->getOpcode() == ISD::FrameIndex) {
     SDLoc DL(Node);
     int FI = cast<FrameIndexSDNode>(Node)->getIndex();
+    EVT VT = Node->getValueType(0);
     SDValue TFI = CurDAG->getTargetFrameIndex(FI, MVT::i16);
-    SDValue Zero = CurDAG->getTargetConstant(0, DL, MVT::i16);
-    CurDAG->SelectNodeTo(Node, W65816::ADDframe, MVT::i16, TFI, Zero);
-    return;
+    SDValue Zero16 = CurDAG->getTargetConstant(0, DL, MVT::i16);
+    if (VT == MVT::i16) {
+      CurDAG->SelectNodeTo(Node, W65816::ADDframe, MVT::i16, TFI, Zero16);
+      return;
+    }
+    if (VT == MVT::i32) {
+      // Build (REG_SEQUENCE Wide32RC, ADDframe(FI,0), sub_lo, MOVi16(0),
+      // sub_hi).  ADDframe materialises lo as an i16 SDValue; the hi
+      // half is the literal bank byte (0).
+      SDNode *Lo = CurDAG->getMachineNode(W65816::ADDframe, DL,
+                                          MVT::i16, TFI, Zero16);
+      SDValue HiC = CurDAG->getTargetConstant(0, DL, MVT::i16);
+      // For the high half, just materialise an i16 zero via MOVi16imm.
+      SDNode *Hi = CurDAG->getMachineNode(W65816::LDAi16imm, DL,
+                                          MVT::i16, HiC);
+      SDValue RC = CurDAG->getTargetConstant(W65816::Wide32RegClassID,
+                                             DL, MVT::i32);
+      SDValue SubLo = CurDAG->getTargetConstant(llvm::sub_lo, DL, MVT::i32);
+      SDValue SubHi = CurDAG->getTargetConstant(llvm::sub_hi, DL, MVT::i32);
+      CurDAG->SelectNodeTo(Node, TargetOpcode::REG_SEQUENCE, MVT::i32,
+                           {RC, SDValue(Lo, 0), SubLo, SDValue(Hi, 0),
+                            SubHi});
+      return;
+    }
+    report_fatal_error("W65816: FrameIndex selection: unsupported VT");
   }
 
   // Defer to the auto-generated selector for everything else.

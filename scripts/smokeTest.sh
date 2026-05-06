@@ -3160,6 +3160,50 @@ EOF
         fi
         rm -f "$cTrFile" "$oTrFile" "$binTrFile"
 
+        log "check: MAME runs gmtime(1710484245) -> 2024-03-15 06:30:45 Fri (date math via real impl)"
+        cGmFile="$(mktemp --suffix=.c)"
+        oGmFile="$(mktemp --suffix=.o)"
+        oGmTime="$(mktemp --suffix=.o)"
+        binGmFile="$(mktemp --suffix=.bin)"
+        cat > "$cGmFile" <<'EOF'
+typedef long time_t;
+struct tm {
+    int tm_sec, tm_min, tm_hour;
+    int tm_mday, tm_mon, tm_year;
+    int tm_wday, tm_yday, tm_isdst;
+};
+extern struct tm *gmtime(const time_t *);
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+int main(void) {
+    time_t t = 1710484245L;  // 2024-03-15 06:30:45 UTC, Friday, day 74
+    struct tm *r = gmtime(&t);
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = r->tm_year;  // 124
+    *(volatile unsigned short *)0x5002 = r->tm_mon;   // 2
+    *(volatile unsigned short *)0x5004 = r->tm_mday;  // 15
+    *(volatile unsigned short *)0x5006 = r->tm_hour;  // 6
+    *(volatile unsigned short *)0x5008 = r->tm_min;   // 30
+    *(volatile unsigned short *)0x500a = r->tm_sec;   // 45
+    *(volatile unsigned short *)0x500c = r->tm_wday;  // 5
+    *(volatile unsigned short *)0x500e = r->tm_yday;  // 74
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cGmFile" -o "$oGmFile"
+        "$CLANG" --target=w65816 -O2 -ffunction-sections \
+            -c "$PROJECT_ROOT/runtime/src/timeExt.c" -o "$oGmTime"
+        "$PROJECT_ROOT/tools/link816" -o "$binGmFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibgccFile" "$oGmTime" "$oGmFile" >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binGmFile" --check \
+                  0x025000=007c 0x025002=0002 0x025004=000f \
+                  0x025006=0006 0x025008=001e 0x02500a=002d \
+                  0x02500c=0005 0x02500e=004a >/dev/null 2>&1; then
+            die "MAME: gmtime(1710484245) returned wrong date fields"
+        fi
+        rm -f "$cGmFile" "$oGmFile" "$oGmTime" "$binGmFile"
+
         log "check: MAME runs udivmod(0x123...DEF, 0x10000, &m) → q=0x12345_6789AB m=0xCDEF (#69)"
         cUdmFile="$(mktemp --suffix=.c)"
         oUdmFile="$(mktemp --suffix=.o)"
@@ -5254,5 +5298,14 @@ print(f'OK: {nCreloc} cRELOC opcodes match sidecar')
 " || die "cRELOC structure validation failed"
     rm -f "$cR1" "$oR1" "$binR1" "$mapR1" "$relR1" "$omfR1"
 fi
+
+# W65816 codegen-shape regression pins.  Tiny FileCheck assertions on
+# specific lowering behaviors that have broken before; runs in well
+# under a second.  See scripts/runFileCheckTests.sh.
+log "check: W65816 FileCheck regressions pass"
+"$PROJECT_ROOT/scripts/runFileCheckTests.sh" >/tmp/fcOut 2>&1 || {
+    cat /tmp/fcOut >&2
+    die "W65816 FileCheck regressions failed"
+}
 
 log "all smoke checks passed"

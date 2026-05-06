@@ -17,6 +17,13 @@ class W65816Reg<bits<8> num, string n> : Register<n> {
   let DwarfNumbers = [num];
 }
 
+// SubRegIndices for synthetic 32-bit register pairs.  sub_lo addresses the
+// low 16 bits (the natural i16-aligned half), sub_hi the high 16 bits.
+// Used by Acc32 / Wide32 / AnyWide32 to model i32 (i.e. ptr32) values as
+// pairs of i16 physical registers.
+def sub_lo : SubRegIndex<16, 0>;
+def sub_hi : SubRegIndex<16, 16>;
+
 //===----------------------------------------------------------------------===//
 //  Registers
 //===----------------------------------------------------------------------===//
@@ -127,3 +134,61 @@ def DPF0Reg : RegisterClass<"W65816", [i16], 16, (add DPF0)> {
 def StatusReg : RegisterClass<"W65816", [i8], 8, (add P)> {
   let isAllocatable = 0;
 }
+
+//===----------------------------------------------------------------------===//
+//  Synthetic 32-bit Register Pairs (for ptr32 mode)
+//===----------------------------------------------------------------------===//
+//
+// The W65816 has no native 32-bit registers.  For 32-bit-pointer mode and
+// any other i32 traffic we synthesize register pairs whose halves are
+// existing i16 registers, accessed via sub_lo / sub_hi.
+//
+// AX32 pairs A:X for the calling-convention slot (first i32 arg/return).
+// Heterogeneous: sub_lo is in Acc16, sub_hi is in Idx16.  Because of the
+// heterogeneity, AX32 lives in its own single-element class (Acc32) — if
+// it were grouped with the homogeneous IMG pairs in Wide32, TableGen would
+// auto-derive a "wide32_with_sub_hi_in_idx8" subclass that pins the whole
+// class to AX32.
+//
+// IMG01..IMG1415 pair adjacent IMG slots (each pair is 4 bytes of DP) into
+// homogeneous i16-i16 pairs.  These hold ptr32 values backed entirely by
+// direct page, so register-pair allocation can spill cleanly via Img16's
+// existing rules.
+//
+// Acc32 / Wide32 / AnyWide32:
+//   Acc32 = {AX32} — calling-convention slot only; not for general allocation.
+//   Wide32 = {IMG01..IMG1415} — homogeneous i16-i16 pairs, freely allocatable.
+//   AnyWide32 = Acc32 ∪ Wide32 — pre-RA flexibility for ptr32 vregs that
+//     are not constrained to AX32; greedy regalloc can pick AX32 or any
+//     Wide32 pair.
+let SubRegIndices = [sub_lo, sub_hi], CoveredBySubRegs = 1 in {
+  def AX32     : RegisterWithSubRegs<"ax32",    [A,     X]>,
+                 DwarfRegNum<[40]> { let Namespace = "W65816"; }
+  def IMG01    : RegisterWithSubRegs<"img01",   [IMG0,  IMG1]>,
+                 DwarfRegNum<[41]> { let Namespace = "W65816"; }
+  def IMG23    : RegisterWithSubRegs<"img23",   [IMG2,  IMG3]>,
+                 DwarfRegNum<[42]> { let Namespace = "W65816"; }
+  def IMG45    : RegisterWithSubRegs<"img45",   [IMG4,  IMG5]>,
+                 DwarfRegNum<[43]> { let Namespace = "W65816"; }
+  def IMG67    : RegisterWithSubRegs<"img67",   [IMG6,  IMG7]>,
+                 DwarfRegNum<[44]> { let Namespace = "W65816"; }
+  def IMG89    : RegisterWithSubRegs<"img89",   [IMG8,  IMG9]>,
+                 DwarfRegNum<[45]> { let Namespace = "W65816"; }
+  def IMG1011  : RegisterWithSubRegs<"img1011", [IMG10, IMG11]>,
+                 DwarfRegNum<[46]> { let Namespace = "W65816"; }
+  def IMG1213  : RegisterWithSubRegs<"img1213", [IMG12, IMG13]>,
+                 DwarfRegNum<[47]> { let Namespace = "W65816"; }
+  def IMG1415  : RegisterWithSubRegs<"img1415", [IMG14, IMG15]>,
+                 DwarfRegNum<[48]> { let Namespace = "W65816"; }
+}
+
+def Acc32 : RegisterClass<"W65816", [i32], 16, (add AX32)>;
+
+def Wide32 : RegisterClass<"W65816", [i32], 16,
+                           (add IMG01, IMG23, IMG45, IMG67,
+                                IMG89, IMG1011, IMG1213, IMG1415)>;
+
+def AnyWide32 : RegisterClass<"W65816", [i32], 16,
+                              (add AX32,
+                                   IMG01, IMG23, IMG45, IMG67,
+                                   IMG89, IMG1011, IMG1213, IMG1415)>;

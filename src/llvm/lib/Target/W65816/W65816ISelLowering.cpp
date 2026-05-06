@@ -23,11 +23,29 @@
 #include "llvm/CodeGen/SelectionDAG.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
 #include "llvm/IR/Function.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 
 using namespace llvm;
 
 #define DEBUG_TYPE "w65816-lower"
+
+// Loader-compat workaround: when set, LDAptr/STAptr/STBptr inserters
+// load the bank byte from DP $BE (initialized by crt0 to PHK / current
+// PBR) instead of forcing it to 0 via STZ $E2.  This makes pointer
+// derefs land in the user's bank — matching where DBR-relative
+// absolute stores go — so library functions like gmtime that store
+// into static buffers via DBR-relative paths are visible to caller-
+// side pointer-deref reads.  Costs 2 extra bytes / 4 cycles per ptr-
+// deref (LDA dp + STA dp vs STZ dp).  Default off to keep
+// size-sensitive builds (toolbox) under the $C000 IO-window ceiling.
+static cl::opt<bool> LoaderBankDeref(
+    "w65816-loader-bank-deref",
+    cl::desc("LDAptr/STAptr inserters read bank from DP $BE (set by "
+             "crt0 to PHK) instead of STZ $E2.  Required for GS/OS "
+             "Loader compatibility; default off for size-sensitive "
+             "builds."),
+    cl::init(false), cl::Hidden);
 
 W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
                                            const W65816Subtarget &STI)
@@ -37,6 +55,7 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
   // for ensuring the dynamic mode matches the selected class.
   addRegisterClass(MVT::i8,  &W65816::Acc8RegClass);
   addRegisterClass(MVT::i16, &W65816::Acc16RegClass);
+  addRegisterClass(MVT::i32, &W65816::Wide32RegClass);
 
   computeRegisterProperties(STI.getRegisterInfo());
 
@@ -78,6 +97,21 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
   // sequence (AND #$00FF; EOR #$0080; SEC; SBC #$0080).
   for (MVT VT : MVT::integer_valuetypes())
     setLoadExtAction(ISD::SEXTLOAD, VT, MVT::i8, Expand);
+
+  // Only register i32 ext-load / trunc-store and Custom actions when
+  // i32 is actually a legal type (ptr32 mode active).  Otherwise the
+  // Custom-action calls intercept i16/i8 ops, and LowerTruncate's
+  // SDValue()-on-non-i32 bail breaks the i16→i8 trunc pattern (same
+  // root cause as the earlier LOAD-Custom-breaks-LDAptr issue).
+  bool ptr32Active = isTypeLegal(MVT::i32);
+  if (ptr32Active) {
+    for (MVT MemVT : {MVT::i8, MVT::i16}) {
+      setLoadExtAction(ISD::ZEXTLOAD, MVT::i32, MemVT, Expand);
+      setLoadExtAction(ISD::SEXTLOAD, MVT::i32, MemVT, Expand);
+      setLoadExtAction(ISD::EXTLOAD,  MVT::i32, MemVT, Expand);
+      setTruncStoreAction(MVT::i32, MemVT, Expand);
+    }
+  }
 
   // Vararg support: VASTART writes the address of the first vararg slot
   // to the va_list pointer.  VAARG/VACOPY/VAEND use the default
@@ -164,6 +198,15 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::SRL, MVT::i8, Custom);
   setOperationAction(ISD::SRA, MVT::i8, Custom);
 
+  // LOAD / STORE Custom-lowering for ptr32 mode is intentionally NOT
+  // wired here in ptr16 mode.  Setting LOAD Custom and returning
+  // SDValue() from LowerLoad short-circuits the i16-result LDAptr/
+  // STAptr selection paths (the Custom→empty→Legal fall-through doesn't
+  // re-enter pattern matching).  When ptr32 is activated, this hook
+  // needs a different gating mechanism — likely an isel-time
+  // replacement triggered by addrspacecast or a target DAG combine.
+  // See LowerLoad / LowerStore — currently dead code.
+
   // ADDC/ADDE/SUBC/SUBE are the legacy SDNodes with implicit Glue carrying
   // the carry/borrow flag between the two halves of a multi-precision add or
   // sub.  Setting them Legal triggers the type legalizer's carry-chain split
@@ -203,6 +246,47 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
     // explicit SHL/SHL_PARTS action needed — the override forces the
     // type-legalizer's libcall path before SHL_PARTS would be emitted.
   }
+  // i64 shifts — route to libcall before the type legalizer tries
+  // to split via the next-legal-type (which becomes i32 in ptr32 mode
+  // and triggers a SDAG combine loop on `i64 >> K` patterns).  By
+  // marking SHL/SRL/SRA i64 LibCall here, the operation legalizer
+  // picks up the libcall path even though i64 itself is illegal.
+  for (MVT VT : {MVT::i64}) {
+    setOperationAction(ISD::SHL, VT, LibCall);
+    setOperationAction(ISD::SRL, VT, LibCall);
+    setOperationAction(ISD::SRA, VT, LibCall);
+  }
+
+  if (ptr32Active) {
+    for (unsigned Op : {ISD::ADD, ISD::SUB, ISD::AND, ISD::OR, ISD::XOR})
+      setOperationAction(Op, MVT::i32, Custom);
+    setOperationAction(ISD::SHL, MVT::i32, Custom);
+    setOperationAction(ISD::SRL, MVT::i32, Custom);
+    setOperationAction(ISD::SRA, MVT::i32, Custom);
+    setOperationAction(ISD::ZERO_EXTEND, MVT::i32, Custom);
+    setOperationAction(ISD::SIGN_EXTEND, MVT::i32, Custom);
+    setOperationAction(ISD::ANY_EXTEND,  MVT::i32, Custom);
+    // SIGN_EXTEND_INREG with i32 result and inner type i1/i8/i16:
+    // the combiner emits this for `(int32_t)((int8_t)x)` and for
+    // `-(crc & 1ul)` (the i1 case shows up in CRC32 loops).  No
+    // tablegen pattern covers the i32 form; Custom-lower to per-half
+    // ops.  IMPORTANT: LegalizeDAG looks up the action for
+    // SIGN_EXTEND_INREG using the INNER VT (the operand value type),
+    // not the result VT.  See LegalizeDAG.cpp:
+    //   Action = TLI.getOperationAction(Op, InnerType);
+    setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i1,  Custom);
+    setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i8,  Custom);
+    setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i16, Custom);
+    setOperationAction(ISD::TRUNCATE,    MVT::i16, Custom);
+    setOperationAction(ISD::TRUNCATE,    MVT::i8,  Custom);
+    setOperationAction(ISD::LOAD,  MVT::i32, Custom);
+    setOperationAction(ISD::STORE, MVT::i32, Custom);
+    setOperationAction(ISD::SETCC,     MVT::i32, Custom);
+    setOperationAction(ISD::BR_CC,     MVT::i32, Custom);
+    setOperationAction(ISD::SELECT_CC, MVT::i32, Custom);
+    setOperationAction(ISD::SELECT,    MVT::i32, Custom);
+    setOperationAction(ISD::Constant,  MVT::i32, Custom);
+  }
 
   // Disable jump tables.  Generating them costs us BRIND (indirect
   // branch via 16-bit pointer load), which we don't have.  A long
@@ -224,7 +308,8 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
   // address-select reverse combine (see W65816TargetLowering::
   // PerformDAGCombine).
   // setTargetDAGCombine(ISD::LOAD); // bisecting pickif hang
-  setTargetDAGCombine(ISD::SHL);
+  // SHL combine disabled while debugging the ptr32 i64-phi hang.
+  // setTargetDAGCombine(ISD::SHL);
 }
 
 // Map an LLVM SETCC condition to a W65816 branch.  Returns the condition
@@ -371,6 +456,57 @@ static W65816CC::CondCode normalizeCC(SDValue &LHS, SDValue &RHS,
   return TCC;
 }
 
+// Wide32 build/extract helpers, used by LowerLoad/Store/Extend/Truncate/
+// I32Bin/BR_CC to construct or destructure i32 SDValues across the
+// sub_lo / sub_hi halves of the Wide32 register class.
+static SDValue buildWide32(SelectionDAG &DAG, const SDLoc &DL,
+                           SDValue Lo, SDValue Hi) {
+  SDValue RC = DAG.getTargetConstant(W65816::Wide32RegClassID, DL, MVT::i32);
+  SDValue SubLo = DAG.getTargetConstant(llvm::sub_lo, DL, MVT::i32);
+  SDValue SubHi = DAG.getTargetConstant(llvm::sub_hi, DL, MVT::i32);
+  SDNode *RS = DAG.getMachineNode(TargetOpcode::REG_SEQUENCE, DL, MVT::i32,
+                                  {RC, Lo, SubLo, Hi, SubHi});
+  return SDValue(RS, 0);
+}
+// Look through a buildWide32(Lo, Hi) -> REG_SEQUENCE(RC, Lo, sub_lo,
+// Hi, sub_hi) pair: if X is exactly that machine node, return the
+// matching half operand directly.  Avoids a TargetExtractSubreg that
+// would re-enter the SDAG combiner and re-build the i32 constant /
+// pair, looping forever (observed as OOM in the combiner on `*t = 0`).
+static SDValue lookThroughRegSeq(SDValue X, unsigned WantSub) {
+  if (!X.getNode() || !X.isMachineOpcode()) return SDValue();
+  if (X.getMachineOpcode() != TargetOpcode::REG_SEQUENCE) return SDValue();
+  // Layout: op0 = RC, then (Reg, SubIdx) pairs.
+  for (unsigned i = 1; i + 1 < X.getNumOperands(); i += 2) {
+    SDValue SubIdx = X.getOperand(i + 1);
+    auto *CIdx = dyn_cast<ConstantSDNode>(SubIdx);
+    if (!CIdx) continue;
+    if (CIdx->getZExtValue() == WantSub)
+      return X.getOperand(i);
+  }
+  return SDValue();
+}
+static SDValue extractWide32Lo(SelectionDAG &DAG, const SDLoc &DL, SDValue X) {
+  // For constants, materialise the lo half as an i16 constant directly
+  // — getTargetExtractSubreg on a Constant SDNode produces a malformed
+  // MachineSDNode (constants don't carry sub-regs) and triggers
+  // SDAG combine loops downstream.
+  if (auto *C = dyn_cast<ConstantSDNode>(X)) {
+    return DAG.getConstant(C->getZExtValue() & 0xFFFFu, DL, MVT::i16);
+  }
+  if (SDValue Half = lookThroughRegSeq(X, llvm::sub_lo))
+    return Half;
+  return DAG.getTargetExtractSubreg(llvm::sub_lo, DL, MVT::i16, X);
+}
+static SDValue extractWide32Hi(SelectionDAG &DAG, const SDLoc &DL, SDValue X) {
+  if (auto *C = dyn_cast<ConstantSDNode>(X)) {
+    return DAG.getConstant((C->getZExtValue() >> 16) & 0xFFFFu, DL, MVT::i16);
+  }
+  if (SDValue Half = lookThroughRegSeq(X, llvm::sub_hi))
+    return Half;
+  return DAG.getTargetExtractSubreg(llvm::sub_hi, DL, MVT::i16, X);
+}
+
 SDValue W65816TargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   SDValue Chain  = Op.getOperand(0);
   ISD::CondCode CC = cast<CondCodeSDNode>(Op.getOperand(1))->get();
@@ -379,6 +515,52 @@ SDValue W65816TargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   SDValue Dest   = Op.getOperand(4);
   SDLoc DL(Op);
   EVT VT = LHS.getValueType();
+  // i32 BR_CC: synthesize an i16 boolean from per-half compares, then
+  // branch on (bool != 0).  Avoids the legalizer's generic Expand that
+  // re-enters our SETCC/BR_CC custom paths in an infinite loop.
+  if (VT == MVT::i32) {
+    SDValue LL = extractWide32Lo(DAG, DL, LHS);
+    SDValue LH = extractWide32Hi(DAG, DL, LHS);
+    SDValue RL = extractWide32Lo(DAG, DL, RHS);
+    SDValue RH = extractWide32Hi(DAG, DL, RHS);
+    SDValue Bool;
+    if (CC == ISD::SETEQ || CC == ISD::SETNE) {
+      SDValue EqLo = DAG.getSetCC(DL, MVT::i16, LL, RL, ISD::SETEQ);
+      SDValue EqHi = DAG.getSetCC(DL, MVT::i16, LH, RH, ISD::SETEQ);
+      Bool = DAG.getNode(ISD::AND, DL, MVT::i16, EqLo, EqHi);
+      if (CC == ISD::SETNE)
+        Bool = DAG.getNode(ISD::XOR, DL, MVT::i16, Bool,
+                           DAG.getConstant(1, DL, MVT::i16));
+    } else {
+      // (a CC b) where CC is ordered:
+      //   = (hi_a HiStrict hi_b)  ||  (hi_a == hi_b && lo_a LoCC lo_b)
+      // HiStrict is the strict variant of CC (LE -> LT etc.) so the
+      // tie-breaker (hi==hi && lo CC lo) handles the equality case
+      // properly.  LoCC is always the unsigned variant of CC because
+      // the low half is unsigned (the high half carries the sign).
+      ISD::CondCode HiCC, LoCCu;
+      switch (CC) {
+      case ISD::SETLT:  HiCC = ISD::SETLT;  LoCCu = ISD::SETULT; break;
+      case ISD::SETLE:  HiCC = ISD::SETLT;  LoCCu = ISD::SETULE; break;
+      case ISD::SETGT:  HiCC = ISD::SETGT;  LoCCu = ISD::SETUGT; break;
+      case ISD::SETGE:  HiCC = ISD::SETGT;  LoCCu = ISD::SETUGE; break;
+      case ISD::SETULT: HiCC = ISD::SETULT; LoCCu = ISD::SETULT; break;
+      case ISD::SETULE: HiCC = ISD::SETULT; LoCCu = ISD::SETULE; break;
+      case ISD::SETUGT: HiCC = ISD::SETUGT; LoCCu = ISD::SETUGT; break;
+      case ISD::SETUGE: HiCC = ISD::SETUGT; LoCCu = ISD::SETUGE; break;
+      default:
+        report_fatal_error("W65816: unexpected i32 BR_CC condition");
+      }
+      SDValue HiOk = DAG.getSetCC(DL, MVT::i16, LH, RH, HiCC);
+      SDValue HiEq = DAG.getSetCC(DL, MVT::i16, LH, RH, ISD::SETEQ);
+      SDValue LoOk = DAG.getSetCC(DL, MVT::i16, LL, RL, LoCCu);
+      SDValue Tie  = DAG.getNode(ISD::AND, DL, MVT::i16, HiEq, LoOk);
+      Bool = DAG.getNode(ISD::OR, DL, MVT::i16, HiOk, Tie);
+    }
+    SDValue Zero = DAG.getConstant(0, DL, MVT::i16);
+    return DAG.getNode(ISD::BR_CC, DL, MVT::Other, Chain,
+                       DAG.getCondCode(ISD::SETNE), Bool, Zero, Dest);
+  }
 
   W65816CC::CondCode TCC = normalizeCC(LHS, RHS, CC, DAG, DL);
   if (TCC == W65816CC::COND_INVALID)
@@ -411,6 +593,41 @@ SDValue W65816TargetLowering::LowerSETCC(SDValue Op, SelectionDAG &DAG) const {
   ISD::CondCode CC = cast<CondCodeSDNode>(Op.getOperand(2))->get();
   SDLoc DL(Op);
   EVT VT = Op.getValueType();
+  // i32 SETCC: split into per-half compares.  Result type is i16 (the
+  // legalizer keeps the boolean result type narrow regardless of LHS
+  // width).
+  if (LHS.getValueType() == MVT::i32) {
+    SDValue LL = extractWide32Lo(DAG, DL, LHS);
+    SDValue LH = extractWide32Hi(DAG, DL, LHS);
+    SDValue RL = extractWide32Lo(DAG, DL, RHS);
+    SDValue RH = extractWide32Hi(DAG, DL, RHS);
+    if (CC == ISD::SETEQ || CC == ISD::SETNE) {
+      SDValue EqLo = DAG.getSetCC(DL, VT, LL, RL, ISD::SETEQ);
+      SDValue EqHi = DAG.getSetCC(DL, VT, LH, RH, ISD::SETEQ);
+      SDValue Eq = DAG.getNode(ISD::AND, DL, VT, EqLo, EqHi);
+      if (CC == ISD::SETNE)
+        Eq = DAG.getNode(ISD::XOR, DL, VT, Eq, DAG.getConstant(1, DL, VT));
+      return Eq;
+    }
+    ISD::CondCode HiCC, LoCCu;
+    switch (CC) {
+    case ISD::SETLT:  HiCC = ISD::SETLT;  LoCCu = ISD::SETULT; break;
+    case ISD::SETLE:  HiCC = ISD::SETLT;  LoCCu = ISD::SETULE; break;
+    case ISD::SETGT:  HiCC = ISD::SETGT;  LoCCu = ISD::SETUGT; break;
+    case ISD::SETGE:  HiCC = ISD::SETGT;  LoCCu = ISD::SETUGE; break;
+    case ISD::SETULT: HiCC = ISD::SETULT; LoCCu = ISD::SETULT; break;
+    case ISD::SETULE: HiCC = ISD::SETULT; LoCCu = ISD::SETULE; break;
+    case ISD::SETUGT: HiCC = ISD::SETUGT; LoCCu = ISD::SETUGT; break;
+    case ISD::SETUGE: HiCC = ISD::SETUGT; LoCCu = ISD::SETUGE; break;
+    default:
+      report_fatal_error("W65816: unexpected i32 SETCC condition");
+    }
+    SDValue HiOk = DAG.getSetCC(DL, VT, LH, RH, HiCC);
+    SDValue HiEq = DAG.getSetCC(DL, VT, LH, RH, ISD::SETEQ);
+    SDValue LoOk = DAG.getSetCC(DL, VT, LL, RL, LoCCu);
+    SDValue Tie  = DAG.getNode(ISD::AND, DL, VT, HiEq, LoOk);
+    return DAG.getNode(ISD::OR, DL, VT, HiOk, Tie);
+  }
   SDValue One  = DAG.getConstant(1, DL, VT);
   SDValue Zero = DAG.getConstant(0, DL, VT);
   return DAG.getNode(ISD::SELECT_CC, DL, VT, LHS, RHS, One, Zero,
@@ -426,15 +643,48 @@ SDValue W65816TargetLowering::LowerSELECT_CC(SDValue Op,
   ISD::CondCode CC = cast<CondCodeSDNode>(Op.getOperand(4))->get();
   SDLoc DL(Op);
 
+  // i32 SELECT_CC: synthesize an i16 boolean from the i32 compare via
+  // LowerSETCC's i32 path, then select between the i32 halves driven
+  // by the boolean.  Avoids creating the i32 W65816::CMP we have no
+  // pattern for.
+  if (LHS.getValueType() == MVT::i32) {
+    // Materialise the i16 boolean.
+    SDValue Bool = DAG.getSetCC(DL, MVT::i16, LHS, RHS, CC);
+    SDValue Zero = DAG.getConstant(0, DL, MVT::i16);
+    if (Op.getValueType() == MVT::i32) {
+      SDValue TLo = extractWide32Lo(DAG, DL, TVal);
+      SDValue THi = extractWide32Hi(DAG, DL, TVal);
+      SDValue FLo = extractWide32Lo(DAG, DL, FVal);
+      SDValue FHi = extractWide32Hi(DAG, DL, FVal);
+      SDValue Lo = DAG.getSelectCC(DL, Bool, Zero, TLo, FLo, ISD::SETNE);
+      SDValue Hi = DAG.getSelectCC(DL, Bool, Zero, THi, FHi, ISD::SETNE);
+      return buildWide32(DAG, DL, Lo, Hi);
+    }
+    return DAG.getSelectCC(DL, Bool, Zero, TVal, FVal, ISD::SETNE);
+  }
+  // SELECT_CC with i32 result (i16 LHS): split TVal/FVal into halves
+  // and run a per-half i16 SELECT_CC sharing the same condition.
+  if (Op.getValueType() == MVT::i32) {
+    SDValue TLo = extractWide32Lo(DAG, DL, TVal);
+    SDValue THi = extractWide32Hi(DAG, DL, TVal);
+    SDValue FLo = extractWide32Lo(DAG, DL, FVal);
+    SDValue FHi = extractWide32Hi(DAG, DL, FVal);
+    SDValue Lo = DAG.getSelectCC(DL, LHS, RHS, TLo, FLo, CC);
+    SDValue Hi = DAG.getSelectCC(DL, LHS, RHS, THi, FHi, CC);
+    return buildWide32(DAG, DL, Lo, Hi);
+  }
+
   W65816CC::CondCode TCC = normalizeCC(LHS, RHS, CC, DAG, DL);
   if (TCC == W65816CC::COND_INVALID)
     report_fatal_error("W65816: select_cc condition not yet implemented");
 
   SDValue Glue = DAG.getNode(W65816ISD::CMP, DL, MVT::Glue, LHS, RHS);
   SDValue CCOp = DAG.getTargetConstant(TCC, DL, MVT::i8);
-  SDVTList VTs = DAG.getVTList(Op.getValueType(), MVT::Glue);
+  // SDTypeProfile declares 1 result (the selected value).  Earlier
+  // code passed a 2-VT list (value + Glue) which was silently wrong
+  // and trips an SDNode-validity assertion in assertions builds.
   SDValue Ops[] = {TVal, FVal, CCOp, Glue};
-  return DAG.getNode(W65816ISD::SELECT_CC, DL, VTs, Ops);
+  return DAG.getNode(W65816ISD::SELECT_CC, DL, Op.getValueType(), Ops);
 }
 
 // i8 -> i16 sign extend.  Branchless 3-instruction trick:
@@ -455,6 +705,316 @@ SDValue W65816TargetLowering::LowerSignExtend(SDValue Op,
   SDValue Sign = DAG.getConstant(0x0080, DL, MVT::i16);
   SDValue Xor = DAG.getNode(ISD::XOR, DL, MVT::i16, Z, Sign);
   return DAG.getNode(ISD::SUB, DL, MVT::i16, Xor, Sign);
+}
+
+// ptr32 foundation hook.  In ptr16 mode (PointerWidth=16, current
+// default) addresses are i16 and we return SDValue() so the legalizer
+// keeps the load and the existing LDAptr / STAptr selection patterns
+// match.  In ptr32 mode addresses are i32 and we wrap the load in
+// W65816ISD::LD_PTR via getMemIntrinsicNode so the [dp],Y inserter
+// can take the bank byte from sub_hi instead of forcing 0.
+//
+// Byte loads (zextload, anyext, true i8) keep going through the i16
+// LDA + AND #$FF idiom — same trick the existing LDAptr uses; for
+// ptr32 mode the load is still 16 bits, just bank-explicit.
+SDValue W65816TargetLowering::LowerLoad(SDValue Op,
+                                        SelectionDAG &DAG) const {
+  LoadSDNode *Ld = cast<LoadSDNode>(Op);
+  SDValue Chain = Ld->getChain();
+  SDValue Ptr   = Ld->getBasePtr();
+  EVT VT = Op.getValueType();
+  SDLoc DL(Op);
+
+  // i32 LOAD: split into two i16 loads at offsets 0 and 2 then
+  // REG_SEQUENCE the halves into a Wide32.  Address may be i16 (stack
+  // slot, global) or i32 (ptr32 deref); the recursive ADD handles
+  // address arithmetic correctly via LowerI32Bin.
+  if (VT == MVT::i32) {
+    EVT PtrVT = Ptr.getValueType();
+    SDValue Two = DAG.getConstant(2, DL, PtrVT);
+    SDValue Ptr2 = DAG.getNode(ISD::ADD, DL, PtrVT, Ptr, Two);
+    SDValue Lo = DAG.getLoad(MVT::i16, DL, Chain, Ptr,
+                             Ld->getPointerInfo(),
+                             Ld->getAlign(),
+                             Ld->getMemOperand()->getFlags());
+    SDValue Hi = DAG.getLoad(MVT::i16, DL, Chain, Ptr2,
+                             Ld->getPointerInfo().getWithOffset(2),
+                             Ld->getAlign(),
+                             Ld->getMemOperand()->getFlags());
+    SDValue NewChain = DAG.getNode(ISD::TokenFactor, DL, MVT::Other,
+                                   Lo.getValue(1), Hi.getValue(1));
+    SDValue Val = buildWide32(DAG, DL, Lo, Hi);
+    return DAG.getMergeValues({Val, NewChain}, DL);
+  }
+
+  // ptr16 mode: address is i16, let the default selection handle it.
+  if (Ptr.getValueType() != MVT::i32)
+    return SDValue();
+
+  EVT MemVT = Ld->getMemoryVT();
+  SDVTList VTs = DAG.getVTList(MVT::i16, MVT::Other);
+  SDValue Ops[] = { Chain, Ptr };
+  SDValue LdNode = DAG.getMemIntrinsicNode(W65816ISD::LD_PTR, DL, VTs, Ops,
+                                           MVT::i16, Ld->getMemOperand());
+  SDValue Val = LdNode;
+  // Byte memory access: mask the high byte for zextload, leave anyext.
+  if (MemVT == MVT::i8) {
+    if (Ld->getExtensionType() == ISD::ZEXTLOAD)
+      Val = DAG.getNode(ISD::AND, DL, MVT::i16, Val,
+                        DAG.getConstant(0xFF, DL, MVT::i16));
+    else if (Ld->getExtensionType() == ISD::SEXTLOAD)
+      Val = DAG.getNode(ISD::SIGN_EXTEND_INREG, DL, MVT::i16, Val,
+                        DAG.getValueType(MVT::i8));
+  }
+  // Narrow back to i8 if the consumer wanted i8.
+  if (VT == MVT::i8)
+    Val = DAG.getNode(ISD::TRUNCATE, DL, MVT::i8, Val);
+  return DAG.getMergeValues({Val, LdNode.getValue(1)}, DL);
+}
+
+// ZERO/SIGN/ANY_EXTEND i8/i16 -> i32: build a Wide32 from the i16
+// payload and a 0 / sign-fill / undef high half.
+SDValue W65816TargetLowering::LowerExtend(SDValue Op,
+                                          SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  if (Op.getValueType() != MVT::i32)
+    return SDValue();
+  SDValue X = Op.getOperand(0);
+  // Promote i8 inputs to i16 first via the same opcode.
+  if (X.getValueType() == MVT::i8)
+    X = DAG.getNode(Op.getOpcode(), DL, MVT::i16, X);
+  SDValue Lo = X;
+  SDValue Hi;
+  if (Op.getOpcode() == ISD::ZERO_EXTEND) {
+    Hi = DAG.getConstant(0, DL, MVT::i16);
+  } else if (Op.getOpcode() == ISD::SIGN_EXTEND) {
+    // Sign-fill via SRA #15 — uses our SRA15A pattern (4 insns) and
+    // stays i16-typed in both LHS and RHS, dodging the combiner's
+    // shift-amount-promote when ptr32 makes pointer-typed shift
+    // amounts i32.
+    Hi = DAG.getNode(ISD::SRA, DL, MVT::i16, Lo,
+                     DAG.getConstant(15, DL, MVT::i16));
+  } else {
+    Hi = DAG.getUNDEF(MVT::i16);
+  }
+  return buildWide32(DAG, DL, Lo, Hi);
+}
+
+// SIGN_EXTEND_INREG i32 with inner type i1/i8/i16: sign-extend the low
+// N bits of an i32 input to fill all 32 bits.  The legalizer leaves
+// this op alone when i32 is legal — but no tablegen pattern matches
+// the i32 form, so without this Custom hook isel aborts with
+// "Cannot select: sign_extend_inreg ... ValueType:i1" on shapes like
+// `-(crc & 1ul)` in CRC32 loops.
+//
+// Strategy: for inner VT V (= i1 / i8 / i16), the low half's
+// `sext_inreg` (already pattern-matched at i16) produces the signed
+// i16 value — then sign-fill the high half via SRA #15 of the lo
+// result.
+SDValue W65816TargetLowering::LowerSignExtendInReg(SDValue Op,
+                                                   SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  SDValue X = Op.getOperand(0);
+  EVT InnerVT = cast<VTSDNode>(Op.getOperand(1))->getVT();
+  EVT ResVT = Op.getValueType();
+
+  // i16 result: replicate the existing tablegen patterns.  We MUST
+  // handle this case rather than returning SDValue(), because
+  // setOperationAction's Custom-returns-SDValue() falls through to
+  // default Expand (= SRA/SHL chain), not to tablegen pattern match.
+  // The two existing patterns are:
+  //   (sext_inreg Acc16:$src, i1)  ->  NEGA16 (AND $src, 1)
+  //   (sext_inreg Acc16:$src, i8)  ->  ((src & 0xFF) ^ 0x80) - 0x80
+  // Reproduce them at the SDAG level so the legalizer's Custom
+  // dispatch returns a fully-lowered tree.
+  if (ResVT == MVT::i16) {
+    if (InnerVT == MVT::i1) {
+      SDValue Bit = DAG.getNode(ISD::AND, DL, MVT::i16, X,
+                                DAG.getConstant(1, DL, MVT::i16));
+      return DAG.getNode(ISD::SUB, DL, MVT::i16,
+                         DAG.getConstant(0, DL, MVT::i16), Bit);
+    }
+    if (InnerVT == MVT::i8) {
+      SDValue Masked = DAG.getNode(ISD::AND, DL, MVT::i16, X,
+                                   DAG.getConstant(0xFF, DL, MVT::i16));
+      SDValue Xored = DAG.getNode(ISD::XOR, DL, MVT::i16, Masked,
+                                  DAG.getConstant(0x80, DL, MVT::i16));
+      return DAG.getNode(ISD::SUB, DL, MVT::i16, Xored,
+                         DAG.getConstant(0x80, DL, MVT::i16));
+    }
+    // inner i16 = no-op.
+    return X;
+  }
+
+  if (ResVT != MVT::i32)
+    return SDValue();
+
+  // i32 result: project the input's low half (X is i32 Wide32 here),
+  // apply the inner-VT sext on the i16 low half, sign-fill the hi.
+  SDValue Lo = extractWide32Lo(DAG, DL, X);
+  if (InnerVT != MVT::i16) {
+    Lo = DAG.getNode(ISD::SIGN_EXTEND_INREG, DL, MVT::i16, Lo,
+                     DAG.getValueType(InnerVT));
+  }
+  // Sign-fill the hi half via SRA #15 — same idiom LowerExtend uses for
+  // SIGN_EXTEND i16 -> i32.
+  SDValue Hi = DAG.getNode(ISD::SRA, DL, MVT::i16, Lo,
+                           DAG.getConstant(15, DL, MVT::i16));
+  return buildWide32(DAG, DL, Lo, Hi);
+}
+
+
+// TRUNCATE i32 -> i16: project sub_lo.
+SDValue W65816TargetLowering::LowerTruncate(SDValue Op,
+                                            SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  if (Op.getOperand(0).getValueType() != MVT::i32)
+    return SDValue();
+  if (Op.getValueType() == MVT::i16)
+    return extractWide32Lo(DAG, DL, Op.getOperand(0));
+  if (Op.getValueType() == MVT::i8) {
+    // i32 -> i16 -> i8.  The i8 trunc pattern is COPY_TO_REGCLASS at MC
+    // level; the i16 sub_lo extract is the work.
+    SDValue Lo16 = extractWide32Lo(DAG, DL, Op.getOperand(0));
+    return DAG.getNode(ISD::TRUNCATE, DL, MVT::i8, Lo16);
+  }
+  return SDValue();
+}
+
+// i32 Constant: split into two i16 constants and REG_SEQUENCE.
+SDValue W65816TargetLowering::LowerI32Constant(SDValue Op,
+                                               SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  if (Op.getValueType() != MVT::i32) return SDValue();
+  uint64_t V = cast<ConstantSDNode>(Op)->getZExtValue();
+  SDValue Lo = DAG.getConstant(V & 0xFFFFu, DL, MVT::i16);
+  SDValue Hi = DAG.getConstant((V >> 16) & 0xFFFFu, DL, MVT::i16);
+  return buildWide32(DAG, DL, Lo, Hi);
+}
+
+// ADD/SUB/AND/OR/XOR i32 -> per-half i16 op.  ADDC/ADDE chain for ADD,
+// SUBC/SUBE for SUB.  AND/OR/XOR are independent halves.
+SDValue W65816TargetLowering::LowerI32Bin(SDValue Op,
+                                          SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  if (Op.getValueType() != MVT::i32)
+    return SDValue();
+  SDValue L = Op.getOperand(0);
+  SDValue R = Op.getOperand(1);
+  SDValue LL = extractWide32Lo(DAG, DL, L);
+  SDValue LH = extractWide32Hi(DAG, DL, L);
+  SDValue RL = extractWide32Lo(DAG, DL, R);
+  SDValue RH = extractWide32Hi(DAG, DL, R);
+  SDValue Lo, Hi;
+  switch (Op.getOpcode()) {
+  case ISD::AND:
+    Lo = DAG.getNode(ISD::AND, DL, MVT::i16, LL, RL);
+    Hi = DAG.getNode(ISD::AND, DL, MVT::i16, LH, RH);
+    break;
+  case ISD::OR:
+    Lo = DAG.getNode(ISD::OR, DL, MVT::i16, LL, RL);
+    Hi = DAG.getNode(ISD::OR, DL, MVT::i16, LH, RH);
+    break;
+  case ISD::XOR:
+    Lo = DAG.getNode(ISD::XOR, DL, MVT::i16, LL, RL);
+    Hi = DAG.getNode(ISD::XOR, DL, MVT::i16, LH, RH);
+    break;
+  case ISD::ADD: {
+    SDVTList VTs = DAG.getVTList(MVT::i16, MVT::Glue);
+    SDValue Lo2 = DAG.getNode(ISD::ADDC, DL, VTs, LL, RL);
+    Lo = Lo2.getValue(0);
+    SDValue Carry = Lo2.getValue(1);
+    Hi = DAG.getNode(ISD::ADDE, DL, VTs, LH, RH, Carry).getValue(0);
+    break;
+  }
+  case ISD::SUB: {
+    SDVTList VTs = DAG.getVTList(MVT::i16, MVT::Glue);
+    SDValue Lo2 = DAG.getNode(ISD::SUBC, DL, VTs, LL, RL);
+    Lo = Lo2.getValue(0);
+    SDValue Borrow = Lo2.getValue(1);
+    Hi = DAG.getNode(ISD::SUBE, DL, VTs, LH, RH, Borrow).getValue(0);
+    break;
+  }
+  default:
+    return SDValue();
+  }
+  return buildWide32(DAG, DL, Lo, Hi);
+}
+
+// Store companion to LowerLoad.  For i32 addresses, dispatch to the
+// 16-bit ST_PTR or the byte-truncating STB_PTR target node based on
+// MemoryVT.  For i16 addresses (ptr16 mode), bail out and let the
+// existing STAptr / STBptr patterns match.
+SDValue W65816TargetLowering::LowerStore(SDValue Op,
+                                         SelectionDAG &DAG) const {
+  StoreSDNode *St = cast<StoreSDNode>(Op);
+  SDValue Chain = St->getChain();
+  SDValue Val   = St->getValue();
+  SDValue Ptr   = St->getBasePtr();
+  EVT MemVT = St->getMemoryVT();
+  SDLoc DL(Op);
+
+  // i32 STORE: split into two halves.  Critical: the per-half stores
+  // MUST go through the target-specific W65816ISD::ST_PTR node and not
+  // through plain ISD::STORE, otherwise the SDAG combiner's
+  // MergeConsecutiveStores re-combines them into a single i32 store
+  // that re-enters LowerStore — infinite loop, OOM in the combiner.
+  // For i16 ptrs (legacy ptr16), fall back to ISD::STORE; the regular
+  // store-merger doesn't trip there because address splitting via
+  // ISD::ADD on i16 doesn't itself fan out into ptr-pair operations.
+  if (Val.getValueType() == MVT::i32) {
+    SDValue Lo = extractWide32Lo(DAG, DL, Val);
+    SDValue Hi = extractWide32Hi(DAG, DL, Val);
+    EVT PtrVT = Ptr.getValueType();
+    SDValue Two = DAG.getConstant(2, DL, PtrVT);
+    SDValue Ptr2 = DAG.getNode(ISD::ADD, DL, PtrVT, Ptr, Two);
+    if (PtrVT == MVT::i32) {
+      // ptr32 path — emit two W65816ISD::ST_PTR target nodes, sequentially
+      // chained.  The combiner cannot merge target-opaque MemIntrinsic
+      // stores.
+      SDVTList VTs = DAG.getVTList(MVT::Other);
+      SDValue OpsLo[] = { Chain, Lo, Ptr };
+      SDValue StLo = DAG.getMemIntrinsicNode(
+          W65816ISD::ST_PTR, DL, VTs, OpsLo, MVT::i16,
+          St->getMemOperand());
+      SDValue OpsHi[] = { StLo, Hi, Ptr2 };
+      MachineMemOperand *MMOHi = DAG.getMachineFunction().getMachineMemOperand(
+          St->getMemOperand(), 2, 2);
+      SDValue StHi = DAG.getMemIntrinsicNode(
+          W65816ISD::ST_PTR, DL, VTs, OpsHi, MVT::i16, MMOHi);
+      return StHi;
+    }
+    // ptr16 path — emit two regular i16 stores serially chained so the
+    // store-merger sees them as a 4-byte sequence (which it will likely
+    // leave alone since the resulting i32 store has no legal target
+    // pattern in ptr16 mode anyway).
+    SDValue StLo = DAG.getStore(Chain, DL, Lo, Ptr,
+                                St->getPointerInfo(),
+                                St->getAlign(),
+                                St->getMemOperand()->getFlags());
+    SDValue StHi = DAG.getStore(StLo, DL, Hi, Ptr2,
+                                St->getPointerInfo().getWithOffset(2),
+                                St->getAlign(),
+                                St->getMemOperand()->getFlags());
+    return StHi;
+  }
+
+  if (Ptr.getValueType() != MVT::i32)
+    return SDValue();
+
+  // The pseudos take Acc16 (i16) as the value half; the SEP/REP wrap
+  // around STBptr32 narrows in memory.  Promote i8 values to i16 with
+  // ANY_EXTEND — the inserter only writes one byte, so the high half
+  // is don't-care.
+  if (Val.getValueType() == MVT::i8)
+    Val = DAG.getNode(ISD::ANY_EXTEND, DL, MVT::i16, Val);
+
+  unsigned NodeOpc = (MemVT == MVT::i8) ? unsigned(W65816ISD::STB_PTR)
+                                        : unsigned(W65816ISD::ST_PTR);
+  SDVTList VTs = DAG.getVTList(MVT::Other);
+  SDValue Ops[] = { Chain, Val, Ptr };
+  return DAG.getMemIntrinsicNode(NodeOpc, DL, VTs, Ops, MemVT,
+                                 St->getMemOperand());
 }
 
 // VAARG: load *ap, advance ap by sizeof(VT).  Unlike the default
@@ -509,12 +1069,45 @@ SDValue W65816TargetLowering::LowerOperation(SDValue Op,
   case ISD::BR_CC:          return LowerBR_CC(Op, DAG);
   case ISD::SETCC:          return LowerSETCC(Op, DAG);
   case ISD::SELECT_CC:      return LowerSELECT_CC(Op, DAG);
-  case ISD::SIGN_EXTEND:    return LowerSignExtend(Op, DAG);
+  case ISD::SELECT: {
+    // Custom-lower SELECT for i32 result: split into per-half
+    // selects.  Without this, the legalizer's default (rewriting
+    // SELECT to SELECT_CC against zero) produces SELECT_CC i32 of
+    // a different shape that re-enters Custom and creates a cycle.
+    if (Op.getValueType() != MVT::i32)
+      return SDValue();
+    SDValue Cond = Op.getOperand(0);
+    SDValue TVal = Op.getOperand(1);
+    SDValue FVal = Op.getOperand(2);
+    SDLoc DL(Op);
+    SDValue TLo = extractWide32Lo(DAG, DL, TVal);
+    SDValue THi = extractWide32Hi(DAG, DL, TVal);
+    SDValue FLo = extractWide32Lo(DAG, DL, FVal);
+    SDValue FHi = extractWide32Hi(DAG, DL, FVal);
+    SDValue Lo = DAG.getNode(ISD::SELECT, DL, MVT::i16, Cond, TLo, FLo);
+    SDValue Hi = DAG.getNode(ISD::SELECT, DL, MVT::i16, Cond, THi, FHi);
+    return buildWide32(DAG, DL, Lo, Hi);
+  }
+  case ISD::SIGN_EXTEND:
+    if (Op.getValueType() == MVT::i32) return LowerExtend(Op, DAG);
+    return LowerSignExtend(Op, DAG);
   case ISD::VASTART:        return LowerVASTART(Op, DAG);
   case ISD::VAARG:          return LowerVAARG(Op, DAG);
   case ISD::SHL:
   case ISD::SRL:
   case ISD::SRA:            return LowerShift(Op, DAG);
+  case ISD::ZERO_EXTEND:
+  case ISD::ANY_EXTEND:     return LowerExtend(Op, DAG);
+  case ISD::SIGN_EXTEND_INREG: return LowerSignExtendInReg(Op, DAG);
+  case ISD::TRUNCATE:       return LowerTruncate(Op, DAG);
+  case ISD::ADD:
+  case ISD::SUB:
+  case ISD::AND:
+  case ISD::OR:
+  case ISD::XOR:            return LowerI32Bin(Op, DAG);
+  case ISD::LOAD:           return LowerLoad(Op, DAG);
+  case ISD::STORE:          return LowerStore(Op, DAG);
+  case ISD::Constant:       return LowerI32Constant(Op, DAG);
   // SJLJ EH: setup_dispatch is a no-op on this target — the dispatcher
   // logic lives entirely in the SJLJ runtime (_Unwind_SjLj_Resume +
   // longjmp into the function context's jmp_buf).  The isel layer
@@ -621,30 +1214,30 @@ SDValue W65816TargetLowering::LowerShift(SDValue Op, SelectionDAG &DAG) const {
   // The type-legalizer's i32-shift-by-1 expansion emits this exact
   // node for the high-half "bit-from-low" slot.
   // Everything else goes to a libcall (__ashlhi3 / __lshrhi3 / __ashrhi3).
+  // i16 only — i32 always routes to libcall (no inline i32 patterns).
   SDValue Amount = Op.getOperand(1);
-  if (auto *C = dyn_cast<ConstantSDNode>(Amount)) {
-    uint64_t N = C->getZExtValue();
-    // SHL/SRL by 1..7 chain ASLA16/LSRA16; by 8 use SHL8A/SRL8A; by 9..14
-    // chain on top of those.  All have inline tablegen patterns.
-    if ((Op.getOpcode() == ISD::SHL || Op.getOpcode() == ISD::SRL) &&
-        N >= 1 && N <= 14)
-      return Op;
-    // SHL/SRL by 15 is just (asl/ror to put bit 0/15 into low/high).
-    if (N == 15 &&
-        (Op.getOpcode() == ISD::SRL || Op.getOpcode() == ISD::SHL))
-      return Op;
-    // SRA only has inline patterns at 1 and 15 (sign-fill).
-    if (N == 1 && Op.getOpcode() == ISD::SRA)
-      return Op;
-    if (N == 15 && Op.getOpcode() == ISD::SRA)
-      return Op;
+  if (Op.getValueType() == MVT::i16) {
+    if (auto *C = dyn_cast<ConstantSDNode>(Amount)) {
+      uint64_t N = C->getZExtValue();
+      if ((Op.getOpcode() == ISD::SHL || Op.getOpcode() == ISD::SRL) &&
+          N >= 1 && N <= 14)
+        return Op;
+      if (N == 15 &&
+          (Op.getOpcode() == ISD::SRL || Op.getOpcode() == ISD::SHL))
+        return Op;
+      if (N == 1 && Op.getOpcode() == ISD::SRA)
+        return Op;
+      if (N == 15 && Op.getOpcode() == ISD::SRA)
+        return Op;
+    }
   }
 
+  bool IsI32 = Op.getValueType() == MVT::i32;
   RTLIB::Libcall LC;
   switch (Op.getOpcode()) {
-  case ISD::SHL: LC = RTLIB::SHL_I16; break;
-  case ISD::SRL: LC = RTLIB::SRL_I16; break;
-  case ISD::SRA: LC = RTLIB::SRA_I16; break;
+  case ISD::SHL: LC = IsI32 ? RTLIB::SHL_I32 : RTLIB::SHL_I16; break;
+  case ISD::SRL: LC = IsI32 ? RTLIB::SRL_I32 : RTLIB::SRL_I16; break;
+  case ISD::SRA: LC = IsI32 ? RTLIB::SRA_I32 : RTLIB::SRA_I16; break;
   default: llvm_unreachable("not a shift");
   }
 
@@ -661,17 +1254,19 @@ SDValue W65816TargetLowering::LowerGlobalAddress(SDValue Op,
                                                  SelectionDAG &DAG) const {
   auto *GA = cast<GlobalAddressSDNode>(Op);
   SDLoc DL(Op);
-  SDValue Tgt = DAG.getTargetGlobalAddress(GA->getGlobal(), DL, MVT::i16,
+  EVT PtrVT = Op.getValueType();   // i16 in ptr16 mode, i32 in ptr32 mode
+  SDValue Tgt = DAG.getTargetGlobalAddress(GA->getGlobal(), DL, PtrVT,
                                            GA->getOffset());
-  return DAG.getNode(W65816ISD::Wrapper, DL, MVT::i16, Tgt);
+  return DAG.getNode(W65816ISD::Wrapper, DL, PtrVT, Tgt);
 }
 
 SDValue W65816TargetLowering::LowerExternalSymbol(SDValue Op,
                                                   SelectionDAG &DAG) const {
   auto *ES = cast<ExternalSymbolSDNode>(Op);
   SDLoc DL(Op);
-  SDValue Tgt = DAG.getTargetExternalSymbol(ES->getSymbol(), MVT::i16);
-  return DAG.getNode(W65816ISD::Wrapper, DL, MVT::i16, Tgt);
+  EVT PtrVT = Op.getValueType();
+  SDValue Tgt = DAG.getTargetExternalSymbol(ES->getSymbol(), PtrVT);
+  return DAG.getNode(W65816ISD::Wrapper, DL, PtrVT, Tgt);
 }
 
 SDValue W65816TargetLowering::LowerFormalArguments(
@@ -696,11 +1291,10 @@ SDValue W65816TargetLowering::LowerFormalArguments(
   MachineFrameInfo &MFI = MF.getFrameInfo();
   MachineRegisterInfo &MRI = MF.getRegInfo();
 
-  // i32 first-arg ABI: if the first original argument is i32 (the
-  // type legalizer split it into two i16 InputArgs both with
-  // OrigArgIndex == 0), pass it in A:X (lo:hi) — matching the i32
-  // return ABI (also A:X).  Saves one stack slot for the i32 arg.
-  bool I32FirstArg =
+  // i32 first-arg ABI.  Two flavors as in LowerCall:
+  //   - Legal-i32 (Wide32 reg class registered): single i32 InputArg.
+  //   - Split-i32 (legacy): two i16 InputArgs both with OrigArgIndex==0.
+  bool I32SplitFirstArg =
       Ins.size() >= 2 && Ins[0].VT == MVT::i16 && Ins[1].VT == MVT::i16 &&
       Ins[0].OrigArgIndex == 0 && Ins[1].OrigArgIndex == 0;
   // True iff the FIRST original arg spans 4 i16s (i.e., is i64).  Used
@@ -709,11 +1303,24 @@ SDValue W65816TargetLowering::LowerFormalArguments(
   // doesn't get the same treatment because the change pessimizes
   // simple functions like `int add32(int a, int b) { return a+b; }`
   // where greedy's regular A:X handling is fine.
+  // Two shapes for i64-first-arg under different ptr modes:
+  //   ptr16 (i32 illegal): Ins[0..3] = 4 i16 halves of arg0
+  //   ptr32 (i32 legal):   Ins[0..1] = 2 i32 halves of arg0 — but the
+  //                         IR-level "single i64 first arg" still splits
+  //                         to 4 i16 in Outs/Ins because i64 isn't legal.
+  //                         So the i16-form detection still applies here.
   bool I64FirstArg =
       Ins.size() >= 4 && Ins[0].VT == MVT::i16 && Ins[1].VT == MVT::i16 &&
       Ins[2].VT == MVT::i16 && Ins[3].VT == MVT::i16 &&
       Ins[0].OrigArgIndex == 0 && Ins[1].OrigArgIndex == 0 &&
       Ins[2].OrigArgIndex == 0 && Ins[3].OrigArgIndex == 0;
+  // Also detect the i32-split shape: Ins[0..1] = 2 i32 halves of arg0
+  // (with OrigArgIndex==0 on both).  This happens with ptr32 active and
+  // i64 legalized via i32-split rather than i16-quad-split.
+  if (!I64FirstArg && Ins.size() >= 2 && Ins[0].VT == MVT::i32 &&
+      Ins[1].VT == MVT::i32 && Ins[0].OrigArgIndex == 0 &&
+      Ins[1].OrigArgIndex == 0)
+    I64FirstArg = true;
 
   unsigned ArgIdx = 0;
   // Stack offset is measured from S+1 (the WDC convention) and grows
@@ -721,16 +1328,50 @@ SDValue W65816TargetLowering::LowerFormalArguments(
   unsigned StackOffset = 4; // Skip 3 ret-addr bytes; first slot at S+4.
   for (const ISD::InputArg &Arg : Ins) {
     MVT VT = Arg.VT;
-    if (VT != MVT::i16 && VT != MVT::i8)
+    if (VT != MVT::i16 && VT != MVT::i8 && VT != MVT::i32)
       report_fatal_error("W65816: argument type not yet supported");
 
-    if (ArgIdx == 0) {
-      // First arg in A.
-      Register VReg = MRI.createVirtualRegister(
-          VT == MVT::i16 ? &W65816::Acc16RegClass : &W65816::Acc8RegClass);
+    if (ArgIdx == 0 && VT == MVT::i32) {
+      // Whole-i32 first arg: lo half live-in via $a, hi via $x.
+      // The W65816LowerWide32 pre-RA pass walks the resulting
+      // REG_SEQUENCE and rewrites Wide32 uses into pairs of i16
+      // operations — keeping AX32 out of the regalloc's pair-
+      // allocation path entirely.
+      // For i64-first-arg signatures (the IR has a single i64 arg
+      // that splits to 2 i32 in Ins[0..1] under ptr32), route BOTH
+      // halves through Img16.  Without this the regalloc emits
+      // `TXA; STA spill_X; STA spill_A` at function entry — the TXA
+      // clobbers $a (arg0_0) before the A-spill saves it, so both
+      // spill slots end up holding arg0_1.  Caused __adddf3(1.5,2.5)
+      // → 1.5 because the cb-test path read TXA-corrupted A.
+      const TargetRegisterClass *VRegLoRC =
+          I64FirstArg ? &W65816::Img16RegClass : &W65816::Acc16RegClass;
+      const TargetRegisterClass *VRegHiRC =
+          I64FirstArg ? &W65816::Img16RegClass : &W65816::Idx16RegClass;
+      Register VRegLo = MRI.createVirtualRegister(VRegLoRC);
+      Register VRegHi = MRI.createVirtualRegister(VRegHiRC);
+      MRI.addLiveIn(W65816::A, VRegLo);
+      MRI.addLiveIn(W65816::X, VRegHi);
+      SDValue Lo = DAG.getCopyFromReg(Chain, DL, VRegLo, MVT::i16);
+      SDValue Hi = DAG.getCopyFromReg(Chain, DL, VRegHi, MVT::i16);
+      InVals.push_back(buildWide32(DAG, DL, Lo, Hi));
+    } else if (ArgIdx == 0) {
+      // First arg in A.  For i64-first-arg signatures (4 i16 halves of
+      // arg0 with OrigArgIndex==0), route arg0_0 through Img16 the same
+      // way ArgIdx==1 does — via an entry STA-to-DP-slot at function
+      // entry.  Without this, the regalloc emits a TXA bridge for
+      // arg0_1's spill that clobbers $a (= arg0_0) BEFORE arg0_0 has
+      // been saved, and BOTH arg0_0 and arg0_1's spill slots end up
+      // holding arg0_1.  Observed as `__adddf3(1.5, 2.5) → 1.5` because
+      // the cb-test BEQ sees flags from a TXA-clobbered LDA cb path.
+      const TargetRegisterClass *RC =
+          (VT == MVT::i16)
+              ? (I64FirstArg ? &W65816::Img16RegClass : &W65816::Acc16RegClass)
+              : &W65816::Acc8RegClass;
+      Register VReg = MRI.createVirtualRegister(RC);
       MRI.addLiveIn(W65816::A, VReg);
       InVals.push_back(DAG.getCopyFromReg(Chain, DL, VReg, VT));
-    } else if (ArgIdx == 1 && I32FirstArg) {
+    } else if (ArgIdx == 1 && I32SplitFirstArg) {
       // First-arg hi half (or arg0_ml for i64-first-arg): in X.
       // For i64-first-arg signatures (4 i16s with OrigArgIndex 0), use
       // Img16 so greedy parks the value in an IMG slot via STX_DP,
@@ -743,6 +1384,19 @@ SDValue W65816TargetLowering::LowerFormalArguments(
       Register VReg = MRI.createVirtualRegister(RC);
       MRI.addLiveIn(W65816::X, VReg);
       InVals.push_back(DAG.getCopyFromReg(Chain, DL, VReg, MVT::i16));
+    } else if (VT == MVT::i32) {
+      // i32 stack arg: 4 bytes, loaded as 2 i16 halves and assembled
+      // via REG_SEQUENCE into a Wide32 SDValue.
+      int FILo = MFI.CreateFixedObject(2, StackOffset, /*Immutable*/true);
+      int FIHi = MFI.CreateFixedObject(2, StackOffset + 2, /*Immutable*/true);
+      StackOffset += 4;
+      SDValue FINLo = DAG.getFrameIndex(FILo, MVT::i16);
+      SDValue FINHi = DAG.getFrameIndex(FIHi, MVT::i16);
+      SDValue Lo = DAG.getLoad(MVT::i16, DL, Chain, FINLo,
+                               MachinePointerInfo::getFixedStack(MF, FILo));
+      SDValue Hi = DAG.getLoad(MVT::i16, DL, Chain, FINHi,
+                               MachinePointerInfo::getFixedStack(MF, FIHi));
+      InVals.push_back(buildWide32(DAG, DL, Lo, Hi));
     } else {
       // Subsequent args are loaded from the stack.  i8 args are
       // promoted to i16 slots (matching CC_W65816's CCPromoteToType)
@@ -824,23 +1478,29 @@ W65816TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   }
 
   for (const ISD::OutputArg &O : Outs) {
-    if (O.VT != MVT::i16 && O.VT != MVT::i8)
+    if (O.VT != MVT::i16 && O.VT != MVT::i8 && O.VT != MVT::i32)
       report_fatal_error("W65816: argument type not yet supported");
   }
 
-  // i32 first-arg ABI: if Outs[0] and Outs[1] are halves of the same
-  // original i32 first arg (OrigArgIndex == 0), pass them in A:X.
-  bool I32FirstArg =
+  // i32 first-arg ABI.  Two flavors:
+  //   - Legal-i32: Outs[0].VT == i32 (whole pair).  Pass in AX32.
+  //   - Split-i32 (legacy): Outs[0]/Outs[1] both i16 with OrigArgIndex==0.
+  //     Pass low in A, high in X.
+  bool I32WholeFirstArg =
+      !Outs.empty() && Outs[0].VT == MVT::i32;
+  bool I32SplitFirstArg =
       Outs.size() >= 2 && Outs[0].VT == MVT::i16 && Outs[1].VT == MVT::i16 &&
       Outs[0].OrigArgIndex == 0 && Outs[1].OrigArgIndex == 0;
-  unsigned FirstStackArg = I32FirstArg ? 2 : 1;
+  unsigned FirstStackArg = I32WholeFirstArg ? 1
+                          : I32SplitFirstArg ? 2 : 1;
 
   // i8 stack args are promoted to i16 (2-byte slots) so the callee can
   // read them with a 16-bit M load — matches LowerFormalArguments and
-  // CC_W65816's CCPromoteToType<i16>.  Arg 0 stays in A in its native
-  // width; only stack-passed args promote.
-  unsigned StackBytes = 2 * (Outs.size() > FirstStackArg
-                                 ? Outs.size() - FirstStackArg : 0);
+  // CC_W65816's CCPromoteToType<i16>.  i32 stack args occupy 4 bytes
+  // (2 PUSH16s).
+  unsigned StackBytes = 0;
+  for (unsigned i = FirstStackArg; i < Outs.size(); ++i)
+    StackBytes += (Outs[i].VT == MVT::i32) ? 4 : 2;
 
   Chain = DAG.getCALLSEQ_START(Chain, StackBytes, 0, DL);
 
@@ -851,15 +1511,8 @@ W65816TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   // from X via PHX — saves the TXA + A-spill round-trip that would
   // otherwise be required.
   SDValue Glue;
-  for (int i = (int)Outs.size() - 1; i >= (int)FirstStackArg; --i) {
-    SDValue V = OutVals[i];
-    if (Outs[i].VT == MVT::i8)
-      V = DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i16, V);
-    // Detect "value is already in X" — either as a physreg
-    // CopyFromReg($x), or as a vreg in the Idx16 class that's
-    // live-in from $x.  In the i32-first-arg-in-A:X path,
-    // LowerFormalArguments creates a vreg in Idx16 and addLiveIn's
-    // it to $x.
+  // Helper: push a single i16-sized value via PHA.
+  auto pushI16 = [&](SDValue V) {
     bool ViaX = false;
     if (V.getOpcode() == ISD::CopyFromReg) {
       auto *RegN = dyn_cast<RegisterSDNode>(V.getOperand(1).getNode());
@@ -880,8 +1533,6 @@ W65816TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
       }
     }
     if (ViaX) {
-      // CopyToReg(X, X) is a no-op but it threads the Glue chain so the
-      // PUSH_X can be sequenced correctly relative to other pushes.
       Chain = DAG.getCopyToReg(Chain, DL, W65816::X, V, Glue);
       Glue = Chain.getValue(1);
       Chain = DAG.getNode(W65816ISD::PUSH_X, DL,
@@ -893,17 +1544,44 @@ W65816TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
                           DAG.getVTList(MVT::Other, MVT::Glue), Chain, Glue);
     }
     Glue = Chain.getValue(1);
+  };
+
+  for (int i = (int)Outs.size() - 1; i >= (int)FirstStackArg; --i) {
+    SDValue V = OutVals[i];
+    if (Outs[i].VT == MVT::i32) {
+      // Push i32 stack arg: hi half first (lands at higher address),
+      // lo half second (lands at lower address = the slot the callee
+      // reads as the start of the i32).
+      SDValue Lo = extractWide32Lo(DAG, DL, V);
+      SDValue Hi = extractWide32Hi(DAG, DL, V);
+      pushI16(Hi);
+      pushI16(Lo);
+      continue;
+    }
+    if (Outs[i].VT == MVT::i8)
+      V = DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i16, V);
+    pushI16(V);
   }
 
-  // i32 first-arg hi half goes in X.  Emit before the A copy so the
-  // CopyToReg for X is glued, then A's copy follows.
-  if (I32FirstArg) {
+  // i32 first-arg.  Whole (legal-i32): split into lo/hi and copy
+  // to $a/$x separately — avoids AX32 in the MIR (see
+  // W65816LowerWide32).  Split-i32 (legacy 2-i16): hi in X first,
+  // then lo in A below.
+  if (I32WholeFirstArg) {
+    SDValue Lo = extractWide32Lo(DAG, DL, OutVals[0]);
+    SDValue Hi = extractWide32Hi(DAG, DL, OutVals[0]);
+    Chain = DAG.getCopyToReg(Chain, DL, W65816::X, Hi, Glue);
+    Glue = Chain.getValue(1);
+    Chain = DAG.getCopyToReg(Chain, DL, W65816::A, Lo, Glue);
+    Glue = Chain.getValue(1);
+  } else if (I32SplitFirstArg) {
     Chain = DAG.getCopyToReg(Chain, DL, W65816::X, OutVals[1], Glue);
     Glue = Chain.getValue(1);
   }
 
-  // Arg 0 in A.
-  if (!OutVals.empty()) {
+  // Arg 0 in A — only for non-whole-i32 first-arg.  Whole-i32
+  // already copied to A/X above.
+  if (!I32WholeFirstArg && !OutVals.empty()) {
     Chain = DAG.getCopyToReg(Chain, DL, W65816::A, OutVals[0], Glue);
     Glue = Chain.getValue(1);
   }
@@ -914,10 +1592,14 @@ W65816TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
     Callee = DAG.getTargetExternalSymbol(ES->getSymbol(), MVT::i16);
 
   SmallVector<SDValue, 4> CallOps = {Chain, Callee};
-  if (!OutVals.empty())
+  if (I32WholeFirstArg) {
+    CallOps.push_back(DAG.getRegister(W65816::A, MVT::i16));
+    CallOps.push_back(DAG.getRegister(W65816::X, MVT::i16));
+  } else if (!OutVals.empty()) {
     CallOps.push_back(DAG.getRegister(W65816::A, Outs[0].VT));
-  if (I32FirstArg)
-    CallOps.push_back(DAG.getRegister(W65816::X, Outs[1].VT));
+    if (I32SplitFirstArg)
+      CallOps.push_back(DAG.getRegister(W65816::X, Outs[1].VT));
+  }
   if (Glue.getNode())
     CallOps.push_back(Glue);
 
@@ -928,38 +1610,60 @@ W65816TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   Chain = DAG.getCALLSEQ_END(Chain, StackBytes, 0, Glue, DL);
   Glue = Chain.getValue(1);
 
-  // Read return value(s).  Mirrors LowerReturn: i8/i16 in A, i32 in A:X,
-  // i64 in A:X:Y plus a load from DP $F0 for the highest half.
-  if (Ins.size() > 4)
-    report_fatal_error("W65816: return type wider than 64 bits not supported");
-  static constexpr Register RetRegs[3] = {W65816::A, W65816::X, W65816::Y};
+  // Read return value(s).  Mirrors LowerReturn: i8/i16 in A, i32 in
+  // AX32 (whole) or split A/X (legacy), and 4-half (i64 / 2x i32) in
+  // A, X, Y, DPF0.  i32 Ins are read as a single i32 from the half
+  // pair (A:X for the first, Y:DPF0 for a second-pair-of-halves).
+  // Whole-i32 single return: read lo from $a, hi from $x.  Avoids
+  // using AX32 in the SDAG / MIR — see W65816LowerWide32 pass.
+  if (Ins.size() == 1 && Ins[0].VT == MVT::i32) {
+    SDValue Lo = DAG.getCopyFromReg(Chain, DL, W65816::A, MVT::i16, Glue);
+    Chain = Lo.getValue(1);
+    Glue  = Lo.getValue(2);
+    SDValue Hi = DAG.getCopyFromReg(Chain, DL, W65816::X, MVT::i16, Glue);
+    Chain = Hi.getValue(1);
+    Glue  = Hi.getValue(2);
+    InVals.push_back(buildWide32(DAG, DL, Lo, Hi));
+    return Chain;
+  }
+  // Build a flat list of i16 halves expected from the call.  Then
+  // walk it, copying from A, X, Y, DPF0 in order.  Re-assemble i32
+  // halves into a Wide32 SDValue at the end.
+  SmallVector<MVT, 4> ExpVT;
   for (unsigned i = 0, e = Ins.size(); i != e; ++i) {
     MVT VT = Ins[i].VT;
-    if (VT != MVT::i16 && VT != MVT::i8)
-      report_fatal_error("W65816: return half must be i8 or i16");
-    if (i >= 1 && VT != MVT::i16)
-      report_fatal_error("W65816: split return halves must all be i16");
-    if (i < 3) {
-      SDValue V = DAG.getCopyFromReg(Chain, DL, RetRegs[i], VT, Glue);
-      Chain = V.getValue(1);
-      Glue = V.getValue(2);
-      InVals.push_back(V);
+    if (VT == MVT::i32) {
+      ExpVT.push_back(MVT::i16);
+      ExpVT.push_back(MVT::i16);
+    } else if (VT == MVT::i16 || VT == MVT::i8) {
+      ExpVT.push_back(VT);
     } else {
-      // 4th half: read DP[$F0..$F1] via CopyFromReg(DPF0).  DPF0 is a
-      // pseudo-physreg modeled as JSLpseudo's implicit-def, so each
-      // call's CopyFromReg has Glue tied to the corresponding call —
-      // the SDAG combiner can't merge them and the scheduler can't
-      // reorder them past the next call.  copyPhysReg lowers DPF0 →
-      // A as `LDA $F0`.  Without this, plain `getLoad(0xF0)` was
-      // being CSE'd / reordered across i64-returning calls, causing
-      // `dmath = (a+b)*(a-b)` to return 4 instead of 16.
-      SDValue V = DAG.getCopyFromReg(Chain, DL, W65816::DPF0, VT, Glue);
-      Chain = V.getValue(1);
-      Glue = V.getValue(2);
-      InVals.push_back(V);
+      report_fatal_error("W65816: return half must be i8/i16/i32");
     }
   }
-
+  if (ExpVT.size() > 4)
+    report_fatal_error("W65816: return type wider than 64 bits not supported");
+  static constexpr Register RetRegs[4] = {W65816::A, W65816::X, W65816::Y,
+                                          W65816::DPF0};
+  SmallVector<SDValue, 4> Halves;
+  for (unsigned i = 0; i != ExpVT.size(); ++i) {
+    SDValue V = DAG.getCopyFromReg(Chain, DL, RetRegs[i], ExpVT[i], Glue);
+    Chain = V.getValue(1);
+    Glue  = V.getValue(2);
+    Halves.push_back(V);
+  }
+  // Re-pack halves into the original Ins shape (i32s rebuild via
+  // REG_SEQUENCE; i8/i16 pass through).
+  unsigned hi = 0;
+  for (unsigned i = 0, e = Ins.size(); i != e; ++i) {
+    if (Ins[i].VT == MVT::i32) {
+      InVals.push_back(buildWide32(DAG, DL, Halves[hi], Halves[hi + 1]));
+      hi += 2;
+    } else {
+      InVals.push_back(Halves[hi]);
+      hi += 1;
+    }
+  }
   return Chain;
 }
 
@@ -979,17 +1683,52 @@ SDValue W65816TargetLowering::LowerReturn(
   // first so that the regalloc can place each through A (the only
   // ALU reg) without conflict.  The TAX/TAY in copyPhysReg preserves
   // A, so subsequent low-half copies to A don't clobber.
-  if (Outs.size() > 4)
-    report_fatal_error("W65816: return type wider than 64 bits not supported");
+  // With i32 legal, an Outs entry may be MVT::i32; we expand each i32
+  // into its two i16 halves (sub_lo/sub_hi via EXTRACT_SUBREG) so the
+  // legacy A/X/Y/DPF0 4-half return ABI continues to work for the
+  // multi-half return cases (i64 returned as 2 i32, struct of 2 long
+  // returned as 2 i32, etc.).
+  SmallVector<MVT, 4> ExpVT;
+  SmallVector<SDValue, 4> ExpVals;
   for (unsigned i = 0; i != Outs.size(); ++i) {
     MVT VT = Outs[i].VT;
-    if (VT != MVT::i16 && VT != MVT::i8)
-      report_fatal_error("W65816: return half must be i8 or i16");
-    if (i >= 1 && VT != MVT::i16)
-      report_fatal_error("W65816: split return halves must all be i16");
+    if (VT == MVT::i32) {
+      ExpVT.push_back(MVT::i16);
+      ExpVT.push_back(MVT::i16);
+      ExpVals.push_back(extractWide32Lo(DAG, DL, OutVals[i]));
+      ExpVals.push_back(extractWide32Hi(DAG, DL, OutVals[i]));
+    } else if (VT == MVT::i16 || VT == MVT::i8) {
+      ExpVT.push_back(VT);
+      ExpVals.push_back(OutVals[i]);
+    } else {
+      report_fatal_error("W65816: return half must be i8/i16/i32");
+    }
   }
+  if (ExpVT.size() > 4)
+    report_fatal_error("W65816: return type wider than 64 bits not supported");
+
+  // Single whole-i32 return: copy directly to AX32 instead of two
+  // halves to A and X.  Saves the regalloc/coalescer some work.
+  bool I32WholeReturn = (Outs.size() == 1 && Outs[0].VT == MVT::i32);
   SDValue Glue;
   SmallVector<SDValue, 8> RetOps(1, Chain);
+
+  if (I32WholeReturn) {
+    // Split the i32 OutVal into lo/hi and copy each separately to
+    // $a / $x (no AX32 in the SDAG — see W65816LowerWide32).
+    SDValue Lo = extractWide32Lo(DAG, DL, OutVals[0]);
+    SDValue Hi = extractWide32Hi(DAG, DL, OutVals[0]);
+    Chain = DAG.getCopyToReg(Chain, DL, W65816::X, Hi, Glue);
+    Glue = Chain.getValue(1);
+    Chain = DAG.getCopyToReg(Chain, DL, W65816::A, Lo, Glue);
+    Glue = Chain.getValue(1);
+    RetOps.push_back(DAG.getRegister(W65816::A, MVT::i16));
+    RetOps.push_back(DAG.getRegister(W65816::X, MVT::i16));
+    RetOps[0] = Chain;
+    if (Glue.getNode())
+      RetOps.push_back(Glue);
+    return DAG.getNode(W65816ISD::RET_GLUE, DL, MVT::Other, RetOps);
+  }
 
   // Outs[3] -> DP $F0 via CopyToReg(DPF0).  Using the DPF0 fake physreg
   // (lowered to `STA $F0` by copyPhysReg) is critical: a generic
@@ -999,32 +1738,30 @@ SDValue W65816TargetLowering::LowerReturn(
   // computation can use A freely before A holds the low result.  Glued
   // to RET_GLUE via the RetOps Register entry below so DCE doesn't
   // strip the COPY.
-  if (Outs.size() >= 4) {
-    Chain = DAG.getCopyToReg(Chain, DL, W65816::DPF0, OutVals[3], Glue);
+  // Use the expanded i16-half list (i32 outs split into 2 i16 halves).
+  if (ExpVals.size() >= 4) {
+    Chain = DAG.getCopyToReg(Chain, DL, W65816::DPF0, ExpVals[3], Glue);
     Glue = Chain.getValue(1);
   }
-  // Outs[2] -> Y.
-  if (Outs.size() >= 3) {
-    Chain = DAG.getCopyToReg(Chain, DL, W65816::Y, OutVals[2], Glue);
+  if (ExpVals.size() >= 3) {
+    Chain = DAG.getCopyToReg(Chain, DL, W65816::Y, ExpVals[2], Glue);
     Glue = Chain.getValue(1);
   }
-  // Outs[1] -> X.
-  if (Outs.size() >= 2) {
-    Chain = DAG.getCopyToReg(Chain, DL, W65816::X, OutVals[1], Glue);
+  if (ExpVals.size() >= 2) {
+    Chain = DAG.getCopyToReg(Chain, DL, W65816::X, ExpVals[1], Glue);
     Glue = Chain.getValue(1);
   }
-  // Outs[0] -> A.
-  if (!Outs.empty()) {
-    Chain = DAG.getCopyToReg(Chain, DL, W65816::A, OutVals[0], Glue);
+  if (!ExpVals.empty()) {
+    Chain = DAG.getCopyToReg(Chain, DL, W65816::A, ExpVals[0], Glue);
     Glue = Chain.getValue(1);
-    RetOps.push_back(DAG.getRegister(W65816::A, Outs[0].VT));
+    RetOps.push_back(DAG.getRegister(W65816::A, ExpVT[0]));
   }
-  if (Outs.size() >= 2)
-    RetOps.push_back(DAG.getRegister(W65816::X, Outs[1].VT));
-  if (Outs.size() >= 3)
-    RetOps.push_back(DAG.getRegister(W65816::Y, Outs[2].VT));
-  if (Outs.size() >= 4)
-    RetOps.push_back(DAG.getRegister(W65816::DPF0, Outs[3].VT));
+  if (ExpVals.size() >= 2)
+    RetOps.push_back(DAG.getRegister(W65816::X, ExpVT[1]));
+  if (ExpVals.size() >= 3)
+    RetOps.push_back(DAG.getRegister(W65816::Y, ExpVT[2]));
+  if (ExpVals.size() >= 4)
+    RetOps.push_back(DAG.getRegister(W65816::DPF0, ExpVT[3]));
 
   RetOps[0] = Chain;
   if (Glue.getNode())
@@ -1046,7 +1783,13 @@ W65816TargetLowering::PerformDAGCombine(SDNode *N,
   // `x*N` (which the combiner canonicalises pow-of-2 muls to `x<<K`)
   // benefits the most.  i16 SHL by 1..15 has dedicated ASLA16 patterns
   // already, so we restrict the rewrite to i32+.
-  if (N->getOpcode() == ISD::SHL && N->getValueType(0).getSizeInBits() >= 32) {
+  // (shl i32 X, K) -> ADD chain for small K — but only when i32 is
+  // ILLEGAL (i.e., gets type-split into i16 halves).  When i32 is a
+  // legal type (Wide32 reg class for ptr32 mode), the rewrite cycles
+  // against LLVM's generic `(add x, x) -> (shl x, 1)` combine in the
+  // i64 → 2 i32 split path, hanging the legalizer.
+  if (N->getOpcode() == ISD::SHL && N->getValueType(0).getSizeInBits() >= 32 &&
+      !isTypeLegal(N->getValueType(0))) {
     if (auto *C = dyn_cast<ConstantSDNode>(N->getOperand(1))) {
       uint64_t K = C->getZExtValue();
       if (K >= 1 && K <= 2) {
@@ -1191,6 +1934,214 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     return emitRROp(MI, BB, W65816::STAfi, W65816::EORfi, /*HasOut=*/true);
   case W65816::CMP_RR:
     return emitRROp(MI, BB, W65816::STAfi, W65816::CMPfi, /*HasOut=*/false);
+  case W65816::LDAptr32S:
+  case W65816::STAptr32S:
+  case W65816::STBptr32S: {
+    // Split-pair variant: ptr is 2 i16 operands (lo + hi) instead of
+    // 1 Wide32 reg pair.  Used by the W65816LowerWide32 pre-RA pass
+    // to dodge pair-allocation pressure.  Otherwise identical to
+    // the LDAptr32 inserter below.
+    MachineFunction *MF = BB->getParent();
+    const W65816Subtarget &STI = MF->getSubtarget<W65816Subtarget>();
+    const W65816InstrInfo &TII = *STI.getInstrInfo();
+    DebugLoc DL = MI.getDebugLoc();
+    bool IsLoad = MI.getOpcode() == W65816::LDAptr32S;
+    bool IsByteStore = MI.getOpcode() == W65816::STBptr32S;
+    Register PtrLo = MI.getOperand(IsLoad ? 1 : 1).getReg();
+    Register PtrHi = MI.getOperand(IsLoad ? 2 : 2).getReg();
+
+    int FILo = MF->getFrameInfo().CreateStackObject(2, Align(2),
+                                                    /*isSpillSlot=*/false);
+    int FIHi = MF->getFrameInfo().CreateStackObject(2, Align(2),
+                                                    /*isSpillSlot=*/false);
+    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::STAfi))
+        .addReg(PtrLo).addFrameIndex(FILo).addImm(0);
+    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::STAfi))
+        .addReg(PtrHi).addFrameIndex(FIHi).addImm(0);
+
+    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi),
+            W65816::A).addFrameIndex(FILo).addImm(0);
+    BuildMI(*BB, MI.getIterator(), DL,
+            TII.get(W65816::STA_DP)).addImm(0xE0);
+    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi),
+            W65816::A).addFrameIndex(FIHi).addImm(0);
+    BuildMI(*BB, MI.getIterator(), DL,
+            TII.get(W65816::STA_DP)).addImm(0xE2);
+
+    if (IsLoad) {
+      Register Dst = MI.getOperand(0).getReg();
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::LDY_Imm16)).addImm(0);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::LDA_DPIndLongY)).addImm(0xE0);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(TargetOpcode::COPY), Dst).addReg(W65816::A);
+    } else {
+      Register Val = MI.getOperand(0).getReg();
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(TargetOpcode::COPY), W65816::A).addReg(Val);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::LDY_Imm16)).addImm(0);
+      if (IsByteStore)
+        BuildMI(*BB, MI.getIterator(), DL,
+                TII.get(W65816::SEP)).addImm(0x20);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::STA_DPIndLongY)).addImm(0xE0);
+      if (IsByteStore)
+        BuildMI(*BB, MI.getIterator(), DL,
+                TII.get(W65816::REP)).addImm(0x20);
+    }
+    MI.eraseFromParent();
+    return BB;
+  }
+  case W65816::LDAptr32:
+  case W65816::STAptr32:
+  case W65816::STBptr32: {
+    // Same shape as the i16 LDAptr/STAptr/STBptr inserter, but the
+    // pointer is a Wide32 register pair: sub_lo carries the low 16
+    // bits of the address, sub_hi carries the bank byte in its low
+    // half (high half is pad, ORCA convention).  Stage at $E0..$E2,
+    // then [dp],Y addresses the right bank without forcing 0.
+    //
+    // Dead unless ptr32 mode is active (LowerLoad/LowerStore are gated
+    // on i32 address type).
+    MachineFunction *MF = BB->getParent();
+    const W65816Subtarget &STI = MF->getSubtarget<W65816Subtarget>();
+    const W65816InstrInfo &TII = *STI.getInstrInfo();
+    const W65816RegisterInfo &TRI = TII.getRegisterInfo();
+    DebugLoc DL = MI.getDebugLoc();
+    bool IsLoad = MI.getOpcode() == W65816::LDAptr32;
+    bool IsByteStore = MI.getOpcode() == W65816::STBptr32;
+    Register Ptr = MI.getOperand(IsLoad ? 1 : 1).getReg();
+    Register PtrLo = TRI.getSubReg(Ptr, llvm::sub_lo);
+    Register PtrHi = TRI.getSubReg(Ptr, llvm::sub_hi);
+
+    // Spill each half to a fresh slot, reload via LDAfi.  Same RA-
+    // pinning rationale as the i16 LDAptr inserter.
+    int FILo = MF->getFrameInfo().CreateStackObject(2, Align(2),
+                                                    /*isSpillSlot=*/false);
+    int FIHi = MF->getFrameInfo().CreateStackObject(2, Align(2),
+                                                    /*isSpillSlot=*/false);
+    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::STAfi))
+        .addReg(PtrLo).addFrameIndex(FILo).addImm(0);
+    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::STAfi))
+        .addReg(PtrHi).addFrameIndex(FIHi).addImm(0);
+
+    // Stage the 24-bit address at $E0..$E2: sub_lo at $E0..$E1,
+    // bank byte (low half of sub_hi) at $E2.  We write 16 bits at $E2
+    // — the high byte ($E3) gets sub_hi's pad byte (0 by ORCA) — but
+    // only $E2 is consulted by [dp],Y so $E3 contamination is harmless
+    // until something else uses $E3.
+    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi),
+            W65816::A).addFrameIndex(FILo).addImm(0);
+    BuildMI(*BB, MI.getIterator(), DL,
+            TII.get(W65816::STA_DP)).addImm(0xE0);
+    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi),
+            W65816::A).addFrameIndex(FIHi).addImm(0);
+    BuildMI(*BB, MI.getIterator(), DL,
+            TII.get(W65816::STA_DP)).addImm(0xE2);
+
+    if (IsLoad) {
+      Register Dst = MI.getOperand(0).getReg();
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::LDY_Imm16)).addImm(0);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::LDA_DPIndLongY)).addImm(0xE0);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(TargetOpcode::COPY), Dst).addReg(W65816::A);
+    } else {
+      Register Val = MI.getOperand(0).getReg();
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(TargetOpcode::COPY), W65816::A).addReg(Val);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::LDY_Imm16)).addImm(0);
+      if (IsByteStore)
+        BuildMI(*BB, MI.getIterator(), DL,
+                TII.get(W65816::SEP)).addImm(0x20);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::STA_DPIndLongY)).addImm(0xE0);
+      if (IsByteStore)
+        BuildMI(*BB, MI.getIterator(), DL,
+                TII.get(W65816::REP)).addImm(0x20);
+    }
+    MI.eraseFromParent();
+    return BB;
+  }
+  case W65816::LDAptr32Off:
+  case W65816::STAptr32Off:
+  case W65816::STBptr32Off: {
+    // ptr32 deref with constant offset.  Compute (sub_lo + off) into A
+    // with CLC; ADC, store at $E0..$E1; then propagate the carry into
+    // the bank byte via ADC #0 on (sub_hi) and store at $E2.  Carry
+    // propagation is conservatively always emitted — bank wrapping is
+    // rare but real (bank-spanning struct or negative offset).
+    //
+    // Dead unless ptr32 mode is active.
+    MachineFunction *MF = BB->getParent();
+    const W65816Subtarget &STI = MF->getSubtarget<W65816Subtarget>();
+    const W65816InstrInfo &TII = *STI.getInstrInfo();
+    const W65816RegisterInfo &TRI = TII.getRegisterInfo();
+    DebugLoc DL = MI.getDebugLoc();
+    bool IsLoad = MI.getOpcode() == W65816::LDAptr32Off;
+    bool IsByteStore = MI.getOpcode() == W65816::STBptr32Off;
+    Register Ptr = MI.getOperand(1).getReg();
+    int64_t Off = MI.getOperand(2).getImm();
+    Register PtrLo = TRI.getSubReg(Ptr, llvm::sub_lo);
+    Register PtrHi = TRI.getSubReg(Ptr, llvm::sub_hi);
+
+    int FILo = MF->getFrameInfo().CreateStackObject(2, Align(2),
+                                                    /*isSpillSlot=*/false);
+    int FIHi = MF->getFrameInfo().CreateStackObject(2, Align(2),
+                                                    /*isSpillSlot=*/false);
+    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::STAfi))
+        .addReg(PtrLo).addFrameIndex(FILo).addImm(0);
+    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::STAfi))
+        .addReg(PtrHi).addFrameIndex(FIHi).addImm(0);
+
+    // (sub_lo + off) -> $E0..$E1
+    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi),
+            W65816::A).addFrameIndex(FILo).addImm(0);
+    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::CLC));
+    BuildMI(*BB, MI.getIterator(), DL,
+            TII.get(W65816::ADC_Imm16)).addImm(Off);
+    BuildMI(*BB, MI.getIterator(), DL,
+            TII.get(W65816::STA_DP)).addImm(0xE0);
+
+    // (sub_hi + 0 + carry) -> $E2..$E3.  ADC #0 picks up the carry
+    // from the previous ADC; if no carry, sub_hi is unchanged.
+    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi),
+            W65816::A).addFrameIndex(FIHi).addImm(0);
+    BuildMI(*BB, MI.getIterator(), DL,
+            TII.get(W65816::ADC_Imm16)).addImm(0);
+    BuildMI(*BB, MI.getIterator(), DL,
+            TII.get(W65816::STA_DP)).addImm(0xE2);
+
+    if (IsLoad) {
+      Register Dst = MI.getOperand(0).getReg();
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::LDY_Imm16)).addImm(0);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::LDA_DPIndLongY)).addImm(0xE0);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(TargetOpcode::COPY), Dst).addReg(W65816::A);
+    } else {
+      Register Val = MI.getOperand(0).getReg();
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(TargetOpcode::COPY), W65816::A).addReg(Val);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::LDY_Imm16)).addImm(0);
+      if (IsByteStore)
+        BuildMI(*BB, MI.getIterator(), DL,
+                TII.get(W65816::SEP)).addImm(0x20);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::STA_DPIndLongY)).addImm(0xE0);
+      if (IsByteStore)
+        BuildMI(*BB, MI.getIterator(), DL,
+                TII.get(W65816::REP)).addImm(0x20);
+    }
+    MI.eraseFromParent();
+    return BB;
+  }
   case W65816::LDAptrOff:
   case W65816::STAptrOff:
   case W65816::STBptrOff: {
@@ -1228,8 +2179,16 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
             TII.get(W65816::ADC_Imm16)).addImm(Off);
     BuildMI(*BB, MI.getIterator(), DL,
             TII.get(W65816::STA_DP)).addImm(0xE0);
-    BuildMI(*BB, MI.getIterator(), DL,
-            TII.get(W65816::STZ_DP)).addImm(0xE2);
+    if (LoaderBankDeref) {
+      // Bank byte from $BE (crt0-initialised) — Loader compat path.
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::LDA_DP)).addImm(0xBE);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::STA_DP)).addImm(0xE2);
+    } else {
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::STZ_DP)).addImm(0xE2);
+    }
 
     if (IsLoad) {
       Register Dst = MI.getOperand(0).getReg();
@@ -1326,8 +2285,16 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
 
     BuildMI(*BB, MI.getIterator(), DL,
             TII.get(W65816::STA_DP)).addImm(0xE0);
-    BuildMI(*BB, MI.getIterator(), DL,
-            TII.get(W65816::STZ_DP)).addImm(0xE2);
+    if (LoaderBankDeref) {
+      // Bank byte from $BE (crt0-initialised) — Loader compat path.
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::LDA_DP)).addImm(0xBE);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::STA_DP)).addImm(0xE2);
+    } else {
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::STZ_DP)).addImm(0xE2);
+    }
 
     if (IsLoad) {
       Register Dst = MI.getOperand(0).getReg();

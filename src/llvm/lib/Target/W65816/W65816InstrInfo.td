@@ -88,6 +88,26 @@ def SDT_W65816Alloca : SDTypeProfile<1, 1, [SDTCisVT<0, i16>,
 def W65816alloca : SDNode<"W65816ISD::ALLOCA", SDT_W65816Alloca,
                           [SDNPHasChain, SDNPSideEffect]>;
 
+// ptr32 load / store: target-specific load/store nodes that take a 32-bit
+// pointer (Wide32 = i32) and lower to [dp],Y indirect-long with the bank
+// byte taken from the pointer's hi-half.  Used for ptr32 mode where
+// generic (load i32-addr) needs explicit lowering — wrapping in a target
+// node prevents DAG combines from rewriting the load before isel.
+//
+// Loads always materialise an i16 in A (16-bit LDA); byte zext / anyext
+// patterns AND-mask afterwards exactly as the existing LDAptr does.
+// Stores split into two nodes: ST_PTR (full 16-bit STA) and STB_PTR
+// (SEP/REP-wrapped 8-bit STA for truncating stores).
+def SDT_W65816LdPtr : SDTypeProfile<1, 1, [SDTCisVT<0, i16>, SDTCisVT<1, i32>]>;
+def SDT_W65816StPtr : SDTypeProfile<0, 2, [SDTCisVT<0, i16>, SDTCisVT<1, i32>]>;
+
+def W65816ldPtr  : SDNode<"W65816ISD::LD_PTR",  SDT_W65816LdPtr,
+                          [SDNPHasChain, SDNPMayLoad, SDNPMemOperand]>;
+def W65816stPtr  : SDNode<"W65816ISD::ST_PTR",  SDT_W65816StPtr,
+                          [SDNPHasChain, SDNPMayStore, SDNPMemOperand]>;
+def W65816stbPtr : SDNode<"W65816ISD::STB_PTR", SDT_W65816StPtr,
+                          [SDNPHasChain, SDNPMayStore, SDNPMemOperand]>;
+
 //===----------------------------------------------------------------------===//
 // Pseudo Instructions
 //===----------------------------------------------------------------------===//
@@ -1046,6 +1066,96 @@ def : Pat<(store Acc8:$val, (add Wide16:$ptr, (i16 imm:$off))),
 def : Pat<(store Acc8:$val, Wide16:$ptr),
           (STBptr (COPY_TO_REGCLASS Acc8:$val, Acc16), Wide16:$ptr)>;
 
+// ---------------------------------------------------------------------
+// ptr32 deref pseudos.  Same shape and inserter as LDAptr/STAptr/STBptr,
+// but the pointer is a Wide32 (i32) value: sub_lo carries the low 16
+// bits of the address, sub_hi carries the bank byte in its low half.
+// Inserter stages the low 16 bits at $E0..$E1 and the bank byte at $E2,
+// then emits LDA/STA [dp],Y just like the i16 path — but with a
+// pointer-derived bank instead of a forced 0.
+//
+// Dead unless ptr32 mode is active (LowerLoad/LowerStore only emit
+// W65816ldPtr/stPtr/stbPtr when the address is i32).
+// ---------------------------------------------------------------------
+let usesCustomInserter = 1, hasSideEffects = 1, mayLoad = 1,
+    Defs = [Y, P] in {
+def LDAptr32 : W65816Pseudo<(outs Acc16:$dst), (ins AnyWide32:$ptr),
+                            "# LDAptr32 $dst, $ptr",
+                            [(set Acc16:$dst, (W65816ldPtr AnyWide32:$ptr))]>;
+}
+let usesCustomInserter = 1, hasSideEffects = 1, mayStore = 1,
+    Defs = [Y, P] in {
+def STAptr32 : W65816Pseudo<(outs), (ins Acc16:$val, AnyWide32:$ptr),
+                            "# STAptr32 $val, $ptr",
+                            [(W65816stPtr Acc16:$val, AnyWide32:$ptr)]>;
+def STBptr32 : W65816Pseudo<(outs), (ins Acc16:$val, AnyWide32:$ptr),
+                            "# STBptr32 $val, $ptr",
+                            [(W65816stbPtr Acc16:$val, AnyWide32:$ptr)]>;
+}
+let usesCustomInserter = 1, hasSideEffects = 1, mayLoad = 1,
+    Defs = [Y, P] in {
+def LDAptr32Off : W65816Pseudo<(outs Acc16:$dst),
+                               (ins AnyWide32:$ptr, i16imm:$off),
+                               "# LDAptr32Off $dst, $ptr, $off", []>;
+}
+let usesCustomInserter = 1, hasSideEffects = 1, mayStore = 1,
+    Defs = [Y, P] in {
+def STAptr32Off : W65816Pseudo<(outs),
+                               (ins Acc16:$val, AnyWide32:$ptr, i16imm:$off),
+                               "# STAptr32Off $val, $ptr, $off", []>;
+def STBptr32Off : W65816Pseudo<(outs),
+                               (ins Acc16:$val, AnyWide32:$ptr, i16imm:$off),
+                               "# STBptr32Off $val, $ptr, $off", []>;
+}
+
+// Direct ptr32 load/store patterns over generic ISD::LOAD / ISD::STORE
+// when the address is an i32 (AnyWide32) reg.  These are unreachable
+// while i32 is not a legal type (ptr16 mode).  When ptr32 mode is
+// activated they fire instead of the i16-pointer LDAptr / STAptr.
+def : Pat<(i16 (load AnyWide32:$ptr)),
+          (LDAptr32 AnyWide32:$ptr)>;
+def : Pat<(store Acc16:$val, AnyWide32:$ptr),
+          (STAptr32 Acc16:$val, AnyWide32:$ptr)>;
+def : Pat<(truncstorei8 Acc16:$val, AnyWide32:$ptr),
+          (STBptr32 Acc16:$val, AnyWide32:$ptr)>;
+def : Pat<(i16 (zextloadi8 AnyWide32:$ptr)),
+          (ANDi16imm (LDAptr32 AnyWide32:$ptr), 0xFF)>;
+def : Pat<(i16 (extloadi8 AnyWide32:$ptr)),
+          (LDAptr32 AnyWide32:$ptr)>;
+def : Pat<(i8 (load AnyWide32:$ptr)),
+          (COPY_TO_REGCLASS (ANDi16imm (LDAptr32 AnyWide32:$ptr), 0xFF), Acc8)>;
+def : Pat<(store Acc8:$val, AnyWide32:$ptr),
+          (STBptr32 (COPY_TO_REGCLASS Acc8:$val, Acc16), AnyWide32:$ptr)>;
+
+// Off variants — folded constant-offset add patterns deferred until
+// ptr32 mode is activated and we can profile real cases.  The base
+// LDAptr32/STAptr32 pseudos handle the general (add ptr, off) case
+// correctly via a separate i32 ADD; the Off pseudos are an optional
+// optimization for small constant offsets.
+
+// Split-pair variants: same semantics as LDAptr32/STAptr32/STBptr32 but
+// the ptr is two separate i16 register operands (lo + hi) instead of
+// one Wide32 register pair.  Used by the W65816LowerWide32 pre-RA pass
+// to relieve register-pair allocation pressure: it walks REG_SEQUENCE
+// + LDAptr32 chains, decomposes the Wide32 vregs into pairs of i16
+// vregs, and rewrites the LDAptr32-family to take the two halves
+// directly.
+let usesCustomInserter = 1, hasSideEffects = 1, mayLoad = 1,
+    Defs = [Y, P] in {
+def LDAptr32S : W65816Pseudo<(outs Acc16:$dst),
+                             (ins Wide16:$ptrLo, Wide16:$ptrHi),
+                             "# LDAptr32S $dst, $ptrLo, $ptrHi", []>;
+}
+let usesCustomInserter = 1, hasSideEffects = 1, mayStore = 1,
+    Defs = [Y, P] in {
+def STAptr32S : W65816Pseudo<(outs),
+                             (ins Acc16:$val, Wide16:$ptrLo, Wide16:$ptrHi),
+                             "# STAptr32S $val, $ptrLo, $ptrHi", []>;
+def STBptr32S : W65816Pseudo<(outs),
+                             (ins Acc16:$val, Wide16:$ptrLo, Wide16:$ptrHi),
+                             "# STBptr32S $val, $ptrLo, $ptrHi", []>;
+}
+
 // i8 load via Acc16 pointer producing a true i8 (Acc8) result.  Reuses
 // the existing zextloadi8 16-bit-LDA-and-mask path: load 2 bytes, mask
 // the high byte, then narrow to Acc8.  COPY_TO_REGCLASS to Acc8 is a
@@ -1478,15 +1588,18 @@ def : Pat<(store
 // function doesn't have to know how it was called to choose its
 // return instruction.  A pseudo bridges the i16 symbol operand
 // to JSL_Long's 24-bit operand class.
-// Defs include DPF0 — every i64-returning libcall clobbers DP[$F0]
-// (it's the carrier for the highest 16 bits of the return).  The
-// LowerCall side captures the pre-call DPF0 via CopyFromReg(DPF0)
-// glued to the call so the SDAG combiner / scheduler can't merge
-// or reorder reads across calls.  Without DPF0 in Defs, plain
-// `getLoad(0xF0)` was being CSE'd across calls, leading to
-// `dmath = (a+b)*(a-b)` returning 4 instead of 16.
+// Defs lists ALL caller-clobbered regs.  The 65816 has no
+// caller/callee-save split — every callee may freely modify
+// A/X/Y/DPF0/P/etc.  Critically, i32/i64 returns place high
+// halves in X (i32), Y and DPF0 (i64); without those in Defs,
+// the InstrEmitter does not add implicit-defs for glued
+// CopyFromReg(X/Y/DPF0) on the call MI, and the verifier sees
+// the post-call `COPY $y` as reading an undefined register.
+// DPF0 was historically the only "extra" def so getLoad(0xF0)
+// wouldn't CSE across calls; the same anti-CSE rationale applies
+// to A/X/Y, but more fundamentally those are call return slots.
 let isCall = 1, hasSideEffects = 0, mayLoad = 0, mayStore = 0,
-    Defs = [A, DPF0] in {
+    Defs = [A, X, Y, DPF0] in {
 def JSLpseudo : W65816Pseudo<(outs), (ins i16imm:$dst),
                              "# JSLpseudo $dst", []>;
 }

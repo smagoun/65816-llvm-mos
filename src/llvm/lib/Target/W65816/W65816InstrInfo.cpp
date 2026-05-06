@@ -100,6 +100,30 @@ void W65816InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
     BuildMI(MBB, I, DL, get(W65816::STA_DP)).addImm(dstImg);
     return;
   }
+  // SP -> A via TSC.  Used by alloca / setjmp asm machinery.
+  if (DestReg == W65816::A && SrcReg == W65816::SP) {
+    BuildMI(MBB, I, DL, get(W65816::TSC));
+    return;
+  }
+  // A -> SP via TCS.
+  if (DestReg == W65816::SP && SrcReg == W65816::A) {
+    BuildMI(MBB, I, DL, get(W65816::TCS));
+    return;
+  }
+  // X <-> Y via A: 65816 has no direct X<->Y transfer; bridge through
+  // A.  Caller is responsible for ensuring A is dead at this program
+  // point (regalloc arranges this).  Used by greedy when an i16 vreg
+  // forced into one Idx16 reg gets coalesced with a use in the other.
+  if (DestReg == W65816::Y && SrcReg == W65816::X) {
+    BuildMI(MBB, I, DL, get(W65816::TXA));
+    BuildMI(MBB, I, DL, get(W65816::TAY));
+    return;
+  }
+  if (DestReg == W65816::X && SrcReg == W65816::Y) {
+    BuildMI(MBB, I, DL, get(W65816::TYA));
+    BuildMI(MBB, I, DL, get(W65816::TAX));
+    return;
+  }
   // X → IMGn / IMGn → X: STX dp / LDX dp.  Used by the i64-first-arg
   // entry COPY (LowerFormalArguments routes arg0_ml through Img16 to
   // dodge the TXA-bridge-clobbers-A spill bug for udivmod-shaped
@@ -110,6 +134,18 @@ void W65816InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   }
   if (DestReg == W65816::X && srcImg >= 0) {
     BuildMI(MBB, I, DL, get(W65816::LDX_DP)).addImm(srcImg);
+    return;
+  }
+  // Y -> IMGn / IMGn -> Y: STY dp / LDY dp.  Symmetric with the X
+  // case above.  Used by the i32-first-arg ABI's hi half (in X) and
+  // by Wide32 pair copies that have one half in Y after the per-half
+  // routing — see the lambda dispatch below.
+  if (dstImg >= 0 && SrcReg == W65816::Y) {
+    BuildMI(MBB, I, DL, get(W65816::STY_DP)).addImm(dstImg);
+    return;
+  }
+  if (DestReg == W65816::Y && srcImg >= 0) {
+    BuildMI(MBB, I, DL, get(W65816::LDY_DP)).addImm(srcImg);
     return;
   }
   // DPF0 → A: emit `LDA $F0`.  DPF0 is the pseudo-physreg carrier
@@ -129,6 +165,56 @@ void W65816InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
     BuildMI(MBB, I, DL, get(W65816::STA_DP)).addImm(0xF0);
     return;
   }
+  // Wide32 (AX32 or IMG-pair) <-> Wide32 copy: split on sub_lo / sub_hi
+  // and recurse.  Use a hand-written dispatch instead of getSubReg
+  // because the MCRegisterInfo::getSubReg path crashes when called
+  // from TargetInstrInfo::lowerCopy on regs that are not pair regs
+  // (the table lookup walks past the end of the diff list).
+  auto wide32Halves = [](Register R)
+      -> std::pair<Register, Register> {
+    switch (R) {
+    case W65816::AX32:    return {W65816::A,     W65816::X};
+    case W65816::IMG01:   return {W65816::IMG0,  W65816::IMG1};
+    case W65816::IMG23:   return {W65816::IMG2,  W65816::IMG3};
+    case W65816::IMG45:   return {W65816::IMG4,  W65816::IMG5};
+    case W65816::IMG67:   return {W65816::IMG6,  W65816::IMG7};
+    case W65816::IMG89:   return {W65816::IMG8,  W65816::IMG9};
+    case W65816::IMG1011: return {W65816::IMG10, W65816::IMG11};
+    case W65816::IMG1213: return {W65816::IMG12, W65816::IMG13};
+    case W65816::IMG1415: return {W65816::IMG14, W65816::IMG15};
+    default:              return {Register(),    Register()};
+    }
+  };
+  auto [srcLo, srcHi] = wide32Halves(SrcReg);
+  auto [dstLo, dstHi] = wide32Halves(DestReg);
+  if (srcLo && srcHi && dstLo && dstHi) {
+    // Wide32 -> Wide32.  Lo-first order is correct in every direction:
+    //   AX32 -> IMG_pair  : STA dstLo (A live), then STX dstHi
+    //   IMG_pair -> AX32  : LDA srcLo, then LDX srcHi (independent halves)
+    //   IMG_pair -> IMG_pair : LDA/STA chain twice (A is only per-half scratch)
+    copyPhysReg(MBB, I, DL, dstLo, srcLo, KillSrc,
+                RenamableDest, RenamableSrc);
+    copyPhysReg(MBB, I, DL, dstHi, srcHi, KillSrc,
+                RenamableDest, RenamableSrc);
+    return;
+  }
+  // Wide32 -> i16: take sub_lo of source.  Arises post-RA when an
+  // EXTRACT_SUBREG was lowered as a parent-reg COPY (the SubRegIndex
+  // is dropped by lowerCopy).
+  if (srcLo && srcHi && !dstLo) {
+    copyPhysReg(MBB, I, DL, DestReg, srcLo, KillSrc,
+                RenamableDest, RenamableSrc);
+    return;
+  }
+  // i16 -> Wide32: write sub_lo only (sub_hi left as caller had it,
+  // matching INSERT_SUBREG semantics).  Arises post-RA when REG_SEQUENCE
+  // is expanded into per-half COPY pseudos, then a parent-reg COPY of
+  // a sub-reg-only def appears.
+  if (!srcLo && dstLo && dstHi) {
+    copyPhysReg(MBB, I, DL, dstLo, SrcReg, KillSrc,
+                RenamableDest, RenamableSrc);
+    return;
+  }
   llvm_unreachable("W65816: cross-class copyPhysReg not yet implemented");
 }
 
@@ -141,6 +227,37 @@ void W65816InstrInfo::storeRegToStackSlot(
   // and zero offset.  When regalloc hands us a spill from X or Y, bridge
   // through A (TXA / TYA) — same rationale as loadRegFromStackSlot.
   DebugLoc DL = MI != MBB.end() ? MI->getDebugLoc() : DebugLoc();
+  // Wide32 spill: split into 2 i16 stores at offsets 0 and 2 of the
+  // 4-byte spill slot.  Bridge each half through A using copyPhysReg.
+  if (RC == &W65816::Wide32RegClass || RC == &W65816::Acc32RegClass ||
+      RC == &W65816::AnyWide32RegClass) {
+    Register Lo, Hi;
+    switch (SrcReg) {
+    case W65816::AX32:    Lo = W65816::A;     Hi = W65816::X;     break;
+    case W65816::IMG01:   Lo = W65816::IMG0;  Hi = W65816::IMG1;  break;
+    case W65816::IMG23:   Lo = W65816::IMG2;  Hi = W65816::IMG3;  break;
+    case W65816::IMG45:   Lo = W65816::IMG4;  Hi = W65816::IMG5;  break;
+    case W65816::IMG67:   Lo = W65816::IMG6;  Hi = W65816::IMG7;  break;
+    case W65816::IMG89:   Lo = W65816::IMG8;  Hi = W65816::IMG9;  break;
+    case W65816::IMG1011: Lo = W65816::IMG10; Hi = W65816::IMG11; break;
+    case W65816::IMG1213: Lo = W65816::IMG12; Hi = W65816::IMG13; break;
+    case W65816::IMG1415: Lo = W65816::IMG14; Hi = W65816::IMG15; break;
+    default: llvm_unreachable("W65816: Wide32 spill of non-pair reg");
+    }
+    // Bridge lo through A, store at offset 0; bridge hi through A,
+    // store at offset 2.  This is brittle in the face of regalloc
+    // expectations — Wide32 spills are best avoided by keeping the
+    // pair in registers if at all possible.
+    if (Lo != W65816::A) {
+      copyPhysReg(MBB, MI, DL, W65816::A, Lo, false);
+    }
+    BuildMI(MBB, MI, DL, get(W65816::STAfi))
+        .addReg(W65816::A).addFrameIndex(FrameIdx).addImm(0);
+    copyPhysReg(MBB, MI, DL, W65816::A, Hi, false);
+    BuildMI(MBB, MI, DL, get(W65816::STAfi))
+        .addReg(W65816::A).addFrameIndex(FrameIdx).addImm(2);
+    return;
+  }
   if (SrcReg == W65816::X || SrcReg == W65816::Y) {
     unsigned XferOp = (SrcReg == W65816::X) ? W65816::TXA : W65816::TYA;
     BuildMI(MBB, MI, DL, get(XferOp));
@@ -166,6 +283,34 @@ void W65816InstrInfo::loadRegFromStackSlot(MachineBasicBlock &MBB,
   // values for the second word (caught by udivmod's `a - q*b` mod
   // computation).
   DebugLoc DL = MI != MBB.end() ? MI->getDebugLoc() : DebugLoc();
+  // Wide32 reload: 2 i16 loads at offsets 0 and 2 of the 4-byte slot.
+  if (RC == &W65816::Wide32RegClass || RC == &W65816::Acc32RegClass ||
+      RC == &W65816::AnyWide32RegClass) {
+    Register Lo, Hi;
+    switch (DestReg) {
+    case W65816::AX32:    Lo = W65816::A;     Hi = W65816::X;     break;
+    case W65816::IMG01:   Lo = W65816::IMG0;  Hi = W65816::IMG1;  break;
+    case W65816::IMG23:   Lo = W65816::IMG2;  Hi = W65816::IMG3;  break;
+    case W65816::IMG45:   Lo = W65816::IMG4;  Hi = W65816::IMG5;  break;
+    case W65816::IMG67:   Lo = W65816::IMG6;  Hi = W65816::IMG7;  break;
+    case W65816::IMG89:   Lo = W65816::IMG8;  Hi = W65816::IMG9;  break;
+    case W65816::IMG1011: Lo = W65816::IMG10; Hi = W65816::IMG11; break;
+    case W65816::IMG1213: Lo = W65816::IMG12; Hi = W65816::IMG13; break;
+    case W65816::IMG1415: Lo = W65816::IMG14; Hi = W65816::IMG15; break;
+    default: llvm_unreachable("W65816: Wide32 reload to non-pair reg");
+    }
+    // Lo half: LDA from offset 0, transfer to Lo if needed.
+    BuildMI(MBB, MI, DL, get(W65816::LDAfi), W65816::A)
+        .addFrameIndex(FrameIdx).addImm(0);
+    if (Lo != W65816::A)
+      copyPhysReg(MBB, MI, DL, Lo, W65816::A, false);
+    // Hi half: LDA from offset 2, transfer to Hi.
+    BuildMI(MBB, MI, DL, get(W65816::LDAfi), W65816::A)
+        .addFrameIndex(FrameIdx).addImm(2);
+    if (Hi != W65816::A)
+      copyPhysReg(MBB, MI, DL, Hi, W65816::A, false);
+    return;
+  }
   if (DestReg == W65816::A) {
     BuildMI(MBB, MI, DL, get(W65816::LDAfi), DestReg)
         .addFrameIndex(FrameIdx)

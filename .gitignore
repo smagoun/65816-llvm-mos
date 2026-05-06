@@ -9,6 +9,7 @@ tools/
 # runtime/src/*.s.  The source files (.s, build.sh) are tracked.
 runtime/*.o
 runtime/*.o.bak
+runtime/*.o.tmp
 
 # Editor / OS
 *.swp

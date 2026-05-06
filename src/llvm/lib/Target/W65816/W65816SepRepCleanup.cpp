@@ -419,6 +419,26 @@ bool W65816SepRepCleanup::runOnMachineFunction(MachineFunction &MF) {
           MI.getOperand(0).isImm()) {
         int K = MI.getOperand(0).getImm() & 0xFFFF;
         if (yKnown == K) {
+          // Before erasing this redundant LDY: the prior LDY is still in
+          // scope, so all of its Y-uses between the two LDYs are still
+          // valid uses.  But liveness already marked the LAST one (just
+          // before the redundant LDY) as `implicit killed $y`, because
+          // that LDY was about to redefine Y.  After erasure, Y survives
+          // through to the NEXT use, so the prior "kill" annotation is
+          // wrong and the machine verifier rejects.  Walk backward and
+          // clear the kill flag on the most recent Y-using operand.
+          for (auto Back = std::prev(It2);; --Back) {
+            bool clearedAny = false;
+            for (MachineOperand &MO : Back->operands()) {
+              if (MO.isReg() && MO.getReg() == W65816::Y &&
+                  MO.isUse() && MO.isKill()) {
+                MO.setIsKill(false);
+                clearedAny = true;
+              }
+            }
+            if (clearedAny) break;
+            if (Back == MBB.begin()) break;
+          }
           auto Erase = It2++;
           Erase->eraseFromParent();
           Changed = true;

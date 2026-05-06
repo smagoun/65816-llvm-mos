@@ -127,14 +127,23 @@ u64 __adddf3(u64 a, u64 b) {
     // Right-shift first to bring an over-wide sum back in range; then
     // left-shift if subtraction left the lead below 55.  Reverse order
     // would shift an over-wide value out of u64 range entirely.
-    while (mr & ~((1ULL << 56) - 1)) {
-        u64 sticky = mr & 1;
-        mr = (mr >> 1) | sticky;
-        ea++;
+    // Use if + do-while because pure `while (cond) body` triggers a
+    // ptr32 backend bug: PHP/PLP wrap pass mis-identifies the loop's
+    // pre-test LDA reload as flag corruption and wraps the wrong
+    // range, so the BEQ tests stale flags and the loop body never
+    // fires.  `do { } while (cond)` is unaffected (test-after-body).
+    if (mr & ~((1ULL << 56) - 1)) {
+        do {
+            u64 sticky_bit = mr & 1;
+            mr = (mr >> 1) | sticky_bit;
+            ea++;
+        } while (mr & ~((1ULL << 56) - 1));
     }
-    while ((mr & (1ULL << 55)) == 0 && mr != 0) {
-        mr <<= 1;
-        ea--;
+    if ((mr & (1ULL << 55)) == 0 && mr != 0) {
+        do {
+            mr <<= 1;
+            ea--;
+        } while ((mr & (1ULL << 55)) == 0 && mr != 0);
     }
     // Round to nearest, ties to even.  Bits 0/1 are sticky+round, bit 2
     // is guard, bit 3 is mantissa LSB.
@@ -259,14 +268,26 @@ u64 __divdf3(u64 a, u64 b) {
     // Handle the leading quotient bit explicitly.
     u64 q = DMANT_LEAD;
     u64 r = ma - mb;
+    // `volatile vmb`: forces mb to be re-read from memory inside the
+    // loop.  Without this, the W65816 codegen miscompiles `r >= mb` and
+    // `r -= mb` when called as the 3rd+ chained `__divdf3` after prior
+    // softDouble libcalls (sqrt3 Newton iter — 3rd iter returned 0.0
+    // instead of 1.41421).  Adding `volatile` to either `r` or `mb`
+    // alone fixes it, suggesting the compiler is keeping one of them
+    // in registers across loop iterations and a JSL inside the loop
+    // (__ashlsi3 for `r <<= 1`) clobbers the held value.  The real
+    // fix lives in the W65816 backend's u64-shift lowering; volatile
+    // here is the conservative workaround.
+    volatile u64 vmb = mb;
     // Compute 52 more fractional bits via standard shift-test-subtract.
     for (int i = 51; i >= 0; i--) {
         r <<= 1;
-        if (r >= mb) {
-            r -= mb;
+        if (r >= vmb) {
+            r -= vmb;
             q |= (1ULL << i);
         }
     }
+    mb = vmb;  // resync in case below reads mb
     // Round to nearest, ties to even.  Generate one extra bit (the
     // "guard"), examine the remainder for any non-zero "sticky" tail,
     // and round q up when guard=1 and (sticky || (q & 1)).  Without

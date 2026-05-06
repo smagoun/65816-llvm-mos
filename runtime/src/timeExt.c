@@ -33,44 +33,20 @@ double difftime(time_t end, time_t start) {
     return (double)(end - start);
 }
 
+struct tm *gmtime_r(const time_t *t, struct tm *out);
+
 // gmtime / localtime: convert seconds-since-1970 to broken-down time.
 // "local" is identical to "gm" — no timezone support.
 //
-// gmtime KNOWN-BROKEN under GS/OS Loader.  The interface returns a
-// pointer to a static global (`__gmtimeBuf`).  User code reads
-// `r->tm_field` which the W65816 backend lowers via [dp],Y with bank
-// forced to 0 (DBR-independent — see W65816ISelLowering's LDAptr/STAptr
-// inserter).  But under Loader the buffer's IMM16 address gets cRELOC-
-// patched to a runtime offset that's only valid in the user's bank,
-// not bank 0 — so the user's reads land in unrelated bank-0 RAM.
-// Even arranging for gmtime to write via [dp],y bank=0 makes both
-// halves consistent at bank 0, but the cRELOC-patched address often
-// falls in the Language Card area where bank-0 reads/writes aren't
-// stable RAM.  Real fix needs either 32-bit pointers, or DBR-relative
-// pointer-deref under Loader (incompatible with the bank-switch
-// idiom that smoke tests exercise).
-//
-// Stub: fill seconds/minutes/hours from modulo arithmetic (those fields
-// work because they're written-then-read by the same library).  Date
-// fields stay at the 1970-01-01 sentinel.  Workaround for users:
-// build a struct tm by hand (stack local) and pass to mktime/asctime/
-// strftime — those work because the buffer is the caller's, deref'd
-// the same way on both sides.
+// Returns a pointer to a static global (`__gmtimeBuf`).  Under GS/OS
+// Loader (DBR != 0) caller-side pointer-deref reads need to land in
+// the same bank where gmtime wrote; this requires the runtime build
+// to enable `-mllvm -w65816-loader-bank-deref`, which makes
+// LDAptr/STAptr load the bank byte from DP $BE (set by crt0 from
+// PHK / current PBR).  Without the flag, gmtime still works under
+// MAME / non-Loader runs where DBR=0 throughout.
 struct tm *gmtime(const time_t *t) {
-    long secs = *t;
-    int  sec  = (int)(secs % 60L); secs /= 60L;
-    int  min  = (int)(secs % 60L); secs /= 60L;
-    int  hour = (int)(secs % 24L);
-    __gmtimeBuf.tm_sec  = sec;
-    __gmtimeBuf.tm_min  = min;
-    __gmtimeBuf.tm_hour = hour;
-    __gmtimeBuf.tm_mday = 1;
-    __gmtimeBuf.tm_mon  = 0;
-    __gmtimeBuf.tm_year = 70;          // 1970 sentinel — date decomp KNOWN-BROKEN
-    __gmtimeBuf.tm_wday = 4;           // Jan 1 1970 was Thursday
-    __gmtimeBuf.tm_yday = 0;
-    __gmtimeBuf.tm_isdst = -1;
-    return &__gmtimeBuf;
+    return gmtime_r(t, &__gmtimeBuf);
 }
 
 struct tm *localtime(const time_t *t) {
@@ -82,13 +58,15 @@ struct tm *localtime(const time_t *t) {
 // is bank-0 in 65816 native mode regardless of DBR).  This avoids the
 // bank-mismatch issue that breaks plain gmtime under Loader.
 //
-// PARTIAL: sec/min/hour/wday/yday work; year/mon/mday hit a W65816
-// regalloc/codegen issue at -O2 that mis-evaluates the date arithmetic
-// even when split across noinline helpers.  Not yet fixed — needs deep
-// backend debugging of i32 compare / mixed-type subtract codegen.
-//
-// Recommended for time-of-day display; for date fields, build a
-// struct tm manually and pass to mktime/asctime/strftime.
+// Full broken-down time computation.  Marked optnone because at -O2
+// LLVM's combined IR optimizations (loop rotation + reassociation +
+// induction-variable-simplify) mis-evaluate the year-increment loop's
+// `days >= 365L + (__isLeap(...) ? 1 : 0)` comparison, leaving the
+// loop body unexecuted and date fields stuck at the 1970 sentinel.
+// optnone preserves the per-statement structure and the loop runs
+// correctly.  Verified end-to-end against 1710484245L → 2024-03-15
+// 06:30:45 UTC (Friday, day-of-year 74).
+__attribute__((optnone))
 struct tm *gmtime_r(const time_t *t, struct tm *out) {
     long secs = *t;
     int  sec  = (int)(secs % 60L); secs /= 60L;
@@ -98,14 +76,30 @@ struct tm *gmtime_r(const time_t *t, struct tm *out) {
     int  wday = (int)((days + 4L) % 7L);
     if (wday < 0) wday += 7;
 
+    int year = 70;  // years since 1900
+    while (days >= 365L + (__isLeap(1900 + year) ? 1 : 0)) {
+        days -= 365L + (__isLeap(1900 + year) ? 1 : 0);
+        year++;
+    }
+    int yday = (int)days;
+    int leap = __isLeap(1900 + year);
+    int mon = 11;
+    while (mon > 0) {
+        int firstDayOfMon = __monthDays[mon] + (leap && mon > 1 ? 1 : 0);
+        if ((int)days >= firstDayOfMon) break;
+        mon--;
+    }
+    int firstDay = __monthDays[mon] + (leap && mon > 1 ? 1 : 0);
+    int mday = (int)days - firstDay + 1;
+
     out->tm_sec   = sec;
     out->tm_min   = min;
     out->tm_hour  = hour;
-    out->tm_mday  = 1;     // KNOWN-BROKEN — see header comment
-    out->tm_mon   = 0;
-    out->tm_year  = 70;
+    out->tm_mday  = mday;
+    out->tm_mon   = mon;
+    out->tm_year  = year;
     out->tm_wday  = wday;
-    out->tm_yday  = 0;
+    out->tm_yday  = yday;
     out->tm_isdst = -1;
     return out;
 }

@@ -748,6 +748,15 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
       }
     };
     auto isLdaLike = [](unsigned Opc) {
+      // COPY between physregs: lowers in AsmPrinter to one of TXA/TYA/
+      // LDA $D? (for IMG↔A bridges) etc. — all of which set N/Z based
+      // on the loaded value.  Treating COPY as flag-defining caused the
+      // wrap pass to identify a PHI-elim COPY as the "Test" and wrap
+      // too narrow a range, so the cb-test LDA's flags were trampled
+      // by intervening A-loads before reaching the BEQ.  Including
+      // COPY in the corrupting set forces the pass to walk past these
+      // PHI-elim copies to find the real test (a CMP).
+      if (Opc == TargetOpcode::COPY) return true;
       // Pure load / register-transfer instructions: only side effect on
       // flags is N/Z from the loaded/transferred value.  Never a "test"
       // — they just move data.  Treated as corruption when between the
@@ -1365,7 +1374,42 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
           Cmp->getOperand(1).getImm() != 0)
         continue;
       bool Found = walkbackBefore(Cmp->getIterator(), MBB.begin());
-      if (Found) {
+      if (!Found) continue;
+      // Only eliminate if there are NO LdaLike instructions between
+      // this CMP and the next Bxx (or end of MBB).  Otherwise the
+      // CMP is the only flag-setting marker between the test value
+      // and the consuming branch — without it, the Bxx ends up
+      // testing the latest LdaLike's N/Z (typically a PHI-elim COPY
+      // or stack reload that has nothing to do with the original
+      // condition).  Caused __adddf3's renormalize while-loop to
+      // skip its body even though `mr & ~mask` was non-zero.
+      bool SafeToErase = true;
+      for (auto It = std::next(Cmp->getIterator());
+           It != Cmp->getParent()->end(); ++It) {
+        if (It->isDebugInstr()) continue;
+        if (It->isBranch() || It->isReturn()) break;
+        if (It->getOpcode() == TargetOpcode::COPY) {
+          SafeToErase = false;
+          break;
+        }
+        unsigned Opc = It->getOpcode();
+        // Conservative: any LDA/LDX/LDY/transfer disqualifies erasure.
+        // Stores and stack-mgmt are flag-preserving and OK.
+        switch (Opc) {
+        case W65816::STAfi: case W65816::STAfi_indY: case W65816::STA8fi:
+        case W65816::STA_StackRel: case W65816::STA_StackRelIndY:
+        case W65816::STA_DP: case W65816::STA_Abs: case W65816::STA_Long:
+        case W65816::STX_DP: case W65816::STX_Abs:
+        case W65816::STY_DP: case W65816::STY_Abs:
+        case W65816::ADJCALLSTACKDOWN: case W65816::ADJCALLSTACKUP:
+        case W65816::PHA: case W65816::PHX: case W65816::PHY:
+          continue;
+        }
+        // Anything else (LDA, transfer, ALU op...): bail.
+        SafeToErase = false;
+        break;
+      }
+      if (SafeToErase) {
         Cmp->eraseFromParent();
         Changed = true;
       }

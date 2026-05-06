@@ -41,6 +41,18 @@ __start:
 	lda #0
 	tcd
 
+	; Persistent "current data bank" byte at DP $BE.  Set to PBR
+	; (= our load bank) so the LDAptr/STAptr/STBptr inserters'
+	; "LDA $BE; STA $E2" sequence puts pointer derefs in our bank,
+	; matching DBR-relative absolute stores.  $BE is outside the
+	; libcall scratch range ($E0..$FF used by libgcc.s for i64 ops).
+	; See crt0.s.
+	sep #0x20
+	phk
+	pla
+	sta 0xbe
+	rep #0x20
+
 	; BSS zero-init. With DBR=our bank, `stz abs,X` writes to
 	; ourBank:X — correct as long as __bss_start/__bss_end fit in
 	; the segment's bank.

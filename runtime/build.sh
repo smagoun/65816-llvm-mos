@@ -6,6 +6,12 @@ set -euo pipefail
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LLVM_MC="$PROJECT_ROOT/tools/llvm-mos-build/bin/llvm-mc"
 CLANG="$PROJECT_ROOT/tools/llvm-mos-build/bin/clang"
+# Apply CPU/memory caps so a runaway backend bug can't OOM-kill the
+# entire tmux scope.  Use `|| true` so when invoked from a parent that
+# has already lowered the limit (e.g. smokeTest.sh sets 90s), we keep
+# the parent's tighter cap rather than failing the build.
+ulimit -v $((10 * 1024 * 1024)) 2>/dev/null || true
+ulimit -t 1200 2>/dev/null || true
 
 [ -x "$LLVM_MC" ] || { echo "llvm-mc not found at $LLVM_MC" >&2; exit 1; }
 [ -x "$CLANG" ]   || { echo "clang not found at $CLANG" >&2; exit 1; }

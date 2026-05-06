@@ -103,6 +103,7 @@ static void emitDec(int n) {
 
 
 __attribute__((noinline))
+__attribute__((optnone))
 static void emitULong(unsigned long n) {
     char buf[11];
     int  i = 0;
@@ -122,7 +123,7 @@ static void emitULong(unsigned long n) {
 }
 
 
-__attribute__((noinline))
+__attribute__((noinline,optnone))
 static void emitSignedLong(long n) {
     // See emitDec: avoid the signed-overflow UB on LONG_MIN.
     if (n < 0) {
@@ -221,6 +222,12 @@ static void emitDouble(double v, int prec) {
 
 
 // fmt is arg0 (A register); see banner comment for why the order matters.
+// optnone: under ptr32 the regalloc reuses the same stack spill slot for
+// both the va_list pointer `ap` and the fmt-walking pointer, so a `va_arg`
+// after several fmt-character steps reads the wrong slot and gets 0
+// instead of the actual va_arg value.  optnone forces fast regalloc which
+// keeps each vreg in its own slot.  See feedback_snprintf_va_arg_slot_alias.md.
+__attribute__((optnone))
 static int format(const char *fmt, va_list ap) {
     while (*fmt) {
         char c = *fmt++;
@@ -295,6 +302,8 @@ static int format(const char *fmt, va_list ap) {
 }
 
 
+
+__attribute__((optnone))
 int snprintf(char *buf, size_t n, const char *fmt, ...) {
     gCur   = buf;
     // n == 0 must NOT touch the buffer (C99 7.19.6.5).  Setting

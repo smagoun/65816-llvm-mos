@@ -46,6 +46,26 @@ public:
 
   SDValue LowerOperation(SDValue Op, SelectionDAG &DAG) const override;
 
+  // Lock i16 shift amounts to i16 (not i32) even when i32 is a legal
+  // type.  Without this, the DAG combiner promotes i16 shift amounts
+  // to i32 once i32 is registered as legal, leaving (sra i16, i32:K)
+  // with no matching pattern.  Only narrow when LHS is i16; leave i32
+  // shifts (which go to libcall via LowerShift) alone.
+  MVT getScalarShiftAmountTy(const DataLayout &DL,
+                             EVT LHSTy) const override {
+    if (LHSTy == MVT::i16 || LHSTy == MVT::i8) return MVT::i16;
+    return TargetLoweringBase::getScalarShiftAmountTy(DL, LHSTy);
+  }
+
+  // ptr32-mode hook: with patches/0007-targetlowering-virtual-
+  // gettypeconversion making the base function virtual, this can be
+  // overridden to force i64 to expand directly to i16 halves rather
+  // than going through i32 (the next-smaller-legal type).  Currently
+  // not overridden — the override-calling-base passthrough caused
+  // regressions in unrelated functions (likely due to subtle
+  // de-virtualization changes when the function becomes virtual).
+  // Future fix needs to test the override more carefully.
+
   MachineBasicBlock *
   EmitInstrWithCustomInserter(MachineInstr &MI,
                               MachineBasicBlock *MBB) const override;
@@ -147,6 +167,23 @@ public:
     return TargetLowering::isTypeDesirableForOp(Opc, VT);
   }
 
+  // Disallow merging stores into wider ones.  With ptr32 active and i32
+  // a Custom-lowered op, the SDAG combiner's MergeConsecutiveStores
+  // takes our LowerStore-split pair (2x i16 stores at &t and &t+2) and
+  // merges them back into a single i32 store, which re-enters
+  // LowerStore, splits again, and loops forever — observed as
+  // "LLVM ERROR: out of memory" on `*t = K` for any K (including 0
+  // when the SDAG state lets the combiner pick the merge ahead of any
+  // STZ-pattern simplification).  Anything wider than i16 has no
+  // legal ptr-store pattern in our backend anyway, so merging into
+  // wider VTs is purely counterproductive.
+  bool canMergeStoresTo(unsigned AS, EVT MemVT,
+                        const MachineFunction &MF) const override {
+    if (MemVT.isInteger() && MemVT.getSizeInBits() > 16)
+      return false;
+    return TargetLowering::canMergeStoresTo(AS, MemVT, MF);
+  }
+
 private:
   SDValue LowerGlobalAddress(SDValue Op, SelectionDAG &DAG) const;
   SDValue LowerExternalSymbol(SDValue Op, SelectionDAG &DAG) const;
@@ -156,6 +193,31 @@ private:
   SDValue LowerSignExtend(SDValue Op, SelectionDAG &DAG) const;
   SDValue LowerShift(SDValue Op, SelectionDAG &DAG) const;
   SDValue LowerDynamicStackalloc(SDValue Op, SelectionDAG &DAG) const;
+  // Foundation hooks for ptr32 mode.  In ptr16 mode (current default),
+  // both return SDValue() so the legalizer falls through to the default
+  // i16-pointer LDAptr/STAptr selection.  When ptr32 mode is enabled
+  // (PointerWidth=32 + Wide32 added as i32 reg class), they detect i32
+  // addresses and wrap the load/store in W65816ISD::LD_PTR / ST_PTR /
+  // STB_PTR so the [dp],Y inserter takes the bank byte from the
+  // pointer's hi half instead of forcing 0.
+  SDValue LowerLoad(SDValue Op, SelectionDAG &DAG) const;
+  SDValue LowerStore(SDValue Op, SelectionDAG &DAG) const;
+  // ZERO/SIGN/ANY_EXTEND i16 -> i32 and TRUNCATE i32 -> i16 lowering
+  // via REG_SEQUENCE / EXTRACT_SUBREG on the sub_lo/sub_hi indexes of
+  // the Wide32 register class.  Active once i32 is registered as a
+  // legal type.
+  SDValue LowerExtend(SDValue Op, SelectionDAG &DAG) const;
+  SDValue LowerTruncate(SDValue Op, SelectionDAG &DAG) const;
+  // SIGN_EXTEND_INREG i32 with inner type i1 / i8 / i16: sign-extend
+  // the low N bits of the i32 input to fill all 32 bits.  Splits to
+  // (sext_inreg lo, innerVT) for the low half and SRA #15 of the
+  // resulting i16 for the high half.
+  SDValue LowerSignExtendInReg(SDValue Op, SelectionDAG &DAG) const;
+  // ADD/SUB/AND/OR/XOR i32 split into per-half i16 ops.  The carry-
+  // chain ADDC/ADDE pseudos handle the cross-half link for ADD/SUB.
+  SDValue LowerI32Bin(SDValue Op, SelectionDAG &DAG) const;
+  // i32 ConstantNode: split into two i16 constants and REG_SEQUENCE.
+  SDValue LowerI32Constant(SDValue Op, SelectionDAG &DAG) const;
 };
 
 } // namespace llvm

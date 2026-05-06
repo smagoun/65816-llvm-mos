@@ -34,6 +34,7 @@ add_llvm_target(W65816CodeGen
   W65816NegYIndY.cpp
   W65816PreSpillCrossCall.cpp
   W65816SjLjFinalize.cpp
+  W65816LowerWide32.cpp
   W65816TargetMachine.cpp
   W65816AsmPrinter.cpp
   W65816MCInstLower.cpp
