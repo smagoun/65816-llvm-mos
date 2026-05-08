@@ -66,6 +66,12 @@ struct tm *localtime(const time_t *t) {
 // optnone preserves the per-statement structure and the loop runs
 // correctly.  Verified end-to-end against 1710484245L → 2024-03-15
 // 06:30:45 UTC (Friday, day-of-year 74).
+//
+// Tried 2026-05-08 (didn't fix): hoist yearLen to a long local;
+// hoist with `volatile`; restructure as for(;;) with break.  All hit
+// the same IR-level bug — IndVar simplify still folds the comparison
+// to compile-time-false.  The fix needs IR-pass-level work, not C
+// restructuring.
 __attribute__((optnone))
 struct tm *gmtime_r(const time_t *t, struct tm *out) {
     long secs = *t;

@@ -23,10 +23,11 @@ static void byteSwap(unsigned char *a, unsigned char *b, size_t size) {
 }
 
 
-// optnone under ptr32: greedy regalloc runs out of registers when the
-// 32-bit pointer arithmetic puts multiple simultaneously-live Wide32
-// vregs in flight.  Fast regalloc spills liberally and gets through.
-__attribute__((optnone))
+// Iterative binary search.  Previously had `optnone` to dodge a
+// regalloc OOM under ptr32 + multiple simultaneously-live Wide32
+// vregs.  The IMG-clobber + LDAfi-IMG-store backend fixes (2026-05-07)
+// resolved the underlying regalloc pressure issue and bsearch now
+// compiles cleanly at -O2.
 void *bsearch(const void *key, const void *base, size_t nmemb,
               size_t size, CmpFnT cmp) {
     const unsigned char *baseP = (const unsigned char *)base;
@@ -49,24 +50,36 @@ void *bsearch(const void *key, const void *base, size_t nmemb,
 }
 
 
-__attribute__((optnone))
+// Inner loop of qsort's insertion sort: starting from `cur` (the
+// element at index i) walk left through `[base, cur)`, swapping
+// adjacent pairs while out-of-order.  Hoisted out of qsort so the
+// outer loop's frame stays small enough for basic regalloc; without
+// the split, qsort's i32-pointer pressure under ptr32 produces
+// ADCEfi tied-def chains the inline-spiller can't allocate ("ran
+// out of registers" failure).
+__attribute__((noinline))
+static void qsortInner(unsigned char *base, unsigned char *cur,
+                       size_t size, CmpFnT cmp) {
+    while (cur > base) {
+        unsigned char *prev = cur - size;
+        if (cmp(prev, cur) <= 0) {
+            return;
+        }
+        byteSwap(prev, cur, size);
+        cur = prev;
+    }
+}
+
+
 void qsort(void *base, size_t nmemb, size_t size, CmpFnT cmp) {
     if (nmemb < 2 || size == 0) {
         return;
     }
     unsigned char *baseP = (unsigned char *)base;
-    // Insertion sort: for each i in 1..n-1, walk left swapping until
-    // the slot at j-1 is <= the slot at j.  Stable, in-place.
+    // Insertion sort: for each i in 1..n-1, hand the element at i to
+    // the inner-loop helper which walks left swapping out-of-order
+    // pairs.  Stable, in-place.
     for (size_t i = 1; i < nmemb; i++) {
-        size_t j = i;
-        while (j > 0) {
-            unsigned char *cur  = baseP + j * size;
-            unsigned char *prev = cur - size;
-            if (cmp(prev, cur) <= 0) {
-                break;
-            }
-            byteSwap(prev, cur, size);
-            j--;
-        }
+        qsortInner(baseP, baseP + i * size, size, cmp);
     }
 }
