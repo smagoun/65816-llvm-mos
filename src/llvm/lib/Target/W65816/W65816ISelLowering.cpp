@@ -1358,6 +1358,52 @@ SDValue W65816TargetLowering::LowerShift(SDValue Op, SelectionDAG &DAG) const {
   }
 
   bool IsI32 = Op.getValueType() == MVT::i32;
+
+  // Inline i32 shift-by-small-constant.  The libcall path is ~300+ cyc;
+  // unrolling N i16 ops (N <= 4) plus carry propagation runs in ~20-80
+  // cyc.  popcount, BigInt-style code, and CRC routines all hit this.
+  // Larger N falls through to the libcall — the unrolled cost grows
+  // linearly while the libcall is constant.  Cutoff chosen empirically:
+  // N=4 expands to ~32 i16 ops, comparable to the libcall's overhead.
+  // SRA needs an arithmetic-fill shift on the high half (i16 SRA by 1
+  // is tablegen-supported); the low half is filled from the high's
+  // departing bit just like SRL.
+  if (IsI32) {
+    if (auto *C = dyn_cast<ConstantSDNode>(Amount)) {
+      uint64_t N = C->getZExtValue();
+      unsigned Op0 = Op.getOpcode();
+      if (N >= 1 && N <= 4 &&
+          (Op0 == ISD::SHL || Op0 == ISD::SRL || Op0 == ISD::SRA)) {
+        SDLoc DL(Op);
+        SDValue X = Op.getOperand(0);
+        SDValue Lo = extractWide32Lo(DAG, DL, X);
+        SDValue Hi = extractWide32Hi(DAG, DL, X);
+        SDValue One = DAG.getConstant(1, DL, MVT::i16);
+        SDValue Fifteen = DAG.getConstant(15, DL, MVT::i16);
+        for (unsigned i = 0; i < N; i++) {
+          if (Op0 == ISD::SHL) {
+            // (Hi:Lo) << 1: carry = Lo bit15 → into Hi bit0.
+            SDValue NewLo = DAG.getNode(ISD::SHL, DL, MVT::i16, Lo, One);
+            SDValue HiBit0 = DAG.getNode(ISD::SRL, DL, MVT::i16, Lo, Fifteen);
+            SDValue HiShl  = DAG.getNode(ISD::SHL, DL, MVT::i16, Hi, One);
+            SDValue NewHi  = DAG.getNode(ISD::OR,  DL, MVT::i16, HiShl, HiBit0);
+            Lo = NewLo; Hi = NewHi;
+          } else {
+            // SRL/SRA: Hi shifts (logical or arithmetic), Lo gets the
+            // low bit of pre-shift Hi inserted at bit 15.
+            SDValue NewHi = DAG.getNode(Op0, DL, MVT::i16, Hi, One);
+            SDValue HiLow = DAG.getNode(ISD::AND, DL, MVT::i16, Hi, One);
+            SDValue LoTop = DAG.getNode(ISD::SHL, DL, MVT::i16, HiLow, Fifteen);
+            SDValue LoSrl = DAG.getNode(ISD::SRL, DL, MVT::i16, Lo, One);
+            SDValue NewLo = DAG.getNode(ISD::OR,  DL, MVT::i16, LoSrl, LoTop);
+            Lo = NewLo; Hi = NewHi;
+          }
+        }
+        return buildWide32(DAG, DL, Lo, Hi);
+      }
+    }
+  }
+
   RTLIB::Libcall LC;
   switch (Op.getOpcode()) {
   case ISD::SHL: LC = IsI32 ? RTLIB::SHL_I32 : RTLIB::SHL_I16; break;

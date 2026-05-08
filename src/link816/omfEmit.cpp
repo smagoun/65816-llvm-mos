@@ -206,6 +206,79 @@ static std::vector<uint8_t> emitOneSeg(const std::vector<uint8_t> &image,
     return out;
 }
 
+// Emit a "~Direct" DP/Stack segment.  When the GS/OS System Loader
+// encounters this segment kind (KIND low-5 = 0x12), it calls Memory
+// Manager NewHandle to allocate `length` bytes of page-aligned, locked
+// memory in bank $00, then sets the application's DP and SP to point
+// into that block.  Without an explicit DP/Stack segment in the OMF,
+// the Loader allocates a default 4KB chunk — usually enough, but
+// declaring our own size makes intent explicit and lets us bump it
+// without runtime fiddling.
+//
+// Source: Apple IIgs GS/OS Reference Vol 1 (System Loader chapter):
+//   "You define your program's stack and direct-page needs by
+//    specifying a 'direct-page/stack' object segment (KIND = $12).
+//    The size of the segment is the total amount of stack and
+//    direct-page space your program needs.  When the System Loader
+//    finds this segment at load time, it calls the Memory Manager to
+//    allocate a page-aligned, locked memory block of that size in
+//    bank $00."
+//
+// The body is just an END opcode (no LCONST data — RESSPC alone tells
+// the Loader how big to make the allocation, and the bytes don't need
+// to come from the file).  KIND = 0x1012 = DP/Stack | PRIVATE — the
+// PRIVATE attribute matches Apple's `makedirect` reference utility
+// (ksherlock/omfutils).
+static std::vector<uint8_t> emitDpStackSeg(uint32_t length, uint16_t segNum) {
+    std::vector<uint8_t> body;
+    body.push_back(0x00);                           // END opcode
+    constexpr uint8_t LABLEN_VAL = 10;
+    const std::string segNameTxt = "~Direct";
+    std::vector<uint8_t> loadName(LABLEN_VAL, 0x20);
+    std::vector<uint8_t> segName(LABLEN_VAL, 0x20);
+    for (size_t i = 0; i < segNameTxt.size(); i++)
+        segName[i] = (uint8_t)segNameTxt[i];
+
+    constexpr uint16_t DISPNAME = 44;
+    const uint16_t DISPDATA = static_cast<uint16_t>(
+        DISPNAME + loadName.size() + segName.size());
+    const uint32_t LENGTH   = length;               // memory size requested
+    const uint32_t BYTECNT  = DISPDATA + static_cast<uint32_t>(body.size());
+    const uint32_t RESSPC   = length;               // bytes to zero-allocate
+    const uint32_t BANKSIZE = 0;                    // DP/Stack lives in bank 0
+    const uint32_t ALIGN    = 0x100;                // page-aligned per spec
+    const uint16_t KIND     = 0x1012;               // DP/Stack | PRIVATE
+
+    std::vector<uint8_t> hdr;
+    put32(hdr, BYTECNT);
+    put32(hdr, RESSPC);
+    put32(hdr, LENGTH);
+    hdr.push_back(0x00);                            // undefined
+    hdr.push_back(LABLEN_VAL);                      // LABLEN
+    hdr.push_back(4);                               // NUMLEN
+    hdr.push_back(0x02);                            // VERSION (v2.1)
+    put32(hdr, BANKSIZE);
+    put16(hdr, KIND);
+    hdr.push_back(0x00); hdr.push_back(0x00);       // undefined
+    put32(hdr, /*ORG*/0);
+    put32(hdr, ALIGN);
+    hdr.push_back(/*NUMSEX*/0);
+    hdr.push_back(0x00);
+    put16(hdr, segNum);
+    put32(hdr, /*ENTRY*/0);
+    put16(hdr, DISPNAME);
+    put16(hdr, DISPDATA);
+
+    if (hdr.size() != 44) die("internal: DP/Stack hdr size != 44");
+
+    std::vector<uint8_t> out;
+    out.insert(out.end(), hdr.begin(), hdr.end());
+    out.insert(out.end(), loadName.begin(), loadName.end());
+    out.insert(out.end(), segName.begin(), segName.end());
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
 // Legacy single-segment wrapper.
 //
 // KIND=0x1000 (CODE | PRIV). This is what Merlin32 emits for single-
@@ -216,11 +289,31 @@ static std::vector<uint8_t> emitOneSeg(const std::vector<uint8_t> &image,
 // model. PRIV bit signals "loaded with the rest of the app" and is the
 // reliable choice empirically validated by Merlin32-built hello.s16
 // running successfully under MAME-Lua-driven Finder launch.
+//
+// `stackSize` > 0 appends a ~Direct DP/Stack segment of that size as
+// segment 2.  0 = caller doesn't want one (Loader uses its 4KB
+// default).
 static std::vector<uint8_t> emitOMF(const std::vector<uint8_t> &image,
                                      uint32_t entryOffset,
-                                     const std::string &name) {
-    return emitOneSeg(image, entryOffset, /*org*/0, /*segNum*/1,
-                      /*kind*/0x1000, name);
+                                     const std::string &name,
+                                     uint32_t stackSize = 0) {
+    if (stackSize == 0) {
+        return emitOneSeg(image, entryOffset, /*org*/0, /*segNum*/1,
+                          /*kind*/0x1000, name);
+    }
+    // DP/Stack segment ordering: Apple's `makedirect` reference utility
+    // assigns the DP/Stack as SEGNUM 1 (its own object); when linked
+    // into a multi-segment OMF, ordering matters because the Loader
+    // walks segments in file order.  We put the DP/Stack FIRST so the
+    // Loader allocates the chunk before reading the code segment, then
+    // sets DP and SP appropriately when entering our code.
+    auto dpSeg   = emitDpStackSeg(stackSize, /*segNum*/1);
+    auto codeSeg = emitOneSeg(image, entryOffset, /*org*/0, /*segNum*/2,
+                              /*kind*/0x1000, name);
+    std::vector<uint8_t> out;
+    out.insert(out.end(), dpSeg.begin(), dpSeg.end());
+    out.insert(out.end(), codeSeg.begin(), codeSeg.end());
+    return out;
 }
 
 // Emit an ExpressLoad-able OMF wrapping a single user segment. This is
@@ -262,7 +355,8 @@ static std::vector<uint8_t> emitOMF(const std::vector<uint8_t> &image,
 static std::vector<uint8_t> emitOmfExpressLoad(
     const std::vector<uint8_t> &image,
     uint32_t entryOffset,
-    const std::string &userSegName) {
+    const std::string &userSegName,
+    uint32_t stackSize = 0) {
 
     // Step 1: build the user segment using KIND=0x1000 (CODE|PRIV).
     // Same KIND emitOMF uses for single-segment apps. Verified
@@ -416,10 +510,18 @@ static std::vector<uint8_t> emitOmfExpressLoad(
     if (elSeg.size() != elSegSize)
         die("internal: ExpressLoad segment size mismatch");
 
-    // Step 6: concatenate ExpressLoad + user segment.
+    // Step 6: concatenate ExpressLoad + user segment + optional DP/Stack.
+    // The DP/Stack seg sits AFTER the user seg; the Loader walks file-
+    // ordered segments after the ExpressLoad load step completes, and
+    // processes each segment by KIND.  The ExpressLoad load script only
+    // tracks code/data segs; the DP/Stack seg is found by KIND walk.
     std::vector<uint8_t> result;
     result.insert(result.end(), elSeg.begin(), elSeg.end());
     result.insert(result.end(), userSeg.begin(), userSeg.end());
+    if (stackSize != 0) {
+        auto dpSeg = emitDpStackSeg(stackSize, /*segNum*/3);
+        result.insert(result.end(), dpSeg.begin(), dpSeg.end());
+    }
     return result;
 }
 
@@ -532,15 +634,23 @@ static void usage(const char *argv0) {
     std::fprintf(stderr,
         "usage: %s --input FLAT --map FILE --base ADDR --entry SYM\n"
         "           --output OMF [--name NAME] [--expressload]\n"
-        "           [--relocs FILE]\n"
+        "           [--relocs FILE] [--stack-size BYTES]\n"
         "       %s --manifest MFEST --output OMF\n"
         "\n"
-        "  --expressload  emit ExpressLoad-able OMF (required for boot\n"
-        "                 launchers under real GS/OS Loader).\n"
-        "  --relocs FILE  read IMM24 reloc list from link816's --reloc-out\n"
-        "                 sidecar; emit cRELOC (0xF5) opcodes after LCONST\n"
-        "                 so the Loader patches intra-segment 24-bit refs\n"
-        "                 (JSL/JML/STAlong/etc.) when placing the segment.\n",
+        "  --expressload   emit ExpressLoad-able OMF (required for boot\n"
+        "                  launchers under real GS/OS Loader).\n"
+        "  --relocs FILE   read IMM24 reloc list from link816's --reloc-out\n"
+        "                  sidecar; emit cRELOC (0xF5) opcodes after LCONST\n"
+        "                  so the Loader patches intra-segment 24-bit refs\n"
+        "                  (JSL/JML/STAlong/etc.) when placing the segment.\n"
+        "  --stack-size N  append a ~Direct DP/Stack segment (KIND=0x1012)\n"
+        "                  of N bytes.  The Loader allocates a page-aligned\n"
+        "                  block of this size in bank 0 for combined DP +\n"
+        "                  stack use.  N must be page-multiple (>= 256).\n"
+        "                  Default 0 (Loader uses its built-in 4KB default).\n"
+        "                  Implicitly enables --expressload (the GS/OS\n"
+        "                  Loader's slow path rejects multi-seg OMFs).\n"
+        "                  Not yet supported with --manifest.\n",
         argv0, argv0);
     std::exit(2);
 }
@@ -553,6 +663,7 @@ int main(int argc, char **argv) {
     uint32_t base = 0;
     bool baseSet = false;
     bool expressload = false;
+    uint32_t stackSize = 0;
 
     int i = 1;
     while (i < argc) {
@@ -566,10 +677,27 @@ int main(int argc, char **argv) {
         else if (a == "--output" || a == "-o") { if (++i >= argc) usage(argv[0]); output = argv[i++]; }
         else if (a == "--expressload") { expressload = true; i++; }
         else if (a == "--relocs") { if (++i >= argc) usage(argv[0]); relocFile = argv[i++]; }
+        else if (a == "--stack-size") { if (++i >= argc) usage(argv[0]); stackSize = parseInt(argv[i++]); }
         else if (a == "-h" || a == "--help") usage(argv[0]);
         else die("unknown option '" + a + "'");
     }
     if (output.empty()) usage(argv[0]);
+    if (stackSize != 0) {
+        if (stackSize < 0x100)
+            die("--stack-size must be at least 256 bytes (1 page)");
+        if (stackSize % 0x100 != 0)
+            die("--stack-size must be a multiple of 256 (page-aligned)");
+        if (stackSize > 0xFFFF)
+            die("--stack-size cannot exceed 65535 bytes (one bank)");
+        if (!manifest.empty())
+            die("--stack-size with --manifest not yet supported");
+        // Plain (non-ExpressLoad) multi-segment OMFs do not launch
+        // correctly under the GS/OS 6.0.2 Loader — verified empirically:
+        // the bare DP/Stack + code combo is rejected (program never
+        // executes), but ExpressLoad + DP/Stack works.  Auto-enable
+        // ExpressLoad whenever --stack-size is requested.
+        expressload = true;
+    }
 
     // Load reloc list, if provided.
     // Sidecar v2 layout: u32 count + 12 bytes per entry
@@ -659,8 +787,8 @@ int main(int argc, char **argv) {
     }
 
     auto blob = expressload
-        ? emitOmfExpressLoad(image, entryOff, name)
-        : emitOMF(image, entryOff, name);
+        ? emitOmfExpressLoad(image, entryOff, name, stackSize)
+        : emitOMF(image, entryOff, name, stackSize);
     std::ofstream f(output, std::ios::binary);
     if (!f) die("cannot open '" + output + "' for writing");
     f.write(reinterpret_cast<const char *>(blob.data()), blob.size());

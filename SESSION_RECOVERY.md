@@ -1,4 +1,4 @@
-# Session Recovery — 2026-05-07/08
+# Session Recovery — last updated 2026-05-08
 
 Living recovery doc. Update on every meaningful change. If session is lost,
 read this top-to-bottom + the memory notes referenced inside, then reread
@@ -6,43 +6,37 @@ the actual diffs in tree to ground assumptions.
 
 ## Headline state
 
-- **Smoke**: 131/131 green.
+- **Smoke**: 132/132 green (omfEmit `--stack-size` check is the new one).
 - **Active config**: ptr32 (`p:32:16`), full IMG0..IMG15 caller-clobber on JSL, basic regalloc at -O1+.
-- **Working tree**: clean except 3 modified files listed below; all are real fixes that haven't been committed yet.
+- **Working tree**: 5 modified files (see below); all real fixes pending checkpoint.
 - **Branch**: `main`, ahead of `origin/main` by recent checkpoint commits.
+- **Bench wins this session**: popcount **8320 → 6888 cyc/call (17%)** from i32 shift inline. DP/Stack `~Direct` segment Loader-validated end-to-end.
 
 ## Uncommitted, must keep
 
-These are the in-flight improvements. Rebuild after applying any of them.
+`git status --short` (5 modified, no untracked of consequence):
 
-1. `runtime/src/snprintf.c` — removed `__attribute__((optnone))` from
-   `emitULong` (line 106) and `snprintf` (line 303). Slot-aliasing
-   workaround that the IMG-clobber + LDAfi-IMG fixes made unnecessary.
-2. `src/llvm/lib/Target/W65816/W65816InstrInfo.cpp`
-   - `copyPhysReg` virtual-register short-circuit: if `SrcReg` or `DestReg`
-     is virtual, emit a `TargetOpcode::COPY` and return. Basic regalloc's
-     InlineSpiller calls `storeRegToStackSlot` with vreg sources before
-     final physreg assignment; without the short-circuit the unpaired-
-     Wide32 default branch hits the `unreachable`.
-   - `copyPhysReg` IMG-to-IMG PHA-bracket: was `lda src; sta dst` —
-     unbracketed clobber of A, regalloc inserted these copies between
-     `$a = COPY $img10` and use-of-A. PHA/PLA bracket preserves A.
-3. `src/llvm/lib/Target/W65816/W65816SjLjFinalize.cpp` — catchtab build
-   moved BEFORE landingpad erase. Old code did `LPadBB->getLandingPadInst()`
-   AFTER erasing the insts → returned nullptr → empty LSDA → catch never
-   matched, abort. Now captures catch-clause typeinfo Constants into a
-   `DenseMap<BasicBlock*, LPadInfo>` BEFORE erase; build loop reads from
-   the saved map.
+1. `SESSION_RECOVERY.md` — this doc.
+2. `scripts/smokeTest.sh` — added "omfEmit `--stack-size` emits a
+   DP/Stack `~Direct` segment" check. Validates 3-segment layout
+   (ExpressLoad + code + DP/Stack) when `--stack-size` is supplied;
+   parses the third segment header against KIND/LENGTH/RESSPC/ALIGN/
+   SEGNUM=3/name="~Direct" expectations.
+3. `src/link816/omfEmit.cpp` — `emitDpStackSeg(length, segNum)` plus
+   the `--stack-size N` CLI flag. Validation: 256 ≤ N ≤ 65536, page-
+   aligned. **`--stack-size` implicitly enables `--expressload`** —
+   the GS/OS Loader's slow path silently rejects multi-seg OMFs (see
+   §D below for the empirical evidence).
+4. `src/llvm/lib/Target/W65816/W65816ISelLowering.cpp` — `LowerShift`
+   now inlines i32 SHL/SRL/SRA by N=1..4 instead of routing to
+   `__lshrsi3`/`__ashlsi3`/`__ashrsi3`. See §E.
+5. `src/llvm/lib/Target/W65816/W65816StackSlotCleanup.cpp` — pre-existing
+   uncommitted change from prior turns; verify against git log before
+   re-staging if recovery is fresh.
 
-To commit when ready (do NOT amend; create new commits):
-```bash
-git add runtime/src/snprintf.c \
-        src/llvm/lib/Target/W65816/W65816InstrInfo.cpp \
-        src/llvm/lib/Target/W65816/W65816SjLjFinalize.cpp
-git commit -m "..."  # message stub below
-```
-Suggested commit message: see "Fixes landed" section below; one commit
-per logical change is cleaner.
+Earlier-mentioned files (snprintf.c, W65816InstrInfo.cpp,
+W65816SjLjFinalize.cpp) have been checkpoint-committed and are no
+longer in `git status`.
 
 ## Already-committed in this session arc
 
@@ -162,6 +156,46 @@ A=42 from real C++ `try { throw 42; } catch (int x) { return x; }`.
 - `runtime/src/snprintf.c:106` — removed `optnone` on `emitULong`. Smoke green.
 - `runtime/src/snprintf.c:303` — removed `optnone` on `snprintf`. Smoke green.
 
+### D. `omfEmit --stack-size` — DP/Stack segment for GS/OS Loader
+
+Added `emitDpStackSeg` (`src/link816/omfEmit.cpp`).  KIND=0x1012 (DP/Stack
+| PRIVATE), LENGTH=RESSPC=requested-bytes, ALIGN=0x100, BANKSIZE=0, body
+is a single END opcode.  Apps can now request a stack of any
+page-aligned size from 256B to 64KB (replacing GS/OS Loader's default
+4KB allocation).
+
+**Loader gotcha** (cost ~1 hour to debug): plain (non-ExpressLoad)
+multi-segment OMFs do NOT launch under real GS/OS 6.0.2 — the Loader's
+slow path silently rejects the file and our entry point never runs.
+ExpressLoad-wrapped multi-segment OMFs DO work.  Fix: `--stack-size` now
+implicitly enables `--expressload` (the Loader's slow path is
+empirically broken for our 2-seg layout).  The DP/Stack seg is appended
+AFTER the user code seg as SEGNUM=3; the Loader walks all segments by
+KIND after the ExpressLoad fast-load step finishes.
+
+Verified: `runViaFinder.sh /tmp/test_el_dp.omf --check 0x70=0x42 0x71=0x99`
+passes under real GS/OS 6.0.2 with `--stack-size 4096 --expressload`.
+Verified failure mode: same payload with `--stack-size` alone (no
+`--expressload`) → `0x70=0x00` (program never executed).  Documented
+in `feedback_loader_multi_seg_needs_expressload.md`.
+
+Smoke updated: 132/132 expects 3 segs (ExpressLoad + code + DP/Stack)
+when `--stack-size` is supplied.
+
+### E. i32 shift-by-N inlined (was full libcall) — speed win
+
+`W65816ISelLowering.cpp` `LowerShift` now inlines i32 SHL/SRL/SRA by
+N=1..4.  Previously every i32 shift went through `__lshrsi3`/
+`__ashlsi3`/`__ashrsi3` — ~300+ cyc per call.  popcount benchmark:
+**8320 → 6888 cyc/call, 17% faster**.  Implementation extracts
+`Wide32` halves via `extractWide32Lo/Hi`, applies per-step
+`lsr; ror`-equivalent SDAG ops with explicit carry propagation
+(`(Hi & 1) << 15` for SRL/SRA's lo-fill, `Lo >> 15` for SHL's
+hi-fill), recombines via `buildWide32`.  N>4 still routes to libcall
+— the unrolled cost (~5 i16 ops × N) crosses libcall overhead at N≈5.
+
+Documented in `feedback_i32_shift_inline.md`.
+
 ## Still-open work areas
 
 Each carries a fair-warning note for whoever picks it up.
@@ -178,7 +212,7 @@ OOM threshold; both halves compile cleanly at -O2 + basic regalloc.
 worked.  The IMG-clobber + LDAfi-IMG-store backend fixes from
 2026-05-07 had already resolved its underlying pressure issue.
 
-Smoke 131/131 stays green.
+Smoke stays green (now 132/132).
 
 ### 2. gmtime_r `optnone`
 `runtime/src/timeExt.c:69`. NOT a backend bug — IR-level optimization
@@ -216,15 +250,27 @@ which combine pass mis-evaluates and why.  optnone stays.
 
 ```bash
 cd /home/scott/claude/llvm816
-git status                                        # 3 modified files listed above
-cd tools/llvm-mos-build && ninja llc clang        # rebuild backend
+git status                                        # 5 modified files listed above
+cd tools/llvm-mos-build && ninja llc clang        # rebuild backend (~5 min)
 cd /home/scott/claude/llvm816
+cd src/link816 && make && cd ../..                # rebuild link816 + omfEmit
 bash runtime/build.sh                             # build runtime
-bash scripts/smokeTest.sh                         # should print "all smoke checks passed"
+bash scripts/smokeTest.sh                         # should end "all smoke checks passed"
+bash scripts/benchCyclesPrecise.sh                # popcount should be ~6888 cyc
 ```
 
-If smoke fails, the most likely cause is one of the three uncommitted
-files got reverted; check `git status` and re-apply.
+Loader smoke (validates DP/Stack seg under real GS/OS 6.0.2):
+```bash
+# Build a simple test program with --stack-size, run via Finder.
+tools/omfEmit --input X.bin --map X.map --base 0x1000 --entry __start \
+    --output /tmp/t.omf --stack-size 4096 --relocs X.relocs
+bash scripts/runViaFinder.sh /tmp/t.omf --check 0x70=0x42 0x71=0x99
+```
+
+If smoke fails, the likely cause is one of the 5 uncommitted files
+got reverted; check `git status` and re-apply.  If popcount bench
+regressed past ~7500 cyc, suspect the i32-shift-inline change in
+`W65816ISelLowering.cpp` was lost.
 
 ## Diagnostic tools that worked
 
@@ -282,12 +328,24 @@ in 30 minutes. Recommended.
 - `feedback_jslpseudo_caller_save.md`, `feedback_libcall_img_clobber.md`,
   `feedback_img_slot_expansion.md`, `feedback_greedy_high_pressure.md` —
   related backend topics.
+- `feedback_loader_multi_seg_needs_expressload.md` — **new 2026-05-08**.
+  Multi-seg OMFs need ExpressLoad to launch under real Loader.
+- `feedback_i32_shift_inline.md` — **new 2026-05-08**. Inline i32
+  shift-by-N for N=1..4; first quantified bench-vs-self speed win.
+- `feedback_speed_over_size.md` — **new 2026-05-07**. Optimization
+  priorities: cycle count over byte count, full stop.
 
 ## Next session candidates (ranked)
 
 1. **Commit the uncommitted fixes.** They've earned it.
-2. **Greedy regalloc retry.** Cheap experiment, potentially big win.
-3. **qsort source restructure.** Clear `optnone` if you're willing to
-   reshape the algorithm. Source-level work, not backend.
-4. **gmtime_r IR investigation.** Find which combine miscompiles
+2. **u16*u16→u32 multiply path.** sumOfSquares is 982 cyc/iter,
+   bottlenecked by `__mulsi3` for what's really a 16x16 multiply.
+   If we add a `__umulhi3` libcall (i16,i16 → i32) and route
+   `MUL(zext(a), zext(b))` to it, sumOfSquares could ~halve.
+3. **`while (x != 0)` for i32 should fold to `lda lo; ora hi; bne`.**
+   Currently materializes a boolean via SETCC and branches on it.
+   Combiner hook: `(brcond (setcc i32 x, 0, ne))` →
+   `(br_cc ne, lo|hi, 0)`.  Big win in any i32-iteration loop.
+4. **Greedy regalloc retry.** Cheap experiment, potentially big win.
+5. **gmtime_r IR investigation.** Find which combine miscompiles
    `days >= 365L + (leap?1:0)`. IR-level, not backend.

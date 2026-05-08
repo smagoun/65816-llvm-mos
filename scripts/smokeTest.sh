@@ -5175,6 +5175,55 @@ EOF
         die "OMF body opcode at offset $dispdata is 0x$bodyOp (expected 0xF2 LCONST)"
     fi
 
+    # omfEmit --stack-size: append a ~Direct DP/Stack segment so the
+    # GS/OS Loader allocates an explicit-sized DP+stack chunk instead
+    # of its 4KB default.  KIND=0x1012 (DP/Stack | PRIVATE), LENGTH and
+    # RESSPC both = requested size, ALIGN=0x100 (page-aligned per spec).
+    # Plain (non-ExpressLoad) multi-segment OMFs do not launch under
+    # GS/OS 6.0.2 Loader (verified empirically), so --stack-size auto-
+    # enables --expressload: the OMF becomes 3 segments (ExpressLoad,
+    # code, DP/Stack), with DP/Stack as segnum 3.
+    log "check: omfEmit --stack-size emits a DP/Stack ~Direct segment"
+    omfStk="$(mktemp --suffix=.omf)"
+    "$PROJECT_ROOT/tools/omfEmit" \
+        --input "$binBssFile" --map "$mapBssFile" \
+        --base 0x8000 --entry main --output "$omfStk" \
+        --stack-size 4096 2>/dev/null
+    if [ ! -s "$omfStk" ]; then
+        die "omfEmit --stack-size produced empty/missing OMF"
+    fi
+    # Walk segments and validate the last one (DP/Stack).
+    python3 - "$omfStk" <<'PY' || die "omfEmit --stack-size: DP/Stack segment validation failed"
+import struct, sys
+data = open(sys.argv[1], 'rb').read()
+pos = 0; segs = []
+while pos < len(data):
+    bytecnt = struct.unpack_from('<I', data, pos)[0]
+    segs.append((pos, bytecnt))
+    pos += bytecnt
+if len(segs) != 3:
+    sys.exit(f"expected 3 segments (ExpressLoad+code+DP/Stack), got {len(segs)}")
+sp, _ = segs[2]
+length = struct.unpack_from('<I', data, sp+8)[0]
+resspc = struct.unpack_from('<I', data, sp+4)[0]
+kind   = struct.unpack_from('<H', data, sp+20)[0]
+align  = struct.unpack_from('<I', data, sp+28)[0]
+segnum = struct.unpack_from('<H', data, sp+34)[0]
+dispnm = struct.unpack_from('<H', data, sp+40)[0]
+name   = data[sp+dispnm+10:sp+dispnm+20].decode('ascii', errors='replace').rstrip()
+if kind != 0x1012:
+    sys.exit(f"DP/Stack KIND=0x{kind:04x} (expected 0x1012)")
+if length != 4096 or resspc != 4096:
+    sys.exit(f"DP/Stack LENGTH={length} RESSPC={resspc} (expected 4096)")
+if align != 0x100:
+    sys.exit(f"DP/Stack ALIGN=0x{align:x} (expected 0x100 = page-aligned)")
+if segnum != 3:
+    sys.exit(f"DP/Stack SEGNUM={segnum} (expected 3)")
+if name != "~Direct":
+    sys.exit(f"DP/Stack name='{name}' (expected ~Direct)")
+PY
+    rm -f "$omfStk"
+
     # omfEmit --manifest path: read a link816 multi-segment manifest
     # and emit one OMF segment per entry.  Each segment header has
     # KIND=0x8800 (STATIC|ABSBANK|CODE), ORG=base address, SEGNUM

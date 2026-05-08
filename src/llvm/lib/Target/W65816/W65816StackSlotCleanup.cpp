@@ -269,11 +269,18 @@ static bool tryEliminateLoadAfterStore(MachineBasicBlock &MBB,
     // Calls clobber A — be safe.
     if (MI.isCall())
       return false;
-    // Any other instruction that defines StoredReg or stores to the
-    // slot invalidates the redundancy — bail.
-    if (MI.modifiesRegister(StoredReg, TRI))
+    // STAfi has `Defs = [A]` in its tablegen def (a stale over-
+    // approximation from before the eliminateFrameIndex PHA-bracket
+    // landed for non-A sources).  In reality the asm preserves A
+    // for every source class — A source is trivial, IMG/X/Y sources
+    // go through PHA/lda/sta/PLA which restores A.  So a STAfi to
+    // a different slot is NOT an A-clobber and shouldn't break the
+    // load-after-store redundancy.  STAfi to the SAME slot DOES
+    // invalidate (slot value changed), handled below.
+    bool IsStAFi = (MI.getOpcode() == W65816::STAfi);
+    if (!IsStAFi && MI.modifiesRegister(StoredReg, TRI))
       return false;
-    if (MI.getOpcode() == W65816::STAfi &&
+    if (IsStAFi &&
         MI.getNumOperands() >= 2 && MI.getOperand(1).isFI() &&
         MI.getOperand(1).getIndex() == StoredFI)
       return false;
@@ -1240,8 +1247,13 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
         }
         // Calls clobber A.
         if (MI.isCall()) break;
-        // Anything that writes A invalidates our held value.
-        if (MI.modifiesRegister(W65816::A, TRI)) break;
+        // STAfi PRESERVES A in the asm (A source: store-only; non-A
+        // source: PHA bracket round-trip).  The pseudo declares
+        // Defs = [A] as a stale over-approximation, so we explicitly
+        // skip STAfi when checking for A-clobber.  STAfi to slotX
+        // (same slot) DOES change M[slotX] — bail in that case below.
+        if (MI.getOpcode() != W65816::STAfi &&
+            MI.modifiesRegister(W65816::A, TRI)) break;
         // STAfi to slotX would change M[slotX] — bail.
         if (MI.getOpcode() == W65816::STAfi &&
             MI.getNumOperands() >= 2 && MI.getOperand(1).isFI() &&
