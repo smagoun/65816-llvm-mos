@@ -103,7 +103,6 @@ static void emitDec(int n) {
 
 
 __attribute__((noinline))
-__attribute__((optnone))
 static void emitULong(unsigned long n) {
     char buf[11];
     int  i = 0;
@@ -300,7 +299,6 @@ static int format(const char *fmt, va_list ap) {
 
 
 
-__attribute__((optnone))
 int snprintf(char *buf, size_t n, const char *fmt, ...) {
     gCur   = buf;
     // n == 0 must NOT touch the buffer (C99 7.19.6.5).  Setting

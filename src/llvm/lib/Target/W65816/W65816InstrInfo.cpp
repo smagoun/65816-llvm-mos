@@ -93,11 +93,26 @@ void W65816InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
     BuildMI(MBB, I, DL, get(W65816::STA_DP)).addImm(dstImg);
     return;
   }
-  // IMGn → IMGm: route through A.  Caller is responsible for ensuring
-  // A is dead at this program point (regalloc usually arranges this).
+  // IMGn → IMGm: route through A, but PHA-bracket so A is preserved.
+  // Without the bracket, regalloc could insert this COPY between a
+  // def of A and the use of A (e.g. between `$a = COPY $img10` and
+  // `STAfi $a, slot`, when both vregs are alive simultaneously and
+  // the regalloc decides to shuffle img physregs in between).  The
+  // unbracketed lda/sta clobbers A and the subsequent STAfi spills
+  // garbage.  Observed under ptr32 + full IMG defs in the C++ try/
+  // catch path: `*p = 42` after `__cxa_allocate_exception` stored
+  // hi-half-of-ptr at lo-half-slot, breaking the indirect-long
+  // address setup so 42 landed at the wrong place.
+  //
+  // PHA bracket cost: +PHA (3 cyc, 1 byte) + PLA (4 cyc, 1 byte) = +7
+  // cyc, +2 bytes per IMG-IMG copy.  These are rare (regalloc usually
+  // can avoid them by picking the same physreg for COPY's src and
+  // dst), so the cost is small.
   if (srcImg >= 0 && dstImg >= 0) {
+    BuildMI(MBB, I, DL, get(W65816::PHA));
     BuildMI(MBB, I, DL, get(W65816::LDA_DP)).addImm(srcImg);
     BuildMI(MBB, I, DL, get(W65816::STA_DP)).addImm(dstImg);
+    BuildMI(MBB, I, DL, get(W65816::PLA));
     return;
   }
   // SP -> A via TSC.  Used by alloca / setjmp asm machinery.

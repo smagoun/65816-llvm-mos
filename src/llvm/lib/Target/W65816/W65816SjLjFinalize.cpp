@@ -226,22 +226,45 @@ bool W65816SjLjFinalize::runOnFunction(Function &F) {
   Builder.CreateCondBr(IsUnwind, DispatchBB, EHContinueBB);
 
   // The landing-pad blocks each start with a `landingpad { ptr, i32 }`
-  // instruction.  After we convert invokes to plain calls, those
-  // blocks are no longer reached via an unwind edge — the verifier
-  // requires landingpads to be reached only from invoke unwind dests.
-  // Remove the landingpad insts (they're no-ops now; the real
-  // exception ptr / selector come from explicit fn_ctx.data loads
-  // SjLjEHPrepare emitted right after).  Replace landingpad uses with
-  // poison since downstream code reads via GEPs, not via the inst's
-  // result.
+  // instruction.  We need its catch-clause typeinfo arguments to build
+  // the per-function catch table further down, so capture them BEFORE
+  // erasing — the catchtab loop below uses the saved data instead of
+  // re-reading from the IR.
+  //
+  // Capture: per call_site, list of (typeinfo Constant*) for each
+  // catch clause (skipping null = catch-all).  De-dup landingpads
+  // (multiple call_sites can share a landing pad).
+  struct LPadInfo {
+    SmallVector<Constant *, 2> CatchTypes;
+  };
+  DenseMap<BasicBlock *, LPadInfo> LPadCatches;
   SmallVector<LandingPadInst *, 4> LPads;
   for (auto &KV : CSToLPad) {
-    if (LandingPadInst *LP = KV.second->getLandingPadInst())
-      LPads.push_back(LP);
+    BasicBlock *LPadBB = KV.second;
+    if (LPadCatches.count(LPadBB))
+      continue;
+    LandingPadInst *LP = LPadBB->getLandingPadInst();
+    if (!LP)
+      continue;
+    LPadInfo Info;
+    for (unsigned i = 0; i < LP->getNumClauses(); i++) {
+      if (LP->isCatch(i)) {
+        Constant *TIClause = cast<Constant>(LP->getClause(i));
+        if (TIClause->isNullValue())
+          continue;
+        Info.CatchTypes.push_back(TIClause);
+      }
+    }
+    LPadCatches[LPadBB] = std::move(Info);
+    LPads.push_back(LP);
   }
-  // De-dup (multiple call_sites can share a landing pad).
-  std::sort(LPads.begin(), LPads.end());
-  LPads.erase(std::unique(LPads.begin(), LPads.end()), LPads.end());
+  // After we convert invokes to plain calls, landingpad blocks are no
+  // longer reached via an unwind edge — the verifier requires landing-
+  // pads to be reached only from invoke unwind dests.  Erase them now
+  // (they're no-ops post-finalize; the real exception ptr / selector
+  // come from explicit fn_ctx.data loads SjLjEHPrepare emitted right
+  // after).  Replace landingpad uses with poison since downstream
+  // code reads via GEPs, not via the inst's result.
   for (LandingPadInst *LP : LPads) {
     LP->replaceAllUsesWith(PoisonValue::get(LP->getType()));
     LP->eraseFromParent();
@@ -284,25 +307,18 @@ bool W65816SjLjFinalize::runOnFunction(Function &F) {
   // eh.typeid.for(@TI) calls to also yield (i32)(uintptr_t)&TI.  The
   // icmp eq then succeeds for the matched catch.
   SmallVector<Constant *, 16> TableRows;
-  // Walk each invoke (now lowered to call+br); we kept its call_site
-  // → unwind_dest mapping, so re-derive from CSToLPad and the lpad's
-  // landingpad instruction's catch clauses.
+  // Walk each invoke's call_site → unwind_dest mapping; emit a row per
+  // (call_site, catch typeinfo) pair using the LPadCatches data we
+  // captured BEFORE erasing the landingpad insts above.
   for (auto &KV : CSToLPad) {
     int CS = KV.first;
     BasicBlock *LPadBB = KV.second;
-    LandingPadInst *LP = LPadBB->getLandingPadInst();
-    if (!LP)
+    auto It = LPadCatches.find(LPadBB);
+    if (It == LPadCatches.end())
       continue;
-    for (unsigned i = 0; i < LP->getNumClauses(); i++) {
-      if (LP->isCatch(i)) {
-        Constant *TIClause = cast<Constant>(LP->getClause(i));
-        // Skip catch-all (null TI) for now — rare, and our personality
-        // would need to handle it specially.
-        if (TIClause->isNullValue())
-          continue;
-        TableRows.push_back(ConstantInt::get(I16Ty, CS));
-        TableRows.push_back(ConstantExpr::getPtrToInt(TIClause, I16Ty));
-      }
+    for (Constant *TIClause : It->second.CatchTypes) {
+      TableRows.push_back(ConstantInt::get(I16Ty, CS));
+      TableRows.push_back(ConstantExpr::getPtrToInt(TIClause, I16Ty));
     }
   }
   // Append (0, 0) sentinel.
