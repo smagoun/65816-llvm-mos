@@ -7,7 +7,7 @@
 //   string.h:  strcat, strncat
 //   stdlib.h:  atol, llabs
 
-typedef unsigned int size_t;
+typedef unsigned long size_t;
 
 
 char *strcat(char *dst, const char *src) {

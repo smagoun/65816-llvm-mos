@@ -24,8 +24,8 @@ define i64 @i64_first_pressure(i64 %x) {
 ; TXA-bridge sequence.  $D0 / $D2 are concrete IMG slots (the IMG
 ; region is $C0..$DE).  Match a stx in that range, followed by an
 ; sta in the same range, before the first jsl.
-; CHECK:       stx 0xd
-; CHECK:       sta 0xd
+; CHECK:       stx 0x{{[cd]}}
+; CHECK:       sta 0x{{[cd]}}
 ; CHECK:       jsl ext2
 ; CHECK:       rtl
 entry:

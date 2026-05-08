@@ -4,7 +4,7 @@
 #ifndef _STDDEF_H
 #define _STDDEF_H
 
-typedef unsigned int size_t;
+typedef unsigned long size_t;
 typedef int          ptrdiff_t;
 typedef int          wchar_t;          // not really wide-char-supported
 

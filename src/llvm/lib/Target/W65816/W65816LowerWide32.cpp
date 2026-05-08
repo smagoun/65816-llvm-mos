@@ -311,14 +311,34 @@ bool W65816LowerWide32::runOnMachineFunction(MachineFunction &MF) {
   // didn't cover that opcode — leaving the def in place keeps the MIR
   // well-formed (at the cost of pair-allocation pressure for that
   // specific case).
+  //
+  // Iterate to fixed point: a chained-COPY pattern like
+  //   %114:wide32 = REG_SEQUENCE ...
+  //   %74:wide32 = COPY %114
+  //   ... uses of %74 ...
+  // queues both the REG_SEQUENCE and the COPY for erasure.  Pass 3
+  // rewrites %74's uses, leaving %74 dead.  In a single-pass erase,
+  // %114 still has its COPY use at the time we check, so the REG_-
+  // SEQUENCE is skipped — but then we erase the COPY, leaving %114
+  // dead too.  Loop until no more erasures.
   bool eraseAny = !useToErase.empty();
-  for (auto *MI : toErase) {
-    if (MI->getNumOperands() == 0)
-      continue;
-    Register Dst = MI->getOperand(0).getReg();
-    if (!Dst.isVirtual() || MRI.use_nodbg_empty(Dst)) {
-      MI->eraseFromParent();
-      eraseAny = true;
+  bool progress = true;
+  while (progress) {
+    progress = false;
+    for (auto *&MI : toErase) {
+      if (!MI)
+        continue;
+      if (MI->getNumOperands() == 0) {
+        MI = nullptr;
+        continue;
+      }
+      Register Dst = MI->getOperand(0).getReg();
+      if (!Dst.isVirtual() || MRI.use_nodbg_empty(Dst)) {
+        MI->eraseFromParent();
+        MI = nullptr;
+        eraseAny = true;
+        progress = true;
+      }
     }
   }
 

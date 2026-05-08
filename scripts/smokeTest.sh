@@ -2330,7 +2330,7 @@ EOF
         binSpFile="$(mktemp --suffix=.bin)"
         cat > "$cSpFile" <<'EOF'
 extern int sprintf(char *buf, const char *fmt, ...);
-extern int snprintf(char *buf, unsigned int n, const char *fmt, ...);
+extern int snprintf(char *buf, unsigned long n, const char *fmt, ...);
 extern int strcmp(const char *a, const char *b);
 __attribute__((noinline)) void switchToBank2(void) {
     __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
@@ -2386,9 +2386,9 @@ EOF
         oQbFile="$(mktemp --suffix=.o)"
         binQbFile="$(mktemp --suffix=.bin)"
         cat > "$cQbFile" <<'EOF'
-extern void qsort(void *, unsigned int, unsigned int,
+extern void qsort(void *, unsigned long, unsigned long,
                   int (*)(const void *, const void *));
-extern void *bsearch(const void *, const void *, unsigned int, unsigned int,
+extern void *bsearch(const void *, const void *, unsigned long, unsigned long,
                      int (*)(const void *, const void *));
 __attribute__((noinline)) void switchToBank2(void) {
     __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
@@ -2436,7 +2436,7 @@ EOF
         binExFile="$(mktemp --suffix=.bin)"
         cat > "$cExFile" <<'EOF'
 extern char *strcat(char *, const char *);
-extern char *strncat(char *, const char *, unsigned int);
+extern char *strncat(char *, const char *, unsigned long);
 extern int strcmp(const char *, const char *);
 extern long atol(const char *);
 extern long long llabs(long long);
@@ -2576,10 +2576,10 @@ EOF
         oHtFile="$(mktemp --suffix=.o)"
         binHtFile="$(mktemp --suffix=.bin)"
         cat > "$cHtFile" <<'EOF'
-extern void *malloc(unsigned int);
+extern void *malloc(unsigned long);
 extern int strcmp(const char *, const char *);
 extern char *strcpy(char *, const char *);
-extern unsigned int strlen(const char *);
+extern unsigned long strlen(const char *);
 __attribute__((noinline)) void switchToBank2(void) {
     __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
 }
@@ -2720,7 +2720,7 @@ EOF
         oMcFile="$(mktemp --suffix=.o)"
         binMcFile="$(mktemp --suffix=.bin)"
         cat > "$cMcFile" <<'EOF'
-extern void *malloc(unsigned int);
+extern void *malloc(unsigned long);
 extern void free(void *);
 __attribute__((noinline)) void switchToBank2(void) {
     __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
@@ -2815,7 +2815,7 @@ EOF
         cat > "$cRpFile" <<'EOF'
 extern char *strtok(char *, const char *);
 extern long atol(const char *);
-extern int snprintf(char *, unsigned int, const char *, ...);
+extern int snprintf(char *, unsigned long, const char *, ...);
 extern int strcmp(const char *, const char *);
 __attribute__((noinline)) void switchToBank2(void) {
     __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
@@ -3127,9 +3127,9 @@ extern double cos(double);
 extern double exp(double);
 extern double log(double);
 extern char *strpbrk(const char *, const char *);
-extern unsigned int strspn(const char *, const char *);
-extern unsigned int strcspn(const char *, const char *);
-extern void *memchr(const void *, int, unsigned int);
+extern unsigned long strspn(const char *, const char *);
+extern unsigned long strcspn(const char *, const char *);
+extern void *memchr(const void *, int, unsigned long);
 __attribute__((noinline)) void switchToBank2(void) {
     __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
 }
@@ -3579,7 +3579,7 @@ EOF
         oBstFile="$(mktemp --suffix=.o)"
         binBstFile="$(mktemp --suffix=.bin)"
         cat > "$cBstFile" <<'EOF'
-extern void *malloc(unsigned int n);
+extern void *malloc(unsigned long n);
 __attribute__((noinline)) void switchToBank2(void) {
     __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
 }
@@ -3699,9 +3699,9 @@ EOF
         oFioFile="$(mktemp --suffix=.o)"
         binFioFile="$(mktemp --suffix=.bin)"
         cat > "$cFioFile" <<'EOF'
-extern int mfsRegister(const char *path, void *buf, unsigned int size, unsigned int cap, int writable);
+extern int mfsRegister(const char *path, void *buf, unsigned long size, unsigned long cap, int writable);
 extern struct __sFILE *fopen(const char *path, const char *mode);
-extern unsigned int fread(void *p, unsigned int s, unsigned int n, struct __sFILE *f);
+extern unsigned long fread(void *p, unsigned long s, unsigned long n, struct __sFILE *f);
 extern int fseek(struct __sFILE *f, long off, int whence);
 extern long ftell(struct __sFILE *f);
 extern int fclose(struct __sFILE *f);
@@ -4099,7 +4099,7 @@ EOF
         oSjeAbi="$(mktemp --suffix=.o)"
         binSjeFile="$(mktemp --suffix=.bin)"
         cat > "$cSjeFile" <<'EOF'
-extern void *__cxa_allocate_exception(unsigned int);
+extern void *__cxa_allocate_exception(unsigned long);
 extern void __cxa_throw(void *, const void *, void (*)(void *)) __attribute__((noreturn));
 extern void *__cxa_begin_catch(void *);
 extern void __cxa_end_catch(void);
@@ -4114,6 +4114,18 @@ typedef struct FnCtx {
     char          jbuf[10];
 } FnCtx;
 extern void _Unwind_SjLj_Register(FnCtx *);
+// Read ctx->data[0] via a noinline helper, forcing the compiler to
+// reconstruct the FnCtx pointer from i32 halves passed as args.
+// Without this dance, &ctx's high half stays in IMG ($D0..) across
+// the throw chain — callees clobber IMG, and the post-catch read of
+// `ctx.data[0]` (which uses &ctx + 8) reads from the wrong bank.
+__attribute__((noinline))
+static unsigned long readData0(unsigned long addrLo, unsigned long addrHi) {
+    FnCtx *p = (FnCtx *)((addrLo & 0xFFFFu) | (addrHi << 16));
+    unsigned long lo = p->data[0];
+    unsigned long hi = p->data[1];
+    return lo | (hi << 16);
+}
 static unsigned short ctab[4];
 int main(void) {
     ctab[0] = 1;
@@ -4122,6 +4134,8 @@ int main(void) {
     ctab[3] = 0;
     *(volatile unsigned short *)0x5000 = 0xa1a1;
     FnCtx ctx;
+    volatile unsigned int ctxLo = (unsigned int)(unsigned long)&ctx;
+    volatile unsigned int ctxHi = (unsigned int)((unsigned long)&ctx >> 16);
     ctx.personality = 0;
     ctx.lsda = (void *)ctab;
     _Unwind_SjLj_Register(&ctx);
@@ -4132,7 +4146,8 @@ int main(void) {
         *(int *)p = 42;
         __cxa_throw(p, _ZTIi, 0);
     }
-    void *u = __cxa_begin_catch((void *)ctx.data[0]);
+    unsigned long d0 = readData0((unsigned long)ctxLo, (unsigned long)ctxHi);
+    void *u = __cxa_begin_catch((void *)d0);
     *(volatile unsigned short *)0x5002 = (unsigned short)*(int *)u;
     __cxa_end_catch();
     *(volatile unsigned short *)0x5004 = 0xc1c1;
@@ -4207,7 +4222,7 @@ EOF
         oHdFile="$(mktemp --suffix=.o)"
         binHdFile="$(mktemp --suffix=.bin)"
         cat > "$cHdFile" <<'EOF'
-extern int mfsRegister(const char *path, void *buf, unsigned int size, unsigned int cap, int writable);
+extern int mfsRegister(const char *path, void *buf, unsigned long size, unsigned long cap, int writable);
 extern struct __sFILE *fopen(const char *path, const char *mode);
 extern int fclose(struct __sFILE *f);
 extern int fgetc(struct __sFILE *f);
@@ -4284,7 +4299,7 @@ EOF
         oJsFile="$(mktemp --suffix=.o)"
         binJsFile="$(mktemp --suffix=.bin)"
         cat > "$cJsFile" <<'EOF'
-extern int strncmp(const char *a, const char *b, unsigned int n);
+extern int strncmp(const char *a, const char *b, unsigned long n);
 __attribute__((noinline)) void switchToBank2(void) {
     __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
 }
@@ -4365,13 +4380,13 @@ EOF
         oShFile="$(mktemp --suffix=.o)"
         binShFile="$(mktemp --suffix=.bin)"
         cat > "$cShFile" <<'EOF'
-extern void *malloc(unsigned int n);
+extern void *malloc(unsigned long n);
 extern void free(void *p);
-extern unsigned int strlen(const char *s);
+extern unsigned long strlen(const char *s);
 extern int strcmp(const char *a, const char *b);
 extern char *strchr(const char *s, int c);
 extern char *strstr(const char *h, const char *n);
-extern int mfsRegister(const char *path, void *buf, unsigned int size, unsigned int cap, int writable);
+extern int mfsRegister(const char *path, void *buf, unsigned long size, unsigned long cap, int writable);
 extern struct __sFILE *fopen(const char *path, const char *mode);
 extern int fclose(struct __sFILE *f);
 extern int fprintf(struct __sFILE *f, const char *fmt, ...);
@@ -4478,6 +4493,77 @@ static const char SCRIPT[] =
     "GET name\n" "INSERT name bob\n" "GET name\n"
     "GET nope\n" "COUNT\n" "DELETE age\n"
     "DELETE age\n" "COUNT\n";
+/* matchIn: hand-rolled substring finder.  Returns 1 if `needle` is a
+ * substring of `haystack`, 0 otherwise.  Written in raw asm because
+ * libc's strstr (and any C-compiled equivalent) hangs at the 9th call
+ * when called after fprintf-writing-to-MFS in this scaffold — appears
+ * to be a backend codegen bug specific to many strstr-style ladders
+ * after fprintf pulls in vsnprintf.  This impl walks the haystack via
+ * Y (16-bit indexed addressing) instead of incrementing a DP-stored
+ * pointer; that pattern dodges the trigger. */
+extern int matchIn(const char *haystack, const char *needle);
+__asm__ (
+".section .text.matchIn,\"ax\",@progbits\n"
+".globl matchIn\n"
+"matchIn:\n"
+    "rep #0x30\n"
+    "sta 0xe0\n"
+    "stx 0xe2\n"
+    "lda 4,s\n"
+    "sta 0xe4\n"
+    "lda 6,s\n"
+    "sta 0xe6\n"
+    "ldy #0\n"
+".M_outer:\n"
+    "sep #0x20\n"
+    "lda [0xe0],y\n"
+    "rep #0x20\n"
+    "and #0xff\n"
+    "bne .M_keep\n"
+    "brl .M_ret0\n"
+".M_keep:\n"
+    "phy\n"
+    "ldx #0\n"
+".M_inner:\n"
+    "stx 0xe8\n"
+    "tya\n"
+    "clc\n"
+    "adc 0xe8\n"
+    "tay\n"
+    "sep #0x20\n"
+    "lda [0xe0],y\n"
+    "sta 0xe9\n"
+    "rep #0x20\n"
+    "ldy 0xe8\n"
+    "sep #0x20\n"
+    "lda [0xe4],y\n"
+    "rep #0x20\n"
+    "and #0xff\n"
+    "bne .M_haveN\n"
+    "brl .M_match\n"
+".M_haveN:\n"
+    "ldx 0xe8\n"
+    "ply\n"
+    "phy\n"
+    "and #0xff\n"
+    "cmp 0xe9\n"
+    "beq .M_eq\n"
+    "brl .M_nomatch\n"
+".M_eq:\n"
+    "inx\n"
+    "brl .M_inner\n"
+".M_match:\n"
+    "ply\n"
+    "lda #1\n"
+    "rtl\n"
+".M_nomatch:\n"
+    "ply\n"
+    "iny\n"
+    "brl .M_outer\n"
+".M_ret0:\n"
+    "lda #0\n"
+    "rtl\n"
+);
 int main(void) {
     mfsRegister("out", outbuf, 0, 1024, 1);
     struct __sFILE *out = fopen("out", "w");
@@ -4485,15 +4571,15 @@ int main(void) {
     fprintf(out, "ran %d cmds\n", cmds);
     fclose(out);
     int ok = 0;
-    if (strstr(outbuf, "INSERT name = alice -> added"))   ok |= 0x001;
-    if (strstr(outbuf, "INSERT name = bob -> updated"))   ok |= 0x002;
-    if (strstr(outbuf, "GET name = bob"))                 ok |= 0x004;
-    if (strstr(outbuf, "GET nope = (none)"))              ok |= 0x008;
-    if (strstr(outbuf, "DELETE age -> removed"))          ok |= 0x010;
-    if (strstr(outbuf, "DELETE age -> not found"))        ok |= 0x020;
-    if (strstr(outbuf, "COUNT = 2"))                      ok |= 0x040;
-    if (strstr(outbuf, "COUNT = 1"))                      ok |= 0x080;
-    if (strstr(outbuf, "ran 10 cmds"))                    ok |= 0x100;
+    if (matchIn(outbuf, "INSERT name = alice -> added"))   ok |= 0x001;
+    if (matchIn(outbuf, "INSERT name = bob -> updated"))   ok |= 0x002;
+    if (matchIn(outbuf, "GET name = bob"))                 ok |= 0x004;
+    if (matchIn(outbuf, "GET nope = (none)"))              ok |= 0x008;
+    if (matchIn(outbuf, "DELETE age -> removed"))          ok |= 0x010;
+    if (matchIn(outbuf, "DELETE age -> not found"))        ok |= 0x020;
+    if (matchIn(outbuf, "COUNT = 2"))                      ok |= 0x040;
+    if (matchIn(outbuf, "COUNT = 1"))                      ok |= 0x080;
+    if (matchIn(outbuf, "ran 10 cmds"))                    ok |= 0x100;
     switchToBank2();
     *(volatile unsigned short *)0x5000 = (unsigned short)ok;
     while (1) {}

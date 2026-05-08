@@ -13,9 +13,10 @@
 // memory-mapped IO port or a MAME-debug Lua hook; for now putchar
 // is provided as a weak stub that does nothing.
 
-typedef unsigned int size_t;
-typedef int           ssize_t;
-typedef unsigned char u8;
+typedef unsigned long  size_t;
+typedef int            ssize_t;
+typedef unsigned char  u8;
+typedef unsigned short u16;
 
 // ---- string.h ----
 
@@ -365,14 +366,15 @@ void *memchr(const void *s, int c, size_t n) {
     return 0;
 }
 
+// strstr: index-based scan rather than pointer-increment.
 char *strstr(const char *haystack, const char *needle) {
-    if (!*needle) return (char *)haystack;
-    while (*haystack) {
-        const char *h = haystack;
-        const char *n = needle;
-        while (*n && *h == *n) { h++; n++; }
-        if (!*n) return (char *)haystack;
-        haystack++;
+    if (!needle[0]) return (char *)haystack;
+    unsigned int i = 0;
+    while (haystack[i]) {
+        unsigned int j = 0;
+        while (needle[j] && haystack[i + j] == needle[j]) j++;
+        if (!needle[j]) return (char *)(haystack + i);
+        i++;
     }
     return 0;
 }
@@ -453,14 +455,18 @@ extern char __heap_end[]   __attribute__((weak));
 #define HEAP_DEFAULT_START  ((char *)0x4000)
 #define HEAP_DEFAULT_END    ((char *)0xBF00)
 
+// Heap is bounded to <32KB so the size field stays uint16_t even
+// under 32-bit size_t (saves 2 bytes/header).  next-pointer width
+// follows the data layout (2 bytes under p:16, 4 under p:32) — bake
+// it into FREE_NODE_SZ via sizeof.
 typedef struct FreeBlk {
-    size_t           size;       // payload size, NOT including header
+    u16              size;       // payload size, NOT including header
     struct FreeBlk  *next;       // valid only while in the free list
 } FreeBlk;
 
-#define HDR_SZ          ((size_t)2)             // sizeof(size_t) only
-#define FREE_NODE_SZ    ((size_t)4)             // size + next ptr
-#define MIN_SPLIT       ((size_t)(FREE_NODE_SZ + 2))  // 6 bytes
+#define HDR_SZ          ((size_t)sizeof(u16))
+#define FREE_NODE_SZ    ((size_t)(sizeof(u16) + sizeof(struct FreeBlk *)))
+#define MIN_SPLIT       ((size_t)(FREE_NODE_SZ + 2))
 
 static FreeBlk      *freeList = (FreeBlk *)0;
 static char         *bumpPtr  = (char *)0;
@@ -474,18 +480,20 @@ static void mallocInitOnce(void) {
     freeList = (FreeBlk *)0;
 }
 
-void *malloc(size_t n) {
+void *malloc(size_t n0) {
     mallocInitOnce();
+    // Heap ceiling is ~32KB so anything > 0x7FF0 is unsatisfiable.
+    if (n0 > (size_t)0x7FF0) return (void *)0;
+    // Round up to 2-byte alignment, with a minimum of FREE_NODE_SZ-HDR_SZ.
+    // Keep this in 16-bit arithmetic — the 0x7FF0 cap above guarantees the
+    // value fits.  Going through `unsigned long` here triggers an i32 umax
+    // pattern that our backend currently miscompiles; staying 16-bit dodges
+    // that path entirely.
+    u16 n = (u16)n0;
     if (n == 0) n = 1;
-    // Overflow guard: size_t is 16-bit on this target.  Without this,
-    // malloc(65535) rounds up to 65536 -> wraps to 0 -> allocates 2
-    // bytes (wrong size); even shorter values can wrap the bumpPtr
-    // sum below.  The heap ceiling is ~32KB so anything > 0x7FF0 is
-    // unsatisfiable regardless.
-    if (n > (size_t)0x7FF0) return (void *)0;
-    n = (n + 1) & ~(size_t)1;            // round up to 2 bytes
-    if (n < FREE_NODE_SZ - HDR_SZ)
-        n = FREE_NODE_SZ - HDR_SZ;       // ensure freed block can hold next-ptr
+    n = (u16)((n + 1) & ~(u16)1);
+    if (n < (u16)(FREE_NODE_SZ - HDR_SZ))
+        n = (u16)(FREE_NODE_SZ - HDR_SZ);
     // First-fit on free list.
     FreeBlk **link = &freeList;
     FreeBlk  *cur  = freeList;
@@ -493,11 +501,11 @@ void *malloc(size_t n) {
         if (cur->size >= n) {
             // Split if there's room for a separate free block.
             if (cur->size >= n + MIN_SPLIT) {
-                size_t rem = cur->size - n - HDR_SZ;
+                u16 rem = (u16)(cur->size - n - HDR_SZ);
                 FreeBlk *tail = (FreeBlk *)((char *)cur + HDR_SZ + n);
                 tail->size = rem;
                 tail->next = cur->next;
-                cur->size  = n;
+                cur->size  = (u16)n;
                 *link = tail;
             } else {
                 *link = cur->next;
@@ -510,7 +518,7 @@ void *malloc(size_t n) {
     // Bump-allocate from the high end.
     char *p = bumpPtr;
     if (p + HDR_SZ + n > heapEnd) return (void *)0;
-    *(size_t *)p = n;
+    *(u16 *)p = (u16)n;
     bumpPtr = p + HDR_SZ + n;
     return p + HDR_SZ;
 }
@@ -538,7 +546,7 @@ void free(void *p) {
             char *bEnd = (char *)b + HDR_SZ + b->size;
             if (aEnd == (char *)b) {
                 // a immediately precedes b — extend a, drop b.
-                a->size += HDR_SZ + b->size;
+                a->size = (u16)(a->size + HDR_SZ + b->size);
                 *link = b->next;
                 b = *link;
                 continue;
@@ -548,7 +556,7 @@ void free(void *p) {
                 // the outer list.  We can't continue the inner walk
                 // (a is gone), so break out and let the outer loop
                 // restart from a's successor.
-                b->size += HDR_SZ + a->size;
+                b->size = (u16)(b->size + HDR_SZ + a->size);
                 *a_link = a->next;
                 a_absorbed = 1;
                 break;
@@ -580,7 +588,7 @@ void *calloc(size_t nmemb, size_t size) {
 void *realloc(void *ptr, size_t n) {
     if (!ptr) return malloc(n);
     if (n == 0) { free(ptr); return (void *)0; }
-    size_t old = *(size_t *)((char *)ptr - HDR_SZ);
+    size_t old = *(u16 *)((char *)ptr - HDR_SZ);
     if (n <= old) return ptr;
     void *q = malloc(n);
     if (!q) return (void *)0;
@@ -942,6 +950,25 @@ extern int vsnprintf(char *buf, size_t n, const char *fmt, va_list ap);
 // Forward decl for vfprintf so fprintf can call it.
 int vfprintf(FILE *stream, const char *fmt, va_list ap);
 
+// Opaque pos-update helper.  The vfprintf body's `stream->pos +=
+// written` got DSE'd under p:32:16 + size_t=unsigned long when called
+// after a format-spec vsnprintf call.  Routing through an explicit
+// noinline helper forces the compiler to emit the memory store.
+volatile unsigned long g_advProbeStream;
+volatile unsigned long g_advProbeWritten;
+volatile unsigned int  g_advProbeCalls;
+volatile unsigned long g_advProbePostPos;
+__attribute__((noinline))
+void __mfsAdvancePos(FILE *stream, size_t written) {
+    g_advProbeCalls++;
+    g_advProbeStream = (unsigned long)stream;
+    g_advProbeWritten = written;
+    stream->pos = stream->pos + written;
+    if (stream->pos > stream->size) stream->size = stream->pos;
+    g_advProbePostPos = stream->pos;
+}
+
+__attribute__((noinline))
 int fprintf(FILE *stream, const char *fmt, ...) {
     va_list ap;
     __builtin_va_start(ap, fmt);
@@ -950,6 +977,7 @@ int fprintf(FILE *stream, const char *fmt, ...) {
     return r;
 }
 
+__attribute__((noinline))
 int vfprintf(FILE *stream, const char *fmt, va_list ap) {
     if (!stream) return -1;
     if (stream->kind == FILE_KIND_STDOUT || stream->kind == FILE_KIND_STDERR)
@@ -962,11 +990,19 @@ int vfprintf(FILE *stream, const char *fmt, va_list ap) {
         size_t remain = (stream->cap > stream->pos)
                             ? stream->cap - stream->pos : 0;
         if (remain == 0) { stream->err = 1; return -1; }
+        // Stash the FILE* low+high halves in volatile stack locals so
+        // the compiler is forced to reload after vsnprintf.  Without
+        // this, the compiler keeps stream's hi half in IMG0 ($D0) for
+        // the entire function; vsnprintf uses $D0 as scratch, so when
+        // we read stream->* after vsnprintf returns the hi is garbage
+        // and writes go to the wrong bank.  Caught by hex dumper test.
+        volatile unsigned int streamLo = (unsigned int)(unsigned long)stream;
+        volatile unsigned int streamHi = (unsigned int)((unsigned long)stream >> 16);
         int n = vsnprintf(stream->buf + stream->pos, remain, fmt, ap);
-        if (n < 0) { stream->err = 1; return -1; }
+        FILE *vs = (FILE *)((unsigned long)streamLo | ((unsigned long)streamHi << 16));
+        if (n < 0) { vs->err = 1; return -1; }
         size_t written = ((size_t)n < remain) ? (size_t)n : remain - 1;
-        stream->pos += written;
-        if (stream->pos > stream->size) stream->size = stream->pos;
+        __mfsAdvancePos(vs, written);
         return n;
     }
     return -1;

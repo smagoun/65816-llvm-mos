@@ -9,7 +9,7 @@
 #define _WCHAR_H
 
 typedef unsigned short wchar_t;
-typedef unsigned int size_t;
+typedef unsigned long size_t;
 typedef long           wint_t;
 
 #define WEOF ((wint_t)-1)

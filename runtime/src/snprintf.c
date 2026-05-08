@@ -38,7 +38,7 @@
 // extra time on this backend, leaking a `buf[-1]` read.  Use the
 // forward count + index-arithmetic form instead.
 
-typedef unsigned int size_t;
+typedef unsigned long size_t;
 typedef __builtin_va_list  va_list;
 #define va_start(ap, last) __builtin_va_start(ap, last)
 #define va_arg(ap, ty)     __builtin_va_arg(ap, ty)

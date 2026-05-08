@@ -4,7 +4,7 @@
 
 typedef long          time_t;
 typedef unsigned long clock_t;
-typedef unsigned int size_t;
+typedef unsigned long size_t;
 
 extern size_t strlen(const char *);
 

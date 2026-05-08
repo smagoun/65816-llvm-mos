@@ -815,18 +815,24 @@ struct Linker {
         // range above bss_end.  Without this, the previous hardcoded
         // heap_end=$BF00 gave heap_end < heap_start whenever BSS
         // spilled into LC1 — malloc immediately returned NULL.
-        // Skip the IO window if heap_start would land there.
+        // If bank-0 heap would be tiny (<512B) push to LC1 ($D000+).
         uint32_t heapStart = L.bssBase + L.bssSize;
-        if (heapStart >= 0xC000 && heapStart < 0xD000) {
-            heapStart = 0xD000;  // skip IO window
+        constexpr uint32_t MIN_HEAP = 512;
+        if (heapStart >= 0xBF00 && heapStart < 0xD000) {
+            heapStart = 0xD000;  // skip IO window + tiny tail
+        } else if (heapStart < 0xBF00 && (0xBF00 - heapStart) < MIN_HEAP) {
+            heapStart = 0xD000;  // bank-0 sliver too small; use LC
         }
         globalSyms["__heap_start"] = heapStart;
         if (heapStart < 0xC000) {
             globalSyms["__heap_end"] = 0xBF00;
         } else if (heapStart < 0x10000u) {
-            // Heap in LC area ($D000-$FFFF, 12KB usable).  crt0's
-            // $C083 read-twice enables read+write for the whole range.
-            globalSyms["__heap_end"] = 0x10000u;
+            // Heap in LC area ($D000-$FFFF).  crt0's $C083 read-twice
+            // enables read+write for the whole range.  Cap at 0xFFFE
+            // (not 0x10000) — relocation patching at the use site is
+            // 16-bit and 0x10000 truncates to 0; malloc would then
+            // think heap_end < heap_start and return NULL.
+            globalSyms["__heap_end"] = 0xFFFE;
         } else {
             // Unreachable — bssBase + bssSize > 0x10000 check above.
             globalSyms["__heap_end"] = heapStart;

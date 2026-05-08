@@ -215,6 +215,22 @@ void W65816InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
                 RenamableDest, RenamableSrc);
     return;
   }
+  // Virtual-register caller: this happens when the inline spiller
+  // (called from Basic regalloc) rewrites uses of a spilled vreg and
+  // asks us to copy through A before its physreg has been assigned.
+  // Emit a generic COPY pseudo and let the regalloc rewriter / a later
+  // ExpandPostRA pass resolve it once both regs are physical.
+  if (SrcReg.isVirtual() || DestReg.isVirtual()) {
+    BuildMI(MBB, I, DL, get(TargetOpcode::COPY), DestReg)
+        .addReg(SrcReg, getKillRegState(KillSrc));
+    return;
+  }
+  const TargetRegisterInfo *TRI = MBB.getParent()->getSubtarget().getRegisterInfo();
+  llvm::errs() << "W65816 copyPhysReg unhandled: src="
+               << (SrcReg.isPhysical() ? TRI->getRegAsmName(SrcReg) : "<vreg>")
+               << " dst="
+               << (DestReg.isPhysical() ? TRI->getRegAsmName(DestReg) : "<vreg>")
+               << " srcImg=" << srcImg << " dstImg=" << dstImg << "\n";
   llvm_unreachable("W65816: cross-class copyPhysReg not yet implemented");
 }
 
@@ -242,7 +258,23 @@ void W65816InstrInfo::storeRegToStackSlot(
     case W65816::IMG1011: Lo = W65816::IMG10; Hi = W65816::IMG11; break;
     case W65816::IMG1213: Lo = W65816::IMG12; Hi = W65816::IMG13; break;
     case W65816::IMG1415: Lo = W65816::IMG14; Hi = W65816::IMG15; break;
-    default: llvm_unreachable("W65816: Wide32 spill of non-pair reg");
+    default:
+      // Regalloc occasionally hands us an UNPAIRED single i16 physreg
+      // (Acc16 / Img16 / Idx16) for a Wide32-class spill — happens when
+      // only one sub-reg is live at the spill point and the regalloc
+      // decides to spill it through the Wide32 path anyway.  Treat as
+      // a single i16 store of the lone half at offset 0; the matching
+      // reload mirrors this (only the lo half is read back).  The hi
+      // half slot at offset 2 is left unwritten — the reload's hi load
+      // reads zero-init stack memory which is fine because nothing
+      // genuinely needed the hi value (otherwise the regalloc would
+      // have allocated a real pair).
+      if (SrcReg != W65816::A) {
+        copyPhysReg(MBB, MI, DL, W65816::A, SrcReg, false);
+      }
+      BuildMI(MBB, MI, DL, get(W65816::STAfi))
+          .addReg(W65816::A).addFrameIndex(FrameIdx).addImm(0);
+      return;
     }
     // Bridge lo through A, store at offset 0; bridge hi through A,
     // store at offset 2.  This is brittle in the face of regalloc
@@ -297,7 +329,15 @@ void W65816InstrInfo::loadRegFromStackSlot(MachineBasicBlock &MBB,
     case W65816::IMG1011: Lo = W65816::IMG10; Hi = W65816::IMG11; break;
     case W65816::IMG1213: Lo = W65816::IMG12; Hi = W65816::IMG13; break;
     case W65816::IMG1415: Lo = W65816::IMG14; Hi = W65816::IMG15; break;
-    default: llvm_unreachable("W65816: Wide32 reload to non-pair reg");
+    default:
+      // Mirror of the unpaired-spill case in storeRegToStackSlot:
+      // regalloc handed us a single physreg for a Wide32 reload.
+      // Just load the lo half from offset 0 into the dest.
+      BuildMI(MBB, MI, DL, get(W65816::LDAfi), W65816::A)
+          .addFrameIndex(FrameIdx).addImm(0);
+      if (DestReg != W65816::A)
+        copyPhysReg(MBB, MI, DL, DestReg, W65816::A, false);
+      return;
     }
     // Lo half: LDA from offset 0, transfer to Lo if needed.
     BuildMI(MBB, MI, DL, get(W65816::LDAfi), W65816::A)

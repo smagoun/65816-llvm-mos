@@ -341,25 +341,40 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     case W65816::IMG15: srcDP = 0xCE; break;
     default: break;
     }
-    if (srcDP >= 0) {
+    if (srcDP >= 0 || Src == W65816::X || Src == W65816::Y) {
+      // STAfi with non-A source: must clobber A to land the value in
+      // A and then `sta d,s`.  PHA-bracket so A's incoming value is
+      // preserved across the spill — without this, a regalloc-emitted
+      // sequence like `STAfi $img0 (=$x); $img0 = COPY $a; STAfi $img0`
+      // overwrites $a's value at the first STAfi (via `lda 0xd0`),
+      // making the second STAfi spill garbage.  Observed under full
+      // IMG-clobber as `dadd(1.5,2.5) → 0x4010_0000_3000_3000`.
+      //
+      // Sequence: pha (SP -= 2); load source into A; sta (d+2),s
+      // (offset bumped to compensate for the PHA SP shift); pla
+      // (SP += 2, A restored).  Cost: +PHA (3 cyc, 1 byte) + PLA
+      // (4 cyc, 1 byte) = +7 cyc, +2 bytes per IMG/X/Y-source STAfi.
+      BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(W65816::PHA));
+      if (srcDP >= 0) {
+        BuildMI(*MI.getParent(), II, MI.getDebugLoc(),
+                TII.get(W65816::LDA_DP)).addImm(srcDP);
+      } else {
+        unsigned XferOp = (Src == W65816::X) ? W65816::TXA : W65816::TYA;
+        BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(XferOp));
+      }
       BuildMI(*MI.getParent(), II, MI.getDebugLoc(),
-              TII.get(W65816::LDA_DP)).addImm(srcDP);
-    } else if (Src == W65816::X || Src == W65816::Y) {
-      // STAfi with X/Y source: regalloc occasionally lands a Wide16
-      // vreg in $x/$y after class coalescing across an Idx16 source
-      // (typically the i32-first-arg hi-half formal arg).  Bridge
-      // through A with TXA/TYA.  Caller is responsible for ordering:
-      // an arg0_lo STAfi $a must precede this so A's spill is already
-      // saved when we clobber A.  Without this bridge, the emitted
-      // STA d,S stores stale A — observed as silent miscompile of i32
-      // ptr formal args (`writeOne(arr)` storing 99 to wrong addr).
-      unsigned XferOp = (Src == W65816::X) ? W65816::TXA : W65816::TYA;
-      BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(XferOp));
+              TII.get(W65816::STA_StackRel))
+          .addImm(Offset + 2)  // PHA shifted SP by 2
+          .addReg(W65816::A, RegState::Implicit);
+      BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(W65816::PLA));
+    } else {
+      // Direct A source: simple sta d,s — A is the source, A is fine
+      // afterward (no implicit clobber).
+      BuildMI(*MI.getParent(), II, MI.getDebugLoc(),
+              TII.get(W65816::STA_StackRel))
+          .addImm(Offset)
+          .addReg(W65816::A, RegState::Implicit);
     }
-    BuildMI(*MI.getParent(), II, MI.getDebugLoc(),
-            TII.get(W65816::STA_StackRel))
-        .addImm(Offset)
-        .addReg(W65816::A, RegState::Implicit);
     MI.eraseFromParent();
     return true;
   }

@@ -8,7 +8,7 @@
 // IIgs C program sorts dozens of items, not thousands, and the
 // constant-factor win of insertion sort dominates at that scale.
 
-typedef unsigned int size_t;
+typedef unsigned long size_t;
 typedef int (*CmpFnT)(const void *, const void *);
 
 

@@ -1,7 +1,7 @@
 #ifndef _STDLIB_H
 #define _STDLIB_H
 
-typedef unsigned int size_t;
+typedef unsigned long size_t;
 
 void  *malloc(size_t n);
 void  *calloc(size_t nmemb, size_t size);

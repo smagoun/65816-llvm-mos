@@ -788,8 +788,15 @@ def LDAfi : W65816Pseudo<(outs Acc16:$dst), (ins memfi:$addr),
                          "# LDAfi $dst, $addr", []>;
 }
 // STAfi accepts Wide16 src so greedy can park the value in IMGn instead
-// of A.  When src is in IMGn, eliminateFrameIndex prepends a LDA dp;
-// hence Defs = [A] (the IMG case clobbers A).
+// of A.  When src is in IMGn (or X/Y after class coalescing), eliminate-
+// FrameIndex emits a PHA-bracketed sequence (`pha; lda dp; sta d+2,s; pla`)
+// that preserves A.  Defs = [A] is kept as a safe over-approximation:
+// regalloc may insert spurious save/reload around STAfi thinking A is
+// clobbered, but A is in fact preserved in the asm.  Without the
+// bracket, the regalloc could schedule `$img0 = COPY $a` after a STAfi-
+// with-IMG-source that clobbered $a, silently storing X's value where
+// A's was expected — observed as `dadd(1.5,2.5) → 0x4010_0000_3000_3000`
+// under full IMG-clobber.
 let mayStore = 1, hasSideEffects = 0, mayLoad = 0, Defs = [A] in {
 def STAfi : W65816Pseudo<(outs),
                          (ins Wide16:$src, memfi:$addr),
@@ -1646,8 +1653,33 @@ def : Pat<(store
 // DPF0 was historically the only "extra" def so getLoad(0xF0)
 // wouldn't CSE across calls; the same anti-CSE rationale applies
 // to A/X/Y, but more fundamentally those are call return slots.
+// IMG0..IMG7 ($D0..$DE) are caller-clobber: every callee uses these as
+// scratch (function prologues commonly `stx $d0` to stash a pointer-arg
+// high half, and inner loops use other slots as pointer-walker storage
+// — see hashKey clobbering $d0/$d1 in the hash-shell smoke).
+//
+// IMG8..IMG15 ($C0..$CE) are NOT in Defs.  Adding them exposes a deep
+// register-allocator interaction with sub-register pair spilling:
+// __adddf3 (and by chain dadd, __subdf3, etc.) has internal Wide16
+// vregs that with full-IMG pressure get spilled, and the spill code
+// inserted by basic regalloc's InlineSpiller produces partial-sub-reg
+// reads that yield 0x3000 garbage in the result mantissa
+// (dadd(1.5,2.5) → 0x4010_0000_3000_3000).  Greedy regalloc hits an
+// assertion failure in LiveRangeEdit::eliminateDeadDef on the same
+// pattern.  Confirmed by tracing __adddf3 via -debug-only=regalloc.
+//
+// W65816LowerWide32 was patched (2026-05-07) to erase dead Wide32
+// REG_SEQUENCEs at fixed-point (one-pass left chained-COPY graveyards
+// behind), which removed ~40 dead Wide32 vregs from __adddf3's pre-
+// regalloc MIR.  Necessary improvement, not sufficient — the regalloc
+// still creates fresh Wide32-shaped spill paths from surviving
+// non-trivial Wide16 spills.  Full-IMG fix likely needs either a
+// regalloc-side patch (taught to never spill between sub-reg defs of
+// the same parent vreg) or a backend-side restructure of i64-arg
+// passing to use stack slots directly instead of register pairs.
 let isCall = 1, hasSideEffects = 0, mayLoad = 0, mayStore = 0,
-    Defs = [A, X, Y, DPF0] in {
+    Defs = [A, X, Y, DPF0,
+            IMG0, IMG1, IMG2, IMG3, IMG4, IMG5, IMG6, IMG7] in {
 def JSLpseudo : W65816Pseudo<(outs), (ins i16imm:$dst),
                              "# JSLpseudo $dst", []>;
 // ptr32 variant — same expansion in AsmPrinter; the operand class

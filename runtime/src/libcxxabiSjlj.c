@@ -36,7 +36,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-extern void *malloc(unsigned int);
+extern void *malloc(size_t);
 extern void free(void *);
 extern int  setjmp(void *jb);
 extern void longjmp(void *jb, int v) __attribute__((noreturn));
@@ -163,7 +163,7 @@ int __gxx_personality_sj0(int version, int actions, uint64_t excClass,
 
 // Itanium C++ ABI surface.
 
-void *__cxa_allocate_exception(unsigned int sz) {
+void *__cxa_allocate_exception(size_t sz) {
     void *p = malloc(sizeof(ExcHeader) + sz);
     if (!p) {
         extern void abort(void) __attribute__((noreturn));
