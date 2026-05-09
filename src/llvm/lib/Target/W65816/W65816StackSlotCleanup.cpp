@@ -260,8 +260,58 @@ static bool tryEliminateLoadAfterStore(MachineBasicBlock &MBB,
         MI.getOperand(0).isReg() &&
         MI.getOperand(0).getReg() == StoredReg) {
       // A volatile load is observable — never elide, even if the
-      // value is provably the same as the prior store.
-      if (MI.hasOrderedMemoryRef() || StaMI.hasOrderedMemoryRef())
+      // value is provably the same as the prior store.  But STAfi/
+      // LDAfi target compiler-managed stack spill slots, which are
+      // by construction never volatile — `hasOrderedMemoryRef()`
+      // returns true here only because both lack explicit memops
+      // (the conservative "no info → treat as ordered" default).
+      // Check the actual memops if present; absence is fine.
+      auto isReallyVolatile = [](const MachineInstr &I) {
+        for (auto *MMO : I.memoperands())
+          if (MMO->isVolatile() || MMO->isAtomic())
+            return true;
+        return false;
+      };
+      if (isReallyVolatile(MI) || isReallyVolatile(StaMI))
+        return false;
+      // LDA sets N/Z based on the loaded value.  Dropping it would
+      // expose stale N/Z from before the STA→LDA pair to the next
+      // flag-reading op (e.g. a branch).  Only safe to drop if the
+      // immediately-following op overwrites N/Z.
+      auto opSetsNZ = [](unsigned Op) {
+        switch (Op) {
+        case W65816::LDAfi:
+        case W65816::LDAi16imm:
+        case W65816::LDAabs:
+        case W65816::ANDi16imm: case W65816::ANDabs:
+        case W65816::ORAi16imm: case W65816::ORAabs:
+        case W65816::EORi16imm: case W65816::EORabs:
+        case W65816::ADCi16imm: case W65816::ADCabs: case W65816::ADCfi:
+        case W65816::SBCi16imm: case W65816::SBCabs: case W65816::SBCfi:
+        case W65816::ADCEi16imm: case W65816::ADCEabs: case W65816::ADCEfi:
+        case W65816::SBCEi16imm: case W65816::SBCEabs: case W65816::SBCEfi:
+        case W65816::ASLA16: case W65816::LSRA16:
+        case W65816::ASLA8:  case W65816::LSRA8:
+          return true;
+        default:
+          return false;
+        }
+      };
+      // Walk past further STAfi pseudos (spill stores) — they preserve
+      // A's flags.  Only walk past STAfi specifically; STA_DP and
+      // pointer-indirect stores have inserter-driven expansions that
+      // can introduce flag-touching ops, and walking past those broke
+      // a printf smoke test.
+      auto NextIt = std::next(MI.getIterator());
+      while (NextIt != MBB.end()) {
+        if (NextIt->isDebugInstr()) { ++NextIt; continue; }
+        if (NextIt->getOpcode() == W65816::STAfi) { ++NextIt; continue; }
+        break;
+      }
+      if (NextIt == MBB.end() || NextIt->isBranch() || NextIt->isReturn())
+        return false;
+      if (!NextIt->definesRegister(W65816::P, TRI) &&
+          !opSetsNZ(NextIt->getOpcode()))
         return false;
       MI.eraseFromParent();
       return true;

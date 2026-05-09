@@ -32,6 +32,8 @@
 	.globl gsosClose
 	.globl gsosGetEOF
 	.globl gsosSetEOF
+	.globl gsosSetMark
+	.globl gsosGetMark
 
 gsosOpen:
 	pha
@@ -102,6 +104,32 @@ gsosSetEOF:
 	pha
 	pea 0
 	ldx #0x2018
+	jsl 0xe100a8
+	sta 0xe4
+	tsc
+	clc
+	adc #4
+	tcs
+	lda 0xe4
+	rtl
+
+gsosSetMark:
+	pha
+	pea 0
+	ldx #0x2016
+	jsl 0xe100a8
+	sta 0xe4
+	tsc
+	clc
+	adc #4
+	tcs
+	lda 0xe4
+	rtl
+
+gsosGetMark:
+	pha
+	pea 0
+	ldx #0x2017
 	jsl 0xe100a8
 	sta 0xe4
 	tsc

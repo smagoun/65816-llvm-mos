@@ -5459,6 +5459,91 @@ print(f'OK: {nCreloc} cRELOC opcodes match sidecar')
     rm -f "$cR1" "$oR1" "$binR1" "$mapR1" "$relR1" "$omfR1"
 fi
 
+# GS/OS file I/O end-to-end smoke.  Builds a test program that calls
+# fopen on a real ProDOS path (no mfsRegister), reads bytes via the
+# GS/OS class-1 dispatcher, writes a marker.  Validates the full
+# FILE_KIND_GSOS surface: gsosOpen → gsosRead → gsosClose, the libc.c
+# fopen fallthrough from the mfs lookup, and weak-link resolution to
+# iigsGsos.o.  Disabled by default — set GSOS_FILE_SMOKE=1 to enable.
+#
+# Status (2026-05-08): the program LINKS cleanly and the test rig
+# (runViaFinder.sh + cadius --data injection) all work.  When run
+# under real GS/OS 6.0.2 in MAME the gsosOpen call hangs the CPU
+# (never returns from $E100A8); root cause not yet diagnosed —
+# possibly a parm-block bank issue or a Loader-state assumption the
+# wrapper makes that's incorrect for class-1 Open under real GS/OS.
+# The stub-dispatcher GS/OS smoke (existing) validates the wrapper
+# contract, so this is specific to the dispatcher's behaviour.
+#
+# Manual repro after fix:
+#   GSOS_FILE_SMOKE=1 bash scripts/smokeTest.sh
+CADIUS=${CADIUS:-/tmp/cadius/cadius}
+SYSDISK=${SYSDISK:-$PROJECT_ROOT/tools/gsos/sys602.po}
+if [ "${GSOS_FILE_SMOKE:-0}" = "1" ] \
+    && [ -x "$CLANG" ] && [ -x "$CADIUS" ] && [ -f "$SYSDISK" ] \
+    && command -v mame >/dev/null 2>&1; then
+    log "check: GS/OS fopen/fread reads /DATA/TESTFILE via runViaFinder"
+    cGsfFile="$(mktemp --suffix=.c)"
+    oGsfFile="$(mktemp --suffix=.o)"
+    binGsf="$(mktemp --suffix=.bin)"
+    mapGsf="$(mktemp --suffix=.map)"
+    relGsf="$(mktemp --suffix=.reloc)"
+    omfGsf="$(mktemp --suffix=.omf)"
+    testFileGsf="$(mktemp --suffix=.dat)"
+    printf 'Hello, world!' > "$testFileGsf"
+    cat > "$cGsfFile" <<'EOF'
+extern struct __sFILE *fopen(const char *path, const char *mode);
+extern unsigned long fread(void *p, unsigned long s, unsigned long n, struct __sFILE *f);
+extern int fclose(struct __sFILE *f);
+static char rbuf[16];
+__attribute__((noinline)) static int strnequ(const char *a, const char *b, int n) {
+    for (int i = 0; i < n; i++) if (a[i] != b[i]) return 0;
+    return 1;
+}
+int main(void) {
+    unsigned char ok = 0;
+    struct __sFILE *f = fopen("/DATA/TESTFILE", "r");
+    if (f) {
+        ok |= 0x10;
+        unsigned long n = fread(rbuf, 1, 13, f);
+        if (n == 13) ok |= 0x20;
+        if (strnequ(rbuf, "Hello, world!", 13)) ok |= 0x40;
+        if (fclose(f) == 0) ok |= 0x80;
+    }
+    *(volatile unsigned char *)0x70 = ok;
+    return 0;
+}
+EOF
+    "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+        "$cGsfFile" -o "$oGsfFile"
+    "$PROJECT_ROOT/tools/link816" -o "$binGsf" --text-base 0x1000 \
+        --map "$mapGsf" --reloc-out "$relGsf" \
+        "$PROJECT_ROOT/runtime/crt0Gsos.o" "$oGsfFile" \
+        "$PROJECT_ROOT/runtime/libc.o" \
+        "$PROJECT_ROOT/runtime/snprintf.o" \
+        "$PROJECT_ROOT/runtime/extras.o" \
+        "$PROJECT_ROOT/runtime/softFloat.o" \
+        "$PROJECT_ROOT/runtime/softDouble.o" \
+        "$PROJECT_ROOT/runtime/iigsGsos.o" \
+        "$PROJECT_ROOT/runtime/libgcc.o" >/dev/null 2>&1
+    "$PROJECT_ROOT/tools/omfEmit" --input "$binGsf" --map "$mapGsf" \
+        --base 0x1000 --entry __start --output "$omfGsf" \
+        --name HELLO --expressload --relocs "$relGsf" >/dev/null 2>&1
+    if [ ! -s "$omfGsf" ]; then
+        die "GS/OS file smoke: omfEmit produced empty/missing OMF"
+    fi
+    if ! bash "$PROJECT_ROOT/scripts/runViaFinder.sh" "$omfGsf" \
+              --data "/DATA/TESTFILE=$testFileGsf" \
+              --check 0x70=0xf0 >/dev/null 2>&1; then
+        bash "$PROJECT_ROOT/scripts/runViaFinder.sh" "$omfGsf" \
+              --data "/DATA/TESTFILE=$testFileGsf" \
+              --check 0x70=0xf0 2>&1 | tail -5 >&2
+        die "GS/OS fopen/fread end-to-end smoke FAILED (marker != 0xf0)"
+    fi
+    rm -f "$cGsfFile" "$oGsfFile" "$binGsf" "$mapGsf" "$relGsf" \
+          "$omfGsf" "$testFileGsf"
+fi
+
 # W65816 codegen-shape regression pins.  Tiny FileCheck assertions on
 # specific lowering behaviors that have broken before; runs in well
 # under a second.  See scripts/runFileCheckTests.sh.

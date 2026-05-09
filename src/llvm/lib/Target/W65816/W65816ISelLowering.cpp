@@ -546,6 +546,18 @@ SDValue W65816TargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
     SDValue LH = extractWide32Hi(DAG, DL, LHS);
     SDValue RL = extractWide32Lo(DAG, DL, RHS);
     SDValue RH = extractWide32Hi(DAG, DL, RHS);
+    // Fast path: i32 == 0 / != 0 → (LL | LH) cmp 0.  Drops two i16
+    // setcc materializations + an AND + (for NE) an XOR; the BR_CC
+    // can branch directly on the OR-test.  Hot in `while (x)` and
+    // any i32-counter loop test.
+    if ((CC == ISD::SETEQ || CC == ISD::SETNE) &&
+        isa<ConstantSDNode>(RHS) &&
+        cast<ConstantSDNode>(RHS)->isZero()) {
+      SDValue Or = DAG.getNode(ISD::OR, DL, MVT::i16, LL, LH);
+      SDValue Z16 = DAG.getConstant(0, DL, MVT::i16);
+      return DAG.getNode(ISD::BR_CC, DL, MVT::Other, Chain,
+                         DAG.getCondCode(CC), Or, Z16, Dest);
+    }
     SDValue Bool;
     if (CC == ISD::SETEQ || CC == ISD::SETNE) {
       SDValue EqLo = DAG.getSetCC(DL, MVT::i16, LL, RL, ISD::SETEQ);
@@ -624,6 +636,15 @@ SDValue W65816TargetLowering::LowerSETCC(SDValue Op, SelectionDAG &DAG) const {
     SDValue LH = extractWide32Hi(DAG, DL, LHS);
     SDValue RL = extractWide32Lo(DAG, DL, RHS);
     SDValue RH = extractWide32Hi(DAG, DL, RHS);
+    // Fast path: i32 == 0 / != 0 → (LL | LH) cmp 0.  One i16 OR + one
+    // i16 setcc instead of two setcc + AND (+ XOR for NE).
+    if ((CC == ISD::SETEQ || CC == ISD::SETNE) &&
+        isa<ConstantSDNode>(RHS) &&
+        cast<ConstantSDNode>(RHS)->isZero()) {
+      SDValue Or = DAG.getNode(ISD::OR, DL, MVT::i16, LL, LH);
+      SDValue Z16 = DAG.getConstant(0, DL, MVT::i16);
+      return DAG.getSetCC(DL, VT, Or, Z16, CC);
+    }
     if (CC == ISD::SETEQ || CC == ISD::SETNE) {
       SDValue EqLo = DAG.getSetCC(DL, VT, LL, RL, ISD::SETEQ);
       SDValue EqHi = DAG.getSetCC(DL, VT, LH, RH, ISD::SETEQ);

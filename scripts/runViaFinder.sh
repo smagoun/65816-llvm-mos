@@ -3,10 +3,13 @@
 # Lua keyboard automation to launch a user OMF, sample memory at
 # specific frames to verify the program executed.
 #
-# Usage: runViaFinder.sh <omf-file> --check <addr>=<value>...
-# The OMF file is injected as /SYSTEM.DISK/HELLO (top-level on the
-# boot disk).  Lua then waits for Finder, types S+Cmd-O to open the
-# System.Disk volume window, then H+Cmd-O to launch HELLO.
+# Usage: runViaFinder.sh <omf-file> [--data /DATA/NAME=local_file]...
+#                                   --check <addr>=<value>...
+# The OMF file is injected as /DATA/HELLO on a separate 800K data
+# disk; Lua drives Finder to open the Data volume and launch HELLO.
+# Each --data option also injects an arbitrary file (raw bytes) onto
+# the same disk under the given path — used for stdio smoke tests
+# that need a known file present at runtime.
 #
 # Memory checks happen at frame 5400 (~90s emulated, well after the
 # launch path completes) and exit 0 / 1 depending on whether each
@@ -22,7 +25,15 @@ set -euo pipefail
 OMF="$1"
 shift
 [ -f "$OMF" ] || { echo "missing: $OMF" >&2; exit 2; }
-[ "${1:-}" = "--check" ] || { echo "usage: $0 <omf> --check <addr>=<val>..." >&2; exit 2; }
+
+# Collect optional --data injections before --check.
+DATA_INJECTS=()
+while [ $# -gt 0 ] && [ "$1" = "--data" ]; do
+    [ $# -ge 2 ] || { echo "usage: $0 <omf> [--data /DATA/NAME=path]... --check <addr>=<val>..." >&2; exit 2; }
+    DATA_INJECTS+=("$2")
+    shift 2
+done
+[ "${1:-}" = "--check" ] || { echo "usage: $0 <omf> [--data /DATA/NAME=path]... --check <addr>=<val>..." >&2; exit 2; }
 shift
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -42,6 +53,21 @@ cp "$SYSDISK" "$WORK/disk.po"
 "$CADIUS" CREATEVOLUME "$WORK/data.po" DATA 800KB >/dev/null
 cp "$OMF" "$WORK/HELLO#B30000"
 "$CADIUS" ADDFILE "$WORK/data.po" /DATA "$WORK/HELLO#B30000" >/dev/null
+
+# Inject extra data files.  Path syntax: /DATA/NAME=local_file.
+# Each gets type=$06 (BIN, generic data) so GS/OS treats it as a
+# plain file readable via gsosOpen.
+for inj in "${DATA_INJECTS[@]}"; do
+    targetPath="${inj%=*}"
+    srcPath="${inj#*=}"
+    [ -f "$srcPath" ] || { echo "missing data injection source: $srcPath" >&2; exit 2; }
+    # cadius ADDFILE uses the basename of the source as the on-disk name,
+    # with #TTAAAAAA suffix selecting type+aux.  Strip the leading
+    # /VOL/ from targetPath to get the in-volume name.
+    inVolName="${targetPath##*/}"
+    cp "$srcPath" "$WORK/${inVolName}#060000"
+    "$CADIUS" ADDFILE "$WORK/data.po" /DATA "$WORK/${inVolName}#060000" >/dev/null
+done
 
 LUA_CHECKS=""
 EXPECTS=()

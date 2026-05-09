@@ -323,15 +323,38 @@ __mulsi3:
 	stz	0xe8
 	stz	0xea
 	; Fast path: if multiplier's high half ($e2) is 0, we only
-	; need 16 loop iterations (the full 32-iter shift-out would
-	; just shift in zeros after iter 16).  Common in C code where
-	; both source operands are zext'd from i16 — e.g. `i*i` with
-	; i a `unsigned short`.  Saves ~half the multiply cycles in
-	; that case (sumOfSquares: 80000 → ~40000 cyc/call).
+	; need 16 loop iterations AND we can drop the multiplier-hi
+	; shift step entirely (lsr $e2 + bcc + ora #$8000) — that step
+	; only ever fires when hi has bits to shift out, which it
+	; doesn't here.  Saves ~8 cyc/iter × 16 iters = ~128 cyc/call
+	; vs the generic 16-iter path.  Common in C code where both
+	; source operands are zext'd from i16 (e.g. `i*i` with i a
+	; `unsigned short`) — sumOfSquares benchmark hits this on every
+	; iteration.
 	lda	0xe2
 	bne	.Lmulsi_full
 	ldy	#0x10
-	bra	.Lmulsi_loop
+.Lmulsi_u16_loop:
+	; Test bit 0 of multiplier (lo word).
+	lda	0xe0
+	lsr	a
+	sta	0xe0
+	bcc	.Lmulsi_u16_noadd
+	clc
+	lda	0xe8
+	adc	0xe4
+	sta	0xe8
+	lda	0xea
+	adc	0xe6
+	sta	0xea
+.Lmulsi_u16_noadd:
+	asl	0xe4
+	rol	0xe6
+	dey
+	bne	.Lmulsi_u16_loop
+	ldx	0xea
+	lda	0xe8
+	rtl
 .Lmulsi_full:
 	ldy	#0x20
 .Lmulsi_loop:
@@ -349,12 +372,6 @@ __mulsi3:
 	adc	0xe6
 	sta	0xea
 .Lmulsi_noadd:
-	; Shift multiplier right (32-bit, hi-into-lo) — we already shifted
-	; the lo half above, but the bit shifted out went to carry.  We
-	; need to also bring the lo bit of the hi half into bit 15 of lo,
-	; and shift hi right.  Simpler: do a full 32-bit shift right
-	; before the LSR.  Restructure:
-	;
 	; Shift multiplicand left (32-bit, carry chain).
 	asl	0xe4
 	rol	0xe6

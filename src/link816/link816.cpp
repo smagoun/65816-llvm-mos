@@ -604,10 +604,18 @@ struct Linker {
         }
         auto sIt = globalSyms.find(sym.name);
         if (sIt == globalSyms.end()) {
-            // Undefined symbol — for the strict link path the caller
-            // dies; for the DWARF sidecar this just means "leave the
-            // bytes alone".
+            // Undefined symbol.  If the reference itself is weak, ELF
+            // semantics say "leave the address as 0" — do that and
+            // return resolved-true so the caller doesn't error out.
+            // This lets libc reference optional helpers (e.g. the
+            // GS/OS file backend in iigsGsos.s) without forcing every
+            // caller to link iigsGsos.o.  Strong unresolved → caller
+            // dies.
             resolvedName = sym.name;
+            if (sym.bind == STB_WEAK) {
+                target = 0 + r.addend;
+                return true;
+            }
             return false;
         }
         target = sIt->second + r.addend;

@@ -18,6 +18,56 @@ typedef int            ssize_t;
 typedef unsigned char  u8;
 typedef unsigned short u16;
 
+// GS/OS class-1 file-call hooks.  Resolved at link time by the
+// iigsGsos.s wrappers (which themselves dispatch through $E100A8).
+// Declared inline here to avoid pulling iigs/gsos.h's full type
+// surface into libc.c.  The parm-block types are local matches of
+// iigs/gsos.h's structs — kept layout-equivalent so callers in
+// iigs/gsos.h can interoperate.
+typedef struct {
+    u16    pCount;
+    u16    refNum;
+    void  *pathname;
+} __GsosOpenParm;
+typedef struct {
+    u16            pCount;
+    u16            refNum;
+    void          *dataBuffer;
+    unsigned long  requestCount;
+    unsigned long  transferCount;
+} __GsosIORecGS;
+typedef struct {
+    u16 pCount;
+    u16 refNum;
+} __GsosRefNumRecGS;
+typedef struct {
+    u16            pCount;
+    u16            refNum;
+    unsigned long  eof;
+} __GsosEOFRecGS;
+typedef struct {
+    u16            pCount;
+    u16            refNum;
+    unsigned long  position;
+} __GsosMarkRecGS;
+// Weak so programs that never call into the GS/OS file backend don't
+// drag iigsGsos.o into the link.  fopen guards GSOS path on a NULL
+// check (see __gsosAvailable below).
+extern u16 gsosOpen   (__GsosOpenParm    *p) __attribute__((weak));
+extern u16 gsosRead   (__GsosIORecGS     *p) __attribute__((weak));
+extern u16 gsosWrite  (__GsosIORecGS     *p) __attribute__((weak));
+extern u16 gsosClose  (__GsosRefNumRecGS *p) __attribute__((weak));
+extern u16 gsosGetEOF (__GsosEOFRecGS    *p) __attribute__((weak));
+extern u16 gsosSetEOF (__GsosEOFRecGS    *p) __attribute__((weak));
+extern u16 gsosSetMark(__GsosMarkRecGS   *p) __attribute__((weak));
+extern u16 gsosGetMark(__GsosMarkRecGS   *p) __attribute__((weak));
+
+static int __gsosAvailable(void) {
+    // gsosOpen is the entry point — if iigsGsos.o is linked, all the
+    // wrappers are present (they're all in one .s file).
+    return gsosOpen != (u16 (*)(__GsosOpenParm *))0;
+}
+
 // ---- string.h ----
 
 void *memcpy(void *dst, const void *src, size_t n) {
@@ -793,35 +843,40 @@ clock_t clock(void) {
     return (clock_t)(__vblBase + now);
 }
 
-// ---- FILE* abstraction (memory-backed FS) ----
+// ---- FILE* abstraction (memory-backed FS + GS/OS pass-through) ----
 //
 // stdin / stdout / stderr are tagged as kind=STDIO and route through
 // putchar / fgetc-from-keyboard; opening a regular file allocates a
-// FILE slot and keeps a (buf, size, pos, writable) record.  Programs
-// stage files into the FS at startup via mfsRegister(name, ptr, size,
-// writable) and then use the standard fopen/fread/fwrite/fseek API.
+// FILE slot.  Two backends:
 //
-// Why in-memory rather than GS/OS-backed: the smoke harness doesn't
-// boot ProDOS, so toolbox-FS calls would crash MAME.  An in-RAM FS
-// covers the common need (parser/printer that wants a FILE*) without
-// pulling in GS/OS init.  A future GS/OS backend can replace
-// fopenImpl/etc. without touching callers.
+//   kind=MEM   — backed by an mfsRegister'd in-memory buffer.  Used by
+//                smoke tests that don't have a real disk; staged via
+//                mfsRegister(name, ptr, size, cap, writable) at startup.
+//   kind=GSOS  — backed by a real GS/OS file.  fopen falls through to
+//                gsosOpen for any path not in the mfs table, so callers
+//                with a mounted ProDOS volume get true file I/O via
+//                the GS/OS class-1 dispatcher (Open/Read/Write/Close/
+//                SetMark/GetMark/SetEOF/GetEOF).  Requires a GS/OS-
+//                hosted environment; in a bare MAME boot (no ProDOS
+//                volume) gsosOpen fails and fopen returns NULL.
 //
 // FILE-table layout: 8 entries.  Slot 0..2 are stdin/stdout/stderr
 // (immutable); 3..7 are user-allocated by fopen.  Each entry has:
-//   kind (0=stdio in/out/err, 1=memory)
-//   buf  (memory buffer base)
-//   size (logical size in bytes)
-//   cap  (allocated capacity — for write-grow)
-//   pos  (current seek position)
+//   kind (0=stdin, 1=stdout, 2=stderr, 3=memory, 4=GS/OS)
+//   buf  (memory buffer base; unused for GS/OS)
+//   size (logical size in bytes; unused for GS/OS — read on demand)
+//   cap  (allocated capacity — for write-grow; unused for GS/OS)
+//   pos  (current seek position; unused for GS/OS — Mark is authoritative)
 //   eof, err flags
 //   writable (1 if opened for "w" or "r+" or "a")
 //   ungetc holding cell (-1 = empty)
+//   refNum (GS/OS file reference; only valid when kind=GSOS)
 
 #define FILE_KIND_STDIN  0
 #define FILE_KIND_STDOUT 1
 #define FILE_KIND_STDERR 2
 #define FILE_KIND_MEM    3
+#define FILE_KIND_GSOS   4
 
 typedef struct __sFILE {
     u8           kind;
@@ -834,13 +889,14 @@ typedef struct __sFILE {
     size_t       pos;
     int          unget;        // -1 if no pushed-back char
     const char  *path;         // borrowed from caller, NULL for stdio
+    unsigned short refNum;     // GS/OS file reference (kind=GSOS only)
 } FILE;
 
 #define MFS_MAX_FILES 8
 static FILE __mfs[MFS_MAX_FILES] = {
-    { FILE_KIND_STDIN,  0, 0, 0, 0, 0, 0, 0, -1, 0 },
-    { FILE_KIND_STDOUT, 1, 0, 0, 0, 0, 0, 0, -1, 0 },
-    { FILE_KIND_STDERR, 1, 0, 0, 0, 0, 0, 0, -1, 0 },
+    { FILE_KIND_STDIN,  0, 0, 0, 0, 0, 0, 0, -1, 0, 0 },
+    { FILE_KIND_STDOUT, 1, 0, 0, 0, 0, 0, 0, -1, 0, 0 },
+    { FILE_KIND_STDERR, 1, 0, 0, 0, 0, 0, 0, -1, 0, 0 },
 };
 
 FILE *stdin  = &__mfs[0];
@@ -910,6 +966,16 @@ int fputc(int c, FILE *stream) {
         if (stream->pos > stream->size) stream->size = stream->pos;
         return (int)(unsigned char)c;
     }
+    if (stream->kind == FILE_KIND_GSOS) {
+        if (!stream->writable) { stream->err = 1; return -1; }
+        unsigned char b = (unsigned char)c;
+        __GsosIORecGS r = { 4, stream->refNum, &b, 1, 0 };
+        if (gsosWrite(&r) != 0 || r.transferCount != 1) {
+            stream->err = 1;
+            return -1;
+        }
+        return (int)b;
+    }
     return -1;
 }
 
@@ -919,7 +985,7 @@ int fputs(const char *s, FILE *stream) {
         while (*s) { putchar(*s); s++; }
         return 0;
     }
-    if (stream->kind == FILE_KIND_MEM) {
+    if (stream->kind == FILE_KIND_MEM || stream->kind == FILE_KIND_GSOS) {
         while (*s) {
             if (fputc(*s, stream) == -1) return -1;
             s++;
@@ -934,6 +1000,14 @@ int fflush(FILE *stream) { (void)stream; return 0; }
 int fclose(FILE *stream) {
     if (!stream) return -1;
     // Don't close stdin/stdout/stderr — they're long-lived statics.
+    if (stream->kind == FILE_KIND_GSOS) {
+        __GsosRefNumRecGS c = { 1, stream->refNum };
+        gsosClose(&c);
+        stream->kind   = 0;
+        stream->refNum = 0;
+        stream->path   = (const char *)0;
+        return 0;
+    }
     if (stream->kind != FILE_KIND_MEM) return 0;
     stream->kind = 0;
     stream->buf  = (char *)0;
@@ -949,6 +1023,7 @@ extern int vsnprintf(char *buf, size_t n, const char *fmt, va_list ap);
 
 // Forward decl for vfprintf so fprintf can call it.
 int vfprintf(FILE *stream, const char *fmt, va_list ap);
+size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream);
 
 // Opaque pos-update helper.  The vfprintf body's `stream->pos +=
 // written` got DSE'd under p:32:16 + size_t=unsigned long when called
@@ -982,6 +1057,20 @@ int vfprintf(FILE *stream, const char *fmt, va_list ap) {
     if (!stream) return -1;
     if (stream->kind == FILE_KIND_STDOUT || stream->kind == FILE_KIND_STDERR)
         return vprintf(fmt, ap);
+    if (stream->kind == FILE_KIND_GSOS) {
+        // Format into a stack buffer, then push to GS/OS via fwrite.
+        // 256 bytes covers most format-string outputs; longer strings
+        // get truncated (caller can break up the format if needed).
+        if (!stream->writable) { stream->err = 1; return -1; }
+        char tmp[256];
+        int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+        if (n < 0) { stream->err = 1; return -1; }
+        size_t outLen = ((size_t)n < sizeof(tmp) - 1)
+                          ? (size_t)n : sizeof(tmp) - 1;
+        size_t w = fwrite(tmp, 1, outLen, stream);
+        if (w != outLen) return -1;
+        return n;
+    }
     if (stream->kind == FILE_KIND_MEM) {
         // Format into the file's tail.  Use the memory buffer that
         // remains as a snprintf target.  Caller is responsible for
@@ -1067,6 +1156,22 @@ static void initFileMem(FILE *f, const MfsEntry *reg, int wantWrite) {
     }
 }
 
+// Scratch GSString for fopen's gsosOpen call.  Single static buffer is
+// fine — fopen is non-reentrant on a single-threaded target.
+static struct {
+    u16  length;
+    char text[256];
+} __gsosPathBuf;
+
+static int __buildGSString(const char *path) {
+    size_t n = 0;
+    while (path[n] && n < 256) n++;
+    if (path[n]) return -1;  // path > 256 chars
+    __gsosPathBuf.length = (u16)n;
+    for (size_t i = 0; i < n; i++) __gsosPathBuf.text[i] = path[i];
+    return 0;
+}
+
 FILE *fopen(const char *path, const char *mode) {
     if (!path || !mode) return (FILE *)0;
     int wantWrite = 0;
@@ -1078,7 +1183,8 @@ FILE *fopen(const char *path, const char *mode) {
     else if (mode[0] == 'a') { wantWrite = 1; append = 1; wantRead = (mode[1] == '+' || (mode[1] == 'b' && mode[2] == '+')); }
     else return (FILE *)0;
 
-    // Locate registration.
+    // Locate mfs registration first.  Backwards-compat: any path
+    // staged via mfsRegister(path, ...) routes to memory backend.
     MfsEntry *reg = (MfsEntry *)0;
     for (int i = 0; i < MFS_MAX_REG; i++) {
         if (__mfsReg[i].inUse && strcmp(__mfsReg[i].path, path) == 0) {
@@ -1086,8 +1192,7 @@ FILE *fopen(const char *path, const char *mode) {
             break;
         }
     }
-    if (!reg) return (FILE *)0;
-    if (wantWrite && !reg->writable) return (FILE *)0;
+    if (reg && wantWrite && !reg->writable) return (FILE *)0;
 
     // Allocate a FILE slot (3..MAX-1 — 0..2 are stdin/out/err).
     FILE *f = (FILE *)0;
@@ -1099,20 +1204,80 @@ FILE *fopen(const char *path, const char *mode) {
     }
     if (!f) return (FILE *)0;
 
-    initFileMem(f, reg, wantWrite);
-    (void)wantRead;
+    if (reg) {
+        initFileMem(f, reg, wantWrite);
+        (void)wantRead;
+        if (truncate) f->size = 0;
+        if (append)   f->pos  = f->size;
+        return f;
+    }
 
-    if (truncate) f->size = 0;
-    if (append)   f->pos  = f->size;
+    // No mfs registration — try GS/OS.  Requires iigsGsos.o linked
+    // (weak references; absent in some smoke tests) AND a mounted
+    // ProDOS volume + Tool Locator init at run time.  Either missing
+    // → NULL.
+    if (!__gsosAvailable()) return (FILE *)0;
+    if (__buildGSString(path) < 0) return (FILE *)0;
+    __GsosOpenParm op = { 2, 0, &__gsosPathBuf };
+    if (gsosOpen(&op) != 0) return (FILE *)0;
+
+    f->kind     = FILE_KIND_GSOS;
+    f->writable = (u8)(wantWrite ? 1 : 0);
+    f->eof      = 0;
+    f->err      = 0;
+    f->buf      = (char *)0;
+    f->size     = 0;
+    f->cap      = 0;
+    f->pos      = 0;
+    f->unget    = -1;
+    f->path     = path;
+    f->refNum   = op.refNum;
+    if (truncate) {
+        // "w" / "w+" — truncate to zero length.
+        __GsosEOFRecGS e = { 2, op.refNum, 0 };
+        if (gsosSetEOF(&e) != 0) f->err = 1;
+    }
+    if (append) {
+        // "a" / "a+" — position at end-of-file.
+        __GsosEOFRecGS e = { 2, op.refNum, 0 };
+        if (gsosGetEOF(&e) == 0) {
+            __GsosMarkRecGS m = { 2, op.refNum, e.eof };
+            gsosSetMark(&m);
+        }
+    }
+    (void)wantRead;
     return f;
 }
 
 size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
-    if (!stream || stream->kind != FILE_KIND_MEM) return 0;
+    if (!stream) return 0;
     if (size == 0 || nmemb == 0) return 0;
     // Avoid 32-bit overflow on size * nmemb: cap nmemb so each item
     // (size bytes) fits in remaining 16-bit address space.
     if (nmemb > (size_t)0xFFFE / size) nmemb = (size_t)0xFFFE / size;
+    if (stream->kind == FILE_KIND_GSOS) {
+        // Drain unget byte first if present.
+        char *out = (char *)ptr;
+        unsigned long total = (unsigned long)size * (unsigned long)nmemb;
+        unsigned long offset = 0;
+        if (stream->unget >= 0 && total > 0) {
+            *out++ = (char)stream->unget;
+            stream->unget = -1;
+            offset = 1;
+        }
+        if (offset >= total) return offset / size;
+        __GsosIORecGS r = {
+            4, stream->refNum, out, total - offset, 0
+        };
+        u16 rc = gsosRead(&r);
+        unsigned long got = offset + r.transferCount;
+        if (rc != 0 || r.transferCount < total - offset) {
+            stream->eof = 1;
+            if (rc != 0 && rc != 0x4C) stream->err = 1;  // 0x4C = eofErr
+        }
+        return (size_t)(got / size);
+    }
+    if (stream->kind != FILE_KIND_MEM) return 0;
     char *out = (char *)ptr;
     size_t items = 0;
     while (items < nmemb) {
@@ -1150,6 +1315,16 @@ size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
         }
         return items;
     }
+    if (stream->kind == FILE_KIND_GSOS) {
+        if (!stream->writable) { stream->err = 1; return 0; }
+        unsigned long total = (unsigned long)size * (unsigned long)nmemb;
+        __GsosIORecGS r = { 4, stream->refNum, (void *)in, total, 0 };
+        if (gsosWrite(&r) != 0) {
+            stream->err = 1;
+            return (size_t)(r.transferCount / size);
+        }
+        return (size_t)(r.transferCount / size);
+    }
     if (stream->kind != FILE_KIND_MEM) return 0;
     if (!stream->writable) { stream->err = 1; return 0; }
     size_t items = 0;
@@ -1174,7 +1349,31 @@ size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
 #define SEEK_END 2
 
 int fseek(FILE *stream, long offset, int whence) {
-    if (!stream || stream->kind != FILE_KIND_MEM) return -1;
+    if (!stream) return -1;
+    if (stream->kind == FILE_KIND_GSOS) {
+        long base;
+        if (whence == SEEK_SET) {
+            base = 0;
+        } else if (whence == SEEK_CUR) {
+            __GsosMarkRecGS m = { 2, stream->refNum, 0 };
+            if (gsosGetMark(&m) != 0) return -1;
+            base = (long)m.position;
+        } else if (whence == SEEK_END) {
+            __GsosEOFRecGS e = { 2, stream->refNum, 0 };
+            if (gsosGetEOF(&e) != 0) return -1;
+            base = (long)e.eof;
+        } else {
+            return -1;
+        }
+        long target = base + offset;
+        if (target < 0) return -1;
+        __GsosMarkRecGS m = { 2, stream->refNum, (unsigned long)target };
+        if (gsosSetMark(&m) != 0) return -1;
+        stream->eof = 0;
+        stream->unget = -1;
+        return 0;
+    }
+    if (stream->kind != FILE_KIND_MEM) return -1;
     long base;
     if (whence == SEEK_SET)      base = 0;
     else if (whence == SEEK_CUR) base = (long)stream->pos;
@@ -1189,7 +1388,13 @@ int fseek(FILE *stream, long offset, int whence) {
 }
 
 long ftell(FILE *stream) {
-    if (!stream || stream->kind != FILE_KIND_MEM) return -1L;
+    if (!stream) return -1L;
+    if (stream->kind == FILE_KIND_GSOS) {
+        __GsosMarkRecGS m = { 2, stream->refNum, 0 };
+        if (gsosGetMark(&m) != 0) return -1L;
+        return (long)m.position;
+    }
+    if (stream->kind != FILE_KIND_MEM) return -1L;
     return (long)stream->pos;
 }
 
@@ -1205,6 +1410,17 @@ int fgetc(FILE *stream) {
         return (int)(unsigned char)stream->buf[stream->pos++];
     }
     if (stream->kind == FILE_KIND_STDIN) return getchar();
+    if (stream->kind == FILE_KIND_GSOS) {
+        unsigned char b = 0;
+        __GsosIORecGS r = { 4, stream->refNum, &b, 1, 0 };
+        u16 rc = gsosRead(&r);
+        if (rc != 0 || r.transferCount != 1) {
+            stream->eof = 1;
+            if (rc != 0 && rc != 0x4C) stream->err = 1;
+            return -1;
+        }
+        return (int)b;
+    }
     return -1;
 }
 

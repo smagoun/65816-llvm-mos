@@ -66,12 +66,28 @@ which runs correctly under MAME (apple2gs).
   — pre-compute or cache when possible.
 - `setjmp` / `longjmp` from libgcc.s.
 - Static constructors via crt0's init_array walk.
-- `<stdio.h>` file I/O against an in-memory FS: `mfsRegister
-  (path, buf, size, cap, writable)` stages a buffer as a named
-  file; `fopen`/`fread`/`fwrite`/`fseek`/`ftell`/`fclose`/`fgetc`
-  /`fgets`/`ungetc`/`fprintf` operate on it via a per-FILE
-  (kind, buf, size, cap, pos, eof, err, unget) record.  stdin/
-  stdout/stderr route through `putchar` as before.
+- `<stdio.h>` file I/O with two backends:
+  - **mfs** — `mfsRegister(path, buf, size, cap, writable)` stages a
+    memory buffer as a named file.  Used by smoke tests that don't
+    have a real disk.  Fully validated end-to-end.
+  - **GS/OS** — `fopen` falls through to `gsosOpen` for any path not
+    in the mfs table.  Routes through the GS/OS class-1 dispatcher
+    via wrappers in `runtime/src/iigsGsos.s` (Open/Read/Write/Close/
+    SetMark/GetMark/SetEOF/GetEOF).  The full stdio surface
+    (`fread/fwrite/fseek/ftell/fclose/fgetc/fputc/fputs/fgets/ungetc/
+    feof/ferror/clearerr/rewind/fprintf/vfprintf`) dispatches on
+    backend.  link816 honors weak symbols so programs that don't use
+    the GS/OS backend don't have to link `iigsGsos.o`.
+  - **Validation status:** code path compiles, links, and runs under
+    `runViaFinder.sh --data` injection.  `fopen` + `gsosOpen` hangs
+    when invoked under real GS/OS 6.0.2 (JSL $E100A8 doesn't return);
+    root cause not yet diagnosed.  Stub-dispatcher GS/OS smoke (the
+    existing one) validates the wrapper contract independently.  An
+    XFAIL'd end-to-end smoke is in `scripts/smokeTest.sh` gated
+    behind `GSOS_FILE_SMOKE=1` for use after the dispatcher path is
+    fixed.  `runViaFinder.sh --data /PATH=local_file` is the
+    automated-injection mechanism for runtime-test data files.
+  - stdin/stdout/stderr route through `putchar` as before.
 - `<wchar.h>`: wcslen / wcscmp / wcsncmp / wcscpy / wcsncpy /
   wcscat / wcschr / wcsrchr; mbtowc / wctomb / mbstowcs /
   wcstombs / mblen with the trivial 1:1 byte<->wide mapping
@@ -175,9 +191,9 @@ which runs correctly under MAME (apple2gs).
 
 - `scripts/benchCyclesPrecise.sh` measures per-call cycle counts
   via MAME's emulated time counter.  Eight benchmarks under
-  `benchmarks/`.  Current numbers: popcount 6888 cyc, bsearch
-  1108, memcmp 1569, strcpy 3580, dotProduct 4774, fib(10) 14152,
-  sumOfSquares 49104.  Speed is the optimization priority, not
+  `benchmarks/`.  Current numbers: popcount 4876 cyc, bsearch
+  938, memcmp 1330, strcpy 3325, dotProduct 4007, fib(10) 12958,
+  sumOfSquares 40920.  Speed is the optimization priority, not
   size.
 
 **Backend register allocation:**
@@ -243,22 +259,15 @@ for the common-case C / minimal-C++ workload.  Priority is speed
 
 **Speed wins queued, ranked by expected impact:**
 
-- **u16×u16 → u32 multiply path.**  sumOfSquares is 982 cyc/iter
-  bottlenecked by `__mulsi3` for what's effectively a 16×16
-  multiply (both inputs are zext from u16).  Adding a `__umulhi3`
-  libcall + SDAG hook to detect `MUL(zext(a), zext(b))` could
-  roughly halve the iteration cost.
-
-- **Fold `while (x != 0)` for i32 to `lda lo; ora hi; bne`.**
-  The combiner currently materializes a SETCC boolean and re-tests
-  it, generating ~10 redundant ops in every i32-iteration loop.
-  Hot in popcount, CRC, and any BigInt-style code.
-
 - **ptr32 pointer-increment overhead.**  `*p++` under ptr32 emits
   a full 32-bit `ADC` chain even when the high half is provably
-  unchanged.  strcpy and memcmp pay 30+ cycles per byte for what
-  should be 15-20.  Needs a peephole or SDAG combine for `i32 + 1`
-  with provably-no-carry-into-hi.
+  unchanged, and LSR rewrites `*p++` into base+offset (worse on
+  W65816).  strcpy/memcmp pay 30+ cycles per byte for what should
+  be 15-20.  Tried `-disable-lsr` (strcpy −10%, dotProduct +10%)
+  and TTI `isLSRCostLess` override (memcmp +22% — worse); both
+  too risky without per-loop heuristics.  Needs either a peephole
+  for `i32 + 1` with provably-no-carry-into-hi or per-loop LSR
+  override based on pointer-vs-array access pattern.
 
 - **Greedy regalloc retry.**  Currently blocked on an upstream
   LLVM `LiveRangeEdit::eliminateDeadDef` assertion when our

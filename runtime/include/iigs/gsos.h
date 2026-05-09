@@ -22,8 +22,10 @@
 //   $2012 Read
 //   $2013 Write
 //   $2014 Close
-//   $2026 GetEOF
-//   $2027 SetEOF
+//   $2016 SetMark
+//   $2017 GetMark
+//   $2018 SetEOF
+//   $2019 GetEOF
 //   $2029 Quit (special — no return)
 // See "GS/OS Reference" for the full ~50 calls and parm-block layouts.
 
@@ -72,6 +74,13 @@ typedef struct {
     unsigned long  eof;
 } EOFRecGS;
 
+// Class-1 SetMark/GetMark parm block — 32-bit position within file.
+typedef struct {
+    unsigned short pCount;       // 2
+    unsigned short refNum;
+    unsigned long  position;     // [in for SetMark, out for GetMark]
+} MarkRecGS;
+
 // Open / Read / Write / Close wrappers.  Each returns 0 on success or
 // a non-zero GS/OS error code (see gsos.h reference for codes).  The
 // parm block lives on the caller's stack; you set the input fields
@@ -86,6 +95,8 @@ extern unsigned short gsosWrite  (IORecGS     *p);
 extern unsigned short gsosClose  (RefNumRecGS *p);
 extern unsigned short gsosGetEOF (EOFRecGS    *p);
 extern unsigned short gsosSetEOF (EOFRecGS    *p);
+extern unsigned short gsosSetMark(MarkRecGS   *p);
+extern unsigned short gsosGetMark(MarkRecGS   *p);
 
 #ifdef __cplusplus
 }
