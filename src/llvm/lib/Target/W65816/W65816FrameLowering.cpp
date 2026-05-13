@@ -161,12 +161,36 @@ void W65816FrameLowering::emitPrologue(MachineFunction &MF,
       // `LDA/STA ($F6),Y` (bank-0 implicit, since the stack is always
       // bank 0).  A holds the new S right after TCS — store it before
       // restoring A from Y.
-      if (StackSize > 200) {
+      // Capture FP into $F6 when:
+      //  - frame > 200 bytes (8-bit `,S` disp can't reach far slots), OR
+      //  - function has VLAs (DYNAMIC_STACKALLOC shifts S, breaking
+      //    static-frame `,s` access).
+      if (StackSize > 200 || HasVLA) {
         MF.getInfo<W65816MachineFunctionInfo>()->setUsesDpFP(true);
         BuildMI(MBB, MBBI, DL, TII.get(W65816::STA_DP)).addImm(0xF6);
+        // Bank byte at $F8 = 0.  expandFarFI uses `LDA/STA [dp],Y`
+        // (long indirect Y, opcodes B7/97) which reads a 24-bit
+        // pointer at $F6/$F7/$F8 and ignores DBR.  Without this
+        // forced-bank-zero, callers that have switched DBR (e.g.
+        // for I/O register access via `pha;plb`) silently corrupt
+        // every FP-relative load and store in the callee.
+        // sha256_transform exposed this — its 246-byte frame uses
+        // FP-rel, and the test driver switched DBR to bank 2 for
+        // probe writes before invoking it.
+        BuildMI(MBB, MBBI, DL, TII.get(W65816::STZ_DP)).addImm(0xF8);
       }
       BuildMI(MBB, MBBI, DL, TII.get(W65816::TYA));
     }
+  }
+  // VLA function with no static frame (or PHA-only): still need FP.
+  if (HasVLA &&
+      !MF.getInfo<W65816MachineFunctionInfo>()->getUsesDpFP()) {
+    MF.getInfo<W65816MachineFunctionInfo>()->setUsesDpFP(true);
+    BuildMI(MBB, MBBI, DL, TII.get(W65816::TAY));
+    BuildMI(MBB, MBBI, DL, TII.get(W65816::TSC));
+    BuildMI(MBB, MBBI, DL, TII.get(W65816::STA_DP)).addImm(0xF6);
+    BuildMI(MBB, MBBI, DL, TII.get(W65816::STZ_DP)).addImm(0xF8);
+    BuildMI(MBB, MBBI, DL, TII.get(W65816::TYA));
   }
 }
 

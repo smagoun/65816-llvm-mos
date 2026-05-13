@@ -27,13 +27,17 @@ using namespace llvm;
 
 // Data layout for the 65816 lives in Triple::computeDataLayout via
 // patches/0005-target-data-layout-w65816.patch.  The string is:
-//   e      - little endian
-//   m:e    - ELF-style symbol mangling
-//   p:16:8 - 16-bit pointers, 8-bit stack alignment
-//   i16:16 - 16-bit integers aligned to 16 bits
-//   i32:16 - 32-bit integers aligned to 16 bits
-//   n8:16  - native integer widths
-//   S16    - 16-bit natural stack alignment
+//   e       - little endian
+//   m:e     - ELF-style symbol mangling
+//   p:32:16 - 32-bit pointers (lo16 + hi-bank), 16-bit alignment
+//   i16:16  - 16-bit integers aligned to 16 bits
+//   i32:16  - 32-bit integers aligned to 16 bits
+//   a:8     - alloca defaults to 1-byte alignment
+//   n8:16   - native integer widths
+//   S8      - 1-byte natural stack alignment.  JSL's 3-byte ret-addr
+//             push means SP is never reliably 2-aligned inside a
+//             callee; the older S16 caused SDAG to fold &buf[1] to
+//             buf | 1, which breaks for odd-aligned stack locals.
 
 extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void
 LLVMInitializeW65816Target() {
@@ -49,6 +53,9 @@ LLVMInitializeW65816Target() {
   initializeW65816PreSpillCrossCallPass(PR);
   initializeW65816SjLjFinalizePass(PR);
   initializeW65816LowerWide32Pass(PR);
+  initializeW65816I32IncFoldPass(PR);
+  initializeW65816ImgCalleeSavePass(PR);
+  initializeW65816NarrowI32MulPass(PR);
 
   // Default IndVarSimplify's exit-value rewriter to "never".  The
   // closed-form replacement frequently widens an i16 induction var
@@ -104,22 +111,21 @@ public:
   void addMachineSSAOptimization() override;
   void addISelPrepare() override;
 
-  // W65816's only 16-bit ALU register is A.  At -O1+ we use BASIC
-  // regalloc instead of greedy: greedy fails ("ran out of registers
-  // during register allocation") on functions with many cross-call
-  // Acc16 vregs (the "ok |= bit; helper(); ok |= bit;" pattern
-  // repeated across many if-blocks).  Basic regalloc handles that
-  // pattern cleanly, with negligible code-size overhead vs greedy
-  // (~0.7% on the bench suite).
+  // Greedy at -O1+; fast at -O0/optnone.  Greedy used to abort with
+  // "Def isn't really dead" inside LiveRangeEdit::eliminateDeadDef
+  // when InlineSpiller converted a redundant STAfi (Defs = [A]) into
+  // a KILL pseudo while only marking explicit defs dead — leaving the
+  // implicit-def $a live, then later trying to delete it.  Patched in
+  // tools/llvm-mos/llvm/lib/CodeGen/InlineSpiller.cpp to mark all defs
+  // (explicit + implicit) dead.  Bench wins after the switch:
+  // popcount −19.4%, strcpy −18.9%, memcmp −8.6%, bsearch −9.2%,
+  // fib(10) −2.6%.
   //
-  // At -O0 / optnone (Optimized=false) we use FAST: greedy/basic at
-  // -O0 leave spurious COPY pseudos that lower to STA dp / LDA dp
-  // pairs around modify-in-place ops (e.g. INA), miscompiling a + 1.
-  //
-  // TiedDefSpill (pre-RA) handles the tied-def-multi-use hazard for
-  // the sub-pattern that's frequent enough to matter at -O1+.
+  // At -O0 / optnone (Optimized=false) we use FAST: greedy at -O0
+  // left spurious COPY pseudos that lowered to STA dp / LDA dp pairs
+  // around modify-in-place ops (e.g. INA), miscompiling a + 1.
   FunctionPass *createTargetRegisterAllocator(bool Optimized) override {
-    return Optimized ? createBasicRegisterAllocator()
+    return Optimized ? createGreedyRegisterAllocator()
                      : createFastRegisterAllocator();
   }
 };
@@ -137,6 +143,11 @@ void W65816PassConfig::addISelPrepare() {
   // intrinsics our backend doesn't natively lower.  Must run BEFORE
   // the base ISelPrepare passes so isel sees the cleaned IR.
   addPass(createW65816SjLjFinalize());
+  // IR-level peephole: narrow `mul i32 X, Y` to a __umulhisi3 call
+  // when IR-level computeKnownBits proves the top 16 bits of both
+  // operands are zero.  Catches the sumSquares-style `(u32)i * i`
+  // pattern that SDAG-level analysis can't see across BB boundaries.
+  addPass(createW65816NarrowI32Mul());
   TargetPassConfig::addISelPrepare();
 }
 
@@ -148,6 +159,15 @@ void W65816PassConfig::addMachineSSAOptimization() {
   // Uses=[P] on Bxx (so MachineCSE sees the dep) and let the
   // pass run normally — that landed in W65816InstrInfo.td.
   TargetPassConfig::addMachineSSAOptimization();
+
+  // MachineBlockPlacement is now re-enabled.  Previously disabled
+  // because W65816InstrInfo::analyzeBranch returned unanalyzable
+  // unconditionally; we now decode the BRA / BRL / JMP_Abs uncond
+  // direct-branch case (see W65816InstrInfo::analyzeBranch) which is
+  // enough to satisfy MBP's fall-through assertion.  Conditional
+  // branches stay opaque on purpose: their condition is encoded in
+  // the OPCODE and the P-flag input must stay adjacent to a preceding
+  // CMP, which BranchFolder doesn't know to preserve.
 }
 
 void W65816PassConfig::addPreRegAlloc() {
@@ -175,6 +195,15 @@ void W65816PassConfig::addPreRegAlloc() {
 }
 
 void W65816PassConfig::addPostRegAlloc() {
+  // ImgCalleeSave runs FIRST so its STAfi/LDAfi pseudos go through the
+  // rest of the post-RA pipeline (SpillToX, StackSlotCleanup) normally.
+  // It detects IMG8..IMG15 usage post-regalloc and inserts prologue
+  // save + epilogue restore so those slots act as callee-saved at the
+  // asm level.  Fixes picol's `expr 1+2 == 4` bug: high-pressure
+  // recursive double fns use IMG8..IMG15 as scratch but, without this
+  // pass, expected them preserved across calls — and callees were
+  // happy to clobber them.  See W65816ImgCalleeSave.cpp.
+  addPass(createW65816ImgCalleeSave());
   // SpillToX converts STA/LDA pairs to TAX/TXA bridges; StackSlotCleanup
   // then deletes still-adjacent redundant spills.  A second SpillToX
   // invocation collapses any TAX/TXA pair left adjacent by cleanup
@@ -223,6 +252,16 @@ void W65816PassConfig::addPreEmitPass() {
   // Distance estimation now uses TII::getInstSizeInBytes so it's
   // byte-accurate; the 110-byte threshold leaves margin without
   // expanding short branches that would otherwise survive as Bxx.
+  // Detect i32 += 1 patterns (LDA/ADC #1/STA/LDA/ADCE #0/STA) and
+  // rewrite to a tighter LDA/INA/STA + INC_HI_IF_CARRY form that
+  // skips the hi half on the no-carry path.  Must run BEFORE
+  // BranchExpand so the inserted conditional skip's distances are
+  // covered by the branch-distance estimator.  Also before
+  // SepRepCleanup (which has the existing ADC #±1 → INA peephole)
+  // because we deliberately KEEP ADCi16imm 1 so this pass can match
+  // it; the subsequent SepRepCleanup will see only the residual
+  // (non-fold-eligible) ADCi16imm cases.
+  addPass(createW65816I32IncFold());
   addPass(createW65816BranchExpand());
   addPass(createW65816SepRepCleanup());
 }

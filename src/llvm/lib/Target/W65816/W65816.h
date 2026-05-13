@@ -116,6 +116,14 @@ FunctionPass *createW65816PreSpillCrossCall();
 // W65816SjLjFinalize.cpp.
 FunctionPass *createW65816SjLjFinalize();
 
+// IR pass: detect `mul i32 X, Y` where the top 16 bits of both X and Y
+// are provably zero (via IR-level computeKnownBits, which traces
+// through PHIs) and rewrite to a call to `__umulhisi3` (16x16 -> 32).
+// IR-level analysis catches cases SDAG can't, because IndVarSimplify
+// widens narrow loop counters to i32 before SDAG sees them, hiding the
+// zext that a SDAG-level combine would key off.  See W65816NarrowI32Mul.cpp.
+FunctionPass *createW65816NarrowI32Mul();
+
 // Pre-RA pass that lowers Wide32 register pairs into pairs of i16
 // vregs.  Without this, greedy/basic regalloc can't fit the pair-
 // pressure of i64-via-2-i32-via-Wide32 traffic in i64-heavy
@@ -125,9 +133,24 @@ FunctionPass *createW65816SjLjFinalize();
 // take 2 i16 ptr operands directly.
 FunctionPass *createW65816LowerWide32();
 
+// Pre-emit peephole: detect the post-PEI 6-instruction `i32 += 1`
+// pattern (LDA-ADCi16imm-STA-LDA-ADCEi16imm-STA on consecutive i16
+// stack-rel halves) and rewrite to LDA-INA-STA + INC_HI_IF_CARRY.
+// Saves ~13 cyc per pointer increment in the common no-carry path.
+// See W65816I32IncFold.cpp.
+FunctionPass *createW65816I32IncFold();
+
+// Post-RA, pre-PEI pass that emits prologue save + epilogue restore for
+// IMG8..IMG15 if the function uses them.  Makes IMG8..IMG15 behave as
+// callee-saved at the asm level without going through LLVM's CSR
+// mechanism (which would shift regalloc decisions and break other
+// tests).  See W65816ImgCalleeSave.cpp.
+FunctionPass *createW65816ImgCalleeSave();
+
 void initializeW65816AsmPrinterPass(PassRegistry &);
 void initializeW65816DAGToDAGISelLegacyPass(PassRegistry &);
 void initializeW65816StackSlotCleanupPass(PassRegistry &);
+void initializeW65816I32IncFoldPass(PassRegistry &);
 void initializeW65816SepRepCleanupPass(PassRegistry &);
 void initializeW65816BranchExpandPass(PassRegistry &);
 void initializeW65816TiedDefSpillPass(PassRegistry &);
@@ -138,6 +161,8 @@ void initializeW65816NegYIndYPass(PassRegistry &);
 void initializeW65816PreSpillCrossCallPass(PassRegistry &);
 void initializeW65816SjLjFinalizePass(PassRegistry &);
 void initializeW65816LowerWide32Pass(PassRegistry &);
+void initializeW65816ImgCalleeSavePass(PassRegistry &);
+void initializeW65816NarrowI32MulPass(PassRegistry &);
 
 } // namespace llvm
 

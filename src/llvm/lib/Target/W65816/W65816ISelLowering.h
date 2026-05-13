@@ -218,6 +218,11 @@ private:
   SDValue LowerI32Bin(SDValue Op, SelectionDAG &DAG) const;
   // i32 ConstantNode: split into two i16 constants and REG_SEQUENCE.
   SDValue LowerI32Constant(SDValue Op, SelectionDAG &DAG) const;
+  // i32 MUL: detect (zext i16 a) * (zext i16 b) — or operands with
+  // provably-zero high 16 bits — and emit __umulhisi3 (16x16 -> 32)
+  // instead of __mulsi3 (32x32 -> 32).  Cuts ~30% off the canonical
+  // sumSquares-style loop.
+  SDValue LowerMUL_I32(SDValue Op, SelectionDAG &DAG) const;
 };
 
 } // namespace llvm

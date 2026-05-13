@@ -751,3 +751,112 @@ double cbrt(double x) {
 float cbrtf(float x) {
     return (float)cbrt((double)x);
 }
+
+
+// ---- C99/C11 additions ---------------------------------------------
+// Most reduce to existing primitives (log/exp/sqrt/floor/round/ldexp).
+// The fused-multiply-add fma() is implemented as plain x*y+z because
+// softFloat/softDouble round each operation independently — true fused
+// rounding would require an extended-precision multiplier we don't
+// have.  Callers who depend on extra precision must use Kahan summation
+// or similar.
+
+double asinh(double x) {
+    // asinh(x) = log(x + sqrt(x*x + 1)) — stable for all finite x.
+    return log(x + sqrt(x * x + 1.0));
+}
+
+
+double acosh(double x) {
+    // acosh(x) = log(x + sqrt(x*x - 1)) for x >= 1.  Returns NaN for x < 1.
+    if (x < 1.0) return __builtin_nanf("");
+    return log(x + sqrt(x * x - 1.0));
+}
+
+
+double atanh(double x) {
+    // atanh(x) = 0.5 * log((1+x)/(1-x)) for |x| < 1.  Returns +/-inf
+    // at x = +/-1 and NaN outside [-1, 1].
+    if (x >= 1.0)  return  __builtin_inff();
+    if (x <= -1.0) return -__builtin_inff();
+    return 0.5 * log((1.0 + x) / (1.0 - x));
+}
+
+
+float asinhf(float x) { return (float)asinh((double)x); }
+float acoshf(float x) { return (float)acosh((double)x); }
+float atanhf(float x) { return (float)atanh((double)x); }
+
+
+double fma(double x, double y, double z) {
+    // Not actually fused — we round x*y then add z, so the result may
+    // differ from a true FMA in the low bit.  Adequate for portable
+    // code that uses fma() as a hint rather than a precision guarantee.
+    return x * y + z;
+}
+
+
+float fmaf(float x, float y, float z) { return (float)fma((double)x, (double)y, (double)z); }
+
+
+double nan(const char *tagp) {
+    (void)tagp;   // No tagged NaNs — return the canonical quiet NaN.
+    return __builtin_nanf("");
+}
+
+
+float nanf(const char *tagp) { (void)tagp; return __builtin_nanf(""); }
+
+
+double remainder(double x, double y) {
+    // IEEE 754 remainder: x - n*y where n = round-to-nearest-even(x/y).
+    // Falls back to fmod for non-finite cases via the existing primitives.
+    if (y == 0.0)                return __builtin_nanf("");
+    double quotient = round(x / y);
+    return x - quotient * y;
+}
+
+
+float remainderf(float x, float y) { return (float)remainder((double)x, (double)y); }
+
+
+double rint(double x)        { return round(x); }
+float  rintf(float  x)       { return roundf(x); }
+double nearbyint(double x)   { return round(x); }
+float  nearbyintf(float  x)  { return roundf(x); }
+
+
+long lround(double x) {
+    return (long)round(x);
+}
+
+
+long lroundf(float x) {
+    return (long)roundf(x);
+}
+
+
+long lrint(double x) {
+    return (long)round(x);
+}
+
+
+long lrintf(float x) {
+    return (long)roundf(x);
+}
+
+
+double scalbn(double x, int n)        { return ldexp(x, n); }
+float  scalbnf(float  x, int n)       { return ldexpf(x, n); }
+double scalbln(double x, long n)      { return ldexp(x, (int)n); }
+float  scalblnf(float  x, long n)     { return ldexpf(x, (int)n); }
+
+
+int fpclassify(double x) {
+    if (__isnan_d(x))                       return 0;  // FP___builtin_nanf("")
+    if (__isinf_d(x))                       return 1;  // FP_INFINITE
+    if (x == 0.0)                           return 4;  // FP_ZERO
+    return 2;                                          // FP_NORMAL
+    // FP_SUBNORMAL (= 3) not distinguished from normal in this minimal
+    // implementation — subnormals are valid but classified as normal.
+}

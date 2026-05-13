@@ -685,12 +685,42 @@ char *strerror(int err) {
     case 0:  return (char *)"Success";
     case 1:  return (char *)"Operation not permitted";
     case 2:  return (char *)"No such file or directory";
+    case 3:  return (char *)"No such process";
+    case 4:  return (char *)"Interrupted system call";
     case 5:  return (char *)"Input/output error";
+    case 6:  return (char *)"No such device or address";
+    case 7:  return (char *)"Argument list too long";
+    case 8:  return (char *)"Exec format error";
     case 9:  return (char *)"Bad file descriptor";
+    case 10: return (char *)"No child processes";
+    case 11: return (char *)"Resource temporarily unavailable";
     case 12: return (char *)"Out of memory";
     case 13: return (char *)"Permission denied";
+    case 14: return (char *)"Bad address";
+    case 16: return (char *)"Device or resource busy";
+    case 17: return (char *)"File exists";
+    case 18: return (char *)"Cross-device link";
+    case 19: return (char *)"No such device";
+    case 20: return (char *)"Not a directory";
+    case 21: return (char *)"Is a directory";
     case 22: return (char *)"Invalid argument";
+    case 23: return (char *)"Too many open files in system";
+    case 24: return (char *)"Too many open files";
+    case 25: return (char *)"Inappropriate I/O control operation";
+    case 26: return (char *)"Text file busy";
+    case 27: return (char *)"File too large";
     case 28: return (char *)"No space left on device";
+    case 29: return (char *)"Illegal seek";
+    case 30: return (char *)"Read-only file system";
+    case 31: return (char *)"Too many links";
+    case 32: return (char *)"Broken pipe";
+    case 33: return (char *)"Numerical argument out of domain";
+    case 34: return (char *)"Numerical result out of range";
+    case 36: return (char *)"File name too long";
+    case 38: return (char *)"Function not implemented";
+    case 39: return (char *)"Directory not empty";
+    case 40: return (char *)"Too many levels of symbolic links";
+    case 84: return (char *)"Invalid or incomplete multibyte or wide character";
     default: return (char *)"Unknown error";
     }
 }
@@ -1121,6 +1151,46 @@ int atexit(AtexitFn fn) {
     return 0;
 }
 
+// ---- C99 _Exit + C11 quick_exit / at_quick_exit ----
+//
+// _Exit terminates without invoking atexit handlers (unlike exit).
+// quick_exit terminates after invoking at_quick_exit handlers (a
+// separate chain from atexit).  We share the single-slot pattern
+// with atexit — single-shot handler, second registration fails.
+
+static AtexitFn __quickFn = (AtexitFn)0;
+
+void _Exit(int code) {
+    (void)code;
+    __asm__ volatile (".byte 0x00, 0x00");
+    while (1) {}  // unreachable
+}
+
+void quick_exit(int code) {
+    (void)code;
+    if (__quickFn) {
+        AtexitFn fn = __quickFn;
+        __quickFn = (AtexitFn)0;
+        fn();
+    }
+    __asm__ volatile (".byte 0x00, 0x00");
+    while (1) {}  // unreachable
+}
+
+int at_quick_exit(AtexitFn fn) {
+    if (__quickFn) return -1;
+    __quickFn = fn;
+    return 0;
+}
+
+// ---- getenv / system ----
+//
+// GS/OS has no environment.  getenv always returns NULL.  system
+// always returns 0 (no command shell available).  These exist to
+// keep portable code compiling.
+char *getenv(const char *name) { (void)name; return (char *)0; }
+int   system(const char *cmd)  { (void)cmd;  return 0;          }
+
 // ---- File I/O (memory-backed) ----
 //
 // Backed by mfsRegister'd entries.  Mode strings:
@@ -1467,6 +1537,52 @@ void rewind(FILE *stream) {
     stream->eof = 0;
     stream->err = 0;
 }
+
+// fgetpos / fsetpos — thin wrappers over ftell / fseek.  fpos_t holds
+// a single long (byte offset) on this target.
+int fgetpos(FILE *stream, long *pos) {
+    if (!stream || !pos) return -1;
+    long t = ftell(stream);
+    if (t < 0) return -1;
+    *pos = t;
+    return 0;
+}
+
+int fsetpos(FILE *stream, const long *pos) {
+    if (!stream || !pos) return -1;
+    return fseek(stream, *pos, 0 /* SEEK_SET */);
+}
+
+// setvbuf / setbuf — no-ops in our buffer-less model.  Return 0 to
+// indicate success; portable code that checks the return value will
+// keep working.
+int setvbuf(FILE *stream, char *buf, int mode, unsigned long size) {
+    (void)stream; (void)buf; (void)mode; (void)size;
+    return 0;
+}
+
+void setbuf(FILE *stream, char *buf) {
+    (void)stream; (void)buf;
+}
+
+// remove / rename — route through mfsUnregister for the memory-backed
+// FS.  Plain rename always fails since mfs entries are name-keyed and
+// we'd need a rename primitive we don't have.
+int mfsUnregister(const char *path);
+int remove(const char *path) {
+    if (!path) return -1;
+    return mfsUnregister(path);
+}
+
+int rename(const char *old, const char *neu) {
+    (void)old; (void)neu;
+    return -1;   // unsupported
+}
+
+// tmpfile / tmpnam — return NULL / 0 always.  We have no writable
+// temp storage by default.
+FILE *tmpfile(void) { return (FILE *)0; }
+char *tmpnam(char *s) { (void)s; return (char *)0; }
 
 // ---- locale.h stubs ----
 //

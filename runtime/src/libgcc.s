@@ -79,6 +79,53 @@ __mulhi3:
 	rtl
 
 ; --------------------------------------------------------------------
+; __umulhisi3 — unsigned 16x16 -> 32 multiply.  A = multiplier (16-bit),
+; (4,s) = multiplicand (16-bit).  Returns A:X = 32-bit product (A=lo,
+; X=hi).  Used by the i32-mul-of-zext-i16 DAG combine in the W65816
+; backend to avoid the full __mulsi3 (32x32 -> 32) call when the user
+; writes `(u32)a * b` with a/b as u16 (e.g. `unsigned long s += i*i;`).
+; ~16 iterations instead of 16-32 for the equivalent __mulsi3 fast path,
+; AND avoids zext/zero-fill overhead in arg setup.
+;
+; The accumulator and shifted multiplicand both need 32-bit space:
+;   $e0/$e1     multiplier (shifted right; tested for add)
+;   $e2..$e5    multiplicand (16-bit input, shifts up into the high
+;               half over the loop)
+;   $e6..$e9    32-bit product accumulator
+; --------------------------------------------------------------------
+	.globl __umulhisi3
+__umulhisi3:
+	sta	0xe0			; multiplier in $e0/$e1
+	lda	0x4, s
+	sta	0xe2			; multiplicand lo in $e2/$e3
+	stz	0xe4			; multiplicand hi (initially 0) in $e4/$e5
+	stz	0xe6			; product lo at $e6/$e7
+	stz	0xe8			; product hi at $e8/$e9
+.Lumulhisi_loop:
+	lda	0xe0
+	beq	.Lumulhisi_done
+	lsr	a
+	sta	0xe0
+	bcc	.Lumulhisi_skip
+	; Add 32-bit multiplicand to 32-bit product.
+	clc
+	lda	0xe6
+	adc	0xe2
+	sta	0xe6
+	lda	0xe8
+	adc	0xe4
+	sta	0xe8
+.Lumulhisi_skip:
+	; Shift 32-bit multiplicand left by 1.
+	asl	0xe2
+	rol	0xe4
+	bra	.Lumulhisi_loop
+.Lumulhisi_done:
+	ldx	0xe8
+	lda	0xe6
+	rtl
+
+; --------------------------------------------------------------------
 ; __ashlhi3 — A << (4,S) -> A.  Shift count is i16 but only the low 4
 ; bits are meaningful (counts >=16 are undefined behaviour in C).
 ; --------------------------------------------------------------------
@@ -335,7 +382,12 @@ __mulsi3:
 	bne	.Lmulsi_full
 	ldy	#0x10
 .Lmulsi_u16_loop:
-	; Test bit 0 of multiplier (lo word).
+	; Shift multiplier right; bit-out tested for add.  Bottom of loop
+	; checks multiplier==0 BEFORE the multiplicand shift, so on the
+	; iter that clears the multiplier we save 14 cyc of unused
+	; asl/rol on the multiplicand.  Combined with the early-exit
+	; saves ~30 cyc/call on small multipliers (1-50 range typical
+	; for sumOfSquares).
 	lda	0xe0
 	lsr	a
 	sta	0xe0
@@ -348,10 +400,13 @@ __mulsi3:
 	adc	0xe6
 	sta	0xea
 .Lmulsi_u16_noadd:
+	lda	0xe0
+	beq	.Lmulsi_done
 	asl	0xe4
 	rol	0xe6
 	dey
 	bne	.Lmulsi_u16_loop
+.Lmulsi_done:
 	ldx	0xea
 	lda	0xe8
 	rtl
@@ -372,21 +427,28 @@ __mulsi3:
 	adc	0xe6
 	sta	0xea
 .Lmulsi_noadd:
-	; Shift multiplicand left (32-bit, carry chain).
-	asl	0xe4
-	rol	0xe6
-	; Bring multiplier hi into multiplier lo's high bit.  Multiplier
-	; has been shifted lo>>1 already; we need to also put hi's lo bit
-	; into lo's hi bit and shift hi right.
+	; Stream multiplier hi's LSB into lo's MSB so subsequent iters
+	; test bits 16..31 via the same lo-bit test.
 	lsr	0xe2
 	bcc	.Lmulsi_no_borrow
-	; Carry from hi >> 1 needs to land in bit 15 of lo.  ORA #$8000.
 	lda	0xe0
 	ora	#0x8000
 	sta	0xe0
 .Lmulsi_no_borrow:
+	; Early exit: if BOTH halves of multiplier are 0, no more bits
+	; remain.  Saves the multiplicand shift on the terminating iter
+	; AND the rest of the loop on small multipliers.
+	lda	0xe0
+	bne	.Lmulsi_shift_mc
+	lda	0xe2
+	beq	.Lmulsi_full_done
+.Lmulsi_shift_mc:
+	; Shift multiplicand left for the next iter's potential add.
+	asl	0xe4
+	rol	0xe6
 	dey
 	bne	.Lmulsi_loop
+.Lmulsi_full_done:
 	; Result is in $e8 (lo) / $ea (hi).
 	ldx	0xea
 	lda	0xe8
@@ -476,7 +538,12 @@ __udivmodsi_core:
 	stz	0xe8
 	stz	0xea
 	stz	0xec
-	sta	0xee
+	stz	0xee                  ; was `sta 0xee` — A held b_hi at entry,
+	                              ; so for divisors > 0xFFFF (b_hi != 0)
+	                              ; the remainder started contaminated and
+	                              ; produced wrong quotients.  Bug masked
+	                              ; for b_hi==0 (e.g. /60, /1000) because
+	                              ; sta-of-zero == stz.  Caught by /86400.
 	ldy	#0x20
 .Lcoresi_loop:
 	; Shift numerator left through remainder.

@@ -40,6 +40,7 @@
 #include "W65816.h"
 #include "W65816InstrInfo.h"
 #include "W65816Subtarget.h"
+#include "llvm/ADT/SmallSet.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstr.h"
@@ -421,6 +422,397 @@ bool W65816SepRepCleanup::runOnMachineFunction(MachineFunction &MF) {
     // because its MCInst lowering is in W65816AsmPrinter (not in the
     // generic post-RA pseudo expander), so it's still in the MIR here.
     Changed |= foldImmAdcToInaDea(MBB, TII);
+
+    // PHI-copy hoist.
+    {
+      auto isStaLike = [](const MachineInstr &MI) {
+        unsigned O = MI.getOpcode();
+        return O == W65816::STA_StackRel || O == W65816::STZ_DP ||
+               O == W65816::STZ_Abs;
+      };
+      auto isLdaSR = [](const MachineInstr &MI) {
+        return MI.getOpcode() == W65816::LDA_StackRel;
+      };
+      auto isFlagPreservingMem = [&](const MachineInstr &MI) {
+        return isStaLike(MI) || isLdaSR(MI);
+      };
+      auto It = MBB.begin();
+      while (It != MBB.end()) {
+        if (It->getOpcode() != W65816::PHP) { ++It; continue; }
+        auto Php = It;
+        // Walk forward: collect LDA/STA pairs, stop at PLP.
+        auto Walker = std::next(Php);
+        SmallVector<MachineInstr *, 8> Block;
+        SmallSet<int64_t, 8> ReadSlots;
+        SmallSet<int64_t, 8> WriteSlots;
+        bool ok = true;
+        while (Walker != MBB.end()) {
+          if (Walker->isDebugInstr()) { ++Walker; continue; }
+          if (Walker->getOpcode() == W65816::PLP) break;
+          if (!isFlagPreservingMem(*Walker)) { ok = false; break; }
+          // Track slots so we can check the gap below.
+          if (Walker->getNumOperands() >= 1 && Walker->getOperand(0).isImm()) {
+            int64_t off = Walker->getOperand(0).getImm();
+            if (isLdaSR(*Walker)) ReadSlots.insert(off);
+            else WriteSlots.insert(off);
+          }
+          Block.push_back(&*Walker);
+          ++Walker;
+        }
+        if (!ok || Walker == MBB.end()) { ++It; continue; }
+        auto Plp = Walker;
+        // Trailing flag-preservers after PLP (STA/STZ only).
+        auto Tail = std::next(Plp);
+        SmallVector<MachineInstr *, 4> Trailing;
+        while (Tail != MBB.end()) {
+          if (Tail->isDebugInstr()) { ++Tail; continue; }
+          if (!isStaLike(*Tail)) break;
+          if (Tail->getNumOperands() >= 1 && Tail->getOperand(0).isImm()) {
+            WriteSlots.insert(Tail->getOperand(0).getImm());
+          }
+          Trailing.push_back(&*Tail);
+          ++Tail;
+        }
+        // Pair check: the wrap structure is a sequence of LDA-STA
+        // memory-to-memory PHI copies, where the FINAL STA may live
+        // outside the wrap (as Trailing) because STA doesn't clobber
+        // flags.  Count LDAs in Block vs total STAs (Block + Trailing).
+        // If they're not equal, some LDA's $a-output is a register-
+        // live-out PHI value (consumed by a back-edge successor's
+        // first STA, e.g. the vararg `sta 0x5, s` pattern).  Hoisting
+        // it earlier would lose the value.
+        unsigned NLda = 0, NSta = 0;
+        for (MachineInstr *MI : Block) {
+          if (isLdaSR(*MI)) ++NLda;
+          else if (isStaLike(*MI)) ++NSta;
+        }
+        NSta += Trailing.size();
+        if (NLda != NSta) { ++It; continue; }
+        // Walk backward from PHP to find the hoist insertion point.
+        // The hoisted block clobbers $a and $p (LDA writes both).
+        // Skip insts that USE $a (consumer of an earlier $a producer)
+        // or that DEFINE $p (flag-setter — its $p output will be
+        // re-established by the same flag-setter).  Stop at a pure A
+        // producer (defines $a, doesn't use $a).
+        //
+        // Also bail if any in-gap inst writes a slot we read or reads
+        // a slot we write (in-gap reads of our writes would observe
+        // a stale value after hoist; in-gap writes to our reads would
+        // produce a different value if hoisted before).
+        auto Back = Php;
+        if (Back == MBB.begin()) { ++It; continue; }
+        --Back;
+        bool gapOK = true;
+        while (true) {
+          while (Back != MBB.begin() && Back->isDebugInstr()) --Back;
+          if (Back->isDebugInstr()) { gapOK = false; break; }
+          // Slot conflict check.
+          unsigned BO = Back->getOpcode();
+          if ((BO == W65816::STA_StackRel || BO == W65816::STZ_DP ||
+               BO == W65816::STZ_Abs) &&
+              Back->getNumOperands() >= 1 && Back->getOperand(0).isImm()) {
+            int64_t off = Back->getOperand(0).getImm();
+            if (ReadSlots.count(off)) { gapOK = false; break; }
+          }
+          if (BO == W65816::LDA_StackRel &&
+              Back->getNumOperands() >= 1 && Back->getOperand(0).isImm()) {
+            int64_t off = Back->getOperand(0).getImm();
+            if (WriteSlots.count(off)) { gapOK = false; break; }
+          }
+          // Bail on call / branch / asm.
+          if (Back->isCall() || Back->isBranch() ||
+              Back->isReturn() || Back->isInlineAsm()) {
+            gapOK = false; break;
+          }
+          bool usesA = false;
+          bool defsA = false;
+          for (const MachineOperand &MO : Back->operands()) {
+            if (MO.isReg() && MO.getReg() == W65816::A) {
+              if (MO.isUse()) usesA = true;
+              if (MO.isDef()) defsA = true;
+            }
+          }
+          if (defsA && !usesA) break;  // Pure A producer found.
+          if (Back == MBB.begin()) { gapOK = false; break; }
+          --Back;
+        }
+        if (!gapOK) { ++It; continue; }
+        // Hoist: move Block and Trailing to before Back.  Undo the
+        // +1 stack-rel bump on Block's in-wrap memory ops; Trailing
+        // stays AS-IS (it was already outside the wrap and never
+        // bumped).
+        for (MachineInstr *MI : Block) {
+          // All ops in Block matched isFlagPreservingMem, so they're
+          // LDA_StackRel/STA_StackRel/STZ_DP/STZ_Abs.  LDA_StackRel
+          // and STA_StackRel use operand 0 as the disp; that's the
+          // bumped one.  STZ_DP/STZ_Abs aren't stack-rel — no bump.
+          unsigned MOpc = MI->getOpcode();
+          if (MOpc == W65816::LDA_StackRel || MOpc == W65816::STA_StackRel) {
+            if (MI->getNumOperands() >= 1 && MI->getOperand(0).isImm()) {
+              int64_t v = MI->getOperand(0).getImm();
+              MI->getOperand(0).setImm(v - 1);
+            }
+          }
+          MI->removeFromParent();
+          MBB.insert(Back, MI);
+        }
+        for (MachineInstr *MI : Trailing) {
+          MI->removeFromParent();
+          MBB.insert(Back, MI);
+        }
+        Php->eraseFromParent();
+        Plp->eraseFromParent();
+        Changed = true;
+        // Restart iteration from the beginning since we mutated.
+        It = MBB.begin();
+      }
+    }
+
+    // i32 += i32 store-bypass.  Regalloc materializes the call result
+    // (A=lo, X=hi) into Wide32 spill slots before the add, then reads
+    // them back — emitting 4 instructions of redundant store/reload:
+    //
+    //   STA_StackRel slotA   ; A (mul.lo) -> slotA
+    //   TXA                  ; A = X = mul.hi
+    //   STA_StackRel slotB   ; mul.hi -> slotB
+    //   LDA_StackRel slotA   ; reload mul.lo  <-- redundant
+    //   CLC
+    //   ADC_StackRel slotC   ; mul.lo + total.lo
+    //   STA_StackRel slotA   ; sum-lo
+    //   LDA_StackRel slotB   ; reload mul.hi  <-- redundant
+    //   ADC_StackRel slotD   ; mul.hi + total.hi + C
+    //   STA_StackRel slotB   ; sum-hi
+    //
+    // Reorder to do the lo-add directly off A and the hi-add directly
+    // off X (via TXA preserving carry):
+    //
+    //   CLC
+    //   ADC_StackRel slotC   ; A = mul.lo + total.lo
+    //   STA_StackRel slotA   ; sum-lo
+    //   TXA                  ; A = X = mul.hi (C preserved)
+    //   ADC_StackRel slotD   ; A = mul.hi + total.hi + C
+    //   STA_StackRel slotB   ; sum-hi
+    //
+    // 10 -> 6 inst.  Saves 4 inst / ~13 cyc per i32-add-of-call-result
+    // site.  Hits the sumOfSquares loop and any total += __umulhisi3
+    // pattern.
+    {
+      auto isStaSR = [](MachineInstr &MI, int64_t *off) {
+        if (MI.getOpcode() != W65816::STA_StackRel) return false;
+        if (MI.getNumOperands() < 1 || !MI.getOperand(0).isImm()) return false;
+        if (off) *off = MI.getOperand(0).getImm();
+        return true;
+      };
+      auto isLdaSR = [](MachineInstr &MI, int64_t *off) {
+        if (MI.getOpcode() != W65816::LDA_StackRel) return false;
+        if (MI.getNumOperands() < 1 || !MI.getOperand(0).isImm()) return false;
+        if (off) *off = MI.getOperand(0).getImm();
+        return true;
+      };
+      auto isAdcSR = [](MachineInstr &MI, int64_t *off) {
+        if (MI.getOpcode() != W65816::ADC_StackRel) return false;
+        if (MI.getNumOperands() < 1 || !MI.getOperand(0).isImm()) return false;
+        if (off) *off = MI.getOperand(0).getImm();
+        return true;
+      };
+      auto It = MBB.begin();
+      while (It != MBB.end()) {
+        auto Cur = It;
+        int64_t slotA = 0, slotB = 0, slotC = 0, slotD = 0;
+        // Step 1: STA_StackRel slotA
+        if (!isStaSR(*Cur, &slotA)) { ++It; continue; }
+        auto P2 = std::next(Cur);
+        while (P2 != MBB.end() && P2->isDebugInstr()) ++P2;
+        if (P2 == MBB.end() || P2->getOpcode() != W65816::TXA) { ++It; continue; }
+        auto P3 = std::next(P2);
+        while (P3 != MBB.end() && P3->isDebugInstr()) ++P3;
+        if (P3 == MBB.end() || !isStaSR(*P3, &slotB)) { ++It; continue; }
+        if (slotA == slotB) { ++It; continue; }
+        auto P4 = std::next(P3);
+        while (P4 != MBB.end() && P4->isDebugInstr()) ++P4;
+        int64_t lreloadA = 0;
+        if (P4 == MBB.end() || !isLdaSR(*P4, &lreloadA) || lreloadA != slotA) {
+          ++It; continue;
+        }
+        auto P5 = std::next(P4);
+        while (P5 != MBB.end() && P5->isDebugInstr()) ++P5;
+        if (P5 == MBB.end() || P5->getOpcode() != W65816::CLC) {
+          ++It; continue;
+        }
+        auto P6 = std::next(P5);
+        while (P6 != MBB.end() && P6->isDebugInstr()) ++P6;
+        if (P6 == MBB.end() || !isAdcSR(*P6, &slotC)) { ++It; continue; }
+        auto P7 = std::next(P6);
+        while (P7 != MBB.end() && P7->isDebugInstr()) ++P7;
+        int64_t outA = 0;
+        if (P7 == MBB.end() || !isStaSR(*P7, &outA) || outA != slotA) {
+          ++It; continue;
+        }
+        auto P8 = std::next(P7);
+        while (P8 != MBB.end() && P8->isDebugInstr()) ++P8;
+        int64_t lreloadB = 0;
+        if (P8 == MBB.end() || !isLdaSR(*P8, &lreloadB) || lreloadB != slotB) {
+          ++It; continue;
+        }
+        auto P9 = std::next(P8);
+        while (P9 != MBB.end() && P9->isDebugInstr()) ++P9;
+        if (P9 == MBB.end() || !isAdcSR(*P9, &slotD)) { ++It; continue; }
+        auto P10 = std::next(P9);
+        while (P10 != MBB.end() && P10->isDebugInstr()) ++P10;
+        int64_t outB = 0;
+        if (P10 == MBB.end() || !isStaSR(*P10, &outB) || outB != slotB) {
+          ++It; continue;
+        }
+        // All 10 matched.  slotA != slotB already.  Also require all
+        // four slots distinct.  (slotC/slotD are the total.lo/hi read
+        // addresses; in the canonical case slotC != slotA and slotD !=
+        // slotB; without this the rewrite would re-read its own output.)
+        if (slotC == slotA || slotD == slotB ||
+            slotC == slotD) {
+          ++It; continue;
+        }
+        // Rewrite: emit CLC ; ADC slotC ; STA slotA ; TXA ; ADC slotD ;
+        // STA slotB before P1, then erase steps 1-10.
+        DebugLoc DL = Cur->getDebugLoc();
+        BuildMI(MBB, Cur, DL, TII.get(W65816::CLC));
+        BuildMI(MBB, Cur, DL, TII.get(W65816::ADC_StackRel))
+            .addImm(slotC);
+        BuildMI(MBB, Cur, DL, TII.get(W65816::STA_StackRel))
+            .addImm(slotA);
+        BuildMI(MBB, Cur, DL, TII.get(W65816::TXA));
+        BuildMI(MBB, Cur, DL, TII.get(W65816::ADC_StackRel))
+            .addImm(slotD);
+        BuildMI(MBB, Cur, DL, TII.get(W65816::STA_StackRel))
+            .addImm(slotB);
+        // Advance It past the matched pattern before erasing (so we
+        // don't iterate through deleted insts).
+        It = std::next(P10);
+        // Erase the 10 originals.
+        Cur->eraseFromParent(); P2->eraseFromParent();
+        P3->eraseFromParent();  P4->eraseFromParent();
+        P5->eraseFromParent();  P6->eraseFromParent();
+        P7->eraseFromParent();  P8->eraseFromParent();
+        P9->eraseFromParent();  P10->eraseFromParent();
+        Changed = true;
+      }
+    }
+
+    // Dead TAX / TXA elimination.  STAfi declares `Defs = [A]` as a
+    // safe over-approximation (eliminateFrameIndex emits a PHA-bracketed
+    // sequence when the source is IMG-class).  Regalloc honors that by
+    // inserting `TAX ; ...STAfi... ; TXA` brackets around STAfi that
+    // SOURCES from A — but in the A-source path A is preserved.  The
+    // TXA's output gets clobbered immediately by the next LDA*, so the
+    // TXA is dead; once TXA is gone, the TAX's X-value has no consumer
+    // and is dead too.  This pattern recurs once per i32-spill site.
+    //
+    // Conservative: only elide TXA if the IMMEDIATE next non-debug
+    // instruction defines $a (and doesn't read $a or N/Z first).  No
+    // intervening flag-readers between TXA and the A-define is then
+    // guaranteed.  Same logic for TYA.
+    //
+    // For TAX: elide if no instruction between TAX and the next $x def
+    // reads $x (and we can prove the original X had no live consumer).
+    // Done as a fixed-point: keep iterating until no change.
+    auto definesReg = [](const MachineInstr &MI, unsigned Reg) -> bool {
+      for (const MachineOperand &MO : MI.operands()) {
+        if (MO.isReg() && MO.getReg() == Reg && MO.isDef())
+          return true;
+      }
+      return false;
+    };
+    auto readsReg = [](const MachineInstr &MI, unsigned Reg) -> bool {
+      for (const MachineOperand &MO : MI.operands()) {
+        if (MO.isReg() && MO.getReg() == Reg && MO.isUse())
+          return true;
+      }
+      return false;
+    };
+    bool again2 = true;
+    while (again2) {
+      again2 = false;
+      // Pass A: dead TXA / TYA
+      for (auto It = MBB.begin(); It != MBB.end(); ) {
+        unsigned O = It->getOpcode();
+        if (O != W65816::TXA && O != W65816::TYA) { ++It; continue; }
+        auto Next = std::next(It);
+        while (Next != MBB.end() && Next->isDebugInstr()) ++Next;
+        if (Next == MBB.end()) { ++It; continue; }
+        // Next must define $a unconditionally, and must not read $a
+        // (since we're about to discard the TXA-defined A) and must
+        // not be a call / branch / inline asm (which conservatively
+        // read $a).
+        if (Next->isCall() || Next->isBranch() ||
+            Next->isReturn() || Next->isInlineAsm()) {
+          ++It; continue;
+        }
+        if (!definesReg(*Next, W65816::A)) { ++It; continue; }
+        if (readsReg(*Next, W65816::A))   { ++It; continue; }
+        // P (flags) liveness: TXA/TYA set N/Z.  If Next reads P, we'd
+        // be discarding the flags it expects.  Bxx and friends read P.
+        // Conservative: also require Next does not read $p.
+        if (readsReg(*Next, W65816::P))   { ++It; continue; }
+        auto Dead = It++;
+        Dead->eraseFromParent();
+        Changed = true;
+        again2 = true;
+      }
+      // Pass B: dead TAX / TAY
+      for (auto It = MBB.begin(); It != MBB.end(); ) {
+        unsigned O = It->getOpcode();
+        unsigned Target;
+        if      (O == W65816::TAX) Target = W65816::X;
+        else if (O == W65816::TAY) Target = W65816::Y;
+        else { ++It; continue; }
+        // Walk forward.  TAX/TAY is dead if every use of Target is
+        // preceded by a redefinition of Target (and the in-MBB region
+        // between has no flag-reader that consumes TAX's N/Z).  At MBB
+        // end, check successor live-ins: if none has Target as live-in
+        // it's also dead.
+        //
+        // Flag liveness: TAX defines $p (N/Z).  A later $p-reader only
+        // consumes TAX's flags if no intervening instruction REDEFINES
+        // $p in the gap.  Track `pRedef` to allow common patterns like
+        // `TAX ; CLC ; ADC ; ...` where ADC reads $p but the $p it
+        // reads is the freshly-CLC'd carry, not TAX's N/Z.
+        auto Walker = std::next(It);
+        bool deadIt = false;
+        bool bailed = false;
+        bool pRedef = false;
+        while (Walker != MBB.end()) {
+          if (Walker->isDebugInstr()) { ++Walker; continue; }
+          if (Walker->isCall() || Walker->isInlineAsm()) {
+            bailed = true; break;
+          }
+          // Branch / return: stop walking; rely on successor live-ins.
+          if (Walker->isBranch() || Walker->isReturn()) break;
+          if (readsReg(*Walker, Target)) { bailed = true; break; }
+          if (readsReg(*Walker, W65816::P) && !pRedef) {
+            bailed = true; break;
+          }
+          if (definesReg(*Walker, W65816::P)) pRedef = true;
+          if (definesReg(*Walker, Target)) { deadIt = true; break; }
+          ++Walker;
+        }
+        if (bailed) { ++It; continue; }
+        if (!deadIt) {
+          // Fell through to MBB end / branch.  Check successor live-ins.
+          bool liveOut = false;
+          for (MachineBasicBlock *Succ : MBB.successors()) {
+            if (Succ->isLiveIn(Target)) { liveOut = true; break; }
+          }
+          // Return blocks: $a and $x are the i32 return-value convention.
+          // RTL doesn't model these as Uses, but they ARE live at the
+          // return.  Be conservative — don't elide TAX/TAY before a return.
+          if (!MBB.empty() && MBB.back().isReturn()) liveOut = true;
+          if (liveOut) { ++It; continue; }
+        }
+        auto Dead = It++;
+        Dead->eraseFromParent();
+        Changed = true;
+        again2 = true;
+      }
+    }
 
     // Third peephole: drop `LDY_Imm16 K` when Y already holds K from
     // an earlier LDY in the same MBB and no intervening MI clobbered

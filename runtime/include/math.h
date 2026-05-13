@@ -104,6 +104,50 @@ double cosh    (double x);
 float  coshf   (float  x);
 double tanh    (double x);
 float  tanhf   (float  x);
+double asinh   (double x);
+float  asinhf  (float  x);
+double acosh   (double x);
+float  acoshf  (float  x);
+double atanh   (double x);
+float  atanhf  (float  x);
+
+// ---- Fused multiply-add (not actually fused — rounds at each step) -
+double fma  (double x, double y, double z);
+float  fmaf (float  x, float  y, float  z);
+
+// ---- NaN payload helpers (tagp ignored — returns canonical NaN) ----
+double nan (const char *tagp);
+float  nanf(const char *tagp);
+
+// ---- IEEE 754 remainder -------------------------------------------
+double remainder  (double x, double y);
+float  remainderf (float  x, float  y);
+
+// ---- Round to floating-point integer ------------------------------
+double rint        (double x);
+float  rintf       (float  x);
+double nearbyint   (double x);
+float  nearbyintf  (float  x);
+
+// ---- Round to integer ----------------------------------------------
+long lround  (double x);
+long lroundf (float  x);
+long lrint   (double x);
+long lrintf  (float  x);
+
+// ---- Scaling -------------------------------------------------------
+double scalbn  (double x, int  n);
+float  scalbnf (float  x, int  n);
+double scalbln (double x, long n);
+float  scalblnf(float  x, long n);
+
+// ---- Classification ------------------------------------------------
+#define FP_NAN       0
+#define FP_INFINITE  1
+#define FP_NORMAL    2
+#define FP_SUBNORMAL 3
+#define FP_ZERO      4
+int fpclassify(double x);
 
 // ---- Common constants -----------------------------------------------
 // (Not in C99 strict, but defined by glibc/BSD math.h and widely used.)

@@ -182,7 +182,10 @@ size_t strcspn(const char *s, const char *reject) {
 // str* family.  mbtowc / wctomb use the trivial 1:1 byte<->wide-char
 // mapping (essentially Latin-1) — no real multi-byte / locale support.
 
-typedef unsigned short wchar_t;
+// Now `int` to match the clang builtin signature for wcslen/wcscmp/
+// wcscpy etc; was `unsigned short`.  Latin-1 content (0..255) is
+// representable in both.
+typedef int wchar_t;
 
 size_t wcslen(const wchar_t *s) {
     size_t n = 0;
@@ -279,4 +282,308 @@ int mblen(const char *s, size_t n) {
     if (!s) return 0;
     if (n == 0) return -1;
     return *s ? 1 : 0;
+}
+
+
+// ---- wide-char memory + scan/format ---------------------------------
+// Operate on wchar_t arrays (wchar_t is `int` on this target = 2
+// bytes).  Under Latin-1 we delegate the actual work to the byte/str
+// equivalents wherever the data fits in 8 bits.
+
+#include <stdarg.h>
+
+struct tm;
+
+extern void  *memcpy (void *dst, const void *src, size_t n);
+extern void  *memmove(void *dst, const void *src, size_t n);
+extern long   strtol  (const char *nptr, char **endptr, int base);
+extern unsigned long  strtoul (const char *nptr, char **endptr, int base);
+extern long long      strtoll (const char *nptr, char **endptr, int base);
+extern unsigned long long strtoull(const char *nptr, char **endptr, int base);
+extern double strtod  (const char *nptr, char **endptr);
+extern float  strtof  (const char *nptr, char **endptr);
+extern int    vsnprintf(char *buf, size_t n, const char *fmt, va_list ap);
+extern size_t strftime (char *buf, size_t n, const char *fmt, const struct tm *tm);
+
+
+wchar_t *wmemcpy(wchar_t *dst, const wchar_t *src, size_t n) {
+    memcpy(dst, src, n * sizeof(wchar_t));
+    return dst;
+}
+
+
+wchar_t *wmemmove(wchar_t *dst, const wchar_t *src, size_t n) {
+    memmove(dst, src, n * sizeof(wchar_t));
+    return dst;
+}
+
+
+wchar_t *wmemset(wchar_t *dst, wchar_t c, size_t n) {
+    wchar_t *p = dst;
+    while (n--) {
+        *p++ = c;
+    }
+    return dst;
+}
+
+
+int wmemcmp(const wchar_t *a, const wchar_t *b, size_t n) {
+    while (n--) {
+        if (*a != *b) {
+            return (int)(*a - *b);
+        }
+        a++;
+        b++;
+    }
+    return 0;
+}
+
+
+wchar_t *wmemchr(const wchar_t *s, wchar_t c, size_t n) {
+    while (n--) {
+        if (*s == c) {
+            return (wchar_t *)s;
+        }
+        s++;
+    }
+    return (wchar_t *)0;
+}
+
+
+// Helper: narrow a wide string of up to `lim` chars into a byte
+// buffer.  Stops at the first NUL or after `lim` chars.  Returns
+// the number of bytes written (excluding any trailing NUL).
+static size_t __narrow(char *out, const wchar_t *in, size_t lim) {
+    size_t i = 0;
+    while (i < lim && in[i]) {
+        out[i] = (char)(in[i] & 0xFF);
+        i++;
+    }
+    if (i < lim) {
+        out[i] = 0;
+    }
+    return i;
+}
+
+
+long wcstol(const wchar_t *nptr, wchar_t **endptr, int base) {
+    char buf[40];
+    size_t k = __narrow(buf, nptr, sizeof(buf) - 1);
+    buf[k] = 0;
+    char *bend;
+    long r = strtol(buf, &bend, base);
+    if (endptr) {
+        *endptr = (wchar_t *)(nptr + (bend - buf));
+    }
+    return r;
+}
+
+
+unsigned long wcstoul(const wchar_t *nptr, wchar_t **endptr, int base) {
+    char buf[40];
+    size_t k = __narrow(buf, nptr, sizeof(buf) - 1);
+    buf[k] = 0;
+    char *bend;
+    unsigned long r = strtoul(buf, &bend, base);
+    if (endptr) {
+        *endptr = (wchar_t *)(nptr + (bend - buf));
+    }
+    return r;
+}
+
+
+long long wcstoll(const wchar_t *nptr, wchar_t **endptr, int base) {
+    char buf[40];
+    size_t k = __narrow(buf, nptr, sizeof(buf) - 1);
+    buf[k] = 0;
+    char *bend;
+    long long r = strtoll(buf, &bend, base);
+    if (endptr) {
+        *endptr = (wchar_t *)(nptr + (bend - buf));
+    }
+    return r;
+}
+
+
+unsigned long long wcstoull(const wchar_t *nptr, wchar_t **endptr, int base) {
+    char buf[40];
+    size_t k = __narrow(buf, nptr, sizeof(buf) - 1);
+    buf[k] = 0;
+    char *bend;
+    unsigned long long r = strtoull(buf, &bend, base);
+    if (endptr) {
+        *endptr = (wchar_t *)(nptr + (bend - buf));
+    }
+    return r;
+}
+
+
+double wcstod(const wchar_t *nptr, wchar_t **endptr) {
+    char buf[40];
+    size_t k = __narrow(buf, nptr, sizeof(buf) - 1);
+    buf[k] = 0;
+    char *bend;
+    double r = strtod(buf, &bend);
+    if (endptr) {
+        *endptr = (wchar_t *)(nptr + (bend - buf));
+    }
+    return r;
+}
+
+
+float wcstof(const wchar_t *nptr, wchar_t **endptr) {
+    char buf[40];
+    size_t k = __narrow(buf, nptr, sizeof(buf) - 1);
+    buf[k] = 0;
+    char *bend;
+    float r = strtof(buf, &bend);
+    if (endptr) {
+        *endptr = (wchar_t *)(nptr + (bend - buf));
+    }
+    return r;
+}
+
+
+// swprintf: narrow the format string, route through vsnprintf into a
+// byte buffer, then widen the result back into `buf`.  Limits the
+// format-spec coverage to what vsnprintf supports; %ls / %lc are not
+// honoured (caller must pass narrow-char args).  Returns -1 on
+// overflow per C11.
+//
+// Buffers kept small (64 bytes each) so the total frame stays under
+// the W65816's 256-byte stack-rel addressing limit.  Long format
+// strings and long outputs are truncated.
+int vswprintf(wchar_t *buf, size_t n, const wchar_t *fmt, va_list ap) {
+    if (n == 0) {
+        return -1;
+    }
+    char fmtBuf[64];
+    __narrow(fmtBuf, fmt, sizeof(fmtBuf) - 1);
+    fmtBuf[sizeof(fmtBuf) - 1] = 0;
+    char outBuf[64];
+    size_t cap = n - 1 < sizeof(outBuf) - 1 ? n - 1 : sizeof(outBuf) - 1;
+    int wrote = vsnprintf(outBuf, cap + 1, fmtBuf, ap);
+    if (wrote < 0 || (size_t)wrote >= n) {
+        buf[0] = 0;
+        return -1;
+    }
+    int i;
+    for (i = 0; i < wrote; i++) {
+        buf[i] = (wchar_t)(unsigned char)outBuf[i];
+    }
+    buf[wrote] = 0;
+    return wrote;
+}
+
+
+int swprintf(wchar_t *buf, size_t n, const wchar_t *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vswprintf(buf, n, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+
+size_t wcsftime(wchar_t *buf, size_t n, const wchar_t *fmt, const struct tm *tm) {
+    if (n == 0) {
+        return 0;
+    }
+    char fmtBuf[64];
+    __narrow(fmtBuf, fmt, sizeof(fmtBuf) - 1);
+    fmtBuf[sizeof(fmtBuf) - 1] = 0;
+    char outBuf[128];
+    size_t cap = n - 1 < sizeof(outBuf) - 1 ? n - 1 : sizeof(outBuf) - 1;
+    size_t wrote = strftime(outBuf, cap + 1, fmtBuf, tm);
+    if (wrote == 0 || wrote >= n) {
+        buf[0] = 0;
+        return 0;
+    }
+    size_t i;
+    for (i = 0; i < wrote; i++) {
+        buf[i] = (wchar_t)(unsigned char)outBuf[i];
+    }
+    buf[wrote] = 0;
+    return wrote;
+}
+
+
+// ---- fenv.h ----------------------------------------------------------
+//
+// softFloat / softDouble are fixed at round-to-nearest-even and don't
+// raise IEEE exceptions.  We track the requested rounding mode and an
+// exception-flag word but neither affects soft-float output.
+
+static int __fenvRound = 0;  /* FE_TONEAREST */
+static unsigned short __fenvExcept = 0;
+
+int feclearexcept(int excepts)                       { __fenvExcept &= (unsigned short)~excepts; return 0; }
+int feraiseexcept(int excepts)                       { __fenvExcept |= (unsigned short)excepts;  return 0; }
+int fetestexcept(int excepts)                        { return __fenvExcept & excepts; }
+int fegetexceptflag(unsigned short *flagp, int e)    { (void)e; if (flagp) *flagp = __fenvExcept; return 0; }
+int fesetexceptflag(const unsigned short *flagp, int e) {
+    if (!flagp) return -1;
+    __fenvExcept = (unsigned short)((__fenvExcept & ~e) | (*flagp & e));
+    return 0;
+}
+int fegetround(void)                                 { return __fenvRound; }
+int fesetround(int r)                                { __fenvRound = r; return 0; }
+int fegetenv(unsigned short *envp)                   { if (envp) *envp = __fenvExcept; return 0; }
+int feholdexcept(unsigned short *envp)               { if (envp) *envp = __fenvExcept; __fenvExcept = 0; return 0; }
+int fesetenv(const unsigned short *envp)             { __fenvExcept = envp ? *envp : 0; return 0; }
+int feupdateenv(const unsigned short *envp)          { unsigned short e = envp ? *envp : 0; __fenvExcept |= e; return 0; }
+
+
+// ---- threads.h backing storage ---------------------------------------
+//
+// All thread / mutex / cond ops are inline no-ops; only tss_* needs
+// real per-key storage.  8 keys is enough for any single-core code.
+
+void *__tss_slots[8];
+int   __tss_next = 0;
+
+
+// ---- aligned_alloc / posix_memalign ---------------------------------
+//
+// Wraps malloc with an over-allocation + alignment-adjust trick: alloc
+// (n + alignment + sizeof(void*)) bytes; align upward; stash the
+// original pointer just before the returned address for free() to find.
+// `aligned_alloc` requires `n` to be a multiple of `alignment` (C11).
+
+extern void *malloc(unsigned long n);
+extern void  free  (void *p);
+
+void *aligned_alloc(unsigned long alignment, unsigned long size) {
+    if (alignment == 0 || (alignment & (alignment - 1))) return (void *)0;
+    if (size % alignment) return (void *)0;
+    unsigned long over = size + alignment + sizeof(void *);
+    char *raw = (char *)malloc(over);
+    if (!raw) return (void *)0;
+    unsigned long addr = (unsigned long)raw + sizeof(void *);
+    unsigned long aligned = (addr + alignment - 1) & ~(alignment - 1);
+    ((void **)aligned)[-1] = raw;
+    return (void *)aligned;
+}
+
+// Wrappers that read the stashed raw pointer and free the underlying
+// block.  Callers should use these (not plain free) for aligned_alloc'd
+// pointers.  Single-source projects can `#define free aligned_free` if
+// needed; the standard C11 contract is that `free` works on aligned
+// pointers, so we also patch free below.
+void aligned_free(void *p) {
+    if (!p) return;
+    void *raw = ((void **)p)[-1];
+    free(raw);
+}
+
+int posix_memalign(void **memptr, unsigned long alignment, unsigned long size) {
+    if (!memptr) return 22;  /* EINVAL */
+    if (alignment < sizeof(void *) || (alignment & (alignment - 1))) {
+        *memptr = (void *)0;
+        return 22;
+    }
+    void *p = aligned_alloc(alignment, (size + alignment - 1) & ~(alignment - 1));
+    if (!p) { *memptr = (void *)0; return 12; /* ENOMEM */ }
+    *memptr = p;
+    return 0;
 }

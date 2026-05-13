@@ -122,7 +122,7 @@ static void emitULong(unsigned long n) {
 }
 
 
-__attribute__((noinline,optnone))
+__attribute__((noinline))
 static void emitSignedLong(long n) {
     // See emitDec: avoid the signed-overflow UB on LONG_MIN.
     if (n < 0) {
@@ -162,7 +162,12 @@ static void emitHex(unsigned int n, int width) {
 
 
 __attribute__((noinline))
-static void emitDouble(double v, int prec) {
+static void emitDouble(double v, int prec, char spec) {
+    // For %g / %G, "precision" is total significant digits.  Real glibc
+    // would compute exponent and choose between %e and %f styles, but
+    // we keep things simple and just emit `X.YYY` with trailing zeros
+    // stripped at the end.  For %f / %e, prec is decimal places.
+    int isG = (spec == 'g' || spec == 'G');
     if (prec < 0) {
         prec = 6;
     }
@@ -180,41 +185,55 @@ static void emitDouble(double v, int prec) {
         bits &= ~((unsigned long long)1 << 63);
         __builtin_memcpy(&v, &bits, 8);
     }
-    // Avoid `v - (double)ipart` and `frac * 10.0`: those produced
-    // wrong results when chained in this function (likely a softfp
-    // libcall-ABI mismatch where the subdf3 return placement didn't
-    // match the muldf3 arg placement).  Instead scale v by 10^prec in
-    // one chain, do integer division to split, and emit two fields.
+    // Split int part first, then scale only the fractional part.  The
+    // earlier "multiply v by 10^prec then split via integer divide"
+    // approach silently overflowed long for v*10^prec > 2^31 (e.g. any
+    // value ≥ 2.15 with prec=9 in `%.12g`).  We've since reworked the
+    // libcall ABI, so the previously-buggy `v - (double)ipart` chain
+    // works now — smoke catches a regression of either bug.
+    unsigned long intPart = (unsigned long)(long)v;
+    double frac = v - (double)intPart;
     unsigned long mul = 1;
     for (int i = 0; i < prec; i++) {
-        v = v * 10.0;
+        frac = frac * 10.0;
         mul *= 10;
     }
-    // Round-half-up before truncation: 3.14 * 100 = 313.999... in
-    // soft-double, but `%.2f` of 3.14 should be "3.14" not "3.13".
-    // Adding 0.5 then truncating is equivalent to round-half-up for
-    // the non-negative `v` we have at this point.
-    v = v + 0.5;
-    // Cast via signed first; the runtime ships __fixdfsi but not
-    // __fixunsdfsi.  v has been forced non-negative above so the
-    // signed cast loses no value range we care about.
-    unsigned long scaled  = (unsigned long)(long)v;
-    unsigned long intPart = scaled / mul;
-    unsigned long frcPart = scaled - intPart * mul;
+    // Round-half-up before truncation: 0.314 * 100 = 31.3999... in
+    // soft-double, but `%.2f` of 3.14 should print "3.14".  Adding 0.5
+    // then truncating is round-half-up for the non-negative frac here.
+    frac = frac + 0.5;
+    unsigned long frcPart = (unsigned long)(long)frac;
+    // Carry-up if rounding pushed frac to a full integer (e.g. 0.9995
+    // → 0.9995*1000+0.5 = 1000 = mul; the "0.9995" wanted to become
+    // "1.000", not "0.1000").
+    if (frcPart >= mul) {
+        intPart += 1;
+        frcPart = 0;
+    }
     emitULong(intPart);
     if (prec == 0) {
         return;
     }
-    emit('.');
-    // Emit `frcPart` as `prec` digits with leading zeros.  Build into
-    // a small buffer in reverse, then emit forward (countdown loops
-    // are still suspect — see the reverse-emit comment above).
+    // Build fractional digits into a local buffer (reverse order to
+    // forward) so we can trim trailing zeros for %g before emitting.
     char buf[10];
     for (int i = prec - 1; i >= 0; i--) {
         buf[i] = (char)('0' + (frcPart % 10));
         frcPart /= 10;
     }
-    for (int i = 0; i < prec; i++) {
+    int emitCount = prec;
+    if (isG) {
+        // Strip trailing zeros.  If the whole fractional part is
+        // zeros, skip the '.' too.
+        while (emitCount > 0 && buf[emitCount - 1] == '0') {
+            emitCount -= 1;
+        }
+    }
+    if (emitCount == 0) {
+        return;  // No fractional digits to emit → no '.' either.
+    }
+    emit('.');
+    for (int i = 0; i < emitCount; i++) {
         emit(buf[i]);
     }
 }
@@ -272,7 +291,7 @@ static int format(const char *fmt, va_list ap) {
         } else if (spec == 'f' || spec == 'F' ||
                    spec == 'g' || spec == 'G' ||
                    spec == 'e' || spec == 'E') {
-            emitDouble(va_arg(ap, double), prec);
+            emitDouble(va_arg(ap, double), prec, spec);
         } else if (spec == 'p') {
             emit('0');
             emit('x');

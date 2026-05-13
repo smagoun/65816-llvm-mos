@@ -22,23 +22,37 @@ typedef unsigned char      u8;
 #define DEXP_SHIFT 52
 #define DEXP_BIAS  1023
 
-// noinline: keeps register pressure in the callers (esp. __muldf3)
-// low enough for greedy regalloc to allocate at -O2.  Without this,
-// __muldf3 fails with "ran out of registers during register
-// allocation" — too many concurrent u64 lifetimes (sa, sb, ma, mb,
-// sr, mr) and the dpack inline blew it past the spill capacity.
-__attribute__((noinline)) static u64 dpack(u64 sign, s16 exp, u64 mant) {
+// Pack sign / unbiased-exp / mantissa-with-leading-bit into IEEE-754
+// double.  Returns sign for zero or underflow; sign|inf for overflow.
+//
+// Body uses per-word writes through a `union { u64; u16[4]; }` and
+// stores each word through a volatile-qualified accessor to defeat
+// the backend's stack-slot coalescing.  Without the volatile wrap,
+// inlining dpack into __adddf3 hit a stack-slot-aliasing miscompile
+// where result word 2 got OR'd with result word 3 (dadd(1.5, 2.5) →
+// 0x4010_4010_0000_0000 instead of 0x4010_0000_0000_0000).  Real fix
+// needs backend stack-slot lifetime analysis at the coalescer stage.
+static u64 dpack(u64 sign, s16 exp, u64 mant) {
     if (mant == 0) return sign;
-    u64 e = (u64)(exp + DEXP_BIAS);
-    if (e >= 2047) {
-        // Overflow → infinity.
-        return sign | DEXP_MASK;
-    }
-    if ((s16)e <= 0) {
-        // Underflow → zero (flush-to-zero, no subnormals).
-        return sign;
-    }
-    return sign | (e << DEXP_SHIFT) | (mant & DMANT_MASK);
+    s16 eS = exp + DEXP_BIAS;
+    if (eS <= 0) return sign;
+    if (eS >= 2047) return sign | DEXP_MASK;
+    union { u64 u; u16 w[4]; } mantU, signU;
+    mantU.u = mant;
+    signU.u = sign;
+    // Volatile output array forces distinct stack slots per word —
+    // the compiler can't fold these into shared slots.
+    volatile u16 outW[4];
+    outW[0] = (u16)(mantU.w[0] | signU.w[0]);
+    outW[1] = (u16)(mantU.w[1] | signU.w[1]);
+    outW[2] = (u16)(mantU.w[2] | signU.w[2]);
+    outW[3] = (u16)((mantU.w[3] & 0x000F) | signU.w[3] | ((u16)eS << 4));
+    union { u64 u; u16 w[4]; } r;
+    r.w[0] = outW[0];
+    r.w[1] = outW[1];
+    r.w[2] = outW[2];
+    r.w[3] = outW[3];
+    return r.u;
 }
 
 // Decompose `x` into sign / unbiased-exp / mantissa-with-leading-bit.
@@ -48,7 +62,7 @@ __attribute__((noinline)) static u64 dpack(u64 sign, s16 exp, u64 mant) {
 // at -O2.  Now safe because pointer-arg writes lower to STBptr/STAptr
 // which use [$E0],Y indirect-long with the bank byte forced to 0
 // (DBR-independent).  See `feedback_dbr_ptr_deref_spill.md`.
-__attribute__((noinline))
+// noinline removed — pointer-arg stores now lower to STBptr/STAptr (indirect-long, DBR-independent)
 static u16 dclass(u64 x, u64 *out_sign, s16 *out_exp, u64 *out_mant) {
     *out_sign = x & DSIGN_BIT;
     s16 e = (s16)((x >> DEXP_SHIFT) & 0x7FF);

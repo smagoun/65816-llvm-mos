@@ -95,13 +95,13 @@ public:
   // int b, int c) { return a*b + c; }` under fast regalloc).
   int getSPAdjust(const MachineInstr &MI) const override;
 
-  // Branch-control hooks — minimal stubs that opt our blocks out of
-  // BranchFolder's tail-merging pass.  Return "unanalyzable" from
-  // analyzeBranch so BranchFolder leaves the block alone; the empty
-  // remove/insertBranch stubs are required by the contract but never
-  // actually invoked in the unanalyzable path.  Pre-ptr32 the smoke
-  // never hit BranchFolder via this entry; under ptr32 it does
-  // (multi-pattern test at smoke #7).
+  // Branch-control hooks.  These now decode our real branch opcodes
+  // (BEQ/BNE/BCS/BCC/BMI/BPL/BVS/BVC and BRA/BRL/JMP_Abs) so
+  // BranchFolder and MachineBlockPlacement can rearrange blocks.
+  // Cond is encoded as a single Imm operand holding the conditional
+  // branch's opcode; reverseBranchCondition flips it via opcode map.
+  // JMP_AbsInd / JML_Long return "unanalyzable" — they're indirect or
+  // bank-crossing, which the layout passes can't reason about.
   bool analyzeBranch(MachineBasicBlock &MBB, MachineBasicBlock *&TBB,
                      MachineBasicBlock *&FBB,
                      SmallVectorImpl<MachineOperand> &Cond,
@@ -112,6 +112,10 @@ public:
                         MachineBasicBlock *FBB,
                         ArrayRef<MachineOperand> Cond, const DebugLoc &DL,
                         int *BytesAdded = nullptr) const override;
+  bool reverseBranchCondition(
+      SmallVectorImpl<MachineOperand> &Cond) const override;
+  MachineBasicBlock *getBranchDestBlock(
+      const MachineInstr &MI) const override;
 };
 
 } // namespace llvm

@@ -797,7 +797,13 @@ def LDAfi : W65816Pseudo<(outs Acc16:$dst), (ins memfi:$addr),
 // with-IMG-source that clobbered $a, silently storing X's value where
 // A's was expected — observed as `dadd(1.5,2.5) → 0x4010_0000_3000_3000`
 // under full IMG-clobber.
-let mayStore = 1, hasSideEffects = 0, mayLoad = 0, Defs = [A] in {
+//
+// Note: Defs = [A] triggers a greedy-regalloc assertion failure
+// (LiveRangeEdit::eliminateDeadDef on a KILL pseudo with non-dead
+// implicit-def $a) on functions with many cross-call Acc16 vregs
+// (atoi, etc.).  Greedy is currently disabled — basic regalloc avoids
+// the bad path.
+let mayStore = 1, hasSideEffects = 1, mayLoad = 0, Defs = [A] in {
 def STAfi : W65816Pseudo<(outs),
                          (ins Wide16:$src, memfi:$addr),
                          "# STAfi $src, $addr", []>;
@@ -1603,6 +1609,23 @@ def EOR_StackRel : InstStackRel<0x43, "eor">;
 // Stack-relative indirect indexed-Y: deref a pointer spilled at S+off.
 def LDA_StackRelIndY : InstStackRelIndY<0xB3, "lda">;
 def STA_StackRelIndY : InstStackRelIndY<0x93, "sta">;
+
+// Pseudo: conditional-increment of the hi half of an i32 spilled to a
+// pair of stack-rel slots.  Emitted by W65816I32IncFold when the
+// preceding LDA-INA-STA on the lo half established Z based on the
+// post-INA value (Z=1 means the lo wrapped to 0, i.e. a carry into hi).
+// AsmPrinter expands to:
+//   bne L_skip
+//   lda $imm, s
+//   inc a
+//   sta $imm, s
+// L_skip:
+let mayLoad = 1, mayStore = 1, hasSideEffects = 0,
+    Defs = [A] in {
+def INC_HI_IF_CARRY_StackRel : W65816Pseudo<(outs), (ins i16imm:$off),
+                                            "# INC_HI_IF_CARRY_StackRel $off",
+                                            []>;
+}
 
 //===----------------------------------------------------------------------===//
 // Branch patterns (placed after the Bxx defs).

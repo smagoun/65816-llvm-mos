@@ -109,10 +109,10 @@ EOF
 OUT=$(timeout 30 mame apple2gs \
     -rompath "$PROJECT_ROOT/tools/mame/roms" \
     -plugins -autoboot_script "$LUA_PATH" \
-    -window -sound none -nothrottle -seconds_to_run "$SECS" 2>&1 | grep -E "^(MAME-|SEG-)")
+    -window -sound none -nothrottle -seconds_to_run "$SECS" 2>&1 | /usr/bin/grep -E "^(MAME-|SEG-)")
 
 echo "$OUT"
-mapfile -t GOT_LIST < <(printf '%s\n' "$OUT" | grep -oE 'val=0x[0-9a-f]+' | sed 's/val=0x//')
+mapfile -t GOT_LIST < <(printf '%s\n' "$OUT" | /usr/bin/grep -oE 'val=0x[0-9a-f]+' | sed 's/val=0x//')
 ok=1
 for i in "${!EXPECT_LIST[@]}"; do
     if [ "${GOT_LIST[$i]:-}" != "${EXPECT_LIST[$i]}" ]; then

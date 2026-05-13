@@ -11,4 +11,10 @@ void __assert_fail(const char *expr, const char *file, unsigned int line,
     __assert_fail(#x, __FILE__, __LINE__, __func__))
 #endif
 
+// C11 static_assert — clang implements `_Static_assert` as a keyword.
+// The macro spelling allows portable code that uses `static_assert(...)`.
+#ifndef __cplusplus
+# define static_assert _Static_assert
+#endif
+
 #endif

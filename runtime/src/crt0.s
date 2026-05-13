@@ -73,21 +73,95 @@ __start:
 	sta 0xbe                  ; persistent data bank
 	rep #0x20
 
-	; Zero BSS.  X iterates from __bss_start to __bss_end; each
-	; iteration writes one byte of zero at addr X (via DP=0 +
-	; offset 0 — which is just X).  STZ in M=8 stores 1 byte and
-	; doesn't touch A, so we don't need the LDA #0 prelude.
+	; Zero BSS.  Up to 4 segments — linker emits __bss_seg{0..3}_lo16
+	; / _bank / _size symbols.  Segments with size=0 are skipped.
+	; Each segment is cleared with DBR-relative STZ abs,X after
+	; setting DBR to the segment's bank.  Original DBR restored at
+	; end via PLB.
 	rep #0x10                ; ensure X is 16-bit
-	ldx #__bss_start
-.Lbss_loop:
-	cpx #__bss_end
-	bcs .Lbss_done           ; X >= end -> done
-	sep #0x20                ; 8-bit M for 1-byte store
-	stz 0x0, x               ; *(uint8_t *)X = 0   (DP=0)
+	phb                      ; save current DBR
+
+	; ---- segment 0 ----
+	rep #0x20
+	ldx #__bss_seg0_size
+	beq .Lbss_seg1
+	sep #0x20
+	.byte 0xA9
+	.byte __bss_seg0_bank
+	pha
+	plb
+	rep #0x20
+	ldx #0
+.Lbss_loop0:
+	cpx #__bss_seg0_size
+	bcs .Lbss_seg1
+	sep #0x20
+	stz __bss_seg0_lo16, x
 	rep #0x20
 	inx
-	bra .Lbss_loop
+	bra .Lbss_loop0
+.Lbss_seg1:
+	; ---- segment 1 ----
+	rep #0x20
+	ldx #__bss_seg1_size
+	beq .Lbss_seg2
+	sep #0x20
+	.byte 0xA9
+	.byte __bss_seg1_bank
+	pha
+	plb
+	rep #0x20
+	ldx #0
+.Lbss_loop1:
+	cpx #__bss_seg1_size
+	bcs .Lbss_seg2
+	sep #0x20
+	stz __bss_seg1_lo16, x
+	rep #0x20
+	inx
+	bra .Lbss_loop1
+.Lbss_seg2:
+	; ---- segment 2 ----
+	rep #0x20
+	ldx #__bss_seg2_size
+	beq .Lbss_seg3
+	sep #0x20
+	.byte 0xA9
+	.byte __bss_seg2_bank
+	pha
+	plb
+	rep #0x20
+	ldx #0
+.Lbss_loop2:
+	cpx #__bss_seg2_size
+	bcs .Lbss_seg3
+	sep #0x20
+	stz __bss_seg2_lo16, x
+	rep #0x20
+	inx
+	bra .Lbss_loop2
+.Lbss_seg3:
+	; ---- segment 3 ----
+	rep #0x20
+	ldx #__bss_seg3_size
+	beq .Lbss_done
+	sep #0x20
+	.byte 0xA9
+	.byte __bss_seg3_bank
+	pha
+	plb
+	rep #0x20
+	ldx #0
+.Lbss_loop3:
+	cpx #__bss_seg3_size
+	bcs .Lbss_done
+	sep #0x20
+	stz __bss_seg3_lo16, x
+	rep #0x20
+	inx
+	bra .Lbss_loop3
 .Lbss_done:
+	plb                      ; restore caller's DBR
 
 	; Run static constructors.  The linker emits
 	; __init_array_start / __init_array_end around the .init_array

@@ -3,10 +3,21 @@
 
 typedef unsigned long size_t;
 
+#ifndef NULL
+# define NULL ((void *)0)
+#endif
+
 void  *malloc(size_t n);
 void  *calloc(size_t nmemb, size_t size);
 void  *realloc(void *ptr, size_t n);
 void   free(void *p);
+// C11 aligned allocation.  `alignment` must be a power of two; `size`
+// must be a multiple of `alignment`.  Free with `aligned_free` (not
+// plain `free`) — the returned pointer is offset from the malloc-block
+// base by an alignment-pad and the original base is stashed just below.
+void  *aligned_alloc(size_t alignment, size_t size);
+void   aligned_free(void *p);
+int    posix_memalign(void **memptr, size_t alignment, size_t size);
 
 int    abs(int n);
 long   labs(long n);
@@ -36,10 +47,21 @@ void  *bsearch(const void *key, const void *base, size_t nmemb,
                size_t size, __cmp_fn cmp);
 
 void   exit(int code) __attribute__((noreturn));
+void   _Exit(int code) __attribute__((noreturn));
 void   abort(void)    __attribute__((noreturn));
+// C11 quick_exit / at_quick_exit — like exit/atexit but invoke a
+// separate handler chain.  No file flushing, no atexit handlers.
+void   quick_exit(int code) __attribute__((noreturn));
 
 typedef void (*__atexit_fn)(void);
 int    atexit(__atexit_fn fn);
+int    at_quick_exit(__atexit_fn fn);
+
+// No environment under GS/OS — `getenv` always returns NULL,
+// `system` always returns 0 (no shell to invoke).  These exist for
+// portable-code compile compatibility.
+char  *getenv(const char *name);
+int    system(const char *cmd);
 
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1

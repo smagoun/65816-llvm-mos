@@ -283,15 +283,18 @@ static bool tryEliminateLoadAfterStore(MachineBasicBlock &MBB,
         case W65816::LDAfi:
         case W65816::LDAi16imm:
         case W65816::LDAabs:
-        case W65816::ANDi16imm: case W65816::ANDabs:
-        case W65816::ORAi16imm: case W65816::ORAabs:
-        case W65816::EORi16imm: case W65816::EORabs:
+        case W65816::ANDi16imm: case W65816::ANDabs: case W65816::ANDfi:
+        case W65816::ORAi16imm: case W65816::ORAabs: case W65816::ORAfi:
+        case W65816::EORi16imm: case W65816::EORabs: case W65816::EORfi:
         case W65816::ADCi16imm: case W65816::ADCabs: case W65816::ADCfi:
         case W65816::SBCi16imm: case W65816::SBCabs: case W65816::SBCfi:
         case W65816::ADCEi16imm: case W65816::ADCEabs: case W65816::ADCEfi:
         case W65816::SBCEi16imm: case W65816::SBCEabs: case W65816::SBCEfi:
         case W65816::ASLA16: case W65816::LSRA16:
         case W65816::ASLA8:  case W65816::LSRA8:
+        case W65816::INA: case W65816::DEA:
+        case W65816::INA_PSEUDO: case W65816::DEA_PSEUDO:
+        case W65816::INA_PSEUDO8: case W65816::DEA_PSEUDO8:
           return true;
         default:
           return false;
@@ -756,6 +759,24 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
   // pass that might still violate the dep, and to wrap the rare cases
   // where the IR-level test is a load (LDA flag side-effect) rather
   // than an explicit CMP.
+  // In VLA functions, FI store pseudos (STAfi, STA8fi, STAfi_indY)
+  // expand at PEI to a 4-MC sequence ending in `LDY $F8` (Y-restore),
+  // which clobbers N/Z.  The PHP/PLP wrap pass runs pre-PEI; treating
+  // those pseudos as flag-preserving leaves the trailing LDY outside
+  // the wrap, so a downstream BEQ/BNE reads the LDY's flags instead of
+  // the test's.  Treat them as corrupting in VLA functions so the wrap
+  // covers the whole expansion.
+  // VLAFunc: narrow predicate used by the flag-preserving / lda-like
+  // helpers (broadening it to UsesFPRel broke dadd's i64-ABI libcall
+  // flow — the STAfi pseudos in non-VLA large-frame functions don't
+  // need to be marked corrupting for the wrap-detection walk).
+  // UsesFPRel: broader FrameLowering-matching predicate used by the
+  // pseudo-bump's offset-routing check (FP-rel ops must NOT be bumped,
+  // SP-rel ops MUST be bumped; we replicate eliminateFrameIndex's
+  // routing decision below to choose).
+  bool VLAFunc = MF.getFrameInfo().hasVarSizedObjects();
+  bool UsesFPRel = MF.getFrameInfo().hasVarSizedObjects() ||
+                   MF.getFrameInfo().estimateStackSize(MF) > 200;
   for (MachineBasicBlock &MBB : MF) {
     SmallVector<MachineInstr *, 4> Branches;
     for (MachineInstr &MI : MBB) {
@@ -764,7 +785,13 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
           Opc == W65816::BMI || Opc == W65816::BPL)
         Branches.push_back(&MI);
     }
-    auto isFlagPreserving = [](unsigned Opc) {
+    auto isFlagPreserving = [VLAFunc](unsigned Opc) {
+      if (VLAFunc) {
+        // FI store pseudos are flag-corrupting under VLA expansion.
+        if (Opc == W65816::STAfi || Opc == W65816::STAfi_indY ||
+            Opc == W65816::STA8fi)
+          return false;
+      }
       return Opc == W65816::STA_StackRel ||
              Opc == W65816::STA_StackRelIndY ||
              Opc == W65816::STAfi ||
@@ -805,7 +832,14 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
         return !MI.isBranch() && !MI.isReturn();
       }
     };
-    auto isLdaLike = [](unsigned Opc) {
+    auto isLdaLike = [VLAFunc](unsigned Opc) {
+      if (VLAFunc) {
+        // STAfi-family: see isFlagPreserving comment.  They expand to a
+        // sequence whose final LDY $F8 corrupts N/Z; treat as corrupting.
+        if (Opc == W65816::STAfi || Opc == W65816::STAfi_indY ||
+            Opc == W65816::STA8fi)
+          return true;
+      }
       // COPY between physregs: lowers in AsmPrinter to one of TXA/TYA/
       // LDA $D? (for IMG↔A bridges) etc. — all of which set N/Z based
       // on the loaded value.  Treating COPY as flag-defining caused the
@@ -926,6 +960,14 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
       // eliminateFrameIndex; bumping ImmOffset by 1 produces the
       // right post-lowered disp.  For already-lowered MC ops
       // (LDA_StackRel etc), bump the disp operand directly.
+      //
+      // CAVEAT for FP-relative functions (see UsesFPRel declaration above):
+      // FI accesses go through FP-relative addressing (eliminateFrameIndex
+      // routes through expandFarFI when FrameLowering captured FP).  FP
+      // was captured BEFORE PHP, so (FP),Y reads aren't affected by PHP's
+      // S decrement.  Don't bump pseudo *fi ImmOffsets in that case
+      // (already-lowered MC StackRel ops still need the bump — those are
+      // SP-rel).
       const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
       DebugLoc DL = Test->getDebugLoc();
       BuildMI(MBB, FirstCorrupt->getIterator(), DL, TII->get(W65816::PHP));
@@ -944,6 +986,33 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
                         Opc == W65816::ANDfi || Opc == W65816::ORAfi ||
                         Opc == W65816::EORfi || Opc == W65816::CMPfi ||
                         Opc == W65816::ADDframe;
+        // For pseudo *fi ops in FP-rel functions: only SOME will end up
+        // SP-rel after PEI (offsets in [0,255]); the rest go through
+        // expandFarFI → `[$F6],Y`.  FP-rel access is unaffected by PHP's
+        // S decrement and must NOT be bumped; SP-rel access IS affected
+        // and MUST be bumped.  Replicate eliminateFrameIndex's offset
+        // calculation here to decide.  Without this, large-frame
+        // functions that mix both addressing modes (e.g. sha256-style
+        // i32-libcall loops) get their FP-rel pseudos bumped, which
+        // shifts reads/writes by one byte and corrupts state at
+        // iteration N proportional to the i32-libcall count.
+        if (IsPseudo && UsesFPRel) {
+          const MachineFrameInfo &MFI = MF.getFrameInfo();
+          if (It->getOperand(1).isFI()) {
+            int FI = It->getOperand(1).getIndex();
+            int FrameOffset = MFI.getObjectOffset(FI);
+            int ImmOffset = It->getOperand(2).isImm()
+                              ? (int)It->getOperand(2).getImm() : 0;
+            int LoweredOff = FrameOffset + ImmOffset +
+                             (int)MFI.getStackSize();
+            if (FrameOffset < 0) LoweredOff += 1;
+            // Out-of-range or VLA → FP-rel → no bump.
+            if (LoweredOff < 0 || LoweredOff > 0xFF ||
+                MFI.hasVarSizedObjects())
+              continue;
+            // Else SP-rel: fall through and bump ImmOffset.
+          }
+        }
         unsigned ImmIdx = IsPseudo ? 2 : 0;
         if (ImmIdx < It->getNumOperands() && It->getOperand(ImmIdx).isImm()) {
           int64_t v = It->getOperand(ImmIdx).getImm();

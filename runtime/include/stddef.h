@@ -6,7 +6,10 @@
 
 typedef unsigned long size_t;
 typedef int          ptrdiff_t;
-typedef int          wchar_t;          // not really wide-char-supported
+#ifndef _WCHAR_T_DEFINED
+# define _WCHAR_T_DEFINED
+typedef int          wchar_t;          // matches clang builtin signature
+#endif
 
 #ifndef NULL
 # define NULL ((void *)0)

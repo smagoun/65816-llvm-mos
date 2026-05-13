@@ -50,6 +50,12 @@ which runs correctly under MAME (apple2gs).
   coverage as printf (`%d %u %x %ld %lu %s %c %f %p %%` + width).
   C99 truncation semantics for snprintf.  `%.Nf` produces the
   correct fractional digits with round-half-up.
+- scanf family: `sscanf` / `vsscanf` parse a C string; `fscanf` /
+  `vfscanf` bridge to vsscanf via a per-call line buffer (caps at
+  255 bytes / line; a longer line silently truncates).  `scanf`
+  reads from stdin which always returns EOF on this target — the
+  surface compiles but isn't useful without a stdin source.
+  Format directives: `%d %i %u %x %X %o %s %c %ld %lu %lx %li %lo %%`.
 - qsort + bsearch over arbitrary element size with a user `cmp`
   callback.
 - Standard string/stdlib glue: strcat, strncat, strpbrk, strspn,
@@ -91,12 +97,61 @@ which runs correctly under MAME (apple2gs).
 - `<wchar.h>`: wcslen / wcscmp / wcsncmp / wcscpy / wcsncpy /
   wcscat / wcschr / wcsrchr; mbtowc / wctomb / mbstowcs /
   wcstombs / mblen with the trivial 1:1 byte<->wide mapping
-  (Latin-1).  wchar_t is 16-bit on this target.
+  (Latin-1).  wchar_t is 16-bit on this target.  Extended set:
+  wmemcpy / wmemmove / wmemset / wmemcmp / wmemchr;
+  wcstol / wcstoul / wcstoll / wcstoull / wcstod / wcstof;
+  swprintf / vswprintf; wcsftime.  All delegate to the byte
+  equivalents under the Latin-1 model.
 - `<signal.h>`: in-process signal table.  signal() registers a
   handler; raise() invokes it.  Default actions: SIGABRT calls
   abort(), SIGINT/SIGTERM call exit(128+sig), others ignored.
 - `<locale.h>`: setlocale always returns "C"; localeconv returns
   a fixed C-locale lconv struct.
+- `<fenv.h>`: rounding mode + exception flag word tracked but
+  no-op (softFloat / softDouble are fixed RNE; exceptions never
+  raised).  Surface compiles cleanly for portable code.
+- `<tgmath.h>`: C11 type-generic math via `_Generic`; selects
+  `sqrtf` vs `sqrt` etc. based on argument type.
+- `<stdatomic.h>`: C11 atomic surface, all ops lower to plain
+  ops (single-core uniprocessor — no real synchronization
+  needed).  `_Atomic T` is treated as plain `T`.
+- `<threads.h>`: stubs.  `thrd_create` returns `thrd_error`;
+  mutex/cond ops are no-ops; `call_once` and `tss_*` work since
+  they're degenerate on a single-core target.
+- `aligned_alloc` / `posix_memalign` / `aligned_free`: wrap
+  malloc with an over-allocation + pointer-stash trick.  Match
+  C11 contract — `aligned_alloc(N, M)` returns N-aligned, free
+  with `aligned_free`.
+- `<iso646.h>`: alternative operator spellings (`and`, `or`,
+  `not`, etc.) — C95 compat header.
+- `<stdalign.h>`: aliases `_Alignas` / `_Alignof` to `alignas` /
+  `alignof`.
+- `<stdnoreturn.h>`: aliases `_Noreturn` to `noreturn`.
+- `<uchar.h>`: `char16_t` / `char32_t` typedefs + `mbrtoc16` /
+  `c16rtomb` / `mbrtoc32` / `c32rtomb` conversion helpers.  In
+  our Latin-1 model these are 1:1 byte copies (no UTF-8 decode).
+- `<wctype.h>`: wide-char classification + case folding.
+  Delegates to `<ctype.h>` for code-points 0..255; anything
+  outside Latin-1 returns false / unchanged.
+- `<complex.h>`: C99 complex-number surface — clang built-in
+  `_Complex` lowers to soft-double under the hood.  Macros
+  `complex` / `_Complex_I` / `I` / `CMPLX` / `CMPLXF` / `CMPLXL`
+  plus inline `creal` / `cimag` / `conj` / `cproj` / `cabs` /
+  `carg` and their `f` / `l` variants.  Transcendental complex
+  routines (csin/ccos/cexp/etc.) intentionally not provided —
+  they would each need a polynomial-expansion implementation
+  with limited IIgs value.
+- `<assert.h>`: adds C11 `static_assert` as a macro alias for
+  the `_Static_assert` keyword.
+- `<errno.h>`: full C standard error codes (EDOM, ERANGE,
+  EILSEQ) plus common POSIX codes (EPERM..EPIPE, ENAMETOOLONG,
+  ENOSYS, ENOTEMPTY, ELOOP).  `strerror` maps every defined
+  code to a human-readable string.
+- `<stdio.h>`: adds C standard buffer-control surface
+  (`setvbuf` / `setbuf` as no-ops, `_IOFBF` / `_IOLBF` / `_IONBF`
+  / `BUFSIZ`); `fgetpos` / `fsetpos` wrap `ftell` / `fseek`;
+  `remove` routes through `mfsUnregister`; `rename` / `tmpfile`
+  / `tmpnam` are stubs.
 - C++ subset: classes, single inheritance, multiple inheritance
   (Drawable+Movable through one Sprite), virtual base diamond
   (A and B virtually derive Base; Diamond inherits from both
@@ -162,7 +217,7 @@ which runs correctly under MAME (apple2gs).
   image addresses.
 - `runtime/build.sh` builds crt0, libc, soft-float, soft-double,
   libgcc into linkable objects.
-- `scripts/smokeTest.sh` runs 132 end-to-end checks at -O2:
+- `scripts/smokeTest.sh` runs 145 end-to-end checks at -O2:
   scalar ops, control flow, calling conventions, MAME execution
   regressions, link816 bss-base safety + weak-symbol resolution +
   heap_end-vs-heap_start sanity, iigs/toolbox.h compile + link,
@@ -191,20 +246,23 @@ which runs correctly under MAME (apple2gs).
 
 - `scripts/benchCyclesPrecise.sh` measures per-call cycle counts
   via MAME's emulated time counter.  Eight benchmarks under
-  `benchmarks/`.  Current numbers: popcount 4876 cyc, bsearch
-  938, memcmp 1330, strcpy 3325, dotProduct 4007, fib(10) 12958,
-  sumOfSquares 40920.  Speed is the optimization priority, not
+  `benchmarks/`.  Current numbers: popcount 3683 cyc, bsearch
+  852, memcmp 1091, strcpy 2558, dotProduct 2387, fib(10) 12617,
+  sumOfSquares 23529.  Speed is the optimization priority, not
   size.
 
 **Backend register allocation:**
 
-- Basic regalloc as default at -O1+; fast at -O0/optnone.  We use
-  basic instead of greedy because greedy fails ("ran out of
-  registers during register allocation") on functions with many
-  cross-call Acc16 vregs (the `ok |= bit; helper(); ok |= bit;`
-  pattern across many if-blocks).  Basic handles those cleanly
-  with negligible code-size overhead vs greedy on the bench
-  suite (~0.6%).
+- Greedy regalloc as default at -O1+; fast at -O0/optnone.  Greedy
+  was previously blocked by an upstream LLVM `LiveRangeEdit::elimina-
+  teDeadDef` assertion firing on KILL pseudos with non-dead implicit-
+  def $a.  Fix landed in `tools/llvm-mos/llvm/lib/CodeGen/InlineSpil-
+  ler.cpp`: when InlineSpiller converts a redundant STAfi to a KILL
+  pseudo, mark BOTH explicit and implicit defs dead (the original loop
+  only iterated `MI.defs()` = explicit-only, leaving the inherited
+  implicit-def $a live).  Bench impact: popcount −19.4%, strcpy
+  −18.9%, memcmp −8.6%, bsearch −9.2%.
+
 - Pre-RA passes: `WidenAcc16` (Acc16→Wide16 promotion, lets
   greedy spread i16 pressure across A and 16 IMG slots);
   `TiedDefSpill` (handles tied-def-multi-use hazard);
@@ -259,29 +317,39 @@ for the common-case C / minimal-C++ workload.  Priority is speed
 
 **Speed wins queued, ranked by expected impact:**
 
-- **ptr32 pointer-increment overhead.**  `*p++` under ptr32 emits
-  a full 32-bit `ADC` chain even when the high half is provably
-  unchanged, and LSR rewrites `*p++` into base+offset (worse on
-  W65816).  strcpy/memcmp pay 30+ cycles per byte for what should
-  be 15-20.  Tried `-disable-lsr` (strcpy −10%, dotProduct +10%)
-  and TTI `isLSRCostLess` override (memcmp +22% — worse); both
-  too risky without per-loop heuristics.  Needs either a peephole
-  for `i32 + 1` with provably-no-carry-into-hi or per-loop LSR
-  override based on pointer-vs-array access pattern.
+- **ptr32 pointer-increment overhead** (partially addressed).  The
+  `i32 += 1` post-PEI peephole (`W65816I32IncFold`) detects the
+  6-instruction LDA/ADCi16imm 1/STA/LDA/ADCEi16imm 0/STA pattern and
+  rewrites to LDA/INA/STA/INC_HI_IF_CARRY (with private-label BNE
+  expansion in AsmPrinter).  Saves ~13 cyc per increment on the
+  no-carry common path.  memcmp 1330 → 1194 (−10.2%), strcpy 3325 →
+  3154 (−5.1%).  LSR's `*p++ → base+offset` rewrite remains
+  unaddressed; tried `-disable-lsr` and `isLSRCostLess` override,
+  both regressed dotProduct.
 
-- **Greedy regalloc retry.**  Currently blocked on an upstream
-  LLVM `LiveRangeEdit::eliminateDeadDef` assertion when our
-  sub-register pair partial-defs reach it.  Basic regalloc works
-  but leaves measurable cycle waste in load/store shuffles.
+- **More peephole / libcall opportunities.**  __mulsi3 just gained
+  early-exit when the multiplier shifts to 0; dotProduct dropped
+  4007→2472 (−38.3%), sumOfSquares 40920→23870 (−41.6%).  Next
+  candidates: a true 16×16→32 multiply libcall (for `(u32)i*i`
+  patterns) and shift-by-N inlining for shifts 5+ that currently
+  go through __ashlsi3.
 
 **Open limitations:**
 
-- **Multi-bank BSS / init_array.**  Multi-segment mode splits
-  `.text` across banks but BSS + init_array still live in
-  segment 1's bank (bank 0).  Programs with zero-init data
-  exceeding the ~60KB bank-0 budget need crt0 to walk a
-  per-segment `(start, end)` table.  Not a blocker for >64KB
-  *code* programs.
+- **Multi-bank BSS** — full support up to 4 banks (256KB).  link816
+  splits BSS into up to 4 contiguous segments at link time; each
+  segment fits within a single bank.  Linker emits
+  `__bss_seg{0..3}_lo16 / _bank / _size` symbols.  crt0 walks the
+  table, setting DBR per segment.  Per-segment size capped at
+  0xFF00 so the 16-bit `cpx #__bss_segN_size` loop comparison
+  doesn't wrap to 0 on a full-bank segment (a single full bank is
+  split into a 0xFF00-byte primary + 0x100-byte tail in the same
+  bank).  Smoke 137/137 validates BSS spanning bank 3 + bank 4
+  (100KB) is zeroed end-to-end.  Note: program access to non-DBR
+  bank globals still requires DBR management — the compiler emits
+  DBR-relative absolute for global accesses, so accessing BSS in
+  bank N needs the program to set DBR=N or use `sta long` via
+  inline asm.
 
 - **C++ exceptions absent from CI smoke.**  The SJLJ runtime
   round-trip is in smoke; the full clang++ → backend → MAME
@@ -295,13 +363,36 @@ for the common-case C / minimal-C++ workload.  Priority is speed
   real bootable GS/OS volume is left out of CI as it needs a
   smartport hard-disk image and live Tool Locator init.
 
-- **gmtime_r requires `optnone`.**  IR-level optimizer issue:
-  loop rotation + IndVar simplify mis-evaluate `days >= 365L +
-  (__isLeap(...) ? 1 : 0)`, folding the comparison to
-  compile-time-false.  Not a backend bug; needs IR-pass-level
-  diagnosis.
+- **VLAs work end-to-end** (2026-05-09).  Backend Custom-lowers
+  `ISD::DYNAMIC_STACKALLOC` for both i16 and i32 result types.
+  Loop patterns now produce correct results: `sum_n(3)→6`
+  verified in MAME smoke.  Fix: in VLA functions PEI expands
+  STAfi/STA8fi/STAfi_indY to a 4-MC sequence ending in `LDY $F8`
+  which clobbers N/Z; the StackSlotCleanup PHP/PLP wrap pass
+  treats those pseudos as flag-corrupting so PLP wraps the entire
+  expansion.  `expandFarFI` uses `STY $F8`/`LDY $F8` to a DP
+  scratch slot rather than PHY/PLY (PHY/PLY between PHP/PLP would
+  pollute the saved P).
 
-- **softDouble `dpack` / `dclass` require `noinline`.**
-  Inlining triggers register pressure that overflows basic
-  regalloc in `__adddf3`/`__muldf3`/`__divdf3`.  Architectural
-  for the same reason as qsort's earlier split.
+- **dpack and dclass now both inline** (2026-05-10).  dpack uses
+  a volatile-output array rewrite to defeat the backend stack-slot
+  coalesce bug that previously caused dadd(1.5, 2.5) →
+  0x4010_4010_0000_0000.  dclass's pointer-arg stores lower to
+  STBptr/STAptr (indirect-long, DBR-independent) and inline
+  cleanly.  All softDouble routines compile at -O2.
+
+- **IMG8..IMG15 callee-save via W65816ImgCalleeSave** (2026-05-13).
+  New post-RA, pre-PEI pass detects use of IMG8..IMG15 ($C0..$CE)
+  in a function and emits prologue save + epilogue restore so those
+  slots behave as callee-saved AT THE ASM LEVEL — without going
+  through LLVM's CSR mechanism (which would shift regalloc decisions
+  and break unrelated tests).  Save shape per used slot: `PHA; LDA
+  $C?; STAfi A,slot,2; PLA`; restore mirrors it.  The `+2` ImmOffset
+  compensates for PHA's SP shift so the lowered `sta d,s` lands on
+  the same byte that subsequent normal-SP reads see.  Cost: ~16
+  cycles + 6 bytes per used slot, applied only to functions that
+  actually use those slots (most don't).  Fixed picol `expr 1+2 == 4`
+  (now `3`) and a class of recursive double-fn miscompiles with
+  compound `||` conditions — see `feedback_picol_expr_compound_or.md`.
+  Smoke 149/149 green including a new orBug regression test guarding
+  the fix.

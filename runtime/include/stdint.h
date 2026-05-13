@@ -37,8 +37,13 @@ typedef uint32_t uint_fast32_t;
 typedef int64_t  int_fast64_t;
 typedef uint64_t uint_fast64_t;
 
-typedef int16_t  intptr_t;        // pointers are 16-bit on W65816
-typedef uint16_t uintptr_t;
+// Under ptr32 (data layout `p:32:16`), pointers are 32 bits even though
+// the IIgs's physical address bus is 24-bit; the high byte of the bank
+// word is reserved.  `uintptr_t` is uint32_t so casts pointer↔integer
+// round-trip without truncating the bank byte (libcxxabiSjlj's exception
+// buffer pointers exercised this — uint16_t lost the bank).
+typedef int32_t  intptr_t;
+typedef uint32_t uintptr_t;
 
 typedef int64_t  intmax_t;
 typedef uint64_t uintmax_t;

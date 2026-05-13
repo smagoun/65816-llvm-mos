@@ -58,21 +58,14 @@ struct tm *localtime(const time_t *t) {
 // is bank-0 in 65816 native mode regardless of DBR).  This avoids the
 // bank-mismatch issue that breaks plain gmtime under Loader.
 //
-// Full broken-down time computation.  Marked optnone because at -O2
-// LLVM's combined IR optimizations (loop rotation + reassociation +
-// induction-variable-simplify) mis-evaluate the year-increment loop's
-// `days >= 365L + (__isLeap(...) ? 1 : 0)` comparison, leaving the
-// loop body unexecuted and date fields stuck at the 1970 sentinel.
-// optnone preserves the per-statement structure and the loop runs
-// correctly.  Verified end-to-end against 1710484245L → 2024-03-15
-// 06:30:45 UTC (Friday, day-of-year 74).
-//
-// Tried 2026-05-08 (didn't fix): hoist yearLen to a long local;
-// hoist with `volatile`; restructure as for(;;) with break.  All hit
-// the same IR-level bug — IndVar simplify still folds the comparison
-// to compile-time-false.  The fix needs IR-pass-level work, not C
-// restructuring.
-__attribute__((optnone))
+// Full broken-down time computation.  Earlier `optnone` workaround was
+// masking a libgcc __udivmodsi_core bug (see libgcc.s) — the chained
+// `secs /= 60; secs /= 60; secs /= 24` got fused by SDAG to a single
+// `secs / 86400`, which has divisor high-half = 1 (b_hi != 0) and hit
+// the contaminated-remainder path.  After fixing the core to STZ $EE
+// instead of STA $EE, plain -O2 produces correct broken-down time.
+// Verified against 1710484245L → 2024-03-15 06:30:45 UTC (Friday,
+// day-of-year 74).
 struct tm *gmtime_r(const time_t *t, struct tm *out) {
     long secs = *t;
     int  sec  = (int)(secs % 60L); secs /= 60L;
@@ -162,15 +155,25 @@ static const char *const __monLong[12] = {
 // strength reducer otherwise lowers /10 and %10 on small types into
 // i8 mulhu by 0xCD (magic constant for div-by-10), which the W65816
 // backend has no select pattern for.
+// Use the `%` operator directly so the compiler picks `__umodhi3`
+// (16-bit unsigned modulo) instead of synthesizing `v - q*10`.  The
+// hand-built `v - q*10` triggers a strength-reducer bug that emits
+// `q * 0xF6` (= `q * (-10)` with the high bits of -10 truncated) —
+// fmt04(2024) returned "2224".  Letting the compiler emit the modulo
+// libcall directly produces correct output.  Two libcalls per digit
+// (__udivhi3 + __umodhi3) is slower than one __udivhi3 + multiply but
+// is the only spelling that avoids the negation bug at this width.
+// Calendar values stay under 65535 so u16 suffices.
+__attribute__((noinline))
 static char *fmtN(char *p, unsigned long v, int n) {
+    unsigned int v16 = (unsigned int)v;
     p += n;
     char *end = p;
     while (n--) {
-        unsigned long q = v / 10ul;
-        unsigned long r = v - q * 10ul;
+        unsigned int r = v16 % 10u;
+        v16             = v16 / 10u;
         p--;
         *p = (char)('0' + (int)r);
-        v = q;
     }
     return end;
 }
@@ -207,9 +210,16 @@ char *ctime(const time_t *t) {
     return asctime(gmtime(t));
 }
 
-// strftime — directive expansion is split into a helper so the main
-// loop's frame stays small (W65816 stack-relative offsets are 8-bit
-// signed).
+// Spec dispatch.  Pre-session set restored — strftimeExtra split + new
+// specs (%y %C %e %k %I %l) caused either backend mis-codegen on the
+// indirect call or a stack-frame growth that made the merged switch
+// return garbage.  Keeping the supported set as it was before the
+// 2026-05-10 expansion attempt.
+//
+// Supported specs:
+//   %Y %m %d %H %M %S %j %w %a %A %b %h %B %p %%
+// Composite specs (expanded by main loop via strftimeComposite):
+//   %D %F %R %T %r %x %X %c
 __attribute__((noinline))
 static int strftimeOne(char dst[8], char spec, const struct tm *tm,
                        const char **strOut) {
@@ -232,7 +242,7 @@ static int strftimeOne(char dst[8], char spec, const struct tm *tm,
               return (int)strlen(*strOut);
     case 'p': *strOut = (tm->tm_hour < 12) ? "AM" : "PM";     return 2;
     case '%': dst[0] = '%';                                   return 1;
-    default:  dst[0] = '%'; dst[1] = spec;                    return 2;
+    default:  return 0;  // unrecognized — caller emits literal
     }
 }
 

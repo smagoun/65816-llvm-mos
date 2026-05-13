@@ -6,6 +6,10 @@
 #ifndef _LOCALE_H
 #define _LOCALE_H
 
+#ifndef NULL
+# define NULL ((void *)0)
+#endif
+
 struct lconv {
     char *decimal_point;
     char *thousands_sep;

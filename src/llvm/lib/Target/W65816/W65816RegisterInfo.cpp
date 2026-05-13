@@ -69,16 +69,21 @@ static bool expandFarFI(MachineInstr &MI, int FPOff,
   switch (Opc) {
   case W65816::LDAfi: {
     Register Dst = MI.getOperand(0).getReg();
-    BuildMI(MBB, II, DL, TII.get(W65816::PHY))
-        .addReg(W65816::Y, RegState::Implicit);
+    // Mark Y use as Undef: if Y is dead at this insertion point, the
+    // value we save is "don't care" — we restore the same garbage byte
+    // later.  Without Undef, the verifier rejects when no def reaches
+    // (cause of the sha256_transform crash: STY_DP $FA emitted in the
+    // round-loop preheader before any LDY definition was reachable).
+    BuildMI(MBB, II, DL, TII.get(W65816::STY_DP)).addImm(0xFA)
+        .addReg(W65816::Y, RegState::Implicit | RegState::Undef);
     BuildMI(MBB, II, DL, TII.get(W65816::LDY_Imm16))
         .addImm(FPOff)
         .addReg(W65816::Y, RegState::ImplicitDefine);
-    BuildMI(MBB, II, DL, TII.get(W65816::LDA_DPIndY))
+    BuildMI(MBB, II, DL, TII.get(W65816::LDA_DPIndLongY))
         .addImm(0xF6)
         .addReg(W65816::A, RegState::ImplicitDefine)
         .addReg(W65816::Y, RegState::Implicit);
-    BuildMI(MBB, II, DL, TII.get(W65816::PLY))
+    BuildMI(MBB, II, DL, TII.get(W65816::LDY_DP)).addImm(0xFA)
         .addReg(W65816::Y, RegState::ImplicitDefine);
     if (Dst == W65816::X)
       BuildMI(MBB, II, DL, TII.get(W65816::TAX));
@@ -91,26 +96,26 @@ static bool expandFarFI(MachineInstr &MI, int FPOff,
     int srcDP = imgRegToDP(Src);
     if (srcDP >= 0)
       BuildMI(MBB, II, DL, TII.get(W65816::LDA_DP)).addImm(srcDP);
-    BuildMI(MBB, II, DL, TII.get(W65816::PHY))
-        .addReg(W65816::Y, RegState::Implicit);
+    BuildMI(MBB, II, DL, TII.get(W65816::STY_DP)).addImm(0xFA)
+        .addReg(W65816::Y, RegState::Implicit | RegState::Undef);
     BuildMI(MBB, II, DL, TII.get(W65816::LDY_Imm16)).addImm(FPOff);
-    BuildMI(MBB, II, DL, TII.get(W65816::STA_DPIndY))
+    BuildMI(MBB, II, DL, TII.get(W65816::STA_DPIndLongY))
         .addImm(0xF6)
         .addReg(W65816::A, RegState::Implicit)
         .addReg(W65816::Y, RegState::Implicit);
-    BuildMI(MBB, II, DL, TII.get(W65816::PLY));
+    BuildMI(MBB, II, DL, TII.get(W65816::LDY_DP)).addImm(0xFA);
     return true;
   }
   case W65816::STA8fi: {
     BuildMI(MBB, II, DL, TII.get(W65816::SEP)).addImm(0x20)
         .addReg(W65816::P, RegState::ImplicitDefine);
-    BuildMI(MBB, II, DL, TII.get(W65816::PHY))
-        .addReg(W65816::Y, RegState::Implicit);
+    BuildMI(MBB, II, DL, TII.get(W65816::STY_DP)).addImm(0xFA)
+        .addReg(W65816::Y, RegState::Implicit | RegState::Undef);
     BuildMI(MBB, II, DL, TII.get(W65816::LDY_Imm16)).addImm(FPOff);
-    BuildMI(MBB, II, DL, TII.get(W65816::STA_DPIndY))
+    BuildMI(MBB, II, DL, TII.get(W65816::STA_DPIndLongY))
         .addImm(0xF6)
         .addReg(W65816::A, RegState::Implicit);
-    BuildMI(MBB, II, DL, TII.get(W65816::PLY));
+    BuildMI(MBB, II, DL, TII.get(W65816::LDY_DP)).addImm(0xFA);
     BuildMI(MBB, II, DL, TII.get(W65816::REP)).addImm(0x20)
         .addReg(W65816::P, RegState::ImplicitDefine);
     return true;
@@ -126,13 +131,13 @@ static bool expandFarFI(MachineInstr &MI, int FPOff,
     // op's flags from a downstream consumer.
     BuildMI(MBB, II, DL, TII.get(W65816::STA_DP)).addImm(0xE2)
         .addReg(W65816::A, RegState::Implicit);
-    BuildMI(MBB, II, DL, TII.get(W65816::PHY))
-        .addReg(W65816::Y, RegState::Implicit);
+    BuildMI(MBB, II, DL, TII.get(W65816::STY_DP)).addImm(0xFA)
+        .addReg(W65816::Y, RegState::Implicit | RegState::Undef);
     BuildMI(MBB, II, DL, TII.get(W65816::LDY_Imm16)).addImm(FPOff);
-    BuildMI(MBB, II, DL, TII.get(W65816::LDA_DPIndY)).addImm(0xF6)
+    BuildMI(MBB, II, DL, TII.get(W65816::LDA_DPIndLongY)).addImm(0xF6)
         .addReg(W65816::A, RegState::ImplicitDefine)
         .addReg(W65816::Y, RegState::Implicit);
-    BuildMI(MBB, II, DL, TII.get(W65816::PLY))
+    BuildMI(MBB, II, DL, TII.get(W65816::LDY_DP)).addImm(0xFA)
         .addReg(W65816::Y, RegState::ImplicitDefine);
     unsigned OpDPOpc = 0;
     switch (Opc) {
@@ -167,17 +172,17 @@ static bool expandFarFI(MachineInstr &MI, int FPOff,
     //   SBC/CMP $E2
     BuildMI(MBB, II, DL, TII.get(W65816::STA_DP)).addImm(0xE0)
         .addReg(W65816::A, RegState::Implicit);
-    BuildMI(MBB, II, DL, TII.get(W65816::PHY))
-        .addReg(W65816::Y, RegState::Implicit);
+    BuildMI(MBB, II, DL, TII.get(W65816::STY_DP)).addImm(0xFA)
+        .addReg(W65816::Y, RegState::Implicit | RegState::Undef);
     BuildMI(MBB, II, DL, TII.get(W65816::LDY_Imm16)).addImm(FPOff);
-    BuildMI(MBB, II, DL, TII.get(W65816::LDA_DPIndY)).addImm(0xF6)
+    BuildMI(MBB, II, DL, TII.get(W65816::LDA_DPIndLongY)).addImm(0xF6)
         .addReg(W65816::A, RegState::ImplicitDefine)
         .addReg(W65816::Y, RegState::Implicit);
     BuildMI(MBB, II, DL, TII.get(W65816::STA_DP)).addImm(0xE2)
         .addReg(W65816::A, RegState::Implicit);
     BuildMI(MBB, II, DL, TII.get(W65816::LDA_DP)).addImm(0xE0)
         .addReg(W65816::A, RegState::ImplicitDefine);
-    BuildMI(MBB, II, DL, TII.get(W65816::PLY))
+    BuildMI(MBB, II, DL, TII.get(W65816::LDY_DP)).addImm(0xFA)
         .addReg(W65816::Y, RegState::ImplicitDefine);
     if (Opc == W65816::CMPfi) {
       BuildMI(MBB, II, DL, TII.get(W65816::CMP_DP)).addImm(0xE2)
@@ -268,7 +273,7 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     int ImmOffset = MI.getOperand(FIOperandNum + 1).getImm();
     int Offset = FrameOffset + ImmOffset + (int)MFI.getStackSize() + SPAdj;
     if (FrameOffset < 0) Offset += 1;
-    if (Offset < 0 || Offset > 0xFF) {
+    if (Offset < 0 || Offset > 0xFF || MFI.hasVarSizedObjects()) {
       // Far slot.  Use FP if reserved.  FP-relative offset excludes
       // SPAdj because $F6 captures S after prologue, before any
       // intermediate PUSH16 inside a call sequence.
@@ -342,7 +347,7 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     // in callee), so they don't need the skew.
     int Offset = FrameOffset + ImmOffset + (int)MFI.getStackSize() + SPAdj;
     if (FrameOffset < 0) Offset += 1;
-    if (Offset < 0 || Offset > 0xFF) {
+    if (Offset < 0 || Offset > 0xFF || MFI.hasVarSizedObjects()) {
       if (MF.getInfo<W65816MachineFunctionInfo>()->getUsesDpFP()) {
         int FPOff = FrameOffset + ImmOffset + (int)MFI.getStackSize();
         if (FrameOffset < 0) FPOff += 1;
@@ -434,7 +439,7 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     int ImmOffset = MI.getOperand(FIOperandNum + 1).getImm();
     int Offset = FrameOffset + ImmOffset + (int)MFI.getStackSize() + SPAdj;
     if (FrameOffset < 0) Offset += 1;  // empty-descending SP skew (see STAfi)
-    if (Offset < 0 || Offset > 0xFF) {
+    if (Offset < 0 || Offset > 0xFF || MFI.hasVarSizedObjects()) {
       if (MF.getInfo<W65816MachineFunctionInfo>()->getUsesDpFP()) {
         int FPOff = FrameOffset + ImmOffset + (int)MFI.getStackSize();
         if (FrameOffset < 0) FPOff += 1;
@@ -516,7 +521,7 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   int Offset = FrameOffset + ImmOffset + (int)MFI.getStackSize() + SPAdj;
   if (FrameOffset < 0) Offset += 1;
 
-  if (Offset < 0 || Offset > 0xFF) {
+  if (Offset < 0 || Offset > 0xFF || MFI.hasVarSizedObjects()) {
     if (MF.getInfo<W65816MachineFunctionInfo>()->getUsesDpFP()) {
       int FPOff = FrameOffset + ImmOffset + (int)MFI.getStackSize();
       if (FrameOffset < 0) FPOff += 1;

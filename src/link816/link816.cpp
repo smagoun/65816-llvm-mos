@@ -789,20 +789,45 @@ struct Linker {
         // bail clearly rather than silently corrupt.
         uint32_t loadEnd = L.initBase + L.initSize;
         L.bssBase    = bssBase;
-        if (L.bssBase < loadEnd) {
-            // Page-align upward for nicer addresses in the map.
-            L.bssBase = (loadEnd + 0xFF) & ~0xFFu;
-            if (L.bssBase >= 0xC000 && L.bssBase < 0xD000) {
-                L.bssBase = 0xD000;
+        // If --bss-base specifies a non-bank-0 address, the user is
+        // explicitly placing BSS in a different bank — don't auto-
+        // adjust around bank-0 hazard zones (IO window, LC1) or
+        // collide with the text/rodata/init load area.  Validate the
+        // bank choice + intra-bank fit instead.
+        bool bssOutOfBank0 = (L.bssBase >= 0x010000u);
+        if (!bssOutOfBank0) {
+            if (L.bssBase < loadEnd) {
+                // Page-align upward for nicer addresses in the map.
+                L.bssBase = (loadEnd + 0xFF) & ~0xFFu;
+                if (L.bssBase >= 0xC000 && L.bssBase < 0xD000) {
+                    L.bssBase = 0xD000;
+                }
             }
-        }
-        if (L.bssBase + L.bssSize > 0x10000u) {
-            char msg[160];
-            std::snprintf(msg, sizeof(msg),
-                "bss [0x%X+%u] exceeds bank-0 LC ceiling 0x10000 — "
-                "shrink the runtime or split into bank 1",
-                L.bssBase, L.bssSize);
-            die(msg);
+            if (L.bssBase + L.bssSize > 0x10000u) {
+                char msg[256];
+                std::snprintf(msg, sizeof(msg),
+                    "bss [0x%X+%u] exceeds bank-0 ceiling 0x10000 — "
+                    "shrink runtime, or pass --bss-base 0xNN0000 "
+                    "(multi-bank BSS up to 4 banks now supported)",
+                    L.bssBase, L.bssSize);
+                die(msg);
+            }
+        } else {
+            // Multi-bank BSS: BSS may now span multiple consecutive
+            // banks.  crt0 clears bank-by-bank using DBR-relative
+            // STZ abs,X — see __bss_seg_count / __bss_segN_* symbols
+            // below.  Capped at 4 segments (= 256KB BSS max) which
+            // covers any realistic IIgs program.
+            uint32_t firstBank = (L.bssBase >> 16) & 0xFF;
+            uint32_t lastBank  = ((L.bssBase + L.bssSize - 1) >> 16) & 0xFF;
+            uint32_t segCount  = lastBank - firstBank + 1;
+            if (segCount > 4) {
+                char msg[200];
+                std::snprintf(msg, sizeof(msg),
+                    "bss [0x%X+%u] spans %u banks — limit is 4 (256KB)",
+                    L.bssBase, L.bssSize, segCount);
+                die(msg);
+            }
         }
         // Publish layout now so resolveSym() can read it during reloc
         // application (it's a const member that uses lastLayout).
@@ -819,6 +844,72 @@ struct Linker {
         globalSyms["__init_array_end"]    = initBase + curInit;
         globalSyms["__bss_start"]         = L.bssBase;
         globalSyms["__bss_end"]           = L.bssBase + L.bssSize;
+        // Multi-bank-BSS support: split __bss_start into the 16-bit
+        // intra-bank offset and the 8-bit bank byte.  crt0 needs the
+        // bank byte separately so it can temporarily set DBR to that
+        // bank for the BSS-clear loop (which uses STZ abs,X — DBR-
+        // relative — and so reads bytes from the wrong bank if BSS
+        // is placed in a non-zero bank).  Also emit __bss_size as a
+        // 16-bit count for the loop boundary; doing so saves crt0
+        // from doing the (__bss_end - __bss_start) subtraction at
+        // runtime, and keeps the count clean even when __bss_start
+        // and __bss_end straddle bank-boundary arithmetic.
+        globalSyms["__bss_lo16"]          = L.bssBase & 0xFFFF;
+        globalSyms["__bss_bank"]          = (L.bssBase >> 16) & 0xFF;
+        globalSyms["__bss_size"]          = L.bssSize <= 0xFFFFu ? L.bssSize
+                                                                  : 0xFFFFu;
+        // Multi-bank BSS segment table — up to 4 entries.  Each segment
+        // has (lo16, bank, size16).  Segment 0 starts at __bss_lo16 in
+        // __bss_bank; segments 1..N-1 start at offset 0 in successive
+        // banks.  crt0 walks __bss_seg{0..N-1}_size and skips when 0.
+        {
+            uint32_t curBase = L.bssBase;
+            uint32_t curRem  = L.bssSize;
+            uint32_t segIdx  = 0;
+            const char *sizeNames[4] = {
+                "__bss_seg0_size", "__bss_seg1_size",
+                "__bss_seg2_size", "__bss_seg3_size"
+            };
+            const char *bankNames[4] = {
+                "__bss_seg0_bank", "__bss_seg1_bank",
+                "__bss_seg2_bank", "__bss_seg3_bank"
+            };
+            const char *lo16Names[4] = {
+                "__bss_seg0_lo16", "__bss_seg1_lo16",
+                "__bss_seg2_lo16", "__bss_seg3_lo16"
+            };
+            // Cap segment size to 0xFF00 (= 65280) so the 16-bit
+            // CPX in crt0 doesn't wrap to 0 on a full-bank segment.
+            // Excess bytes in that bank stay uncleared at link time —
+            // we'd need to chain a second segment in the same bank to
+            // cover them.  Implementation: track per-segment max as
+            // 0xFF00, and if a single bank needs more, allocate two
+            // segments in that bank.
+            constexpr uint32_t MAX_SEG = 0xFF00u;
+            for (segIdx = 0; segIdx < 4; segIdx++) {
+                uint32_t bankEnd = (curBase & 0xFF0000u) + 0x10000u;
+                uint32_t avail   = bankEnd - curBase;
+                uint32_t seg     = curRem < avail ? curRem : avail;
+                if (seg > MAX_SEG) seg = MAX_SEG;
+                globalSyms[lo16Names[segIdx]] = curBase & 0xFFFF;
+                globalSyms[bankNames[segIdx]] = (curBase >> 16) & 0xFF;
+                globalSyms[sizeNames[segIdx]] = seg;
+                curRem  -= seg;
+                if (curRem == 0) { segIdx++; break; }
+                curBase += seg;  // advance within bank or to next
+                if ((curBase & 0xFFFFu) == 0) {
+                    // Crossed bank boundary — already at start of next bank.
+                } else if ((curBase & 0xFF0000u) != ((curBase - 1) & 0xFF0000u)) {
+                    // Just crossed into next bank.
+                }
+            }
+            // Zero out any unused segment slots so crt0 sees size=0.
+            for (uint32_t i = segIdx; i < 4; i++) {
+                globalSyms[lo16Names[i]] = 0;
+                globalSyms[bankNames[i]] = 0;
+                globalSyms[sizeNames[i]] = 0;
+            }
+        }
         // __heap_start / __heap_end: pick the largest contiguous safe
         // range above bss_end.  Without this, the previous hardcoded
         // heap_end=$BF00 gave heap_end < heap_start whenever BSS

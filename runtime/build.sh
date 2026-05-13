@@ -53,12 +53,11 @@ cc  "$SRC/softFloat.c"
 cc  "$SRC/libcxxabi.c"
 cc  "$SRC/libcxxabiSjlj.c"
 asm "$SRC/iigsGsos.s"
-# softDouble.c builds at -O1: __muldf3's u64 live-range pressure
-# overflows the greedy allocator at -O2.  dpack is already noinline
-# to reduce pressure, but dclass MUST stay inline (its pointer-arg
-# writes from a noinline boundary would lower to `sta (d,s),y` which
-# uses DBR for the bank — silently corrupted under DBR != 0, caught
-# by the dmul-after-bank-switch test).  -O1 sidesteps this.
-cc  "$SRC/softDouble.c" -O1
+# softDouble.c builds at -O2.  dpack stays noinline (basic regalloc
+# overflows when dpack inlines into __adddf3/__muldf3).  dclass MUST
+# stay inline (its pointer-arg writes from a noinline boundary would
+# lower to `sta (d,s),y` which uses DBR — silently corrupted under
+# DBR != 0, caught by the dmul-after-bank-switch test).
+cc  "$SRC/softDouble.c"
 
 echo "runtime built: $(ls -1 "$OUT"/*.o | wc -l) objects"

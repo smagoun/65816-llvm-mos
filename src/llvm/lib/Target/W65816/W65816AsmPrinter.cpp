@@ -18,8 +18,11 @@
 #include "TargetInfo/W65816TargetInfo.h"
 #include "llvm/CodeGen/AsmPrinter.h"
 #include "llvm/CodeGen/MachineInstr.h"
+#include "llvm/MC/MCContext.h"
+#include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCStreamer.h"
+#include "llvm/MC/MCSymbol.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/Compiler.h"
 
@@ -182,6 +185,48 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
   switch (MI->getOpcode()) {
   default:
     break;
+  case W65816::INC_HI_IF_CARRY_StackRel: {
+    // Conditional-increment of an i32's hi half on stack at (off, S).
+    // Z is presumed set/clear from the preceding LDA-INA-STA on the
+    // lo half: Z=1 means lo wrapped 0xFFFF→0, so hi must be incremented;
+    // Z=0 means no overflow, skip.  STA preserves N/Z so the gap
+    // between the lo's INA and our BNE is OK.
+    //
+    // Emits:
+    //   bne <skip>
+    //   lda $off, s
+    //   inc a
+    //   sta $off, s
+    //   <skip>:
+    int64_t Off = MI->getOperand(0).getImm();
+    MCSymbol *SkipSym = OutContext.createTempSymbol();
+    {
+      MCInst BneI;
+      BneI.setOpcode(W65816::BNE);
+      BneI.addOperand(MCOperand::createExpr(
+          MCSymbolRefExpr::create(SkipSym, OutContext)));
+      EmitToStreamer(*OutStreamer, BneI);
+    }
+    {
+      MCInst Lda;
+      Lda.setOpcode(W65816::LDA_StackRel);
+      Lda.addOperand(MCOperand::createImm(Off));
+      EmitToStreamer(*OutStreamer, Lda);
+    }
+    {
+      MCInst Ina;
+      Ina.setOpcode(W65816::INA);
+      EmitToStreamer(*OutStreamer, Ina);
+    }
+    {
+      MCInst Sta;
+      Sta.setOpcode(W65816::STA_StackRel);
+      Sta.addOperand(MCOperand::createImm(Off));
+      EmitToStreamer(*OutStreamer, Sta);
+    }
+    OutStreamer->emitLabel(SkipSym);
+    return;
+  }
   case W65816::ADJCALLSTACKDOWN: {
     // DOWN is a no-op in our scheme — the PUSH16 sequence in LowerCall
     // already shifted SP incrementally as args were pushed.  Nothing

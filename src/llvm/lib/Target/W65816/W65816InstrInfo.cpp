@@ -454,22 +454,127 @@ int W65816InstrInfo::getSPAdjust(const MachineInstr &MI) const {
   return TargetInstrInfo::getSPAdjust(MI);
 }
 
+// Conditional branch opcode predicate.
+static bool isCondBranch(unsigned Opc) {
+  switch (Opc) {
+  case W65816::BEQ:
+  case W65816::BNE:
+  case W65816::BCS:
+  case W65816::BCC:
+  case W65816::BMI:
+  case W65816::BPL:
+  case W65816::BVS:
+  case W65816::BVC:
+    return true;
+  default:
+    return false;
+  }
+}
+
+// Unconditional direct-target branch predicate.  Excludes JMP_AbsInd
+// (indirect) and JML_Long (different operand kind).
+static bool isUncondDirectBranch(unsigned Opc) {
+  return Opc == W65816::BRA || Opc == W65816::BRL ||
+         Opc == W65816::JMP_Abs;
+}
+
+// Map a conditional Bxx to its inverse condition (BEQ↔BNE, etc.).
+// Returns 0 if not a recognised conditional.
+static unsigned invertCondOpcode(unsigned Opc) {
+  switch (Opc) {
+  case W65816::BEQ: return W65816::BNE;
+  case W65816::BNE: return W65816::BEQ;
+  case W65816::BCS: return W65816::BCC;
+  case W65816::BCC: return W65816::BCS;
+  case W65816::BMI: return W65816::BPL;
+  case W65816::BPL: return W65816::BMI;
+  case W65816::BVS: return W65816::BVC;
+  case W65816::BVC: return W65816::BVS;
+  default: return 0;
+  }
+}
+
+MachineBasicBlock *
+W65816InstrInfo::getBranchDestBlock(const MachineInstr &MI) const {
+  // All our direct branches encode the target MBB in operand 0.
+  if (MI.getNumOperands() < 1 || !MI.getOperand(0).isMBB())
+    return nullptr;
+  return MI.getOperand(0).getMBB();
+}
+
 bool W65816InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
                                     MachineBasicBlock *&TBB,
                                     MachineBasicBlock *&FBB,
                                     SmallVectorImpl<MachineOperand> &Cond,
                                     bool AllowModify) const {
-  // Return "unanalyzable" — we don't decode our BR_CC pseudos here.
-  // BranchFolder treats a true return as "leave this block alone",
-  // which avoids the default insertBranch llvm_unreachable.
-  return true;
+  TBB = nullptr;
+  FBB = nullptr;
+  Cond.clear();
+
+  // We deliberately keep conditional branches (BEQ/BNE/etc.) opaque to
+  // BranchFolder.  Their condition is encoded in the OPCODE and the
+  // flag input is an implicit use of P set by a preceding CMP/etc.;
+  // BranchFolder doesn't track that the CMP must stay adjacent, so
+  // if it re-inserts the Bxx in a tail-merged block the flag input
+  // becomes whatever earlier instruction last clobbered P.  Caught by
+  // the softDouble dadd smoke (1.5 + 2.5 != 4.0) once we tried to make
+  // conditional branches analyzable.
+  //
+  // What we DO analyze:
+  //   * Empty terminator sequence (pure fall-through) — return
+  //     analyzable with no targets so MachineBlockPlacement's assert
+  //     about fall-through blocks is satisfied trivially.
+  //   * Single unconditional direct branch (BRA / BRL / JMP_Abs) —
+  //     return analyzable with TBB set, no Cond.  Safe to move because
+  //     no flag dependency.
+  // Everything else (Bxx in any position, indirect jumps, multiple
+  // terminators, etc.) stays unanalyzable.
+  MachineBasicBlock::iterator I = MBB.getFirstTerminator();
+  while (I != MBB.end() && I->isDebugInstr())
+    ++I;
+  if (I == MBB.end())
+    return false;  // No terminators: pure fall-through.
+
+  unsigned FirstOpc = I->getOpcode();
+  if (!isUncondDirectBranch(FirstOpc))
+    return true;  // Conditional or unknown.  Stay opaque.
+
+  // Single unconditional direct branch — analyzable.
+  TBB = getBranchDestBlock(*I);
+  if (!TBB)
+    return true;
+  auto Next = std::next(I);
+  while (Next != MBB.end() && Next->isDebugInstr())
+    ++Next;
+  if (Next != MBB.end())
+    return true;  // Extra terminators after unconditional.
+  return false;
 }
 
 unsigned W65816InstrInfo::removeBranch(MachineBasicBlock &MBB,
                                        int *BytesRemoved) const {
   if (BytesRemoved)
     *BytesRemoved = 0;
-  return 0;
+  unsigned NumRemoved = 0;
+  // Walk from the end, removing trailing direct branches.  Stop when
+  // we hit a non-branch or a branch we can't analyze (e.g. JMP_AbsInd).
+  while (!MBB.empty()) {
+    auto It = std::prev(MBB.end());
+    if (It->isDebugInstr()) {
+      // Skip debug instructions but don't delete them.
+      if (It == MBB.begin())
+        break;
+      --It;
+    }
+    unsigned Opc = It->getOpcode();
+    if (!isCondBranch(Opc) && !isUncondDirectBranch(Opc))
+      break;
+    if (BytesRemoved)
+      *BytesRemoved += getInstSizeInBytes(*It);
+    It->eraseFromParent();
+    ++NumRemoved;
+  }
+  return NumRemoved;
 }
 
 unsigned W65816InstrInfo::insertBranch(MachineBasicBlock &MBB,
@@ -478,11 +583,49 @@ unsigned W65816InstrInfo::insertBranch(MachineBasicBlock &MBB,
                                        ArrayRef<MachineOperand> Cond,
                                        const DebugLoc &DL,
                                        int *BytesAdded) const {
-  // Should not be called: analyzeBranch returns true so BranchFolder
-  // treats blocks as unanalyzable and never asks us to insert.
+  assert(TBB && "insertBranch requires a true target");
+  assert((Cond.empty() || Cond.size() == 1) &&
+         "W65816 branch conditions are single-operand (opcode)");
+
   if (BytesAdded)
     *BytesAdded = 0;
-  return 0;
+  unsigned NumAdded = 0;
+
+  if (Cond.empty()) {
+    // Unconditional branch.  Use BRA — W65816AsmBackend auto-relaxes
+    // to BRL when the displacement exceeds an 8-bit signed offset.
+    auto MI = BuildMI(&MBB, DL, get(W65816::BRA)).addMBB(TBB);
+    if (BytesAdded)
+      *BytesAdded += getInstSizeInBytes(*MI);
+    return 1;
+  }
+
+  // Conditional branch using the opcode stored in Cond[0].
+  unsigned CondOpc = Cond[0].getImm();
+  auto MIc = BuildMI(&MBB, DL, get(CondOpc)).addMBB(TBB);
+  if (BytesAdded)
+    *BytesAdded += getInstSizeInBytes(*MIc);
+  ++NumAdded;
+
+  // If there's also a false target, emit an unconditional branch to it.
+  if (FBB) {
+    auto MIu = BuildMI(&MBB, DL, get(W65816::BRA)).addMBB(FBB);
+    if (BytesAdded)
+      *BytesAdded += getInstSizeInBytes(*MIu);
+    ++NumAdded;
+  }
+  return NumAdded;
+}
+
+bool W65816InstrInfo::reverseBranchCondition(
+    SmallVectorImpl<MachineOperand> &Cond) const {
+  if (Cond.size() != 1)
+    return true;
+  unsigned Inverted = invertCondOpcode(Cond[0].getImm());
+  if (!Inverted)
+    return true;
+  Cond[0].setImm(Inverted);
+  return false;
 }
 
 unsigned W65816InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {

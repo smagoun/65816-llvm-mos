@@ -442,18 +442,20 @@ if [ -x "$CLANG" ]; then
 int load_ptr(const int *p) { return *p; }
 void store_ptr(int *p, int v) { *p = v; }
 EOF
-    "$CLANG" --target=w65816 -O2 -c "$cFile6" -o "$oPtrFile"
+    "$CLANG" --target=w65816 -O2 -c "$cFile6" -o "$oPtrFile" 2>/dev/null || \
+        die "ptr-deref test: clang failed to compile"
+    [ -s "$oPtrFile" ] || die "ptr-deref test: empty .o"
+    # Cache the dump output once so concurrent calls don't race.
+    ptr_dump_out=$("$OBJDUMP" --triple=w65816 -d "$oPtrFile" 2>/dev/null)
     # LDA [dp],Y = 0xB7; STA [dp],Y = 0x97 (followed by the dp byte 0xE0).
-    if ! "$OBJDUMP" --triple=w65816 -d "$oPtrFile" 2>/dev/null \
-            | grep -qE '\b97 e0\b'; then
+    if ! printf '%s' "$ptr_dump_out" | /usr/bin/grep -qE '\b97 e0\b'; then
         warn "ptr-deref test: STA [dp],Y (0x97 0xE0) missing in store_ptr"
         "$OBJDUMP" --triple=w65816 -d "$oPtrFile" >&2
         die "ptr-deref test failed (STA [dp],Y expected)"
     fi
-    if ! "$OBJDUMP" --triple=w65816 -d "$oPtrFile" 2>/dev/null \
-            | grep -qE '\bb7 e0\b'; then
+    if ! printf '%s' "$ptr_dump_out" | /usr/bin/grep -qE '\bb7 e0\b'; then
         warn "ptr-deref test: LDA [dp],Y (0xB7 0xE0) missing in load_ptr"
-        "$OBJDUMP" --triple=w65816 -d "$oPtrFile" >&2
+        printf '%s\n' "$ptr_dump_out" >&2
         die "ptr-deref test failed (LDA [dp],Y expected)"
     fi
 fi
@@ -1590,6 +1592,7 @@ EOF
         oLibcF="$(mktemp --suffix=.o)"
         oStrtolF="$(mktemp --suffix=.o)"
         oSnprintfF="$(mktemp --suffix=.o)"
+        oSscanfF="$(mktemp --suffix=.o)"
         oQsortF="$(mktemp --suffix=.o)"
         oExtrasF="$(mktemp --suffix=.o)"
         oStrtokF="$(mktemp --suffix=.o)"
@@ -1602,6 +1605,9 @@ EOF
             -c "$PROJECT_ROOT/runtime/src/strtol.c" -o "$oStrtolF"
         "$CLANG" --target=w65816 -O2 -ffunction-sections \
             -c "$PROJECT_ROOT/runtime/src/snprintf.c" -o "$oSnprintfF"
+        "$CLANG" --target=w65816 -O2 -ffunction-sections \
+            -I"$PROJECT_ROOT/runtime/include" \
+            -c "$PROJECT_ROOT/runtime/src/sscanf.c" -o "$oSscanfF"
         "$CLANG" --target=w65816 -O2 -ffunction-sections \
             -c "$PROJECT_ROOT/runtime/src/qsort.c" -o "$oQsortF"
         "$CLANG" --target=w65816 -O2 -ffunction-sections \
@@ -3115,6 +3121,63 @@ EOF
         fi
         rm -f "$cExprFile" "$oExprFile" "$binExprFile"
 
+        # IMG8..IMG15 callee-save regression: a recursive double-returning
+        # function with compound `||` conditions and a recursion inside an
+        # outer while loop creates enough register pressure for regalloc to
+        # land a vreg in IMG8..IMG15.  Without the W65816ImgCalleeSave pass,
+        # the inner call clobbered the outer's IMG8..IMG15 → wrong math.
+        # The classic symptom from picol's `expr 1+2 == 4` instead of 3.
+        # See feedback_picol_expr_compound_or.md.
+        log "check: MAME runs orBug double-recursion 1+0 → 1.0 (ImgCalleeSave regression)"
+        cOrFile="$(mktemp --suffix=.c)"
+        oOrFile="$(mktemp --suffix=.o)"
+        binOrFile="$(mktemp --suffix=.bin)"
+        cat > "$cOrFile" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((noinline))
+double evalAt(char **p, int prec) {
+    double a = 0.0;
+    while (**p >= '0' && **p <= '9') {
+        a = a * 10.0 + (double)(**p - '0');
+        (*p)++;
+    }
+    while (1) {
+        int op = **p;
+        int oprec;
+        if (op == '*' || op == '/') oprec = 4;
+        else if (op == '+' || op == '-') oprec = 3;
+        else return a;
+        if (oprec <= prec) return a;
+        (*p)++;
+        double b = evalAt(p, oprec);
+        if (op == '+') a = a + b;
+        else if (op == '*') a = a * b;
+    }
+}
+int main(void) {
+    char e1[] = "1+0";
+    char *p1 = e1;
+    double v1 = evalAt(&p1, 0);
+    unsigned long long b1;
+    __builtin_memcpy(&b1, &v1, 8);
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = (unsigned short)(b1 >> 48);
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cOrFile" -o "$oOrFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binOrFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" \
+            "$oLibgccFile" "$oOrFile" >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binOrFile" \
+                  0x025000 3ff0 >/dev/null 2>&1; then
+            die "MAME: orBug 1+0 != 1.0 (ImgCalleeSave regression)"
+        fi
+        rm -f "$cOrFile" "$oOrFile" "$binOrFile"
+
         log "check: MAME runs sqrt/pow + sin/cos/exp/log + strpbrk/spn/cspn (#81 + #82 + #83)"
         cTrFile="$(mktemp --suffix=.c)"
         oTrFile="$(mktemp --suffix=.o)"
@@ -3214,6 +3277,106 @@ EOF
             die "MAME: gmtime(1710484245) returned wrong date fields"
         fi
         rm -f "$cGmFile" "$oGmFile" "$oGmTime" "$binGmFile"
+
+        log "check: MAME runs strftime(%Y-%m-%d %H:%M:%S) → '2024-03-15 06:30:45' (calendar formatting)"
+        cSfFile="$(mktemp --suffix=.c)"
+        oSfFile="$(mktemp --suffix=.o)"
+        oSfTime="$(mktemp --suffix=.o)"
+        binSfFile="$(mktemp --suffix=.bin)"
+        cat > "$cSfFile" <<'EOF'
+#include <time.h>
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+int main(void) {
+    time_t t = 1710484245L;  // 2024-03-15 06:30:45 UTC
+    struct tm tm;
+    gmtime_r(&t, &tm);
+    char buf[24];
+    int n = strftime(buf, sizeof buf, "%Y-%m-%d %H:%M:%S", &tm);
+    // Snapshot bytes before bank-switch — the runtime-indexed loop
+    // version (`0x5000 + (i << 1)`) lowers via ptr32 with bank-hi=0 and
+    // hits bank 0 instead of bank 2.  Unroll to use constant addresses.
+    unsigned char b00 = (unsigned char)buf[0]; unsigned char b01 = (unsigned char)buf[1];
+    unsigned char b02 = (unsigned char)buf[2]; unsigned char b03 = (unsigned char)buf[3];
+    unsigned char b04 = (unsigned char)buf[4]; unsigned char b05 = (unsigned char)buf[5];
+    unsigned char b06 = (unsigned char)buf[6]; unsigned char b07 = (unsigned char)buf[7];
+    unsigned char b08 = (unsigned char)buf[8]; unsigned char b09 = (unsigned char)buf[9];
+    unsigned char b10 = (unsigned char)buf[10]; unsigned char b11 = (unsigned char)buf[11];
+    unsigned char b12 = (unsigned char)buf[12]; unsigned char b13 = (unsigned char)buf[13];
+    unsigned char b14 = (unsigned char)buf[14]; unsigned char b15 = (unsigned char)buf[15];
+    unsigned char b16 = (unsigned char)buf[16]; unsigned char b17 = (unsigned char)buf[17];
+    unsigned char b18 = (unsigned char)buf[18];
+    switchToBank2();
+    *(volatile unsigned int *)0x5000 = b00; *(volatile unsigned int *)0x5002 = b01;
+    *(volatile unsigned int *)0x5004 = b02; *(volatile unsigned int *)0x5006 = b03;
+    *(volatile unsigned int *)0x5008 = b04; *(volatile unsigned int *)0x500a = b05;
+    *(volatile unsigned int *)0x500c = b06; *(volatile unsigned int *)0x500e = b07;
+    *(volatile unsigned int *)0x5010 = b08; *(volatile unsigned int *)0x5012 = b09;
+    *(volatile unsigned int *)0x5014 = b10; *(volatile unsigned int *)0x5016 = b11;
+    *(volatile unsigned int *)0x5018 = b12; *(volatile unsigned int *)0x501a = b13;
+    *(volatile unsigned int *)0x501c = b14; *(volatile unsigned int *)0x501e = b15;
+    *(volatile unsigned int *)0x5020 = b16; *(volatile unsigned int *)0x5022 = b17;
+    *(volatile unsigned int *)0x5024 = b18;
+    *(volatile unsigned int *)0x5040 = n;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections \
+            -I"$PROJECT_ROOT/runtime/include" -c "$cSfFile" -o "$oSfFile"
+        "$CLANG" --target=w65816 -O2 -ffunction-sections \
+            -I"$PROJECT_ROOT/runtime/include" \
+            -c "$PROJECT_ROOT/runtime/src/timeExt.c" -o "$oSfTime"
+        "$PROJECT_ROOT/tools/link816" -o "$binSfFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oSfTime" "$oSfF" "$oSdF" "$oLibgccFile" \
+            "$oStrtolF" "$oSnprintfF" "$oSfFile" >/dev/null 2>&1
+        # Expected: "2024-03-15 06:30:45" — bytes at 0x5000+i*2 = ord(c)
+        # '2'=0x32 '0'=0x30 '2'=0x32 '4'=0x34 '-'=0x2d
+        # '0'=0x30 '3'=0x33 '-'=0x2d
+        # '1'=0x31 '5'=0x35 ' '=0x20
+        # '0'=0x30 '6'=0x36 ':'=0x3a
+        # '3'=0x33 '0'=0x30 ':'=0x3a
+        # '4'=0x34 '5'=0x35
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binSfFile" --check \
+                  0x025000=0032 0x025002=0030 0x025004=0032 0x025006=0034 \
+                  0x025008=002d 0x02500a=0030 0x02500c=0033 0x02500e=002d \
+                  0x025010=0031 0x025012=0035 0x025014=0020 0x025016=0030 \
+                  0x025018=0036 0x02501a=003a 0x02501c=0033 0x02501e=0030 \
+                  0x025020=003a 0x025022=0034 0x025024=0035 0x025040=0013 \
+                  >/dev/null 2>&1; then
+            die "MAME: strftime(%Y-%m-%d %H:%M:%S) wrong output"
+        fi
+        rm -f "$cSfFile" "$oSfFile" "$oSfTime" "$binSfFile"
+
+        log "check: MAME runs __udivsi3(1710484245, 86400) → 19797 (libgcc remainder-init)"
+        cUdsFile="$(mktemp --suffix=.c)"
+        oUdsFile="$(mktemp --suffix=.o)"
+        binUdsFile="$(mktemp --suffix=.bin)"
+        cat > "$cUdsFile" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((noinline)) unsigned long divIt(unsigned long a, unsigned long b) {
+    return a / b;
+}
+int main(void) {
+    unsigned long q = divIt(1710484245UL, 86400UL);
+    switchToBank2();
+    *(volatile unsigned int *)0x5000 = (unsigned int)(q & 0xFFFFUL);
+    *(volatile unsigned int *)0x5002 = (unsigned int)((q >> 16) & 0xFFFFUL);
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cUdsFile" -o "$oUdsFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binUdsFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oUdsFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binUdsFile" --check \
+                  0x025000=4d55 0x025002=0000 >/dev/null 2>&1; then
+            die "MAME: __udivsi3(1710484245, 86400) != 19797 (b_hi != 0 case)"
+        fi
+        rm -f "$cUdsFile" "$oUdsFile" "$binUdsFile"
 
         log "check: MAME runs udivmod(0x123...DEF, 0x10000, &m) → q=0x12345_6789AB m=0xCDEF (#69)"
         cUdmFile="$(mktemp --suffix=.c)"
@@ -3365,6 +3528,50 @@ EOF
             die "MAME: sqrt3(2.0) high half wrong (self-loop BRA / __divdf3)"
         fi
         rm -f "$cSqFile" "$oSqFile" "$binSqFile"
+
+        # VLA: variable-length array on the stack — exercises FP-relative
+        # addressing (DP $F6) and the StackSlotCleanup PHP/PLP wrap pass'
+        # VLA handling (STAfi expands to a 4-MC sequence ending in LDY $F8
+        # which clobbers N/Z; wrap must encompass the whole expansion).
+        # sum_n(3) writes a[0..2] = {1,2,3} in one loop, then sums them
+        # in a second loop — verifies both loops' back-edges are correct
+        # and that the final return reads the accumulator (slot 7) right.
+        log "check: MAME runs sum_n(3) VLA sum → 6 (FP-rel + PHP/PLP wrap)"
+        cVlaFile="$(mktemp --suffix=.c)"
+        oVlaFile="$(mktemp --suffix=.o)"
+        binVlaFile="$(mktemp --suffix=.bin)"
+        cat > "$cVlaFile" <<'EOF'
+typedef unsigned short uint16_t;
+__attribute__((noinline))
+uint16_t sum_n(uint16_t n) {
+    uint16_t a[n];
+    for (uint16_t i = 0; i < n; i++) a[i] = i + 1;
+    uint16_t s = 0;
+    for (uint16_t i = 0; i < n; i++) s += a[i];
+    return s;
+}
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+int main(void) {
+    volatile uint16_t n = 3;
+    uint16_t r = sum_n(n);
+    switchToBank2();
+    *(volatile uint16_t *)0x5000 = r;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cVlaFile" -o "$oVlaFile" 2>/dev/null \
+            || die "clang failed to compile a function with a VLA"
+        "$PROJECT_ROOT/tools/link816" -o "$binVlaFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oVlaFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
+                  "$binVlaFile" 0x025000 0006 >/dev/null 2>&1; then
+            die "MAME: sum_n(3) != 6 (VLA / FP-rel / PHP-PLP wrap)"
+        fi
+        rm -f "$cVlaFile" "$oVlaFile" "$binVlaFile"
 
         log "check: MAME runs -O0 addOne(7) → 8 (lda-overwrite-immediate fix; fast regalloc)"
         cO0File="$(mktemp --suffix=.c)"
@@ -3699,14 +3906,8 @@ EOF
         oFioFile="$(mktemp --suffix=.o)"
         binFioFile="$(mktemp --suffix=.bin)"
         cat > "$cFioFile" <<'EOF'
+#include <stdio.h>
 extern int mfsRegister(const char *path, void *buf, unsigned long size, unsigned long cap, int writable);
-extern struct __sFILE *fopen(const char *path, const char *mode);
-extern unsigned long fread(void *p, unsigned long s, unsigned long n, struct __sFILE *f);
-extern int fseek(struct __sFILE *f, long off, int whence);
-extern long ftell(struct __sFILE *f);
-extern int fclose(struct __sFILE *f);
-extern int fgetc(struct __sFILE *f);
-extern int fprintf(struct __sFILE *f, const char *fmt, ...);
 extern int strcmp(const char *a, const char *b);
 __attribute__((noinline)) void switchToBank2(void) {
     __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
@@ -3717,7 +3918,7 @@ static char rbuf[32];
 int main(void) {
     unsigned short ok = 0;
     if (mfsRegister("greet", data, 13, 13, 0) == 0) ok |= 0x01;
-    struct __sFILE *f = fopen("greet", "r");
+    FILE *f = fopen("greet", "r");
     if (f) ok |= 0x02;
     unsigned int n = fread(rbuf, 1, 13, f);
     rbuf[13] = 0;
@@ -3736,7 +3937,7 @@ int main(void) {
     while (1) {}
 }
 EOF
-        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+        "$CLANG" --target=w65816 -I"$PROJECT_ROOT/runtime/include" -O2 -ffunction-sections -c \
             "$cFioFile" -o "$oFioFile"
         "$PROJECT_ROOT/tools/link816" -o "$binFioFile" --text-base 0x1000 \
             "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSnprintfF" \
@@ -3747,6 +3948,129 @@ EOF
             die "MAME: memory-backed file I/O bitmap != 0xFF (mfsRegister/fopen/fread/fwrite/fseek regression)"
         fi
         rm -f "$cFioFile" "$oFioFile" "$binFioFile"
+
+        # fscanf parses numeric directives via a buffer bridge to vsscanf.
+        # Verifies %d / %x / %ld parse correctly from a real FILE*.
+        # %s through fscanf shares the pre-existing sscanf %s gap and
+        # is intentionally not in the assertion (covered separately).
+        log "check: MAME runs fscanf %d/%x/%ld over mfs-backed file"
+        cFsFile="$(mktemp --suffix=.c)"
+        oFsFile="$(mktemp --suffix=.o)"
+        binFsFile="$(mktemp --suffix=.bin)"
+        cat > "$cFsFile" <<'EOF'
+#include <stdio.h>
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+int main(void) {
+    static char buf[64] = "12 -7 0xFF 999\n";
+    mfsRegister("rec.dat", buf, 16, 64, 0);
+    int  a = -1, b = -1, d = -1;
+    unsigned int c = 0;
+    FILE *f = fopen("rec.dat", "r");
+    int n = fscanf(f, "%d %d %x %d", &a, &b, &c, &d);
+    fclose(f);
+    switchToBank2();
+    *(volatile int *)0x5000 = n;
+    *(volatile int *)0x5002 = a;
+    *(volatile int *)0x5004 = b;
+    *(volatile unsigned int *)0x5006 = c;
+    *(volatile int *)0x5008 = d;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections \
+            -I"$PROJECT_ROOT/runtime/include" -c \
+            "$cFsFile" -o "$oFsFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binFsFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSnprintfF" "$oSscanfF" \
+            "$oStrtolF" "$oSfF" "$oSdF" "$oLibgccFile" "$oFsFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binFsFile" --check \
+                  0x025000=0004 0x025002=000c 0x025004=fff9 \
+                  0x025006=00ff 0x025008=03e7 >/dev/null 2>&1; then
+            die "MAME: fscanf returned wrong int values"
+        fi
+        rm -f "$cFsFile" "$oFsFile" "$binFsFile"
+
+        # Large-frame function across a bank-switched DBR: FP-relative
+        # addressing must use long-indirect [dp],Y (bank-independent)
+        # so locals/args remain readable even when the caller has
+        # changed DBR via pha;plb.  Previously used short-indirect
+        # (dp),Y which reads from DBR; switchToBank2 in the caller
+        # silently broke every FP-rel slot in the callee.  The fixed
+        # `largeFn(1, 2)` returns sum(1..100) + 100 + 2 = 5152... wait
+        # sum(i+1 for i in 0..99) = sum(1..100) = 5050; 5050 + arg2(2)
+        # = 5052 = 0x13BC.
+        log "check: MAME runs large-frame fn after switchToBank2 → 5052 (FP-rel long-indirect)"
+        cLfFile="$(mktemp --suffix=.c)"
+        oLfFile="$(mktemp --suffix=.o)"
+        binLfFile="$(mktemp --suffix=.bin)"
+        cat > "$cLfFile" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((noinline)) int largeFn(int arg1, int arg2) {
+    int local[100];
+    for (int i = 0; i < 100; i++) local[i] = i + arg1;
+    int sum = arg2;
+    for (int i = 0; i < 100; i++) sum += local[i];
+    return sum;
+}
+int main(void) {
+    switchToBank2();
+    int r = largeFn(1, 2);
+    *(volatile unsigned int *)0x5000 = (unsigned int)r;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cLfFile" -o "$oLfFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binLfFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibgccFile" "$oLfFile" >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binLfFile" --check \
+                  0x025000=13bc >/dev/null 2>&1; then
+            die "MAME: large-frame fn after switchToBank2 != 5052"
+        fi
+        rm -f "$cLfFile" "$oLfFile" "$binLfFile"
+
+        # BSWAP lowering: real-world C that constructs a 32-bit value
+        # from four byte loads (SHA-256 message schedule, JPEG/PNG
+        # parsers, big-endian network headers) triggers SDAG's BSWAP
+        # combine.  Marked Expand in W65816ISelLowering so the SDAG
+        # falls back to shifts + ORs — required to compile portable
+        # C that does byte-swapping by hand.
+        log "check: MAME runs BSWAP-via-shifts → 0xDEADBEEF byte-reversed (SHA-256-style word build)"
+        cBswapFile="$(mktemp --suffix=.c)"
+        oBswapFile="$(mktemp --suffix=.o)"
+        binBswapFile="$(mktemp --suffix=.bin)"
+        cat > "$cBswapFile" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((noinline)) unsigned long packBE(const unsigned char *p) {
+    return ((unsigned long)p[0] << 24)
+         | ((unsigned long)p[1] << 16)
+         | ((unsigned long)p[2] <<  8)
+         | ((unsigned long)p[3]);
+}
+volatile unsigned char buf[4] = { 0xDE, 0xAD, 0xBE, 0xEF };
+int main(void) {
+    unsigned long r = packBE((const unsigned char *)buf);
+    switchToBank2();
+    *(volatile unsigned int *)0x5000 = (unsigned int)(r & 0xFFFFUL);
+    *(volatile unsigned int *)0x5002 = (unsigned int)((r >> 16) & 0xFFFFUL);
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -I"$PROJECT_ROOT/runtime/include" \
+            -c "$cBswapFile" -o "$oBswapFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binBswapFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibgccFile" "$oBswapFile" >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binBswapFile" --check \
+                  0x025000=beef 0x025002=dead >/dev/null 2>&1; then
+            die "MAME: BSWAP-via-shifts produced wrong word"
+        fi
+        rm -f "$cBswapFile" "$oBswapFile" "$binBswapFile"
 
         # wchar.h + signal.h.  wcslen/wcscmp/wcscpy/wcschr cover the
         # core wide-char family; mbtowc/wctomb verify the trivial 1:1
@@ -3799,6 +4123,288 @@ EOF
             die "MAME: wchar/signal core != 0xFF (wcs* / mbtowc / signal/raise regression)"
         fi
         rm -f "$cWsFile" "$oWsFile" "$binWsFile"
+
+        # wchar.h extended surface: wmem* family + wcstol + swprintf.
+        # All delegate to the byte equivalents (1:1 Latin-1) so this
+        # locks in the conversion correctness end-to-end.
+        log "check: MAME runs wchar.h extended (wmem* / wcstol / swprintf)"
+        cWxFile="$(mktemp --suffix=.c)"
+        oWxFile="$(mktemp --suffix=.o)"
+        binWxFile="$(mktemp --suffix=.bin)"
+        cat > "$cWxFile" <<'EOF'
+#include <wchar.h>
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+int main(void) {
+    unsigned int ok = 0;
+    static const wchar_t src[] = {'h','e','l','l','o',0};
+    wchar_t buf[16];
+    wmemset(buf, '.', 8); buf[8] = 0;
+    if (buf[0] == '.' && buf[7] == '.' && buf[8] == 0)  ok |= 0x0001;
+    wmemcpy(buf, src, 5); buf[5] = 0;
+    if (buf[0]=='h' && buf[4]=='o' && buf[5]==0)         ok |= 0x0002;
+    if (wmemcmp(buf, src, 5) == 0)                       ok |= 0x0004;
+    wchar_t *p = wmemchr(buf, 'l', 5);
+    if (p == buf + 2)                                    ok |= 0x0008;
+    static const wchar_t num[] = {'1','2','3',0};
+    wchar_t *e;
+    if (wcstol(num, &e, 10) == 123 && *e == 0)           ok |= 0x0010;
+    static const wchar_t fmt[] = {'%','d',' ','=','=',' ','%','d',0};
+    wchar_t pbuf[24];
+    int n = swprintf(pbuf, 24, fmt, 7, 42);
+    if (n == 7)                                          ok |= 0x0020;
+    if (pbuf[0]=='7' && pbuf[1]==' ' && pbuf[2]=='=')    ok |= 0x0040;
+    if (pbuf[5]=='4' && pbuf[6]=='2' && pbuf[7]==0)      ok |= 0x0080;
+    switchToBank2();
+    *(volatile unsigned int *)0x5000 = ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -I"$PROJECT_ROOT/runtime/include" -c \
+            "$cWxFile" -o "$oWxFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binWxFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSnprintfF" "$oStrtolF" \
+            "$oSfF" "$oSdF" "$oLibgccFile" "$oWxFile" >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binWxFile" --check \
+                  0x025000=00ff >/dev/null 2>&1; then
+            die "MAME: wchar.h extended != 0xFF (wmem*/wcstol/swprintf regression)"
+        fi
+        rm -f "$cWxFile" "$oWxFile" "$binWxFile"
+
+        # complex.h core surface: CMPLX, creal/cimag, conj.  Validates
+        # that clang's `_Complex` builtin lowers correctly and our
+        # accessor inline functions (`__real__` / `__imag__`) emit
+        # straight-through loads.  cabs/carg are exposed but call into
+        # hypot/atan2 which hit the runtime-sqrt bug, so this check
+        # stays on the algebraic core.
+        log "check: MAME runs complex.h core (CMPLX/creal/cimag/conj)"
+        cCxFile="$(mktemp --suffix=.c)"
+        oCxFile="$(mktemp --suffix=.o)"
+        binCxFile="$(mktemp --suffix=.bin)"
+        cat > "$cCxFile" <<'EOF'
+#include <complex.h>
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+volatile double gRe = 3.0;
+volatile double gIm = 4.0;
+int main(void) {
+    double _Complex z = CMPLX(gRe, gIm);
+    int re = (int)creal(z);
+    int im = (int)cimag(z);
+    double _Complex w = conj(z);
+    int wre = (int)creal(w);
+    int wim = (int)cimag(w);
+    switchToBank2();
+    *(volatile unsigned int *)0x5000 = (unsigned int)re;
+    *(volatile unsigned int *)0x5002 = (unsigned int)im;
+    *(volatile unsigned int *)0x5004 = (unsigned int)wre;
+    *(volatile unsigned int *)0x5006 = (unsigned int)(short)wim;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections \
+            -I"$PROJECT_ROOT/runtime/include" -c "$cCxFile" -o "$oCxFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binCxFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oMathF" "$oSfF" "$oSdF" \
+            "$oLibgccFile" "$oCxFile" >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binCxFile" --check \
+                  0x025000=0003 0x025002=0004 0x025004=0003 0x025006=fffc \
+                  >/dev/null 2>&1; then
+            die "MAME: complex.h core != (3, 4, 3, -4)"
+        fi
+        rm -f "$cCxFile" "$oCxFile" "$binCxFile"
+
+        # C11 header surface: fenv, tgmath, stdatomic, threads,
+        # aligned_alloc.  Single-core IIgs has degenerate threads
+        # (every op stubbed) but the surface must compile + link.
+        # Atomics lower to plain ops; tgmath dispatches sqrt/sqrtf
+        # via _Generic.  fenv tracks rounding mode + exception
+        # word but neither affects softFloat output (fixed RNE).
+        log "check: MAME runs C11 surface (fenv/tgmath/stdatomic/threads/aligned_alloc)"
+        cC11File="$(mktemp --suffix=.c)"
+        oC11File="$(mktemp --suffix=.o)"
+        binC11File="$(mktemp --suffix=.bin)"
+        cat > "$cC11File" <<'EOF'
+#include <stdatomic.h>
+#include <threads.h>
+#include <fenv.h>
+#include <tgmath.h>
+#include <stdlib.h>
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+int main(void) {
+    unsigned int ok = 0;
+    feclearexcept(FE_ALL_EXCEPT);
+    if (fegetround() == FE_TONEAREST)                ok |= 0x0001;
+    if (fesetround(FE_UPWARD) == 0)                  ok |= 0x0002;
+    if (fegetround() == FE_UPWARD)                   ok |= 0x0004;
+    feraiseexcept(FE_INEXACT);
+    if (fetestexcept(FE_INEXACT))                    ok |= 0x0008;
+    float  f = (float)sqrt((float)4.0f);
+    if (f > 1.99f && f < 2.01f)                      ok |= 0x0010;
+    double d = sqrt(9.0);
+    if (d > 2.99 && d < 3.01)                        ok |= 0x0020;
+    atomic_int counter = 0;
+    atomic_store(&counter, 42);
+    if (atomic_load(&counter) == 42)                 ok |= 0x0040;
+    int prev = atomic_fetch_add(&counter, 8);
+    if (prev == 42 && atomic_load(&counter) == 50)   ok |= 0x0080;
+    atomic_flag flg = ATOMIC_FLAG_INIT;
+    if (!atomic_flag_test_and_set(&flg))             ok |= 0x0100;
+    if (atomic_flag_test_and_set(&flg))              ok |= 0x0200;
+    mtx_t m;
+    if (mtx_init(&m, mtx_plain) == thrd_success)     ok |= 0x0400;
+    if (mtx_lock(&m) == thrd_success)                ok |= 0x0800;
+    if (mtx_unlock(&m) == thrd_success)              ok |= 0x1000;
+    void *p = aligned_alloc(64, 128);
+    if (p && ((unsigned long)p & 63) == 0)           ok |= 0x2000;
+    aligned_free(p);
+    switchToBank2();
+    *(volatile unsigned int *)0x5000 = ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -std=c11 -O2 -ffunction-sections \
+            -I"$PROJECT_ROOT/runtime/include" -c "$cC11File" -o "$oC11File"
+        "$PROJECT_ROOT/tools/link816" -o "$binC11File" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSnprintfF" "$oMathF" \
+            "$oSfF" "$oSdF" "$oLibgccFile" "$oC11File" >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binC11File" \
+                  0x025000 3fff >/dev/null 2>&1; then
+            die "MAME: C11 surface bitmap != 0x3FFF (fenv/tgmath/atomic/threads/aligned_alloc)"
+        fi
+        rm -f "$cC11File" "$oC11File" "$binC11File"
+
+        # C11 keyword-alias headers + Unicode types.  iso646.h provides
+        # alternative operator spellings (`and`, `or`, etc.); stdalign.h
+        # aliases `_Alignas`/`_Alignof`; stdnoreturn.h aliases
+        # `_Noreturn`; uchar.h provides char16_t / char32_t plus the
+        # mbrtoc16 / c16rtomb / mbrtoc32 / c32rtomb conversion helpers
+        # (1:1 byte mapping in our Latin-1 model); wctype.h delegates
+        # wide-char classification to the byte equivalents.
+        log "check: MAME runs C11 keyword+Unicode headers (iso646/stdalign/stdnoreturn/uchar/wctype)"
+        cC11kFile="$(mktemp --suffix=.c)"
+        oC11kFile="$(mktemp --suffix=.o)"
+        binC11kFile="$(mktemp --suffix=.bin)"
+        cat > "$cC11kFile" <<'EOF'
+#include <iso646.h>
+#include <stdalign.h>
+#include <stdnoreturn.h>
+#include <uchar.h>
+#include <wctype.h>
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+noreturn static void unreached(void) { while (1) {} }
+int main(void) {
+    unsigned int ok = 0;
+    // iso646: `and` and `not_eq` expand to operators
+    if ((1 and 2) and (3 not_eq 4))   ok |= 0x0001;
+    if (not 0)                         ok |= 0x0002;
+    // stdalign: alignof returns target alignment (>= 1)
+    if (alignof(int) >= 1)             ok |= 0x0004;
+    // uchar: char16_t / char32_t conversion (1:1 byte mapping)
+    char16_t c16 = 0;
+    char32_t c32 = 0;
+    mbstate_t st = {0};
+    if (mbrtoc16(&c16, "Z", 1, &st) == 1 and c16 == 'Z') ok |= 0x0008;
+    if (mbrtoc32(&c32, "Z", 1, &st) == 1 and c32 == 'Z') ok |= 0x0010;
+    char mb[2] = {0};
+    if (c16rtomb(mb, 0x4F, &st) == 1 and mb[0] == 'O')   ok |= 0x0020;
+    // wctype: classification + case folding
+    if (iswalpha('A') and not iswalpha('5'))   ok |= 0x0040;
+    if (iswdigit('5') and not iswdigit('A'))   ok |= 0x0080;
+    if (iswspace(' ') and not iswspace('A'))   ok |= 0x0100;
+    if (towlower('X') == 'x')                  ok |= 0x0200;
+    if (towupper('y') == 'Y')                  ok |= 0x0400;
+    if (not iswalpha(0x1234))                  ok |= 0x0800;
+    (void)unreached;
+    switchToBank2();
+    *(volatile unsigned int *)0x5000 = ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -std=c11 -O2 -ffunction-sections \
+            -I"$PROJECT_ROOT/runtime/include" -c "$cC11kFile" -o "$oC11kFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binC11kFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oLibgccFile" "$oC11kFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binC11kFile" --check \
+                  0x025000=0fff >/dev/null 2>&1; then
+            die "MAME: C11 keyword+Unicode header bitmap != 0x0FFF"
+        fi
+        rm -f "$cC11kFile" "$oC11kFile" "$binC11kFile"
+
+        # math.h C99 additions: fma, remainder, lround, rint, scalbn,
+        # fpclassify, nan().  Inverse hyperbolics (asinh/acosh/atanh)
+        # are exposed in the header but not exercised here because
+        # they call into sqrt/log which trigger a pre-existing
+        # runtime-sqrt crash under -O2.  All other surface members
+        # use only bit manipulation + softDouble round-trip ops which
+        # are known to work end-to-end.
+        log "check: MAME runs math.h C99 additions (fma/remainder/lround/rint/scalbn/fpclassify)"
+        cMaFile="$(mktemp --suffix=.c)"
+        oMaFile="$(mktemp --suffix=.o)"
+        binMaFile="$(mktemp --suffix=.bin)"
+        cat > "$cMaFile" <<'EOF'
+#include <math.h>
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+volatile double gA = 2.0, gB = 3.0, gC = 4.0;
+volatile double gX = 7.0, gY = 4.0;
+volatile double gPos = 2.7;
+volatile double gNeg = -2.7;
+volatile double gS = 1.5;
+// noinline helpers to keep main's register pressure low
+__attribute__((noinline)) static int checkFma(void) {
+    return fma(gA, gB, gC) == 10.0;
+}
+__attribute__((noinline)) static int checkRem(void) {
+    return remainder(gX, gY) == -1.0;
+}
+__attribute__((noinline)) static int checkLroundPos(void) {
+    return lround(gPos) == 3L;
+}
+__attribute__((noinline)) static int checkLroundNeg(void) {
+    return lround(gNeg) == -3L;
+}
+__attribute__((noinline)) static int checkRint(void) {
+    return rint(gPos) == 3.0;
+}
+__attribute__((noinline)) static int checkScalbn(void) {
+    return scalbn(gS, 3) == 12.0;
+}
+int main(void) {
+    unsigned int ok = 0;
+    if (checkFma())                            ok |= 0x0001;
+    if (checkRem())                            ok |= 0x0002;
+    if (checkLroundPos())                      ok |= 0x0004;
+    if (checkLroundNeg())                      ok |= 0x0008;
+    if (checkRint())                           ok |= 0x0010;
+    if (checkScalbn())                         ok |= 0x0020;
+    if (fpclassify(1.0) == FP_NORMAL)          ok |= 0x0040;
+    if (fpclassify(0.0) == FP_ZERO)            ok |= 0x0080;
+    if (fpclassify(HUGE_VAL) == FP_INFINITE)   ok |= 0x0100;
+    if (isnan(nan("")))                        ok |= 0x0200;
+    switchToBank2();
+    *(volatile unsigned int *)0x5000 = ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections \
+            -I"$PROJECT_ROOT/runtime/include" -c "$cMaFile" -o "$oMaFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binMaFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oMathF" \
+            "$oSfF" "$oSdF" "$oLibgccFile" "$oMaFile" >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binMaFile" --check \
+                  0x025000=03ff >/dev/null 2>&1; then
+            die "MAME: math.h C99 additions bitmap != 0x03FF"
+        fi
+        rm -f "$cMaFile" "$oMaFile" "$binMaFile"
 
         # clock() reads the IIgs VBL counter at $E1006B (24-bit
         # absolute load).  Works without toolbox init.  time()
@@ -3879,7 +4485,7 @@ static int sumAreas(Shape **shapes, int n) {
     for (int i = 0; i < n; i++) total += shapes[i]->area();
     return total;
 }
-extern "C" int main(void) {
+int main(void) {
     Rect r(3, 4); Square s(5); Circle c(2);
     Shape *arr[3] = { &r, &s, &c };
     int total = sumAreas(arr, 3);
@@ -3928,7 +4534,7 @@ public:
     int draw() const override { return x * 100; }
     int move(int dx) const override { return x + dx; }
 };
-extern "C" int main(void) {
+int main(void) {
     Sprite s(7);
     Drawable *d = &s;
     Movable  *m = &s;
@@ -3980,7 +4586,7 @@ public:
     Diamond(int x) : Base(x), A(x), B(x) {}
     int kind() const override { return 99; }
 };
-extern "C" int main(void) {
+int main(void) {
     Diamond d(42);
     int ok = 0;
     if (d.kind() == 99) ok |= 1;
@@ -4046,7 +4652,7 @@ public:
     Diamond(int x) : Base(x), A(x), B(x) {}
     int who() override { return 99; }
 };
-extern "C" int main(void) {
+int main(void) {
     Dog dog; Cat cat;
     Animal *a = &dog;
     int ok = 0;
@@ -4189,7 +4795,7 @@ EOF
         oExcAbi="$(mktemp --suffix=.o)"
         binCppExcFile="$(mktemp --suffix=.bin)"
         cat > "$cppExcFile" <<'EOF'
-extern "C" int main(void) {
+int main(void) {
     int ok = 0;
     try { throw 42; } catch (int e) { if (e == 42) ok = 1; }
     *(volatile unsigned short *)0x5000 = (unsigned short)ok;
@@ -4222,16 +4828,13 @@ EOF
         oHdFile="$(mktemp --suffix=.o)"
         binHdFile="$(mktemp --suffix=.bin)"
         cat > "$cHdFile" <<'EOF'
+#include <stdio.h>
 extern int mfsRegister(const char *path, void *buf, unsigned long size, unsigned long cap, int writable);
-extern struct __sFILE *fopen(const char *path, const char *mode);
-extern int fclose(struct __sFILE *f);
-extern int fgetc(struct __sFILE *f);
-extern int fprintf(struct __sFILE *f, const char *fmt, ...);
 extern char *strstr(const char *h, const char *n);
 __attribute__((noinline)) void switchToBank2(void) {
     __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
 }
-__attribute__((noinline)) void hexdump(struct __sFILE *in, struct __sFILE *out) {
+__attribute__((noinline)) void hexdump(FILE *in, FILE *out) {
     unsigned int offset = 0;
     unsigned char line[16];
     int linelen;
@@ -4264,8 +4867,8 @@ static char output[300];
 int main(void) {
     mfsRegister("in", input, 16, 16, 0);
     mfsRegister("out", output, 0, 300, 1);
-    struct __sFILE *in  = fopen("in", "r");
-    struct __sFILE *out = fopen("out", "w");
+    FILE *in  = fopen("in", "r");
+    FILE *out = fopen("out", "w");
     hexdump(in, out);
     fclose(in); fclose(out);
     int ok = 0;
@@ -4277,7 +4880,7 @@ int main(void) {
     while (1) {}
 }
 EOF
-        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+        "$CLANG" --target=w65816 -I"$PROJECT_ROOT/runtime/include" -O2 -ffunction-sections -c \
             "$cHdFile" -o "$oHdFile"
         "$PROJECT_ROOT/tools/link816" -o "$binHdFile" --text-base 0x1000 \
             "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSnprintfF" \
@@ -4380,6 +4983,7 @@ EOF
         oShFile="$(mktemp --suffix=.o)"
         binShFile="$(mktemp --suffix=.bin)"
         cat > "$cShFile" <<'EOF'
+#include <stdio.h>
 extern void *malloc(unsigned long n);
 extern void free(void *p);
 extern unsigned long strlen(const char *s);
@@ -4387,9 +4991,6 @@ extern int strcmp(const char *a, const char *b);
 extern char *strchr(const char *s, int c);
 extern char *strstr(const char *h, const char *n);
 extern int mfsRegister(const char *path, void *buf, unsigned long size, unsigned long cap, int writable);
-extern struct __sFILE *fopen(const char *path, const char *mode);
-extern int fclose(struct __sFILE *f);
-extern int fprintf(struct __sFILE *f, const char *fmt, ...);
 __attribute__((noinline)) static void switchToBank2(void) {
     __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
 }
@@ -4447,7 +5048,7 @@ __attribute__((noinline)) static char *takeRest(char *s) {
     *end = 0;
     return *s ? s : (char *)0;
 }
-__attribute__((noinline)) static int dispatch(char *line, struct __sFILE *out) {
+__attribute__((noinline)) static int dispatch(char *line, FILE *out) {
     char *cmd; char *rest = takeToken(line, &cmd);
     if (!cmd) return 0;
     if (strcmp(cmd, "INSERT") == 0) {
@@ -4472,7 +5073,7 @@ __attribute__((noinline)) static int dispatch(char *line, struct __sFILE *out) {
     if (strcmp(cmd, "COUNT") == 0) { fprintf(out, "COUNT = %u\n", (unsigned)totalEntries); return 1; }
     return 0;
 }
-__attribute__((noinline)) static int runScript(const char *script, struct __sFILE *out) {
+__attribute__((noinline)) static int runScript(const char *script, FILE *out) {
     int n = 0;
     char buf[64];
     const char *p = script;
@@ -4566,7 +5167,7 @@ __asm__ (
 );
 int main(void) {
     mfsRegister("out", outbuf, 0, 1024, 1);
-    struct __sFILE *out = fopen("out", "w");
+    FILE *out = fopen("out", "w");
     int cmds = runScript(SCRIPT, out);
     fprintf(out, "ran %d cmds\n", cmds);
     fclose(out);
@@ -4585,7 +5186,7 @@ int main(void) {
     while (1) {}
 }
 EOF
-        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+        "$CLANG" --target=w65816 -I"$PROJECT_ROOT/runtime/include" -O2 -ffunction-sections -c \
             "$cShFile" -o "$oShFile"
         "$PROJECT_ROOT/tools/link816" -o "$binShFile" --text-base 0x1000 \
             "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSnprintfF" \
@@ -5083,7 +5684,7 @@ EOF
             --bss-base 0xFF00 "$oBigFile" "$oLibgccFile" 2>/tmp/bsslink.err; then
         die "link816 should have rejected --bss-base 0xFF00 + 0x200 bss (above LC ceiling)"
     fi
-    if ! grep -q 'exceeds bank-0 LC ceiling' /tmp/bsslink.err; then
+    if ! grep -q 'exceeds bank-0 ceiling' /tmp/bsslink.err; then
         die "link816 LC-ceiling diagnostic missing: $(cat /tmp/bsslink.err)"
     fi
     rm -f "$cBigFile" "$oBigFile" "$binBssOFile" /tmp/bsslink.err
@@ -5133,6 +5734,106 @@ EOF
         die "__heap_end (0x$(printf %X $he)) must be > __heap_start (0x$(printf %X $hs)) for malloc to work; bss in LC1 leaves heap empty"
     fi
     rm -f "$cBssLcFile" "$oBssLcFile" "$binBssLcFile" "$mapBssLcFile"
+
+    # Multi-bank BSS: --bss-base 0xNN0000 places BSS in bank NN
+    # instead of bank 0.  crt0 reads the new linker symbol
+    # `__bss_bank` to temporarily set DBR for the BSS-clear loop,
+    # uses `__bss_lo16` + X via DBR-relative `stz abs,X`, and `__bss_size`
+    # for the count.  Verifies (a) BSS-resident global writes/reads work
+    # in the non-bank-0 bank, AND (b) crt0 correctly zeroed the BSS
+    # before main (untouched-array-element XOR returns 0).
+    log "check: MAME runs program with --bss-base 0x030000 (multi-bank BSS)"
+    cBmbFile="$(mktemp --suffix=.c)"
+    oBmbFile="$(mktemp --suffix=.o)"
+    binBmbFile="$(mktemp --suffix=.bin)"
+    cat > "$cBmbFile" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+static unsigned short g_arr[8];
+int main(void) {
+    g_arr[0] = 0x1234;
+    g_arr[7] = 0x5678;
+    unsigned short s = g_arr[0] ^ g_arr[7];   // 0x1234 ^ 0x5678 = 0x444C
+    unsigned short z = g_arr[1] | g_arr[2] | g_arr[3]
+                     | g_arr[4] | g_arr[5] | g_arr[6];  // 0 if BSS zeroed
+    switchToBank2();
+    *(volatile unsigned short *)0x5000 = s;
+    *(volatile unsigned short *)0x5002 = z;
+    while (1) {}
+}
+EOF
+    "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+        "$cBmbFile" -o "$oBmbFile"
+    # Use the prebuilt runtime/*.o (smoke's per-test mktemp .o files
+    # may have been rm -f'd by earlier checks).
+    if ! "$PROJECT_ROOT/tools/link816" -o "$binBmbFile" --text-base 0x1000 \
+        --bss-base 0x030000 \
+        "$PROJECT_ROOT/runtime/crt0.o" "$PROJECT_ROOT/runtime/libc.o" \
+        "$PROJECT_ROOT/runtime/softFloat.o" "$PROJECT_ROOT/runtime/softDouble.o" \
+        "$PROJECT_ROOT/runtime/libgcc.o" "$oBmbFile" \
+        >/dev/null 2>&1; then
+        die "link816 --bss-base 0x030000 failed (multi-bank BSS link regression)"
+    fi
+    if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
+              "$binBmbFile" --check 0x025000=444c 0x025002=0000 >/dev/null 2>&1; then
+        die "MAME: --bss-base 0x030000 failed (BSS in bank 3 not zeroed or not writable)"
+    fi
+    rm -f "$cBmbFile" "$oBmbFile" "$binBmbFile"
+
+    log "check: MAME runs program with BSS spanning 2 banks (>64KB)"
+    cMbbFile="$(mktemp --suffix=.c)"
+    oMbbFile="$(mktemp --suffix=.o)"
+    binMbbFile="$(mktemp --suffix=.bin)"
+    cat > "$cMbbFile" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((used)) char arr1[50000];
+__attribute__((used)) char arr2[50000];
+int main(void) {
+    arr1[0] = 0;
+    arr2[0] = 0;
+    // Probe via long-absolute (DBR-independent) at fixed offsets in
+    // bank 3 and bank 4.  All should read 0 if crt0's multi-bank BSS
+    // clear loop walked both segments.
+    unsigned char b0, b1, b2, b3;
+    __asm__ volatile (
+        "sep #0x20\n.byte 0xAF\n.word 0x0100\n.byte 3\nrep #0x20\nand #0xff\n"
+        : "=a"(b0));
+    __asm__ volatile (
+        "sep #0x20\n.byte 0xAF\n.word 0xC000\n.byte 3\nrep #0x20\nand #0xff\n"
+        : "=a"(b1));
+    __asm__ volatile (
+        "sep #0x20\n.byte 0xAF\n.word 0x0100\n.byte 4\nrep #0x20\nand #0xff\n"
+        : "=a"(b2));
+    __asm__ volatile (
+        "sep #0x20\n.byte 0xAF\n.word 0x8000\n.byte 4\nrep #0x20\nand #0xff\n"
+        : "=a"(b3));
+    switchToBank2();
+    *(volatile unsigned int *)0x5000 = (unsigned int)b0;
+    *(volatile unsigned int *)0x5002 = (unsigned int)b1;
+    *(volatile unsigned int *)0x5004 = (unsigned int)b2;
+    *(volatile unsigned int *)0x5006 = (unsigned int)b3;
+    while (1);
+}
+EOF
+    "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+        "$cMbbFile" -o "$oMbbFile"
+    if ! "$PROJECT_ROOT/tools/link816" -o "$binMbbFile" --text-base 0x1000 \
+        --bss-base 0x030000 \
+        "$PROJECT_ROOT/runtime/crt0.o" "$PROJECT_ROOT/runtime/libc.o" \
+        "$PROJECT_ROOT/runtime/softFloat.o" "$PROJECT_ROOT/runtime/softDouble.o" \
+        "$PROJECT_ROOT/runtime/libgcc.o" "$oMbbFile" \
+        >/dev/null 2>&1; then
+        die "link816 with 100KB BSS in bank 3+ failed"
+    fi
+    if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binMbbFile" --check \
+              0x025000=0000 0x025002=0000 \
+              0x025004=0000 0x025006=0000 >/dev/null 2>&1; then
+        die "MAME: BSS span across banks not zeroed (multi-bank crt0 walk)"
+    fi
+    rm -f "$cMbbFile" "$oMbbFile" "$binMbbFile"
 
     # OMF emitter — wrap the linked binary as a single-segment OMF
     # file ready for IIgs loading.
@@ -5492,9 +6193,7 @@ if [ "${GSOS_FILE_SMOKE:-0}" = "1" ] \
     testFileGsf="$(mktemp --suffix=.dat)"
     printf 'Hello, world!' > "$testFileGsf"
     cat > "$cGsfFile" <<'EOF'
-extern struct __sFILE *fopen(const char *path, const char *mode);
-extern unsigned long fread(void *p, unsigned long s, unsigned long n, struct __sFILE *f);
-extern int fclose(struct __sFILE *f);
+#include <stdio.h>
 static char rbuf[16];
 __attribute__((noinline)) static int strnequ(const char *a, const char *b, int n) {
     for (int i = 0; i < n; i++) if (a[i] != b[i]) return 0;
@@ -5502,7 +6201,7 @@ __attribute__((noinline)) static int strnequ(const char *a, const char *b, int n
 }
 int main(void) {
     unsigned char ok = 0;
-    struct __sFILE *f = fopen("/DATA/TESTFILE", "r");
+    FILE *f = fopen("/DATA/TESTFILE", "r");
     if (f) {
         ok |= 0x10;
         unsigned long n = fread(rbuf, 1, 13, f);
@@ -5514,7 +6213,7 @@ int main(void) {
     return 0;
 }
 EOF
-    "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+    "$CLANG" --target=w65816 -I"$PROJECT_ROOT/runtime/include" -O2 -ffunction-sections -c \
         "$cGsfFile" -o "$oGsfFile"
     "$PROJECT_ROOT/tools/link816" -o "$binGsf" --text-base 0x1000 \
         --map "$mapGsf" --reloc-out "$relGsf" \

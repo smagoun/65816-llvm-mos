@@ -22,6 +22,7 @@
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/SelectionDAG.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
+#include "llvm/Support/KnownBits.h"
 #include "llvm/IR/Function.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -92,6 +93,18 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
   // 65816 has no inline sign-extend instruction; synthesize i8 -> i16
   // via a bit-7 test and SELECT_CC (see LowerSignExtend).
   setOperationAction(ISD::SIGN_EXTEND, MVT::i16, Custom);
+
+  // BSWAP: no native byte-swap instruction (XBA swaps the two halves
+  // of the 16-bit accumulator only when in 8-bit M mode, hard to
+  // exploit cleanly).  Lower to shifts + ORs via the generic Expand
+  // path — SDAG turns `bswap(i32)` into four byte extracts ORed back
+  // together, which our existing patterns handle.  Required for
+  // portable C that constructs a big-endian word from byte loads:
+  // `((u32)b[0] << 24) | ((u32)b[1] << 16) | ((u32)b[2] << 8) | b[3]`
+  // (SHA-256 message-schedule, JPEG/PNG headers, etc.).
+  setOperationAction(ISD::BSWAP, MVT::i16, Expand);
+  setOperationAction(ISD::BSWAP, MVT::i32, Expand);
+  setOperationAction(ISD::BSWAP, MVT::i64, Expand);
 
   // We have zextload-i8 and extload-i8 patterns (LDA + AND #$FF / bare
   // LDA for the anyext case).  No native sextload; mark it Expand so
@@ -246,7 +259,11 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
   // __ashlsi3 / __lshrsi3 / __ashrsi3 call, which is both smaller and
   // simpler than implementing a 32-bit shift in 65816 assembly inline.
   for (MVT VT : {MVT::i32}) {
-    setOperationAction(ISD::MUL,  VT, LibCall);
+    // MUL i32 is Custom-lowered: the typical fall-through libcall is
+    // __mulsi3 (32x32 -> 32), but when both operands are ZEXT from i16
+    // we can emit __umulhisi3 (16x16 -> 32) instead.  Saves ~60 cyc per
+    // call on the `(unsigned long)i * i` pattern — see LowerMUL_I32.
+    setOperationAction(ISD::MUL,  VT, Custom);
     setOperationAction(ISD::SDIV, VT, LibCall);
     setOperationAction(ISD::UDIV, VT, LibCall);
     setOperationAction(ISD::SREM, VT, LibCall);
@@ -319,6 +336,8 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
   // local-variable access across the alloca will miscompile.  A real
   // FP (DP slot or X-as-FP) would lift this restriction.
   setOperationAction(ISD::DYNAMIC_STACKALLOC, MVT::i16, Custom);
+  if (ptr32Active)
+    setOperationAction(ISD::DYNAMIC_STACKALLOC, MVT::i32, Custom);
 
   // Opt into PerformDAGCombine on LOAD nodes — needed for the
   // address-select reverse combine (see W65816TargetLowering::
@@ -1216,6 +1235,7 @@ SDValue W65816TargetLowering::LowerOperation(SDValue Op,
   case ISD::AND:
   case ISD::OR:
   case ISD::XOR:            return LowerI32Bin(Op, DAG);
+  case ISD::MUL:            return LowerMUL_I32(Op, DAG);
   case ISD::LOAD:           return LowerLoad(Op, DAG);
   case ISD::STORE:          return LowerStore(Op, DAG);
   case ISD::Constant:       return LowerI32Constant(Op, DAG);
@@ -1305,6 +1325,24 @@ SDValue W65816TargetLowering::LowerDynamicStackalloc(SDValue Op,
   SDLoc DL(Op);
   SDValue Chain = Op.getOperand(0);
   SDValue Size = Op.getOperand(1);
+  EVT ResultVT = Op.getValueType();
+  // Under ptr32, both the result pointer and the size are Wide32 i32
+  // values.  Extract the i16 lo half of size (a VLA larger than 64KB
+  // doesn't fit in our stack anyway), do the i16 ALLOCA, then build
+  // the Wide32 result with bank=0 (stack is always bank 0).
+  if (ResultVT == MVT::i32) {
+    SDValue Size16 = (Size.getValueType() == MVT::i32)
+                       ? extractWide32Lo(DAG, DL, Size)
+                       : Size;
+    SDValue ChainAndPtr = DAG.getNode(W65816ISD::ALLOCA, DL,
+                                      DAG.getVTList(MVT::i16, MVT::Other),
+                                      Chain, Size16);
+    SDValue Ptr16 = ChainAndPtr.getValue(0);
+    SDValue NewChain = ChainAndPtr.getValue(1);
+    SDValue Bank = DAG.getConstant(0, DL, MVT::i16);
+    SDValue Ptr32 = buildWide32(DAG, DL, Ptr16, Bank);
+    return DAG.getMergeValues({Ptr32, NewChain}, DL);
+  }
   SDValue ChainAndPtr = DAG.getNode(W65816ISD::ALLOCA, DL,
                                     DAG.getVTList(MVT::i16, MVT::Other),
                                     Chain, Size);
@@ -1433,10 +1471,28 @@ SDValue W65816TargetLowering::LowerShift(SDValue Op, SelectionDAG &DAG) const {
   default: llvm_unreachable("not a shift");
   }
 
-  // makeLibCall wants the args as TargetLowering::ArgListEntry; the
-  // simpler getNode form is to manually build the call.  But the
-  // makeLibCall helper handles the calling convention.
-  SmallVector<SDValue, 2> Args = {Op.getOperand(0), Op.getOperand(1)};
+  SDValue Val = Op.getOperand(0);
+  if (IsI32 && Op.getOpcode() == ISD::SHL) {
+    // Force the high half of the input to be concretely zero when the
+    // shift count K is >= 16, so bits K..31 of the input are
+    // mathematically irrelevant.  SDAG legalisation can mark those bits
+    // as `undef` to give the regalloc freedom, but our libcall (a true
+    // 32-bit shift-and-rotate loop in libgcc.s) reads ALL 32 input
+    // bits and propagates garbage into the result's low half.  Caught
+    // by dadd via the dpack-inline `(u64 e) << 52` path which split
+    // into __ashlsi3(e_lo, 20) with X = undef → wrong mantissa.
+    // For SRL/SRA we'd zero/sign-extend the LOW half similarly when
+    // K >= 16, but those paths aren't exercising the bug yet.
+    if (auto *C = dyn_cast<ConstantSDNode>(Op.getOperand(1))) {
+      unsigned K = (unsigned)C->getZExtValue();
+      if (K >= 16) {
+        SDValue Lo = extractWide32Lo(DAG, SDLoc(Op), Val);
+        SDValue Zero = DAG.getConstant(0, SDLoc(Op), MVT::i16);
+        Val = buildWide32(DAG, SDLoc(Op), Lo, Zero);
+      }
+    }
+  }
+  SmallVector<SDValue, 2> Args = {Val, Op.getOperand(1)};
   TargetLowering::MakeLibCallOptions Opts;
   Opts.setIsSigned(Op.getOpcode() == ISD::SRA);
   return makeLibCall(DAG, LC, Op.getValueType(), Args, Opts, SDLoc(Op)).first;
@@ -2144,7 +2200,73 @@ W65816TargetLowering::PerformDAGCombine(SDNode *N,
       }
     }
   }
+
   return SDValue();
+}
+
+// Custom-lowering for ISD::MUL i32.  When both operands are ZEXT from
+// i16 (or provably have high 16 bits = 0), emit a libcall to
+// __umulhisi3 (16x16 -> 32) instead of the heavier __mulsi3 (32x32 ->
+// 32).  Saves the 32-bit arg marshaling AND the 32-bit accumulator
+// math inside the libcall — roughly equivalent to Calypsi 5.16's
+// `_Mul16`.  Falls through to the standard __mulsi3 libcall otherwise.
+SDValue W65816TargetLowering::LowerMUL_I32(SDValue Op,
+                                           SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  EVT VT = Op.getValueType();
+  assert(VT == MVT::i32 && "LowerMUL_I32 expects i32");
+  SDValue Lhs = Op.getOperand(0);
+  SDValue Rhs = Op.getOperand(1);
+
+  auto narrowToI16 = [&](SDValue V) -> SDValue {
+    // Explicit zext-from-i16 (the IR-level form, before SDAG flattening).
+    if (V.getOpcode() == ISD::ZERO_EXTEND &&
+        V.getOperand(0).getValueType() == MVT::i16)
+      return V.getOperand(0);
+    // ANY_EXTEND-from-i16 is also fine since multiplication of the low
+    // 16 bits gives the same 32-bit result whatever the high bits were.
+    if (V.getOpcode() == ISD::ANY_EXTEND &&
+        V.getOperand(0).getValueType() == MVT::i16)
+      return V.getOperand(0);
+    // High 16 bits provably zero?
+    KnownBits K = DAG.computeKnownBits(V);
+    if (K.countMinLeadingZeros() >= 16)
+      return DAG.getNode(ISD::TRUNCATE, DL, MVT::i16, V);
+    return SDValue();
+  };
+
+  SDValue A = narrowToI16(Lhs);
+  SDValue B = narrowToI16(Rhs);
+  if (A && B) {
+    TargetLowering::ArgListTy Args;
+    Args.push_back({A, Type::getInt16Ty(*DAG.getContext())});
+    Args.push_back({B, Type::getInt16Ty(*DAG.getContext())});
+    SDValue Callee = DAG.getExternalSymbol(
+        "__umulhisi3", getPointerTy(DAG.getDataLayout()));
+    TargetLowering::CallLoweringInfo CLI(DAG);
+    CLI.setDebugLoc(DL)
+        .setChain(DAG.getEntryNode())
+        .setLibCallee(CallingConv::C,
+                      Type::getInt32Ty(*DAG.getContext()),
+                      Callee, std::move(Args));
+    auto [Ret, Chain] = LowerCallTo(CLI);
+    return Ret;
+  }
+
+  // Fall back to the standard __mulsi3 libcall.
+  TargetLowering::ArgListTy Args;
+  Args.push_back({Lhs, Type::getInt32Ty(*DAG.getContext())});
+  Args.push_back({Rhs, Type::getInt32Ty(*DAG.getContext())});
+  SDValue Callee = DAG.getExternalSymbol(
+      "__mulsi3", getPointerTy(DAG.getDataLayout()));
+  TargetLowering::CallLoweringInfo CLI(DAG);
+  CLI.setDebugLoc(DL)
+      .setChain(DAG.getEntryNode())
+      .setLibCallee(CallingConv::C,
+                    Type::getInt32Ty(*DAG.getContext()),
+                    Callee, std::move(Args));
+  auto [Ret, Chain] = LowerCallTo(CLI);
+  return Ret;
 }
 
 // Map a W65816CC code to the matching Bxx opcode.

@@ -8,9 +8,26 @@
 
 #include <stdint.h>
 
-// (strtoimax / strtoumax not implemented — runtime has strtol /
-// strtoul for the 32-bit forms which cover the common needs.)
-//
+// strtoimax / strtoumax — `intmax_t` is 64-bit on this target.  The
+// runtime's strtoll / strtoull cover the 64-bit forms; these wrappers
+// just route through.  imaxabs / imaxdiv handle |x| and quot+rem for
+// the same width.
+extern long long          strtoll (const char *nptr, char **endptr, int base);
+extern unsigned long long strtoull(const char *nptr, char **endptr, int base);
+static inline intmax_t  strtoimax(const char *n, char **e, int b) { return strtoll (n, e, b); }
+static inline uintmax_t strtoumax(const char *n, char **e, int b) { return strtoull(n, e, b); }
+
+extern long long llabs(long long n);
+static inline intmax_t imaxabs(intmax_t n) { return llabs(n); }
+
+typedef struct { intmax_t quot; intmax_t rem; } imaxdiv_t;
+static inline imaxdiv_t imaxdiv(intmax_t n, intmax_t d) {
+    imaxdiv_t r;
+    r.quot = n / d;
+    r.rem  = n - r.quot * d;
+    return r;
+}
+
 // **WARNING — limited printf support.**  The runtime's printf /
 // snprintf understand the `l` length modifier (long, 32-bit) but
 // NOT `ll` (long long, 64-bit).  Using PRId64 / PRIu64 / PRIx64
