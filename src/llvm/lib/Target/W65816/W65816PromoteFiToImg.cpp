@@ -52,8 +52,11 @@
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachineLoopInfo.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/InitializePasses.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/Format.h"
 
 using namespace llvm;
 
@@ -70,6 +73,11 @@ public:
   StringRef getPassName() const override {
     return "W65816 promote FrameIndex to IMG8..15 DP slot";
   }
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.addRequired<MachineLoopInfoWrapperPass>();
+    AU.setPreservesCFG();
+    MachineFunctionPass::getAnalysisUsage(AU);
+  }
   bool runOnMachineFunction(MachineFunction &MF) override;
 };
 
@@ -79,8 +87,11 @@ public:
 
 char W65816PromoteFiToImg::ID = 0;
 
-INITIALIZE_PASS(W65816PromoteFiToImg, DEBUG_TYPE,
-                "W65816 promote FI to IMG", false, false)
+INITIALIZE_PASS_BEGIN(W65816PromoteFiToImg, DEBUG_TYPE,
+                      "W65816 promote FI to IMG", false, false)
+INITIALIZE_PASS_DEPENDENCY(MachineLoopInfoWrapperPass)
+INITIALIZE_PASS_END(W65816PromoteFiToImg, DEBUG_TYPE,
+                    "W65816 promote FI to IMG", false, false)
 
 
 FunctionPass *llvm::createW65816PromoteFiToImg() {
@@ -131,19 +142,20 @@ static uint8_t dpAddrForImg(unsigned ImgIdx) {
 
 
 bool W65816PromoteFiToImg::runOnMachineFunction(MachineFunction &MF) {
-  // DISABLED: pass produces verifier errors ("Using an undefined physical
-  // register") on the kill-flag bookkeeping when an STAfi with `killed $a`
-  // is rewritten to STA_DP — the next i16-imm ADC/ADCE sees $a as dead.
-  // Also, for the FUNCTIONS where it would land (no-call, high-traffic
-  // slots), measured static + dynamic savings were modest and didn't
-  // justify the bookkeeping complexity.  Re-enable after:
-  //   - tightening kill-flag preservation: only carry kill if the same
-  //     operand will be the last user in the new MI (which depends on
-  //     post-rewrite scheduling — needs careful liveness re-analysis).
-  //   - paired-PHI promotion: when fi#A is a PHI-input and fi#B is the
-  //     matching PHI-output, map them to the SAME IMG slot so the
-  //     PHI move collapses to a no-op (where most of the dynamic win
-  //     would come from).
+  // DISABLED again 2026-05-13 (3rd-attempt write-up).  Two new findings:
+  //   1. With kMaxPromote=2 and IMG0..7 (caller-save, skip ImgCalleeSave),
+  //      sumSquares regressed 56 → 72 inst because the FIs picked by
+  //      access-count (fi#2, fi#3) are intermediate spill temps, not
+  //      the i32-accumulator's halves (which are different FIs).  The
+  //      loop body ends up using BOTH IMG and stack slots for related
+  //      values.
+  //   2. To pick the RIGHT FIs (those corresponding to PHI-cycled
+  //      values like the i32 accumulator), we need either:
+  //      (a) IR-level analysis BEFORE FI assignment, or
+  //      (b) Post-RA dataflow analysis to identify "long-lived" FIs
+  //          (active across the loop back-edge with no def/use boundary).
+  //   This is the next blocker.  Disabled until either (a) or (b) is
+  //   implemented.
   return false;
   if (skipFunction(MF.getFunction())) return false;
   const W65816Subtarget &STI = MF.getSubtarget<W65816Subtarget>();
@@ -151,49 +163,59 @@ bool W65816PromoteFiToImg::runOnMachineFunction(MachineFunction &MF) {
   MachineFrameInfo &MFI = MF.getFrameInfo();
 
   // 1. Walk all instructions, count FI accesses for promotable opcodes.
+  // Weight by loop depth: an access inside a depth-N loop counts as
+  // 10^N to model the dynamic execution count (an inner-loop slot
+  // gets executed many times per outer call).
+  MachineLoopInfo &MLI =
+      getAnalysis<MachineLoopInfoWrapperPass>().getLI();
   DenseMap<int, unsigned> AccessCount;
   DenseMap<int, SmallVector<MachineInstr *, 8>> AccessSites;
   for (MachineBasicBlock &MBB : MF) {
+    unsigned LoopDepth = MLI.getLoopDepth(&MBB);
+    unsigned Weight = 1;
+    for (unsigned i = 0; i < LoopDepth && i < 3; ++i) Weight *= 10;
     for (MachineInstr &MI : MBB) {
       int FiIdx = getFiOperandIdx(MI.getOpcode());
       if (FiIdx < 0) continue;
       const MachineOperand &MO = MI.getOperand(FiIdx);
       if (!MO.isFI()) continue;
       int FI = MO.getIndex();
-      // Require: 2-byte size, fixed (not variable), offset operand == 0.
-      // The offset operand sits right after the FI operand.
       if (MFI.isVariableSizedObjectIndex(FI)) continue;
       if (MFI.getObjectSize(FI) != 2) continue;
-      // Fixed (negative-index) slots are arg slots — leave them alone.
-      // Promotion would break LowerFormalArguments's expected layout.
       if (FI < 0) continue;
       const MachineOperand &OffMO = MI.getOperand(FiIdx + 1);
       if (!OffMO.isImm() || OffMO.getImm() != 0) continue;
-      AccessCount[FI]++;
+      AccessCount[FI] += Weight;
       AccessSites[FI].push_back(&MI);
     }
   }
   if (AccessCount.empty()) return false;
 
-  // 2. Determine which IMG8..15 slots are already in use.
+  // 2. Determine which IMG0..7 slots are already in use (caller-save).
+  // Use caller-save IMG0..7 instead of callee-save IMG8..15: this lets
+  // us skip ImgCalleeSave entirely (no prologue/epilogue overhead).
+  // The trade-off: any call inside the function clobbers IMG0..7.  Mark
+  // any function with calls as "callees might clobber" → skip promotion.
+  // This restricts wins to leaf functions (no internal calls).
   BitVector UsedImg(8, false);
   for (MachineBasicBlock &MBB : MF) {
     for (MachineInstr &MI : MBB) {
+      // Skip CALL instructions — their `implicit-def dead $img0..7`
+      // operand list marks every IMG slot used, but that's just the
+      // caller-save annotation, not actual value-bearing usage.
+      if (MI.isCall()) continue;
       for (const MachineOperand &MO : MI.operands()) {
         if (!MO.isReg() || !MO.getReg().isPhysical()) continue;
         Register R = MO.getReg();
-        // IMG8..15 are not numerically contiguous with each other in
-        // the W65816 register enum (subreg-pair regs sit between
-        // IMG indices).  Spell them out explicitly.
-        unsigned ImgIdx = 16;  // "not an IMG8..15"
-        if      (R == W65816::IMG8)  ImgIdx = 0;
-        else if (R == W65816::IMG9)  ImgIdx = 1;
-        else if (R == W65816::IMG10) ImgIdx = 2;
-        else if (R == W65816::IMG11) ImgIdx = 3;
-        else if (R == W65816::IMG12) ImgIdx = 4;
-        else if (R == W65816::IMG13) ImgIdx = 5;
-        else if (R == W65816::IMG14) ImgIdx = 6;
-        else if (R == W65816::IMG15) ImgIdx = 7;
+        unsigned ImgIdx = 16;
+        if      (R == W65816::IMG0)  ImgIdx = 0;
+        else if (R == W65816::IMG1)  ImgIdx = 1;
+        else if (R == W65816::IMG2)  ImgIdx = 2;
+        else if (R == W65816::IMG3)  ImgIdx = 3;
+        else if (R == W65816::IMG4)  ImgIdx = 4;
+        else if (R == W65816::IMG5)  ImgIdx = 5;
+        else if (R == W65816::IMG6)  ImgIdx = 6;
+        else if (R == W65816::IMG7)  ImgIdx = 7;
         if (ImgIdx < 8) UsedImg.set(ImgIdx);
       }
     }
@@ -215,20 +237,80 @@ bool W65816PromoteFiToImg::runOnMachineFunction(MachineFunction &MF) {
   //    save/restore cost compounds with recursion / call frequency
   //    in ways the static access count can't capture).
   bool HasCalls = false;
+  bool IsRecursive = false;
+  StringRef SelfName = MF.getName();
   for (MachineBasicBlock &MBB : MF) {
     for (MachineInstr &MI : MBB) {
-      if (MI.isCall()) { HasCalls = true; break; }
+      if (MI.isCall()) {
+        HasCalls = true;
+        // Check for self-call (recursive).
+        for (const MachineOperand &MO : MI.operands()) {
+          if (MO.isGlobal() && MO.getGlobal()->getName() == SelfName)
+            IsRecursive = true;
+          else if (MO.isSymbol() && SelfName == MO.getSymbolName())
+            IsRecursive = true;
+        }
+      }
     }
-    if (HasCalls) break;
   }
-  const unsigned kAccessThreshold = HasCalls ? 999999u : 5u;
+  // Recursive functions: skip — recursion makes per-call overhead
+  // compound (each level of recursion pays the save/restore).
+  if (IsRecursive) return false;
+  // Caller-save IMG0..7 strategy: any internal call clobbers them, so
+  // the only safe promoted slots are those whose lifetime doesn't
+  // cross a call.  For now, only promote in leaf functions (no internal
+  // calls at all).  This catches simple loops like sumSquares (which
+  // calls __umulhisi3 — but that's in libgcc.s and doesn't actually
+  // touch IMG0..7; treat libgcc multiplies as IMG-safe).
+  //
+  // Whitelist of libgcc functions known to not touch IMG0..7.
+  auto isImgSafeLibcall = [](const MachineInstr &MI) -> bool {
+    if (!MI.isCall()) return false;
+    for (const MachineOperand &MO : MI.operands()) {
+      StringRef Name;
+      if (MO.isGlobal()) Name = MO.getGlobal()->getName();
+      else if (MO.isSymbol()) Name = MO.getSymbolName();
+      else continue;
+      // libgcc.s multiply/divide/shift helpers — verified to only use
+      // $E0..$E9 internally, no IMG0..7 touch.
+      if (Name == "__umulhisi3" || Name == "__mulhi3" ||
+          Name == "__mulsi3" || Name == "__udivhi3" ||
+          Name == "__umodhi3" || Name == "__divhi3" ||
+          Name == "__modhi3" || Name == "__udivsi3" ||
+          Name == "__umodsi3" || Name == "__divsi3" ||
+          Name == "__modsi3" || Name == "__ashlhi3" ||
+          Name == "__lshrhi3" || Name == "__ashrhi3" ||
+          Name == "__ashlsi3" || Name == "__lshrsi3" ||
+          Name == "__ashrsi3")
+        return true;
+      return false;
+    }
+    return false;
+  };
+  bool AllCallsImgSafe = true;
+  for (MachineBasicBlock &MBB : MF) {
+    for (MachineInstr &MI : MBB) {
+      if (MI.isCall() && !isImgSafeLibcall(MI)) {
+        AllCallsImgSafe = false;
+        break;
+      }
+    }
+    if (!AllCallsImgSafe) break;
+  }
+  if (HasCalls && !AllCallsImgSafe) return false;
+  // Threshold: per-access save is 1 cyc, no save/restore overhead.  We
+  // just need the access count to be > 0 to win.  Use a small threshold
+  // for safety (avoid promoting marginal slots).
+  const unsigned kAccessThreshold = 5u;
+  const unsigned kMaxPromote = 2u;
   DenseMap<int, unsigned> FiToImgIdx;
   unsigned NextFreeImg = 0;
   for (int FI : Ordered) {
     if (AccessCount[FI] < kAccessThreshold) break;
+    if (FiToImgIdx.size() >= kMaxPromote) break;
     while (NextFreeImg < 8 && UsedImg.test(NextFreeImg)) ++NextFreeImg;
     if (NextFreeImg >= 8) break;
-    FiToImgIdx[FI] = NextFreeImg + 8;  // Map to IMG8..15
+    FiToImgIdx[FI] = NextFreeImg;  // Map to IMG0..7 (caller-save)
     ++NextFreeImg;
   }
   if (FiToImgIdx.empty()) return false;

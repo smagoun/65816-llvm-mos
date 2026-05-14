@@ -58,6 +58,7 @@ LLVMInitializeW65816Target() {
   initializeW65816NarrowI32MulPass(PR);
   initializeW65816PromoteFiToImgPass(PR);
   initializeW65816StackSlotMergePass(PR);
+  initializeW65816StackRelToImgPass(PR);
 
   // Default IndVarSimplify's exit-value rewriter to "never".  The
   // closed-form replacement frequently widens an i16 induction var
@@ -279,6 +280,7 @@ void W65816PassConfig::addPreEmitPass() {
   // collapses when X and Y are renamed to the same slot).  See
   // W65816StackSlotMerge.cpp.
   addPass(createW65816StackSlotMerge());
+  addPass(createW65816StackRelToImg());
 }
 
 MachineFunctionInfo *W65816TargetMachine::createMachineFunctionInfo(

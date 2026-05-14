@@ -331,9 +331,11 @@ EOF
         cat "$sCmpFile" >&2
         die "setcc gt test missing: bcc/bcs (carry-based unsigned branch)"
     fi
-    if ! grep -qE '^\s*cmp\s+0x[0-9a-f]+,\s*s\s*$' "$sCmpFile"; then
+    # Accept either stack-relative cmp or DP-form cmp (W65816StackRelToImg
+    # may promote the comparand to a DP slot when arg b is the hot slot).
+    if ! grep -qE '^\s*cmp\s+0x[0-9a-f]+(,\s*s)?\s*$' "$sCmpFile"; then
         cat "$sCmpFile" >&2
-        die "setcc gt test missing: cmp <off>,s (stack-relative compare to arg b)"
+        die "setcc gt test missing: cmp <off>,s or cmp <dp> (compare to arg b)"
     fi
 fi
 
@@ -373,13 +375,13 @@ int max3(int a, int b, int c) {
 }
 EOF
     "$CLANG" --target=w65816 -O2 -S "$cFile3" -o "$sChainFile"
-    # Expect cmp against a stack-relative slot - the signature of the
-    # two-Acc16 CMP_RR custom inserter.  (Earlier this test also
-    # required an `sta d,s` spill, but greedy regalloc + WidenAcc16
-    # avoids that spill entirely on this pattern.)
-    if ! grep -qE 'cmp	0x[0-9a-f]+, s' "$sChainFile"; then
+    # Expect cmp against a stack-relative slot OR a DP slot - the
+    # signature of the two-Acc16 CMP_RR custom inserter.  Earlier this
+    # required only stack-rel; W65816StackRelToImg may promote the
+    # comparand to a DP slot for hot offsets.
+    if ! grep -qE 'cmp	0x[0-9a-f]+(, s|$)' "$sChainFile"; then
         cat "$sChainFile" >&2
-        die "two-Acc16 (max3) didn't cmp via stack-relative"
+        die "two-Acc16 (max3) didn't cmp via stack-relative or DP"
     fi
 fi
 

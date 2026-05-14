@@ -143,6 +143,12 @@ FunctionPass *createW65816PromoteFiToImg();
 // copy.  See W65816StackSlotMerge.cpp.
 FunctionPass *createW65816StackSlotMerge();
 
+// Pre-emit pass: rewrite top-N stack-rel slot offsets to IMG0..IMG7
+// DP slots ($D0..$DE).  Caller-save semantics — function must only
+// call IMG-safe libgcc helpers (verified to not touch $D0..$DE).
+// See W65816StackRelToImg.cpp.
+FunctionPass *createW65816StackRelToImg();
+
 // Pre-RA pass that lowers Wide32 register pairs into pairs of i16
 // vregs.  Without this, greedy/basic regalloc can't fit the pair-
 // pressure of i64-via-2-i32-via-Wide32 traffic in i64-heavy
@@ -184,6 +190,7 @@ void initializeW65816ImgCalleeSavePass(PassRegistry &);
 void initializeW65816NarrowI32MulPass(PassRegistry &);
 void initializeW65816PromoteFiToImgPass(PassRegistry &);
 void initializeW65816StackSlotMergePass(PassRegistry &);
+void initializeW65816StackRelToImgPass(PassRegistry &);
 
 } // namespace llvm
 

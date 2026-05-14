@@ -485,7 +485,14 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
       if (It2 != MI->getParent()->end()) {
         const TargetRegisterInfo *TRI =
             MI->getParent()->getParent()->getSubtarget().getRegisterInfo();
-        if (It2->modifiesRegister(W65816::A, TRI))
+        // PEI doesn't load A, so the LDA's value-set is needed if
+        // the next instruction READS A.  JSL has implicit-def $a
+        // (caller-save) AND implicit-use $a (when A is an arg) —
+        // modifiesRegister returns true for both, but readsRegister
+        // is what tells us if A's value is consumed.  Drop the LDA
+        // ONLY when the next op modifies A WITHOUT reading it.
+        if (It2->modifiesRegister(W65816::A, TRI) &&
+            !It2->readsRegister(W65816::A, TRI))
           ADead = true;
       }
       if (ADead) {

@@ -247,8 +247,8 @@ which runs correctly under MAME (apple2gs).
 - `scripts/benchCyclesPrecise.sh` measures per-call cycle counts
   via MAME's emulated time counter.  Eight benchmarks under
   `benchmarks/`.  Current numbers (after W65816StackSlotMerge):
-  popcount 3376, bsearch 852, memcmp 1091, strcpy 2387,
-  dotProduct 2302, fib(10) 12617, sumOfSquares 17391.  Speed is
+  popcount 2864, bsearch 767, memcmp 989, strcpy 2216,
+  dotProduct 2131, fib(10) 12617, sumOfSquares 16709.  Speed is
   the optimization priority, not size.
 
 - `compare/` holds three side-by-side C tests with our asm and
@@ -257,10 +257,10 @@ which runs correctly under MAME (apple2gs).
   recompiles each under both `clang --target=w65816 -O2 -S` and
   `cc65816 --speed -O 2 --64bit-doubles` and prints an
   ours/Calypsi instruction-count ratio.  Current ratios (post
-  W65816StackSlotMerge Phase 5/6 + extracted Phase 6/6a per-MBB
-  peepholes + Pass 1c PHP-wrap CMP elim for SP-rel functions):
-  sumSquares 1.81x (56 inst), evalAt 2.10x (534 inst), mul16to32
-  2.25x (9 inst).  See `compare/README.md`.
+  StackRelToImg 9-phase pipeline including saturating-max preheader
+  elimination): sumSquares **0.87×** (27 inst — we beat Calypsi's
+  31), evalAt 2.10× (534 inst), mul16to32 **1.50×** (6 inst).
+  See `compare/README.md`.
 
 **Backend register allocation:**
 

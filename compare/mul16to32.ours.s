@@ -6,11 +6,8 @@ mul16to32:                              ; @mul16to32
 ; %bb.0:                                ; %entry
 	rep	#0x30
 	pha
-	pha
-	lda	0x8, s
+	lda	0x6, s
 	jsl	__umulhisi3
-	ply
-	sta	0x1, s
 	ply
 	rtl
 .Lfunc_end0:

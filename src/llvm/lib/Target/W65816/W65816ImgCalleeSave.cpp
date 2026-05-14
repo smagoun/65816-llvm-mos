@@ -188,10 +188,6 @@ bool W65816ImgCalleeSave::runOnMachineFunction(MachineFunction &MF) {
   // other spill slots — but the STAfi/LDAfi we emit reference this slot
   // by FrameIndex, and the only writes to this FI are our save/restore
   // pair, so coloring can't break the round-trip.
-  //
-  // (The picol-expr bug came from a SHARED slot with two DIFFERENT
-  // vregs writing to it; here we have one FI per IMG and a single
-  // write/read pair per function, so coloring can't trip on this.)
   MachineFrameInfo &MFI = MF.getFrameInfo();
   int FrameSlots[8];
   for (int i = 0; i < 8; ++i) {

@@ -599,20 +599,31 @@ bool W65816StackSlotMerge::runOnMachineFunction(MachineFunction &MF) {
       }
       return 0;
     };
-    // Collect `LDA #K ; STA_StackRel Y` pairs, grouped by Y.
+    // Collect `LDA #K ; STA_StackRel Y` pairs, grouped by Y.  Also
+    // handles consolidated `LDA #K ; STA Y1 ; STA Y2 ; ...` where the
+    // LDA is shared (Phase 6 collapsing): A stays at K across STAs.
     DenseMap<int64_t, SmallVector<std::pair<MachineInstr *, int64_t>, 4>>
         ConstStas;
     for (MachineBasicBlock &MBB : MF) {
       for (auto It = MBB.begin(); It != MBB.end(); ++It) {
         if (!isLdaImm(*It)) continue;
         int64_t K = immValue(*It);
+        // Walk forward through STA_StackRel ops; collect each as an
+        // init of K (A is preserved across STA).  Stop on anything
+        // that modifies A.
         auto NextIt = std::next(It);
-        while (NextIt != MBB.end() && NextIt->isDebugInstr()) ++NextIt;
-        if (NextIt == MBB.end()) continue;
-        if (NextIt->getOpcode() != W65816::STA_StackRel) continue;
-        int64_t Y;
-        if (!srAccess(*NextIt, Y)) continue;
-        ConstStas[Y].push_back({&*NextIt, K});
+        while (NextIt != MBB.end()) {
+          if (NextIt->isDebugInstr()) { ++NextIt; continue; }
+          if (NextIt->getOpcode() == W65816::STA_StackRel) {
+            int64_t Y;
+            if (srAccess(*NextIt, Y)) {
+              ConstStas[Y].push_back({&*NextIt, K});
+            }
+            ++NextIt;
+            continue;
+          }
+          break;  // any other op — stop (might change A or flags)
+        }
       }
     }
     // For each slot Y with at least two const-init STAs, check for
@@ -692,6 +703,7 @@ bool W65816StackSlotMerge::runOnMachineFunction(MachineFunction &MF) {
           // flag-use (unsafe).
           MachineBasicBlock *MBB = DominatedSta->getParent();
           bool flagsSafeP5 = false;
+          bool reachedMBBEnd = false;
           for (auto Fwd = std::next(DominatedSta->getIterator());
                Fwd != MBB->end(); ++Fwd) {
             if (Fwd->isDebugInstr()) continue;
@@ -700,6 +712,33 @@ bool W65816StackSlotMerge::runOnMachineFunction(MachineFunction &MF) {
               flagsSafeP5 = true; break;
             }
             if (clobbersFlagsP(*Fwd)) { flagsSafeP5 = true; break; }
+          }
+          // If we walked off the end of MBB, recurse one level into
+          // successors.  The fall-through code is in a successor MBB
+          // (e.g., bb.3's preheader -> bb.4's loop body which starts
+          // with an LDA, a flag-clobberer).  Require ALL successors
+          // to clobber flags before any flag-use.
+          if (!flagsSafeP5) {
+            // Did the loop exit via fall-through (no break)?
+            // Check by walking the same loop again, simpler check.
+            auto It = std::next(DominatedSta->getIterator());
+            while (It != MBB->end() && It->isDebugInstr()) ++It;
+            // ... too brittle to track via prev loop; just recurse for
+            // every case where flagsSafeP5 is false.  Conservative.
+            bool allSuccClobber = !MBB->succ_empty();
+            for (MachineBasicBlock *Succ : MBB->successors()) {
+              bool succClobbers = false;
+              for (auto SIt = Succ->begin(); SIt != Succ->end(); ++SIt) {
+                if (SIt->isDebugInstr()) continue;
+                if (usesFlagsP(*SIt)) break;
+                if (clobbersFlagsP(*SIt)) { succClobbers = true; break; }
+                if (SIt->isTerminator() && !SIt->isConditionalBranch()) {
+                  succClobbers = true; break;
+                }
+              }
+              if (!succClobbers) { allSuccClobber = false; break; }
+            }
+            if (allSuccClobber) flagsSafeP5 = true;
           }
           if (!flagsSafeP5) continue;
           // Erase DominatedSta and its preceding LDA #K.

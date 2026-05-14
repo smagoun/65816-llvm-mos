@@ -1,0 +1,1220 @@
+//===-- W65816StackRelToImg.cpp - Rewrite stack-rel to IMG DP slots -------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===---------------------------------------------------------------------===//
+//
+// Pre-emit pass.  Runs AFTER W65816StackSlotMerge has collapsed PHI
+// pairs and AFTER PEI has baked stack offsets into _StackRel ops.
+// Scans for the top-N most-accessed stack-rel slot offsets and rewrites
+// every reference to use the DP-addressed IMG0..IMG7 equivalent.
+//
+// Why post-StackSlotMerge: SSM collapses paired PHI slots so the
+// surviving offset is "the" long-lived value (e.g., the i32 accumulator
+// halves in sumSquares).  Pre-SSM, the accumulator would be split across
+// multiple offsets and we'd promote the wrong ones.
+//
+// Why post-PEI: by this point, the FI has been resolved to a numeric
+// offset.  We're working with MC opcodes: STA_StackRel/LDA_StackRel/
+// ADC_StackRel/etc.  No FrameIndex bookkeeping needed.
+//
+// Why IMG0..IMG7 (caller-save $D0..$DE): callees clobber them per the
+// JSL implicit-def, BUT verified libgcc.s helpers (__umulhisi3,
+// __mulhi3, etc.) don't actually touch $D0..$DE — only $E0..$E9.  So
+// values in $D0..$DE survive these specific libcalls.  Skip the
+// promotion if the function calls anything OTHER than a libgcc-safe
+// helper.
+//
+// Per-access cost:
+//   STA_StackRel : 5 cyc / 2 B (`sta off,s`)
+//   STA_DP       : 4 cyc / 2 B (`sta dp`)    → saves 1 cyc per access
+//   LDA_StackRel : 5 cyc / 2 B
+//   LDA_DP       : 4 cyc / 2 B
+//   ADC_StackRel : 5 cyc / 2 B
+//   ADC_DP       : 4 cyc / 2 B
+//
+// Critical safety: PHP/PLP wraps decrement S by 1 byte, so SP-relative
+// offsets INSIDE the wrap get bumped +1.  DP addresses DON'T shift with
+// S — they're absolute.  So when we rewrite an op that lives inside a
+// PHP/PLP wrap, we need to map the BUMPED offset back to the original
+// "logical" offset before deciding it's the same slot.
+//
+//===---------------------------------------------------------------------===//
+
+#include "W65816.h"
+#include "W65816InstrInfo.h"
+#include "W65816Subtarget.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
+#include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineFunctionPass.h"
+#include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/Support/Debug.h"
+#include "llvm/Support/Format.h"
+
+using namespace llvm;
+
+#define DEBUG_TYPE "w65816-stackrel-to-img"
+
+
+namespace {
+
+
+class W65816StackRelToImg : public MachineFunctionPass {
+public:
+  static char ID;
+  W65816StackRelToImg() : MachineFunctionPass(ID) {}
+  StringRef getPassName() const override {
+    return "W65816 stack-rel to IMG DP slot rewrite";
+  }
+  bool runOnMachineFunction(MachineFunction &MF) override;
+};
+
+
+} // namespace
+
+
+char W65816StackRelToImg::ID = 0;
+
+INITIALIZE_PASS(W65816StackRelToImg, DEBUG_TYPE,
+                "W65816 stack-rel to IMG", false, false)
+
+
+FunctionPass *llvm::createW65816StackRelToImg() {
+  return new W65816StackRelToImg();
+}
+
+
+// Returns the DP-form opcode for a stack-rel input.
+static unsigned getDpOpcode(unsigned Opc) {
+  switch (Opc) {
+  case W65816::LDA_StackRel: return W65816::LDA_DP;
+  case W65816::STA_StackRel: return W65816::STA_DP;
+  case W65816::ADC_StackRel: return W65816::ADC_DP;
+  case W65816::SBC_StackRel: return W65816::SBC_DP;
+  case W65816::CMP_StackRel: return W65816::CMP_DP;
+  case W65816::AND_StackRel: return W65816::AND_DP;
+  case W65816::ORA_StackRel: return W65816::ORA_DP;
+  case W65816::EOR_StackRel: return W65816::EOR_DP;
+  default: return 0;
+  }
+}
+
+
+static bool isStackRelOp(unsigned Opc) { return getDpOpcode(Opc) != 0; }
+
+
+// Whitelist of libgcc functions verified to not touch IMG0..IMG7 ($D0..$DE).
+static bool isImgSafeCall(const MachineInstr &MI) {
+  if (!MI.isCall()) return false;
+  for (const MachineOperand &MO : MI.operands()) {
+    StringRef Name;
+    if (MO.isGlobal()) Name = MO.getGlobal()->getName();
+    else if (MO.isSymbol()) Name = MO.getSymbolName();
+    else continue;
+    if (Name == "__umulhisi3" || Name == "__mulhi3" ||
+        Name == "__mulsi3" || Name == "__udivhi3" ||
+        Name == "__umodhi3" || Name == "__divhi3" ||
+        Name == "__modhi3" || Name == "__udivsi3" ||
+        Name == "__umodsi3" || Name == "__divsi3" ||
+        Name == "__modsi3" || Name == "__ashlhi3" ||
+        Name == "__lshrhi3" || Name == "__ashrhi3" ||
+        Name == "__ashlsi3" || Name == "__lshrsi3" ||
+        Name == "__ashrsi3")
+      return true;
+    return false;
+  }
+  return false;
+}
+
+
+bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
+  if (skipFunction(MF.getFunction())) return false;
+  if (MF.getFunction().hasOptNone()) return false;
+
+  // 1. Bail if the function has VLA / FP-rel addressing — offsets would
+  // be from FP not SP and the PHP-wrap +1 adjustment differs.
+  if (MF.getFrameInfo().hasVarSizedObjects()) return false;
+
+  // 2. Bail if the function has any non-IMG-safe call.
+  StringRef SelfName = MF.getName();
+  for (MachineBasicBlock &MBB : MF) {
+    for (MachineInstr &MI : MBB) {
+      if (!MI.isCall()) continue;
+      if (!isImgSafeCall(MI)) return false;
+      // Skip self-recursion too — caller-save semantics would lose
+      // values across the recursive call.
+      for (const MachineOperand &MO : MI.operands()) {
+        StringRef Name;
+        if (MO.isGlobal()) Name = MO.getGlobal()->getName();
+        else if (MO.isSymbol()) Name = MO.getSymbolName();
+        else continue;
+        if (Name == SelfName) return false;
+      }
+    }
+  }
+
+  // 3. Count stack-rel accesses per offset.  CRITICAL: the stack
+  // pointer shifts during the function due to PHP/PLP (+1 byte) and
+  // PHA/PUSH16/PEA/PLA/PLY/PLX/PHX/PHY (±2 bytes).  ADJCALLSTACK
+  // pseudos and JSL/RTL also shift SP.  An access at numerical offset
+  // O when SP has shifted by K maps to LOGICAL offset (O - K).
+  //
+  // We compute SpAdj at every program point and use it to canonicalize
+  // offsets.  If our dataflow can't determine SpAdj at some MBB entry
+  // (multiple predecessors with different shifts), we bail.
+  //
+  // Per-MBB analysis: walk forward, tracking running SpAdj.
+  // Inter-MBB: we require ALL paths to a MBB have the same SpAdj.
+  DenseMap<MachineBasicBlock *, int> MBBEntrySpAdj;
+  DenseMap<MachineBasicBlock *, int> MBBExitSpAdj;
+  MBBEntrySpAdj[&MF.front()] = 0;
+  bool SpAdjValid = true;
+  SmallVector<MachineBasicBlock *, 16> Worklist;
+  Worklist.push_back(&MF.front());
+  SmallPtrSet<MachineBasicBlock *, 16> Visited;
+  auto miSpDelta = [](const MachineInstr &MI) -> int {
+    switch (MI.getOpcode()) {
+    case W65816::PHA: case W65816::PHX: case W65816::PHY:
+    case W65816::PUSH16: case W65816::PEA:
+      return -2;
+    case W65816::PLA: case W65816::PLX: case W65816::PLY:
+      return 2;
+    case W65816::PHP:
+      return -1;
+    case W65816::PLP:
+      return 1;
+    default:
+      break;
+    }
+    // ADJCALLSTACK* / TCS / TSC / SEC...SBC...TCS sequences are
+    // unhandled — they can shift SP arbitrarily.  Caller must bail.
+    return 0;
+  };
+  auto miBailsAnalysis = [](const MachineInstr &MI) -> bool {
+    // We don't bail on TCS or ADJCALLSTACK*.  TCS in prologue/epilogue
+    // resets SP to a known value (the "canonical" SP for that region);
+    // since stack-rel accesses don't span TCS in well-formed code (the
+    // prologue allocates, body uses, epilogue deallocates), treating
+    // SP as continuing across TCS gives correct relative offsets for
+    // accesses inside each region.  ADJCALLSTACK* aren't usually
+    // present at pre-emit time (PEI eliminates them or AsmPrinter
+    // handles).  If they're still present, treat as 0 SP-shift —
+    // the actual PUSH16 ops carry the real shift.
+    return false;
+  };
+  auto miSpDeltaWithAdj = [&](const MachineInstr &MI) -> int {
+    if (MI.getOpcode() == W65816::ADJCALLSTACKDOWN ||
+        MI.getOpcode() == W65816::ADJCALLSTACKUP) {
+      // Skip — the actual PUSH16/PEA/PHA ops inside the call seq
+      // carry the SP delta.
+      return 0;
+    }
+    if (MI.getOpcode() == W65816::TCS) {
+      // TCS sets SP; we treat it as a "reset to canonical SP" point.
+      // Return 0 here; the calling code can do the reset.
+      return 0;
+    }
+    return 0;
+  };
+  (void)miSpDeltaWithAdj;
+  while (!Worklist.empty() && SpAdjValid) {
+    MachineBasicBlock *MBB = Worklist.pop_back_val();
+    if (!Visited.insert(MBB).second) continue;
+    int Sp = MBBEntrySpAdj[MBB];
+    for (MachineInstr &MI : *MBB) {
+      // TCS resets SP to the canonical value for the region.  In
+      // well-formed code, the prologue's TCS sets SP for the body
+      // and the epilogue's TCS undoes it.  Since stack-rel accesses
+      // don't span the prologue/epilogue boundaries (the SP-shifts
+      // they imply happen ONLY within prologue or epilogue, not
+      // body), treat TCS as "Sp = 0" (canonical body SP).
+      if (MI.getOpcode() == W65816::TCS) {
+        Sp = 0;
+        continue;
+      }
+      Sp += miSpDelta(MI);
+    }
+    MBBExitSpAdj[MBB] = Sp;
+    for (MachineBasicBlock *Succ : MBB->successors()) {
+      auto It = MBBEntrySpAdj.find(Succ);
+      if (It == MBBEntrySpAdj.end()) {
+        MBBEntrySpAdj[Succ] = Sp;
+        Worklist.push_back(Succ);
+      } else if (It->second != Sp) {
+        // Conflicting SP at successor entry → bail.
+        SpAdjValid = false;
+        break;
+      }
+    }
+  }
+  if (!SpAdjValid) return false;
+
+  DenseMap<int64_t, unsigned> AccessCount;
+  DenseMap<int64_t, unsigned> ReadCount;
+  DenseMap<int64_t, unsigned> WriteCount;
+  DenseMap<int64_t, SmallVector<MachineInstr *, 8>> AccessSites;
+  // Also need to remember the SpAdj at each access site so the rewrite
+  // can compute the right DP address (DP doesn't shift, but we need
+  // to know which logical slot the access refers to).
+  DenseMap<MachineInstr *, int> SiteSpAdj;
+  for (MachineBasicBlock &MBB : MF) {
+    int Sp = MBBEntrySpAdj[&MBB];
+    for (MachineInstr &MI : MBB) {
+      if (MI.getOpcode() == W65816::TCS) {
+        Sp = 0;
+        continue;
+      }
+      if (isStackRelOp(MI.getOpcode())) {
+        if (MI.getNumOperands() >= 1 && MI.getOperand(0).isImm()) {
+          int64_t Off = MI.getOperand(0).getImm();
+          int64_t LogicalOff = Off + Sp;  // canonical (SP-adj subtracted)
+          AccessCount[LogicalOff]++;
+          if (MI.getOpcode() == W65816::STA_StackRel)
+            WriteCount[LogicalOff]++;
+          else
+            ReadCount[LogicalOff]++;
+          AccessSites[LogicalOff].push_back(&MI);
+          SiteSpAdj[&MI] = Sp;
+        }
+      }
+      Sp += miSpDelta(MI);
+    }
+  }
+
+  if (AccessCount.empty()) return false;
+
+  // 3b. Scan for existing DP-immediate usage in $D0..$DE.  Regalloc /
+  // backend may have already used these slots (via STX_DP / STA_DP /
+  // LDA_DP with imm in 0xD0..0xDE) for spills or COPY-via-DP patterns.
+  // Don't double-use those slots.
+  auto dpImmInRange = [](const MachineInstr &MI) -> int {
+    unsigned Op = MI.getOpcode();
+    switch (Op) {
+    case W65816::LDA_DP: case W65816::STA_DP:
+    case W65816::ADC_DP: case W65816::SBC_DP:
+    case W65816::CMP_DP: case W65816::AND_DP:
+    case W65816::ORA_DP: case W65816::EOR_DP:
+    case W65816::STX_DP: case W65816::STY_DP:
+    case W65816::STZ_DP:
+      if (MI.getNumOperands() >= 1 && MI.getOperand(0).isImm()) {
+        int64_t I = MI.getOperand(0).getImm();
+        if (I >= 0xD0 && I <= 0xDE && (I & 1) == 0)
+          return static_cast<int>((I - 0xD0) / 2);  // 0..7
+      }
+      break;
+    }
+    return -1;
+  };
+  BitVector UsedDp(8, false);
+  for (MachineBasicBlock &MBB : MF) {
+    for (MachineInstr &MI : MBB) {
+      int idx = dpImmInRange(MI);
+      if (idx >= 0) UsedDp.set(idx);
+    }
+  }
+
+  // 4. Sort offsets by access count.  Pick top 2.
+  SmallVector<int64_t, 16> Ordered;
+  for (auto &P : AccessCount) Ordered.push_back(P.first);
+  std::sort(Ordered.begin(), Ordered.end(),
+            [&](int64_t A, int64_t B) {
+              return AccessCount[A] > AccessCount[B];
+            });
+
+  // 5. Promote top 2 offsets to IMG0 / IMG1.
+  //
+  // Heuristic: only promote when the function has FEW (<=4) hot slots.
+  // Functions with many hot slots tend to be using stack slots as
+  // SCRATCH temps; promoting them doesn't help and creates many
+  // STA/LDA pairs to the SAME DP slot that don't optimize well
+  // (bsearch regression observed at 5+ hot slots).  Functions with
+  // 1-4 hot slots tend to have a long-lived accumulator-like value
+  // where promotion IS a win (memcmp/strcpy/sumOfSquares observed
+  // wins at this threshold).
+  const unsigned kThreshold = 3u;
+  const unsigned kMaxPromote = 8u;
+  const unsigned kMaxHotSlots = 16u;
+  unsigned HotCount = 0;
+  for (int64_t Off : Ordered) {
+    if (AccessCount[Off] >= kThreshold) ++HotCount;
+  }
+  if (HotCount > kMaxHotSlots) return false;
+  DenseMap<int64_t, uint8_t> OffsetToDp;  // logical offset -> DP byte
+  unsigned NextDpIdx = 0;
+  // Caller-passed arg slots live ABOVE the return address on the stack;
+  // post-frame-alloc, they're at offsets >= frame_size + 4.  Don't
+  // promote them — caller wrote to the stack location, not to DP.
+  int FrameSize = static_cast<int>(MF.getFrameInfo().getStackSize());
+  int ArgSlotMinOff = FrameSize + 4;
+  for (int64_t Off : Ordered) {
+    if (AccessCount[Off] < kThreshold) break;
+    if (OffsetToDp.size() >= kMaxPromote) break;
+    // Skip arg slots (offset >= frame_size + 4 from canonical SP).
+    if (Off >= ArgSlotMinOff) continue;
+    // Skip already-used DP slots ($D0..$DE).
+    while (NextDpIdx < 8 && UsedDp.test(NextDpIdx)) ++NextDpIdx;
+    if (NextDpIdx >= 8) break;
+    OffsetToDp[Off] = static_cast<uint8_t>(0xD0 + 2 * NextDpIdx);
+    ++NextDpIdx;
+  }
+  // 6. Rewrite each access site.  (OffsetToDp may be empty — phases
+  // 2-5 still run as standalone peepholes.)
+  const W65816Subtarget &STI = MF.getSubtarget<W65816Subtarget>();
+  const W65816InstrInfo *TII = STI.getInstrInfo();
+  bool Changed = false;
+  for (auto &P : OffsetToDp) {
+    int64_t LogicalOff = P.first;
+    uint8_t DpAddr = P.second;
+    for (MachineInstr *MI : AccessSites[LogicalOff]) {
+      unsigned NewOpc = getDpOpcode(MI->getOpcode());
+      if (!NewOpc) continue;
+      MachineBasicBlock *MBB = MI->getParent();
+      DebugLoc DL = MI->getDebugLoc();
+      MachineInstrBuilder NewMI =
+          BuildMI(*MBB, MI, DL, TII->get(NewOpc)).addImm(DpAddr);
+      // Carry implicit operands from the original MI.
+      for (const MachineOperand &MO : MI->operands()) {
+        if (MO.isImm()) continue;  // the offset, already replaced
+        if (MO.isReg() && !MO.isImplicit()) {
+          // shouldn't happen for stack-rel ops (only 1 explicit operand)
+          continue;
+        }
+        if (MO.isReg() && MO.isImplicit()) {
+          RegState Flags = MO.isDef() ? RegState::ImplicitDefine
+                                       : RegState::Implicit;
+          if (MO.isKill()) Flags = Flags | RegState::Kill;
+          if (MO.isDead()) Flags = Flags | RegState::Dead;
+          NewMI.addReg(MO.getReg(), Flags);
+        }
+      }
+      MI->eraseFromParent();
+      Changed = true;
+    }
+  }
+
+  // Phase 2: after promotion, look for `LDA_DP X ; INA ; STA_DP X`
+  // (or with DEA) patterns and fold to `INC_DP X` (DEC_DP X).  These
+  // are very common in loop body: `i++` and `counter--` both produce
+  // LDA-modify-STA round trips.  INC dp = 6 cyc, 2 bytes; the chain
+  // = 10 cyc, 7 bytes.  Saves 4 cyc and 5 bytes per occurrence.
+  //
+  // Safety: INC/DEC dp set N/Z based on the NEW memory value (same as
+  // INA/DEA on A).  Any consumer expecting N/Z still works.  The
+  // A-clobber DOES differ: after LDA-INA-STA, A holds the new value;
+  // after INC dp, A is unchanged.  So only fire when A is dead after
+  // the STA (= next instruction redefines A or A is killed).
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 4> Dead;
+    for (auto It = MBB.begin(); It != MBB.end(); ++It) {
+      if (It->getOpcode() != W65816::LDA_DP) continue;
+      if (It->getNumOperands() < 1 || !It->getOperand(0).isImm()) continue;
+      int64_t LdaAddr = It->getOperand(0).getImm();
+      auto Next = std::next(It);
+      while (Next != MBB.end() && Next->isDebugInstr()) ++Next;
+      if (Next == MBB.end()) continue;
+      bool isInc = Next->getOpcode() == W65816::INA ||
+                   Next->getOpcode() == W65816::INA_PSEUDO;
+      bool isDec = Next->getOpcode() == W65816::DEA ||
+                   Next->getOpcode() == W65816::DEA_PSEUDO;
+      if (!isInc && !isDec) continue;
+      auto Sta = std::next(Next);
+      while (Sta != MBB.end() && Sta->isDebugInstr()) ++Sta;
+      if (Sta == MBB.end()) continue;
+      if (Sta->getOpcode() != W65816::STA_DP) continue;
+      if (Sta->getNumOperands() < 1 || !Sta->getOperand(0).isImm()) continue;
+      int64_t StaAddr = Sta->getOperand(0).getImm();
+      if (LdaAddr != StaAddr) continue;
+      // Check A is dead after the STA: next instruction must redefine
+      // A (LDA, transfer, PLA, etc.) or be a terminator (function exit).
+      // Helper: scan forward from It, looking for A-redef.  Returns
+      // true if A is dead (next operation that touches A defines, not
+      // uses).  Recurses into successor MBBs (one level only).
+      auto isADeadFromHere = [](MachineBasicBlock::iterator It,
+                                 MachineBasicBlock &CurrMBB,
+                                 int depth) -> bool {
+        if (depth > 1) return false;  // cap recursion
+        auto Cur = It;
+        while (Cur != CurrMBB.end()) {
+          if (Cur->isDebugInstr()) { ++Cur; continue; }
+          bool usesA = false, defsA = false;
+          for (const MachineOperand &MO : Cur->operands()) {
+            if (MO.isReg() && MO.getReg() == W65816::A) {
+              if (MO.isDef()) defsA = true;
+              else if (MO.isUse()) usesA = true;
+            }
+          }
+          if (Cur->isCall()) defsA = true;  // caller-save
+          if (defsA) return true;
+          if (usesA) return false;
+          ++Cur;
+        }
+        return false;
+      };
+      // Scan in current MBB.
+      auto After = std::next(Sta);
+      bool aDead = isADeadFromHere(After, MBB, 0);
+      // If not resolved in current MBB, check successors.  ALL
+      // successor entries must define A as their first A-touch AND
+      // not also have any A-using terminator in CurrMBB before the
+      // jump (because A-use in the branch would consume our value).
+      if (!aDead) {
+        // Walk to end of MBB; if any A-use is encountered, bail.
+        bool foundAUse = false;
+        for (auto It2 = After; It2 != MBB.end(); ++It2) {
+          if (It2->isDebugInstr()) continue;
+          for (const MachineOperand &MO : It2->operands()) {
+            if (MO.isReg() && MO.getReg() == W65816::A &&
+                MO.isUse() && !MO.isDef()) {
+              foundAUse = true;
+              break;
+            }
+          }
+          if (foundAUse) break;
+        }
+        if (!foundAUse) {
+          bool allSuccDeadA = !MBB.succ_empty();
+          for (MachineBasicBlock *Succ : MBB.successors()) {
+            if (!isADeadFromHere(Succ->begin(), *Succ, 1)) {
+              allSuccDeadA = false;
+              break;
+            }
+          }
+          if (allSuccDeadA) aDead = true;
+        }
+      }
+      if (!aDead) continue;
+      // Emit INC_DP / DEC_DP.
+      DebugLoc DL = It->getDebugLoc();
+      BuildMI(MBB, It, DL, TII->get(isInc ? W65816::INC_DP : W65816::DEC_DP))
+          .addImm(LdaAddr);
+      Dead.push_back(&*It);
+      Dead.push_back(&*Next);
+      Dead.push_back(&*Sta);
+    }
+    for (MachineInstr *MI : Dead) {
+      MI->eraseFromParent();
+      Changed = true;
+    }
+  }
+
+  // Phase 3: epilogue TAY/TYA bracket elimination when the bracketed
+  // load is from DP (which survives TCS).  Pattern:
+  //   LDA_DP <Lo>
+  //   TAY                  ; preserve A across TCS
+  //   TSC ; CLC ; ADC ; TCS  ; frame teardown
+  //   TYA                  ; restore A
+  //   RTL (or RTS/RTI)
+  // Rewrite to:
+  //   TSC ; CLC ; ADC ; TCS
+  //   LDA_DP <Lo>          ; load after teardown — DP unaffected
+  //   RTL
+  // Saves 2 inst (TAY + TYA) per epilogue.  Cycle save: ~4 cyc.
+  for (MachineBasicBlock &MBB : MF) {
+    // Find the RTL/RTS/RTI terminator.
+    auto Last = MBB.getLastNonDebugInstr();
+    if (Last == MBB.end()) continue;
+    unsigned LastOpc = Last->getOpcode();
+    if (LastOpc != W65816::RTL && LastOpc != W65816::RTS &&
+        LastOpc != W65816::RTI)
+      continue;
+    // Walk back looking for the pattern.
+    auto Tya = Last;
+    if (Tya == MBB.begin()) continue;
+    --Tya;
+    while (Tya != MBB.begin() && Tya->isDebugInstr()) --Tya;
+    if (Tya->getOpcode() != W65816::TYA) continue;
+    auto Tcs = Tya;
+    if (Tcs == MBB.begin()) continue;
+    --Tcs;
+    while (Tcs != MBB.begin() && Tcs->isDebugInstr()) --Tcs;
+    if (Tcs->getOpcode() != W65816::TCS) continue;
+    auto Adc = Tcs;
+    if (Adc == MBB.begin()) continue;
+    --Adc;
+    while (Adc != MBB.begin() && Adc->isDebugInstr()) --Adc;
+    if (Adc->getOpcode() != W65816::ADC_Imm16 &&
+        Adc->getOpcode() != W65816::ADCi16imm)
+      continue;
+    auto Clc = Adc;
+    if (Clc == MBB.begin()) continue;
+    --Clc;
+    while (Clc != MBB.begin() && Clc->isDebugInstr()) --Clc;
+    if (Clc->getOpcode() != W65816::CLC) continue;
+    auto Tsc = Clc;
+    if (Tsc == MBB.begin()) continue;
+    --Tsc;
+    while (Tsc != MBB.begin() && Tsc->isDebugInstr()) --Tsc;
+    if (Tsc->getOpcode() != W65816::TSC) continue;
+    auto Tay = Tsc;
+    if (Tay == MBB.begin()) continue;
+    --Tay;
+    while (Tay != MBB.begin() && Tay->isDebugInstr()) --Tay;
+    if (Tay->getOpcode() != W65816::TAY) continue;
+    auto LdaLo = Tay;
+    if (LdaLo == MBB.begin()) continue;
+    --LdaLo;
+    while (LdaLo != MBB.begin() && LdaLo->isDebugInstr()) --LdaLo;
+    if (LdaLo->getOpcode() != W65816::LDA_DP) continue;
+    if (LdaLo->getNumOperands() < 1 || !LdaLo->getOperand(0).isImm())
+      continue;
+    int64_t LoAddr = LdaLo->getOperand(0).getImm();
+    // Build new LDA_DP after TCS, before TYA→RTL (will replace TYA).
+    DebugLoc DL = LdaLo->getDebugLoc();
+    BuildMI(MBB, Tya, DL, TII->get(W65816::LDA_DP))
+        .addImm(LoAddr)
+        .addReg(W65816::A, RegState::ImplicitDefine);
+    // Erase: old LDA_DP, TAY, TYA.
+    LdaLo->eraseFromParent();
+    Tay->eraseFromParent();
+    Tya->eraseFromParent();
+    Changed = true;
+  }
+
+  // Phase 4: prologue TAY/TYA bracket elimination when the bracketed
+  // store is to DP.  Pattern at function entry:
+  //   REP 48
+  //   TAY                  ; preserve A across TSC
+  //   TSC ; SEC ; SBC ; TCS  ; frame allocation
+  //   TYA                  ; restore A
+  //   STA_DP <addr>        ; save A (arg) to DP slot
+  // Rewrite to:
+  //   REP 48
+  //   STA_DP <addr>        ; save A BEFORE TSC clobbers it
+  //   TSC ; SEC ; SBC ; TCS
+  // Saves 2 inst (TAY + TYA).
+  {
+    MachineBasicBlock &EntryMBB = MF.front();
+    auto Rep = EntryMBB.getFirstNonDebugInstr();
+    if (Rep != EntryMBB.end() && Rep->getOpcode() == W65816::REP) {
+      auto Tay = std::next(Rep);
+      while (Tay != EntryMBB.end() && Tay->isDebugInstr()) ++Tay;
+      if (Tay != EntryMBB.end() && Tay->getOpcode() == W65816::TAY) {
+        auto Tsc = std::next(Tay);
+        while (Tsc != EntryMBB.end() && Tsc->isDebugInstr()) ++Tsc;
+        if (Tsc != EntryMBB.end() && Tsc->getOpcode() == W65816::TSC) {
+          auto Sec = std::next(Tsc);
+          while (Sec != EntryMBB.end() && Sec->isDebugInstr()) ++Sec;
+          if (Sec != EntryMBB.end() && Sec->getOpcode() == W65816::SEC) {
+            auto Sbc = std::next(Sec);
+            while (Sbc != EntryMBB.end() && Sbc->isDebugInstr()) ++Sbc;
+            if (Sbc != EntryMBB.end() &&
+                (Sbc->getOpcode() == W65816::SBC_Imm16 ||
+                 Sbc->getOpcode() == W65816::SBCi16imm)) {
+              auto Tcs = std::next(Sbc);
+              while (Tcs != EntryMBB.end() && Tcs->isDebugInstr()) ++Tcs;
+              if (Tcs != EntryMBB.end() && Tcs->getOpcode() == W65816::TCS) {
+                auto Tya = std::next(Tcs);
+                while (Tya != EntryMBB.end() && Tya->isDebugInstr()) ++Tya;
+                if (Tya != EntryMBB.end() && Tya->getOpcode() == W65816::TYA) {
+                  auto Sta = std::next(Tya);
+                  while (Sta != EntryMBB.end() && Sta->isDebugInstr()) ++Sta;
+                  if (Sta != EntryMBB.end() &&
+                      Sta->getOpcode() == W65816::STA_DP &&
+                      Sta->getNumOperands() >= 1 &&
+                      Sta->getOperand(0).isImm()) {
+                    int64_t StaAddr = Sta->getOperand(0).getImm();
+                    // Build new STA_DP between REP and TSC.
+                    DebugLoc DL = Sta->getDebugLoc();
+                    BuildMI(EntryMBB, Tsc, DL, TII->get(W65816::STA_DP))
+                        .addImm(StaAddr)
+                        .addReg(W65816::A, RegState::Implicit);
+                    // Erase: TAY, TYA, old STA_DP.
+                    Tay->eraseFromParent();
+                    Tya->eraseFromParent();
+                    Sta->eraseFromParent();
+                    Changed = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Phase 5: dead STA before pop.  Pattern:
+  //   STA_StackRel <off>      ; writes to SP+off
+  //   PLY/PLA/PLX             ; pops SP+1..SP+2 (SP += 2)
+  //   ...
+  // If `off == 1` (or off is within the popped range), the STA writes
+  // to memory that's about to be popped/overwritten with no read in
+  // between.  STA itself preserves A and P, so erasing is safe IF
+  // nothing between STA and the pop reads the same memory.
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 4> Dead;
+    for (auto It = MBB.begin(); It != MBB.end(); ++It) {
+      if (It->getOpcode() != W65816::STA_StackRel) continue;
+      if (It->getNumOperands() < 1 || !It->getOperand(0).isImm()) continue;
+      int64_t StaOff = It->getOperand(0).getImm();
+      // Walk forward: track running SP delta (just due to pops; if we
+      // hit any other op that uses StaOff's memory, bail).
+      int popDelta = 0;
+      bool dead = false;
+      auto Fwd = std::next(It);
+      while (Fwd != MBB.end()) {
+        if (Fwd->isDebugInstr()) { ++Fwd; continue; }
+        unsigned O = Fwd->getOpcode();
+        if (O == W65816::PLA || O == W65816::PLX || O == W65816::PLY) {
+          // SP += 2.  If the STA's offset falls within the popped
+          // range (StaOff <= popDelta + 2 AND > popDelta), the STA
+          // wrote memory that's now being popped — dead.
+          if (StaOff > popDelta && StaOff <= popDelta + 2) {
+            dead = true;
+            break;
+          }
+          popDelta += 2;
+          ++Fwd;
+          continue;
+        }
+        if (O == W65816::PLP) {
+          // SP += 1.
+          if (StaOff > popDelta && StaOff <= popDelta + 1) {
+            dead = true;
+            break;
+          }
+          popDelta += 1;
+          ++Fwd;
+          continue;
+        }
+        // Conservative: bail on any other instruction (could read the
+        // slot or shift SP in a way we don't model).
+        break;
+      }
+      if (dead) Dead.push_back(&*It);
+    }
+    for (MachineInstr *MI : Dead) {
+      MI->eraseFromParent();
+      Changed = true;
+    }
+  }
+
+  // Phase 6: `LDA #0 ; STA_DP X ; STA_DP Y ; ...` → `STZ_DP X ; STZ_DP Y`.
+  // STZ stores zero without going through A and without setting flags.
+  // Eliminates the LDA when:
+  //  (a) Flags from LDA #0 aren't needed downstream (walk forward from
+  //      last STA, require flag-clobber/uncond-terminator before any
+  //      flag-use).
+  //  (b) A's value (0 from LDA) isn't needed downstream (walk forward
+  //      from last STA, require A-redef before any A-use).
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 4> Dead;
+    for (auto It = MBB.begin(); It != MBB.end(); ++It) {
+      if (It->getOpcode() != W65816::LDA_Imm16 &&
+          It->getOpcode() != W65816::LDAi16imm)
+        continue;
+      if (It->getNumOperands() < 2 || !It->getOperand(1).isImm()) continue;
+      if (It->getOperand(1).getImm() != 0) continue;
+      // Collect contiguous STA_DP/STA_Abs ops.
+      SmallVector<MachineBasicBlock::iterator, 4> Stas;
+      auto Fwd = std::next(It);
+      while (Fwd != MBB.end()) {
+        if (Fwd->isDebugInstr()) { ++Fwd; continue; }
+        if (Fwd->getOpcode() == W65816::STA_DP ||
+            Fwd->getOpcode() == W65816::STAabs ||
+            Fwd->getOpcode() == W65816::STA_Abs) {
+          Stas.push_back(Fwd);
+          ++Fwd;
+          continue;
+        }
+        break;
+      }
+      if (Stas.empty()) continue;
+      // Flag-safety: walk past the last STA looking for a flag-clobber
+      // or unconditional terminator before any flag-use.
+      bool flagsSafe = false;
+      auto After = std::next(Stas.back());
+      while (After != MBB.end()) {
+        if (After->isDebugInstr()) { ++After; continue; }
+        if (After->isConditionalBranch()) break;  // unsafe
+        bool flagUse = false, flagDef = false;
+        for (const MachineOperand &MO : After->operands()) {
+          if (MO.isReg() && MO.getReg() == W65816::P) {
+            if (MO.isUse() && !MO.isDef()) flagUse = true;
+            if (MO.isDef()) flagDef = true;
+          }
+        }
+        if (flagUse) break;
+        if (After->isTerminator() && !After->isConditionalBranch()) {
+          flagsSafe = true; break;
+        }
+        if (After->isCall()) { flagsSafe = true; break; }
+        if (flagDef) { flagsSafe = true; break; }
+        // Many ops set P implicitly (LDA, ADC, INA, etc.) without an
+        // explicit P-def operand.  Use opcode whitelist.
+        unsigned O = After->getOpcode();
+        if (O == W65816::LDA_DP || O == W65816::LDA_Abs ||
+            O == W65816::LDA_StackRel || O == W65816::LDA_Imm16 ||
+            O == W65816::LDAi16imm ||
+            O == W65816::ADC_DP || O == W65816::ADC_StackRel ||
+            O == W65816::SBC_DP || O == W65816::SBC_StackRel ||
+            O == W65816::CMP_DP || O == W65816::CMP_StackRel ||
+            O == W65816::INA || O == W65816::DEA ||
+            O == W65816::INC_DP || O == W65816::DEC_DP ||
+            O == W65816::TAX || O == W65816::TAY ||
+            O == W65816::TXA || O == W65816::TYA ||
+            O == W65816::PLA || O == W65816::PLX || O == W65816::PLY ||
+            O == W65816::INA_PSEUDO || O == W65816::DEA_PSEUDO) {
+          flagsSafe = true; break;
+        }
+        ++After;
+      }
+      if (!flagsSafe) continue;
+      // ALSO: check A is dead after Stas.back().  Any A-use before A-redef
+      // would see A=0 from the LDA; without the LDA, A is undef.
+      bool aDead = false;
+      auto AScan = std::next(Stas.back());
+      while (AScan != MBB.end()) {
+        if (AScan->isDebugInstr()) { ++AScan; continue; }
+        bool usesA = false, defsA = false;
+        for (const MachineOperand &MO : AScan->operands()) {
+          if (MO.isReg() && MO.getReg() == W65816::A) {
+            if (MO.isDef()) defsA = true;
+            else if (MO.isUse()) usesA = true;
+          }
+        }
+        if (AScan->isCall()) defsA = true;
+        if (defsA) { aDead = true; break; }
+        if (usesA) break;  // A used before redef
+        ++AScan;
+      }
+      if (!aDead) continue;
+      // Rewrite all STAs to STZ.
+      for (auto Sta : Stas) {
+        unsigned NewOp;
+        if (Sta->getOpcode() == W65816::STA_DP)
+          NewOp = W65816::STZ_DP;
+        else
+          NewOp = W65816::STZ_Abs;
+        DebugLoc DL = Sta->getDebugLoc();
+        // The STA's address operand is at index 1 for STA_DP (operand 0
+        // is the implicit-use $a) — no wait, STA_DP's tablegen has
+        // (ins addrDP:$addr) so operand 0 is the address.  Let me check.
+        // Actually STA_DP is `InstDP<0x85, "sta">` — same as LDA_DP,
+        // operand 0 is the address immediate.
+        int AddrIdx = 0;
+        if (Sta->getNumOperands() >= 1 && Sta->getOperand(0).isReg())
+          AddrIdx = 1;  // STAabs has explicit $a first
+        BuildMI(MBB, Sta, DL, TII->get(NewOp))
+            .add(Sta->getOperand(AddrIdx));
+        Dead.push_back(&*Sta);
+      }
+      Dead.push_back(&*It);
+    }
+    for (MachineInstr *MI : Dead) {
+      MI->eraseFromParent();
+      Changed = true;
+    }
+  }
+
+  // Phase 7: dead PHA before single-arg libcall.  Pattern:
+  //   PHA              ; dead allocation (the bottom of 2 pushes)
+  //   PUSH16           ; actual arg push (becomes 4,s inside callee)
+  //   LDA_StackRel <off>  ; reads caller stack (after both pushes)
+  //   JSLpseudo32 <helper>   ; helper reads ONLY 4,s
+  //   PLY              ; pop
+  //   PLY              ; pop the dead PHA value
+  //   (terminator: RTL/RTS/RTI)
+  //
+  // If the JSL target is in our "reads only 4,s" libgcc whitelist,
+  // we can drop the PHA + one PLY + adjust LDA_StackRel offset by -2.
+  // Saves 2 inst per occurrence.
+  auto isOneArgLibcall = [](const MachineInstr &MI) -> bool {
+    if (!MI.isCall()) return false;
+    for (const MachineOperand &MO : MI.operands()) {
+      StringRef Name;
+      if (MO.isGlobal()) Name = MO.getGlobal()->getName();
+      else if (MO.isSymbol()) Name = MO.getSymbolName();
+      else continue;
+      // Helpers that take one i16 arg in A and one i16 arg at 4,s,
+      // returning i32 in A:X.  __mulhi3 returns i16 not i32 but reads
+      // same arg layout.
+      if (Name == "__umulhisi3" || Name == "__mulhi3")
+        return true;
+      return false;
+    }
+    return false;
+  };
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 4> Dead;
+    SmallVector<std::pair<MachineInstr *, int>, 4> AdjustOff;
+    for (auto It = MBB.begin(); It != MBB.end(); ++It) {
+      if (It->getOpcode() != W65816::PHA) continue;
+      auto Push = std::next(It);
+      while (Push != MBB.end() && Push->isDebugInstr()) ++Push;
+      if (Push == MBB.end() || Push->getOpcode() != W65816::PUSH16) continue;
+      // Walk forward collecting stack-rel accesses and the call.
+      MachineBasicBlock::iterator CallIt = MBB.end();
+      SmallVector<MachineBasicBlock::iterator, 4> StackRelOps;
+      auto Fwd = std::next(Push);
+      while (Fwd != MBB.end()) {
+        if (Fwd->isDebugInstr()) { ++Fwd; continue; }
+        if (Fwd->isCall()) { CallIt = Fwd; break; }
+        if (isStackRelOp(Fwd->getOpcode())) {
+          StackRelOps.push_back(Fwd);
+        } else if (Fwd->getOpcode() == W65816::PHA ||
+                   Fwd->getOpcode() == W65816::PHX ||
+                   Fwd->getOpcode() == W65816::PHY ||
+                   Fwd->getOpcode() == W65816::PUSH16 ||
+                   Fwd->getOpcode() == W65816::PEA ||
+                   Fwd->getOpcode() == W65816::PLA ||
+                   Fwd->getOpcode() == W65816::PLX ||
+                   Fwd->getOpcode() == W65816::PLY) {
+          // Additional stack ops between push and call — bail.
+          CallIt = MBB.end();
+          break;
+        }
+        ++Fwd;
+      }
+      if (CallIt == MBB.end()) continue;
+      if (!isOneArgLibcall(*CallIt)) continue;
+      // Find the two PLYs after the call.
+      auto Ply1 = std::next(CallIt);
+      while (Ply1 != MBB.end() && Ply1->isDebugInstr()) ++Ply1;
+      if (Ply1 == MBB.end() || Ply1->getOpcode() != W65816::PLY) continue;
+      auto Ply2 = std::next(Ply1);
+      while (Ply2 != MBB.end() && Ply2->isDebugInstr()) ++Ply2;
+      if (Ply2 == MBB.end() || Ply2->getOpcode() != W65816::PLY) continue;
+      // Verify all StackRel ops have offset > 2 (i.e., they read
+      // CALLER's stack, not our PHA's slot which is at offset 3..4).
+      bool safe = true;
+      for (auto SrIt : StackRelOps) {
+        if (SrIt->getNumOperands() < 1 || !SrIt->getOperand(0).isImm()) {
+          safe = false; break;
+        }
+        int64_t O = SrIt->getOperand(0).getImm();
+        if (O <= 4) { safe = false; break; }  // would alias the PHA push
+      }
+      if (!safe) continue;
+      // All clear.  Erase PHA, one PLY, adjust stack-rel offsets by -2.
+      Dead.push_back(&*It);
+      Dead.push_back(&*Ply2);
+      for (auto SrIt : StackRelOps) {
+        AdjustOff.push_back({&*SrIt, -2});
+      }
+    }
+    for (auto P : AdjustOff) {
+      P.first->getOperand(0).setImm(P.first->getOperand(0).getImm() + P.second);
+    }
+    for (MachineInstr *MI : Dead) {
+      MI->eraseFromParent();
+      Changed = true;
+    }
+  }
+
+  // Phase 8: dead frame elimination.  After IMG promotion, some
+  // functions have NO stack-rel access — all locals live in IMG slots.
+  // The frame alloc (TSC/SEC/SBC/TCS in prologue) and dealloc (TSC/
+  // CLC/ADC/TCS in epilogue) are then dead overhead.  Detect and elide.
+  //
+  // Saves 8 inst (4 in prologue + 4 in epilogue) when conditions met.
+  //
+  // Conditions:
+  //   1. Entry MBB has REP ; TSC ; SEC ; SBC #N ; TCS
+  //   2. Every return MBB has TSC ; CLC ; ADC #N ; TCS ; RTL/RTS/RTI
+  //   3. No stack-rel access remains anywhere in the function
+  //   4. No PUSH16/PHA/PEA in a way that would leave SP unbalanced —
+  //      pair check: each push must have a matching pop.  We
+  //      conservatively count and require zero net delta at each
+  //      epilogue point.
+  {
+    // Check no stack-rel access.
+    bool hasStackRel = false;
+    for (MachineBasicBlock &MBB : MF) {
+      for (MachineInstr &MI : MBB) {
+        if (isStackRelOp(MI.getOpcode())) {
+          hasStackRel = true;
+          break;
+        }
+      }
+      if (hasStackRel) break;
+    }
+    if (!hasStackRel) {
+      // Find prologue TSC sequence in entry MBB.
+      MachineBasicBlock &EntryMBB = MF.front();
+      auto Rep = EntryMBB.getFirstNonDebugInstr();
+      MachineBasicBlock::iterator Tsc = EntryMBB.end();
+      MachineBasicBlock::iterator Sec, Sbc, Tcs2;
+      if (Rep != EntryMBB.end() && Rep->getOpcode() == W65816::REP) {
+        auto It = std::next(Rep);
+        while (It != EntryMBB.end() && It->isDebugInstr()) ++It;
+        // Skip an optional STA_DP between REP and TSC (the prologue
+        // optimization in Phase 4 may have moved one there).
+        while (It != EntryMBB.end() && It->getOpcode() == W65816::STA_DP)
+          ++It;
+        while (It != EntryMBB.end() && It->isDebugInstr()) ++It;
+        if (It != EntryMBB.end() && It->getOpcode() == W65816::TSC) {
+          Tsc = It++;
+          while (It != EntryMBB.end() && It->isDebugInstr()) ++It;
+          if (It != EntryMBB.end() && It->getOpcode() == W65816::SEC) {
+            Sec = It++;
+            while (It != EntryMBB.end() && It->isDebugInstr()) ++It;
+            if (It != EntryMBB.end() &&
+                (It->getOpcode() == W65816::SBC_Imm16 ||
+                 It->getOpcode() == W65816::SBCi16imm)) {
+              Sbc = It++;
+              while (It != EntryMBB.end() && It->isDebugInstr()) ++It;
+              if (It != EntryMBB.end() && It->getOpcode() == W65816::TCS) {
+                Tcs2 = It;
+              } else {
+                Tsc = EntryMBB.end();
+              }
+            } else {
+              Tsc = EntryMBB.end();
+            }
+          } else {
+            Tsc = EntryMBB.end();
+          }
+        }
+      }
+      if (Tsc != EntryMBB.end()) {
+        // Get N from SBC.
+        int64_t N = 0;
+        for (const MachineOperand &MO : Sbc->operands()) {
+          if (MO.isImm()) { N = MO.getImm(); break; }
+        }
+        // For each return MBB, find matching epilogue.
+        struct EpiInfo {
+          MachineBasicBlock::iterator Tsc, Clc, Adc, Tcs;
+        };
+        SmallVector<EpiInfo, 4> Epis;
+        bool allMatched = true;
+        for (MachineBasicBlock &MBB : MF) {
+          auto Last = MBB.getLastNonDebugInstr();
+          if (Last == MBB.end()) continue;
+          unsigned LastOpc = Last->getOpcode();
+          if (LastOpc != W65816::RTL && LastOpc != W65816::RTS &&
+              LastOpc != W65816::RTI)
+            continue;
+          // Walk back from terminator looking for TSC/CLC/ADC/TCS.
+          auto Cur = Last;
+          if (Cur == MBB.begin()) { allMatched = false; break; }
+          --Cur;
+          while (Cur != MBB.begin() && Cur->isDebugInstr()) --Cur;
+          // Skip an optional LDA_DP after TCS (epilogue opt may have put one).
+          if (Cur != MBB.begin() && Cur->getOpcode() == W65816::LDA_DP) {
+            --Cur;
+            while (Cur != MBB.begin() && Cur->isDebugInstr()) --Cur;
+          }
+          if (Cur->getOpcode() != W65816::TCS) {
+            allMatched = false; break;
+          }
+          auto Tcs_e = Cur;
+          if (Cur == MBB.begin()) { allMatched = false; break; }
+          --Cur;
+          while (Cur != MBB.begin() && Cur->isDebugInstr()) --Cur;
+          if (Cur->getOpcode() != W65816::ADC_Imm16 &&
+              Cur->getOpcode() != W65816::ADCi16imm) {
+            allMatched = false; break;
+          }
+          auto Adc_e = Cur;
+          int64_t AdcN = 0;
+          for (const MachineOperand &MO : Adc_e->operands()) {
+            if (MO.isImm()) { AdcN = MO.getImm(); break; }
+          }
+          if (AdcN != N) { allMatched = false; break; }
+          if (Cur == MBB.begin()) { allMatched = false; break; }
+          --Cur;
+          while (Cur != MBB.begin() && Cur->isDebugInstr()) --Cur;
+          if (Cur->getOpcode() != W65816::CLC) {
+            allMatched = false; break;
+          }
+          auto Clc_e = Cur;
+          if (Cur == MBB.begin()) { allMatched = false; break; }
+          --Cur;
+          while (Cur != MBB.begin() && Cur->isDebugInstr()) --Cur;
+          if (Cur->getOpcode() != W65816::TSC) {
+            allMatched = false; break;
+          }
+          Epis.push_back({Cur, Clc_e, Adc_e, Tcs_e});
+        }
+        if (allMatched && !Epis.empty()) {
+          // Eliminate prologue TSC/SEC/SBC/TCS.
+          Tsc->eraseFromParent();
+          Sec->eraseFromParent();
+          Sbc->eraseFromParent();
+          Tcs2->eraseFromParent();
+          // Eliminate each epilogue's TSC/CLC/ADC/TCS.
+          for (auto &E : Epis) {
+            E.Tsc->eraseFromParent();
+            E.Clc->eraseFromParent();
+            E.Adc->eraseFromParent();
+            E.Tcs->eraseFromParent();
+          }
+          Changed = true;
+        }
+      }
+    }
+  }
+
+  // Phase 9: saturating-max preheader elimination.
+  //
+  // LLVM's loop induction simplification transforms
+  //   for (i = 1; i <= n; i++) { ... }
+  // into a count-down loop whose preheader saturates `n+1` to at least
+  // 2, then decrements to get max(n, 1).  This protects against the
+  // `n == 0` edge case at the IR level.  But codegen ALSO emits an
+  // entry check `if (n == 0) goto exit`, making the saturation
+  // redundant — `n` is already >= 1 in the preheader.
+  //
+  // Pattern:
+  //   bb.0 (entry):
+  //     LDA_DP $X            ; X = some DP slot holding n
+  //     BNE %preheader
+  //     (fallthrough to brl-exit MBB)
+  //   bb.preheader:
+  //     LDA_DP $X
+  //     INA                   ; X+1
+  //     STA_DP $X
+  //     CMP #N                ; N = 3 (= 2+1) for the standard pattern
+  //     BCS %merge
+  //   bb.saturate:
+  //     LDA #N-1              ; N-1 = 2
+  //     STA_DP $X
+  //   bb.merge:
+  //     ... LDA #1 ; STA $Y (i slot) ...
+  //     DEC_DP $X             ; X = max(X, 1) - 1 (canceling +1 from INA)
+  //     (or DEC may be elsewhere in bb.merge)
+  //
+  // After elimination:
+  //   bb.0 ends with `BNE %merge` (skips preheader+saturate)
+  //   bb.preheader, bb.saturate, and the DEC_DP $X in bb.merge are gone
+  //   Net: counter $X stays at n (no saturate needed, no DEC needed)
+  //
+  // For sumSquares: saves 8 inst.
+  {
+    // Look for the entry MBB pattern: ends with LDA_DP $X ; BNE %bb.
+    for (MachineBasicBlock &EntryMBB : MF) {
+      // Only consider MBBs whose successors look like the pattern.
+      if (EntryMBB.succ_size() != 2) continue;
+      auto Last = EntryMBB.getLastNonDebugInstr();
+      if (Last == EntryMBB.end()) continue;
+      if (Last->getOpcode() != W65816::BNE) continue;
+      // Walk back to find the LDA_DP feeding BNE.
+      auto LdaIt = Last;
+      if (LdaIt == EntryMBB.begin()) continue;
+      --LdaIt;
+      while (LdaIt != EntryMBB.begin() && LdaIt->isDebugInstr()) --LdaIt;
+      if (LdaIt->getOpcode() != W65816::LDA_DP) continue;
+      if (LdaIt->getNumOperands() < 1 || !LdaIt->getOperand(0).isImm())
+        continue;
+      int64_t XAddr = LdaIt->getOperand(0).getImm();
+      // BNE's target MBB is the preheader.
+      MachineBasicBlock *Preheader = nullptr;
+      for (MachineOperand &MO : Last->operands()) {
+        if (MO.isMBB()) { Preheader = MO.getMBB(); break; }
+      }
+      if (!Preheader) continue;
+      // Check preheader's first 5 ops: LDA_DP $X ; INA_PSEUDO ; STA_DP $X
+      // ; CMPi16imm $a, N ; BCS %merge.
+      auto P = Preheader->getFirstNonDebugInstr();
+      if (P == Preheader->end()) continue;
+      if (P->getOpcode() != W65816::LDA_DP) continue;
+      if (P->getOperand(0).getImm() != XAddr) continue;
+      auto P2 = std::next(P);
+      while (P2 != Preheader->end() && P2->isDebugInstr()) ++P2;
+      if (P2 == Preheader->end() ||
+          (P2->getOpcode() != W65816::INA &&
+           P2->getOpcode() != W65816::INA_PSEUDO))
+        continue;
+      auto P3 = std::next(P2);
+      while (P3 != Preheader->end() && P3->isDebugInstr()) ++P3;
+      if (P3 == Preheader->end() || P3->getOpcode() != W65816::STA_DP)
+        continue;
+      if (P3->getOperand(0).getImm() != XAddr) continue;
+      auto P4 = std::next(P3);
+      while (P4 != Preheader->end() && P4->isDebugInstr()) ++P4;
+      if (P4 == Preheader->end() ||
+          (P4->getOpcode() != W65816::CMP_Imm16 &&
+           P4->getOpcode() != W65816::CMPi16imm))
+        continue;
+      int64_t CmpN = 0;
+      for (const MachineOperand &MO : P4->operands()) {
+        if (MO.isImm()) { CmpN = MO.getImm(); break; }
+      }
+      // Only handle the loop-start=1 case (CMP #3, saturate to 2).
+      if (CmpN != 3) continue;
+      auto P5 = std::next(P4);
+      while (P5 != Preheader->end() && P5->isDebugInstr()) ++P5;
+      if (P5 == Preheader->end() || P5->getOpcode() != W65816::BCS)
+        continue;
+      // BCS's target is the merge MBB.
+      MachineBasicBlock *Merge = nullptr;
+      for (MachineOperand &MO : P5->operands()) {
+        if (MO.isMBB()) { Merge = MO.getMBB(); break; }
+      }
+      if (!Merge) continue;
+      // The fall-through from preheader is the saturate MBB.
+      MachineBasicBlock *Saturate = nullptr;
+      for (MachineBasicBlock *S : Preheader->successors()) {
+        if (S != Merge) { Saturate = S; break; }
+      }
+      if (!Saturate) continue;
+      // Saturate MBB: must be `LDA #2 ; STA_DP $X` and fall through to
+      // merge.
+      auto S1 = Saturate->getFirstNonDebugInstr();
+      if (S1 == Saturate->end()) continue;
+      if (S1->getOpcode() != W65816::LDA_Imm16 &&
+          S1->getOpcode() != W65816::LDAi16imm)
+        continue;
+      int64_t SatVal = 0;
+      for (const MachineOperand &MO : S1->operands()) {
+        if (MO.isImm()) { SatVal = MO.getImm(); break; }
+      }
+      if (SatVal != CmpN - 1) continue;  // expect 2 (since CMP was 3)
+      auto S2 = std::next(S1);
+      while (S2 != Saturate->end() && S2->isDebugInstr()) ++S2;
+      if (S2 == Saturate->end() || S2->getOpcode() != W65816::STA_DP)
+        continue;
+      if (S2->getOperand(0).getImm() != XAddr) continue;
+      // Find DEC_DP $X in merge MBB.
+      MachineBasicBlock::iterator DecIt = Merge->end();
+      for (auto It = Merge->begin(); It != Merge->end(); ++It) {
+        if (It->getOpcode() == W65816::DEC_DP &&
+            It->getNumOperands() >= 1 && It->getOperand(0).isImm() &&
+            It->getOperand(0).getImm() == XAddr) {
+          DecIt = It;
+          break;
+        }
+      }
+      if (DecIt == Merge->end()) continue;
+      // All pattern-matched.  Rewrite:
+      //   1. Change entry's BNE %preheader to BNE %merge.
+      //   2. Empty preheader and saturate MBBs (their CFG-effects
+      //      stay; the BranchExpand / MBB-layout passes will clean up).
+      //   3. Erase the DEC_DP in merge.
+      //
+      // To stay safe with CFG, we just clear the MBBs' contents (kept
+      // alive as empty fall-through blocks).  Actually safer: leave
+      // Preheader and Saturate INTACT in CFG terms but skip them via
+      // BNE→merge redirect.  Then those MBBs become unreachable
+      // and get pruned by later passes.
+      //
+      // Redirect BNE's target.
+      for (MachineOperand &MO : Last->operands()) {
+        if (MO.isMBB() && MO.getMBB() == Preheader) MO.setMBB(Merge);
+      }
+      // Update CFG.
+      EntryMBB.removeSuccessor(Preheader);
+      EntryMBB.addSuccessor(Merge);
+      // Erase the DEC_DP in merge.
+      DecIt->eraseFromParent();
+      // Empty the now-unreachable Preheader and Saturate MBBs (their
+      // contents would otherwise be emitted as dead asm).  Also drop
+      // their successor links.
+      while (!Preheader->empty()) Preheader->begin()->eraseFromParent();
+      while (!Saturate->empty()) Saturate->begin()->eraseFromParent();
+      while (!Preheader->succ_empty())
+        Preheader->removeSuccessor(*Preheader->succ_begin());
+      while (!Saturate->succ_empty())
+        Saturate->removeSuccessor(*Saturate->succ_begin());
+      Changed = true;
+    }
+  }
+
+  return Changed;
+}
