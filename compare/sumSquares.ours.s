@@ -8,79 +8,62 @@ sumSquares:                             ; @sumSquares
 	tay
 	tsc
 	sec
-	sbc	#0xe
+	sbc	#0xc
 	tcs
 	tya
-	sta	0x7, s
+	sta	0x5, s
 	lda	#0x0
-	sta	0xb, s
-	lda	0x7, s
-	cmp	#0x0
-	php
-	lda	#0x0
-	plp
-	sta	0x9, s
+	sta	0x3, s
+	sta	0x1, s
+	lda	0x5, s
 	bne	.LBB0_1
 ; %bb.6:                                ; %entry
 	brl	.LBB0_5
 .LBB0_1:                                ; %for.body.preheader
-	lda	0x7, s
+	lda	0x5, s
 	inc a
-	sta	0x7, s
+	sta	0x5, s
 	cmp	#0x3
 	bcs	.LBB0_3
 ; %bb.2:                                ; %for.body.preheader
 	lda	#0x2
-	sta	0x7, s
-.LBB0_3:                                ; %for.body.preheader
-	lda	#0x0
-	sta	0x3, s
-	lda	#0x1
-	sta	0xd, s
-	lda	0x7, s
-	dec a
-	sta	0x7, s
-	lda	#0x0
 	sta	0x5, s
+.LBB0_3:                                ; %for.body.preheader
+	lda	#0x1
+	sta	0x7, s
+	lda	0x5, s
+	dec a
+	sta	0x5, s
+	lda	#0x0
 	sta	0x1, s
 .LBB0_4:                                ; %for.body
                                         ; =>This Inner Loop Header: Depth=1
-	lda	0xd, s
+	lda	0x7, s
 	pha
 	jsl	__umulhisi3
 	ply
 	clc
 	adc	0x3, s
-	sta	0xb, s
+	sta	0x3, s
 	txa
 	adc	0x1, s
-	sta	0x9, s
-	lda	0xd, s
-	inc a
-	sta	0xd, s
-	bne	.Ltmp0
-	lda	0x5, s
-	inc a
-	sta	0x5, s
-.Ltmp0:
-	lda	0xb, s
-	sta	0x3, s
-	lda	0x9, s
 	sta	0x1, s
 	lda	0x7, s
-	dec a
+	inc a
 	sta	0x7, s
-	cmp	#0x0
+	lda	0x5, s
+	dec a
+	sta	0x5, s
 	beq	.LBB0_5
 	bra	.LBB0_4
 .LBB0_5:                                ; %for.cond.cleanup
-	lda	0x9, s
+	lda	0x1, s
 	tax
-	lda	0xb, s
+	lda	0x3, s
 	tay
 	tsc
 	clc
-	adc	#0xe
+	adc	#0xc
 	tcs
 	tya
 	rtl

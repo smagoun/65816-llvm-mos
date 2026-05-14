@@ -1492,6 +1492,14 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
     }
     return false;
   };
+  // Pass 1c can only eliminate CMPi16imm $a, 0 if the preceding
+  // A-modifier reliably sets N/Z to reflect A's final value.  LDAfi
+  // under FP-rel expansion (`sty $fa ; ldy #imm ; lda [$f6],y ; ldy $fa`)
+  // ends with `ldy` that clobbers N/Z based on OLD Y, not loaded A — so
+  // in FP-rel functions (VLA / huge frame), the CMP is load-bearing.
+  // Skip the whole pass for such functions (saves us from the sum_n
+  // VLA regression that the PHP-wrap-aware variant tripped).
+  bool ssCleanupSPRelOnly = !UsesFPRel;
   for (MachineBasicBlock &MBB : MF) {
     SmallVector<MachineInstr *, 8> Cmps;
     for (MachineInstr &MI : MBB)
@@ -1516,10 +1524,27 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
       // condition).  Caused __adddf3's renormalize while-loop to
       // skip its body even though `mr & ~mask` was non-zero.
       bool SafeToErase = true;
+      bool insidePHPWrap = false;
       for (auto It = std::next(Cmp->getIterator());
            It != Cmp->getParent()->end(); ++It) {
         if (It->isDebugInstr()) continue;
         if (It->isBranch() || It->isReturn()) break;
+        // PHP/PLP-wrap-aware: only safe when LDAfi-expansion sets N/Z
+        // reliably (SP-rel functions, not FP-rel).
+        if (ssCleanupSPRelOnly && It->getOpcode() == W65816::PHP) {
+          // PHP must be IMMEDIATELY after CMP to capture CMP's flags.
+          if (&*It != &*std::next(Cmp->getIterator())) {
+            SafeToErase = false;
+            break;
+          }
+          insidePHPWrap = true;
+          continue;
+        }
+        if (It->getOpcode() == W65816::PLP) {
+          insidePHPWrap = false;
+          continue;
+        }
+        if (insidePHPWrap) continue;
         if (It->getOpcode() == TargetOpcode::COPY) {
           SafeToErase = false;
           break;

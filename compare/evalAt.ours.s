@@ -139,9 +139,10 @@ evalAt:                                 ; @evalAt
 	lda	0x1d, s
 	sta	[0xe0 ], y
 	pea	0x4024
-	pea	0x0
-	pea	0x0
-	pea	0x0
+	lda	#0x0
+	pha
+	pha
+	pha
 	lda	0x17, s
 	pha
 	lda	0x1b, s
@@ -272,9 +273,9 @@ evalAt:                                 ; @evalAt
 	lda	0xc4
 	sta	0x15, s
 	lda	0xca
-	sta	0x11, s
-	lda	0xc8
 	sta	0x13, s
+	lda	0xc8
+	sta	0x11, s
 	lda	0x17, s
 	pha
 	lda	0x1f, s
@@ -283,9 +284,9 @@ evalAt:                                 ; @evalAt
 	pha
 	lda	0x27, s
 	pha
-	lda	0x19, s
+	lda	0x1b, s
 	pha
-	lda	0x1d, s
+	lda	0x1b, s
 	pha
 	lda	0x27, s
 	tax
@@ -518,9 +519,9 @@ evalAt:                                 ; @evalAt
 	lda	0xc4
 	sta	0x15, s
 	lda	0xca
-	sta	0x11, s
-	lda	0xc8
 	sta	0x13, s
+	lda	0xc8
+	sta	0x11, s
 	lda	0x17, s
 	pha
 	lda	0x1f, s
@@ -529,9 +530,9 @@ evalAt:                                 ; @evalAt
 	pha
 	lda	0x27, s
 	pha
-	lda	0x19, s
+	lda	0x1b, s
 	pha
-	lda	0x1d, s
+	lda	0x1b, s
 	pha
 	lda	0x27, s
 	tax

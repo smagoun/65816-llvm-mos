@@ -132,14 +132,155 @@ bool W65816NarrowI32Mul::runOnFunction(Function &F) {
     return false;
   }
 
+  // When the i32 operand is `zext i16 X to i32`, use X directly instead
+  // of emitting `trunc i32 (zext i16 X) to i16` — that trunc-of-zext is
+  // semantically the identity but keeps the zext (= a fresh i32 SSA
+  // value) live, which materializes a Wide32 vreg pair at ISel and
+  // forces a 4-byte spill slot (the canonical sumSquares `conv` pattern
+  // burned slots 0xd / 0x5 this way).  Skipping the trunc lets the
+  // post-replaceAll DCE drop the zext entirely, freeing the slot.
+  auto narrowOperand = [&](Value *V, IRBuilder<> &B) -> Value * {
+    if (auto *ZE = dyn_cast<ZExtInst>(V)) {
+      if (ZE->getSrcTy() == I16) return ZE->getOperand(0);
+    }
+    if (auto *AE = dyn_cast<SExtInst>(V)) {
+      // Sext from i16 also has the right low 16 bits.
+      if (AE->getSrcTy() == I16) return AE->getOperand(0);
+    }
+    return B.CreateTrunc(V, I16);
+  };
+
   FunctionCallee Callee = getUmulhisi3(*M);
+  SmallVector<Instruction *, 8> MaybeDead;
   for (BinaryOperator *BO : Worklist) {
     IRBuilder<> B(BO);
-    Value *A = B.CreateTrunc(BO->getOperand(0), I16);
-    Value *Bv = B.CreateTrunc(BO->getOperand(1), I16);
+    Value *AOp = BO->getOperand(0);
+    Value *BOp = BO->getOperand(1);
+    Value *A = narrowOperand(AOp, B);
+    Value *Bv = narrowOperand(BOp, B);
     Value *Call = B.CreateCall(Callee, {A, Bv});
     BO->replaceAllUsesWith(Call);
     BO->eraseFromParent();
+    // If the original operands were zext/sext nodes, they may now be
+    // dead.  Add them to the cleanup worklist.
+    if (auto *I = dyn_cast<Instruction>(AOp)) MaybeDead.push_back(I);
+    if (auto *I = dyn_cast<Instruction>(BOp)) MaybeDead.push_back(I);
+  }
+  // Cleanup: any extension that's now use-less can be deleted.
+  for (Instruction *I : MaybeDead) {
+    if (I->use_empty() && (isa<ZExtInst>(I) || isa<SExtInst>(I) ||
+                            isa<TruncInst>(I))) {
+      I->eraseFromParent();
+    }
+  }
+
+  // Phase 2: narrow LSR-introduced i32 PHIs whose only uses (after
+  // the mul-rewrite above) are trunc-to-i16 + a single self-feeding
+  // `add %P, const` increment.  Without this, even though the mul
+  // operates on i16, the i32 PHI still requires 4 bytes of frame +
+  // an i32 increment chain (post-PEI).  LSR widened these from i16
+  // to i32 to support a sub-expression that we've now narrowed —
+  // the i32 representation has become dead weight.
+  //
+  // Guard with SCEV: `getUnsignedRange(%P).getActiveBits() <= 16`
+  // proves the PHI never escapes u16, so the i16 add gives the same
+  // low-16 bits as the original i32 add at every observable point
+  // (the back-edge value can wrap on the exit iteration but is
+  // never observed — exit takes the trip-end branch first).
+  bool NarrowedAny = false;
+  SmallVector<PHINode *, 4> PhiWorklist;
+  for (BasicBlock &BB : F) {
+    for (PHINode &PN : BB.phis()) {
+      if (PN.getType()->isIntegerTy(32)) PhiWorklist.push_back(&PN);
+    }
+  }
+  for (PHINode *PN : PhiWorklist) {
+    // Classify every use.
+    SmallVector<TruncInst *, 4> Truncs;
+    BinaryOperator *Incr = nullptr;
+    bool ok = true;
+    for (User *U : PN->users()) {
+      if (auto *TI = dyn_cast<TruncInst>(U)) {
+        if (!TI->getDestTy()->isIntegerTy(16)) { ok = false; break; }
+        Truncs.push_back(TI);
+        continue;
+      }
+      auto *BO = dyn_cast<BinaryOperator>(U);
+      if (!BO || BO->getOpcode() != Instruction::Add) { ok = false; break; }
+      if (!isa<ConstantInt>(BO->getOperand(1))) { ok = false; break; }
+      // BO must feed back to this PHI via at least one incoming edge.
+      bool feedsBack = false;
+      for (Value *Inc : PN->incoming_values()) {
+        if (Inc == BO) { feedsBack = true; break; }
+      }
+      if (!feedsBack) { ok = false; break; }
+      if (Incr) { ok = false; break; }
+      Incr = BO;
+    }
+    if (!ok || !Incr || Truncs.empty()) continue;
+
+    // Increment const must fit i16.
+    auto *IncrCI = cast<ConstantInt>(Incr->getOperand(1));
+    if (IncrCI->getValue().getActiveBits() > 16) continue;
+    // Non-back-edge incomings must be i16-representable constants.
+    for (Value *Inc : PN->incoming_values()) {
+      if (Inc == Incr) continue;
+      auto *CIv = dyn_cast<ConstantInt>(Inc);
+      if (!CIv) { ok = false; break; }
+      if (CIv->getValue().getActiveBits() > 16) { ok = false; break; }
+    }
+    if (!ok) continue;
+    // SCEV bound check.
+    if (!SE.isSCEVable(PN->getType())) continue;
+    ConstantRange R = SE.getUnsignedRange(SE.getSCEV(PN));
+    if (R.getActiveBits() > 16) continue;
+
+    // Narrow.  Build %narrow_phi in same BB, then %narrow_incr right
+    // before Incr; patch incoming values to match.
+    IRBuilder<> B(PN);
+    PHINode *NewPN = B.CreatePHI(I16, PN->getNumIncomingValues(),
+                                  PN->getName() + ".narrow");
+    // Add placeholders for the back-edge incomings; we'll patch them
+    // after building NewIncr.
+    for (unsigned i = 0; i < PN->getNumIncomingValues(); ++i) {
+      Value *Inc = PN->getIncomingValue(i);
+      BasicBlock *Pred = PN->getIncomingBlock(i);
+      if (Inc == Incr) {
+        NewPN->addIncoming(UndefValue::get(I16), Pred);
+      } else {
+        auto *CIv = cast<ConstantInt>(Inc);
+        NewPN->addIncoming(
+            ConstantInt::get(I16, CIv->getZExtValue() & 0xFFFF),
+            Pred);
+      }
+    }
+    IRBuilder<> B2(Incr);
+    Value *NewIncr = B2.CreateAdd(
+        NewPN,
+        ConstantInt::get(I16, IncrCI->getZExtValue() & 0xFFFF),
+        Incr->getName() + ".narrow");
+    if (auto *NewIncrBO = dyn_cast<BinaryOperator>(NewIncr)) {
+      NewIncrBO->setHasNoUnsignedWrap(Incr->hasNoUnsignedWrap());
+      NewIncrBO->setHasNoSignedWrap(Incr->hasNoSignedWrap());
+    }
+    for (unsigned i = 0; i < NewPN->getNumIncomingValues(); ++i) {
+      if (isa<UndefValue>(NewPN->getIncomingValue(i))) {
+        NewPN->setIncomingValue(i, NewIncr);
+      }
+    }
+    // Replace trunc uses with the new narrow PHI, then break the
+    // PHI/Incr use-cycle before erasing.
+    for (TruncInst *TI : Truncs) {
+      TI->replaceAllUsesWith(NewPN);
+      TI->eraseFromParent();
+    }
+    // Incr is `add %PN, const`; PN's back-edge incoming references Incr.
+    // Replace Incr's uses with undef so PN's back-edge becomes a dead
+    // reference, then erase Incr, then PN.
+    Incr->replaceAllUsesWith(UndefValue::get(Incr->getType()));
+    Incr->eraseFromParent();
+    PN->eraseFromParent();
+    NarrowedAny = true;
   }
   return true;
 }

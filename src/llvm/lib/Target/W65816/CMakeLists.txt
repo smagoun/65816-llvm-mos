@@ -38,6 +38,8 @@ add_llvm_target(W65816CodeGen
   W65816I32IncFold.cpp
   W65816ImgCalleeSave.cpp
   W65816NarrowI32Mul.cpp
+  W65816PromoteFiToImg.cpp
+  W65816StackSlotMerge.cpp
   W65816TargetMachine.cpp
   W65816AsmPrinter.cpp
   W65816MCInstLower.cpp

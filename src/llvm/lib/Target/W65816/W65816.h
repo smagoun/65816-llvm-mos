@@ -124,6 +124,25 @@ FunctionPass *createW65816SjLjFinalize();
 // zext that a SDAG-level combine would key off.  See W65816NarrowI32Mul.cpp.
 FunctionPass *createW65816NarrowI32Mul();
 
+// Post-RA, pre-PEI pass: rewrite high-traffic i16 FrameIndex accesses
+// to use IMG8..15 DP slots ($C0..$CE) instead of stack-rel spills.
+// Picks K = (number of free IMG8..15) hottest FIs and rewrites their
+// STAfi/LDAfi/ADCfi/etc. pseudos to STA_DP/LDA_DP/ADC_DP/etc. with
+// the corresponding DP address.  Net win when access count > 5 (the
+// per-slot save/restore in ImgCalleeSave is ~20 cyc / 12 B).  See
+// W65816PromoteFiToImg.cpp.
+FunctionPass *createW65816PromoteFiToImg();
+
+// Pre-emit pass: merge value-equivalent stack slots.  LLVM's
+// StackSlotColoring merges slots with non-overlapping liveness;
+// this pass catches the case where two slots ARE simultaneously
+// live but always hold the same value — typically the PHI src/dst
+// pair PHI-elim leaves at the back-edge of a loop body.  Renames
+// X→Y function-wide when every STA X has a "twin" STA Y of the
+// same source value, and erases the resulting LDA-X-STA-Y self-
+// copy.  See W65816StackSlotMerge.cpp.
+FunctionPass *createW65816StackSlotMerge();
+
 // Pre-RA pass that lowers Wide32 register pairs into pairs of i16
 // vregs.  Without this, greedy/basic regalloc can't fit the pair-
 // pressure of i64-via-2-i32-via-Wide32 traffic in i64-heavy
@@ -163,6 +182,8 @@ void initializeW65816SjLjFinalizePass(PassRegistry &);
 void initializeW65816LowerWide32Pass(PassRegistry &);
 void initializeW65816ImgCalleeSavePass(PassRegistry &);
 void initializeW65816NarrowI32MulPass(PassRegistry &);
+void initializeW65816PromoteFiToImgPass(PassRegistry &);
+void initializeW65816StackSlotMergePass(PassRegistry &);
 
 } // namespace llvm
 

@@ -56,6 +56,8 @@ LLVMInitializeW65816Target() {
   initializeW65816I32IncFoldPass(PR);
   initializeW65816ImgCalleeSavePass(PR);
   initializeW65816NarrowI32MulPass(PR);
+  initializeW65816PromoteFiToImgPass(PR);
+  initializeW65816StackSlotMergePass(PR);
 
   // Default IndVarSimplify's exit-value rewriter to "never".  The
   // closed-form replacement frequently widens an i16 induction var
@@ -195,14 +197,19 @@ void W65816PassConfig::addPreRegAlloc() {
 }
 
 void W65816PassConfig::addPostRegAlloc() {
-  // ImgCalleeSave runs FIRST so its STAfi/LDAfi pseudos go through the
-  // rest of the post-RA pipeline (SpillToX, StackSlotCleanup) normally.
-  // It detects IMG8..IMG15 usage post-regalloc and inserts prologue
-  // save + epilogue restore so those slots act as callee-saved at the
-  // asm level.  Fixes picol's `expr 1+2 == 4` bug: high-pressure
-  // recursive double fns use IMG8..IMG15 as scratch but, without this
-  // pass, expected them preserved across calls — and callees were
-  // happy to clobber them.  See W65816ImgCalleeSave.cpp.
+  // FI→IMG promotion runs FIRST.  It scans for high-traffic i16
+  // FrameIndex slots (LDAfi/STAfi/ADCfi/etc.) and rewrites them to
+  // STA_DP/LDA_DP/ADC_DP/... pointed at free IMG8..IMG15 DP slots.
+  // The introduced IMG8..15 references are then picked up by
+  // ImgCalleeSave to get prologue save + epilogue restore.  See
+  // W65816PromoteFiToImg.cpp.
+  addPass(createW65816PromoteFiToImg());
+  // ImgCalleeSave detects IMG8..IMG15 usage post-regalloc and inserts
+  // prologue save + epilogue restore so those slots act as callee-
+  // saved at the asm level.  Fixes picol's `expr 1+2 == 4` bug:
+  // high-pressure recursive double fns use IMG8..IMG15 as scratch but,
+  // without this pass, expected them preserved across calls — and
+  // callees were happy to clobber them.  See W65816ImgCalleeSave.cpp.
   addPass(createW65816ImgCalleeSave());
   // SpillToX converts STA/LDA pairs to TAX/TXA bridges; StackSlotCleanup
   // then deletes still-adjacent redundant spills.  A second SpillToX
@@ -264,6 +271,14 @@ void W65816PassConfig::addPreEmitPass() {
   addPass(createW65816I32IncFold());
   addPass(createW65816BranchExpand());
   addPass(createW65816SepRepCleanup());
+  // Merge value-equivalent stack slots last.  Runs AFTER SepRepCleanup's
+  // PHI-copy hoist so the LDA-X ; STA-Y pair has been pulled out of
+  // any PHP/PLP wrap — that way the stack-rel offsets on both ops are
+  // the unbumped values and offset-based slot matching is stable.
+  // Saves 2 inst per PHI-copy occurrence (the memory copy round-trip
+  // collapses when X and Y are renamed to the same slot).  See
+  // W65816StackSlotMerge.cpp.
+  addPass(createW65816StackSlotMerge());
 }
 
 MachineFunctionInfo *W65816TargetMachine::createMachineFunctionInfo(

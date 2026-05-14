@@ -41,6 +41,7 @@
 #include "W65816InstrInfo.h"
 #include "W65816Subtarget.h"
 #include "llvm/ADT/SmallSet.h"
+#include "llvm/Support/raw_ostream.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstr.h"
@@ -433,8 +434,22 @@ bool W65816SepRepCleanup::runOnMachineFunction(MachineFunction &MF) {
       auto isLdaSR = [](const MachineInstr &MI) {
         return MI.getOpcode() == W65816::LDA_StackRel;
       };
+      // Accept LDA_Imm16 (MC) AND LDAi16imm (pseudo) inside the wrap —
+      // both are flag-clobbering A-loads of a 16-bit immediate, with
+      // no stack-rel offset to bump-undo and no memory operand to
+      // alias-check against the gap.  Common in init blocks: `lda #0 ;
+      // sta slot,s` wrapped around the loop pre-test.  Some functions
+      // still carry the pseudo LDAi16imm at SepRepCleanup time (post-RA
+      // pseudo expansion didn't lower it), so accept both spellings.
+      auto isImmLoad = [](const MachineInstr &MI) {
+        unsigned O = MI.getOpcode();
+        return O == W65816::LDA_Imm16 || O == W65816::LDAi16imm;
+      };
       auto isFlagPreservingMem = [&](const MachineInstr &MI) {
-        return isStaLike(MI) || isLdaSR(MI);
+        return isStaLike(MI) || isLdaSR(MI) || isImmLoad(MI);
+      };
+      auto isLdaCount = [&](const MachineInstr &MI) {
+        return isLdaSR(MI) || isImmLoad(MI);
       };
       auto It = MBB.begin();
       while (It != MBB.end()) {
@@ -450,8 +465,11 @@ bool W65816SepRepCleanup::runOnMachineFunction(MachineFunction &MF) {
           if (Walker->isDebugInstr()) { ++Walker; continue; }
           if (Walker->getOpcode() == W65816::PLP) break;
           if (!isFlagPreservingMem(*Walker)) { ok = false; break; }
-          // Track slots so we can check the gap below.
-          if (Walker->getNumOperands() >= 1 && Walker->getOperand(0).isImm()) {
+          // Track stack-rel slots so we can check the gap below.
+          // Immediate loads have no stack-rel addr — skip.
+          if (!isImmLoad(*Walker) &&
+              Walker->getNumOperands() >= 1 &&
+              Walker->getOperand(0).isImm()) {
             int64_t off = Walker->getOperand(0).getImm();
             if (isLdaSR(*Walker)) ReadSlots.insert(off);
             else WriteSlots.insert(off);
@@ -483,11 +501,23 @@ bool W65816SepRepCleanup::runOnMachineFunction(MachineFunction &MF) {
         // it earlier would lose the value.
         unsigned NLda = 0, NSta = 0;
         for (MachineInstr *MI : Block) {
-          if (isLdaSR(*MI)) ++NLda;
+          if (isLdaCount(*MI)) ++NLda;
           else if (isStaLike(*MI)) ++NSta;
         }
         NSta += Trailing.size();
         if (NLda != NSta) { ++It; continue; }
+        // Even with paired LDA-STA, the LAST LDA's $a value can still
+        // be consumed downstream — by a successor's first STA — making
+        // it a fall-through register-PHI.  If $a is live-out at MBB
+        // end (any successor has $a as live-in), bail.  Caught by
+        // sumTable, where `lda #0` (wrap) feeds A into bb.2's `sta 0x1,
+        // s`, with `sta 0x9, s` (trailing) just happening to also store
+        // the same A — the pair count balances but A is still live-out.
+        bool aLiveOut = false;
+        for (MachineBasicBlock *Succ : MBB.successors()) {
+          if (Succ->isLiveIn(W65816::A)) { aLiveOut = true; break; }
+        }
+        if (aLiveOut) { ++It; continue; }
         // Walk backward from PHP to find the hoist insertion point.
         // The hoisted block clobbers $a and $p (LDA writes both).
         // Skip insts that USE $a (consumer of an earlier $a producer)
@@ -880,5 +910,362 @@ bool W65816SepRepCleanup::runOnMachineFunction(MachineFunction &MF) {
       ++It2;
     }
   }
+
+  // Store forwarding (disabled — CRC32 regressed and I couldn't
+  // nail down the safety hole in time).  Even with PHP-wrap guards
+  // and SP-modifier bails, the first fire (in memmove) silently
+  // miscompiles something that CRC32 later depends on.  Pattern
+  // is sound; safety analysis isn't complete.  See
+  // feedback_close_gap_attempts_round2.md for details.
+  #if 0
+  // Store forwarding for PHI memory copies.  Pattern (sumSquares
+  // loop body):
+  //
+  //   STA X,s                  ; A → slot X (some intermediate result)
+  //   [code that modifies A but doesn't touch slot X or slot Y]
+  //   LDA X,s                  ; reload A from slot X
+  //   STA Y,s                  ; A → slot Y  (the PHI copy)
+  //
+  // Transform: insert `STA Y,s` right after the first `STA X,s` (A
+  // still holds the same value at that point), then drop the LDA-
+  // STA pair.  Net: -1 inst per pattern occurrence.
+  //
+  // Safety constraints (all between STA X and the LDA-STA pair, in
+  // the same MBB, in straight-line code):
+  //   - No instruction writes slot X (else the LDA would see a
+  //     different value than the original STA).
+  //   - No instruction reads OR writes slot Y (else our early STA Y
+  //     would be observed mid-flight with a different value than
+  //     before, or our inserted store would be overwritten and the
+  //     intervening read of Y in the original would have seen the
+  //     overwrite).
+  //   - No call / inline asm / branch (conservatively: those can
+  //     touch memory we don't model).
+  {
+    auto isStackRelMC2 = [](unsigned Op) {
+      return Op == W65816::LDA_StackRel || Op == W65816::STA_StackRel ||
+             Op == W65816::ADC_StackRel || Op == W65816::SBC_StackRel ||
+             Op == W65816::AND_StackRel || Op == W65816::ORA_StackRel ||
+             Op == W65816::EOR_StackRel || Op == W65816::CMP_StackRel;
+    };
+    auto srAccess2 = [&](const MachineInstr &MI, int64_t &Off) -> bool {
+      if (!isStackRelMC2(MI.getOpcode())) return false;
+      if (MI.getNumOperands() < 1 || !MI.getOperand(0).isImm()) return false;
+      Off = MI.getOperand(0).getImm();
+      return true;
+    };
+    auto isStaSr = [](const MachineInstr &MI) {
+      return MI.getOpcode() == W65816::STA_StackRel;
+    };
+    auto isLdaSr = [](const MachineInstr &MI) {
+      return MI.getOpcode() == W65816::LDA_StackRel;
+    };
+    SmallVector<MachineInstr *, 4> ToErase;
+    SmallVector<std::tuple<MachineInstr *, int64_t>, 4> ToInsert;
+    static int g_fireLimit = -1;
+    static int g_fireCount = 0;
+    static bool initd = false;
+    if (!initd) {
+      if (const char *e = getenv("STORE_FWD_LIMIT")) g_fireLimit = atoi(e);
+      initd = true;
+    }
+    for (MachineBasicBlock &MBB : MF) {
+      for (auto It = MBB.begin(); It != MBB.end(); ++It) {
+        if (!isStaSr(*It)) continue;
+        int64_t X;
+        if (!srAccess2(*It, X)) continue;
+        MachineInstr *StaX = &*It;
+        // Check if StaX is INSIDE an open PHP/PLP wrap.  In that case
+        // its operand offset has been pre-bumped by +1, and inserting
+        // a sibling STA Y immediately after writes at the WRONG slot
+        // (the un-bumped Y).  Walk backward: if we find a PHP without
+        // a matching PLP first, bail.
+        {
+          bool insideWrap = false;
+          int depth = 0;
+          auto B = It;
+          while (B != MBB.begin()) {
+            --B;
+            if (B->getOpcode() == W65816::PLP) depth++;
+            else if (B->getOpcode() == W65816::PHP) {
+              if (depth > 0) depth--;
+              else { insideWrap = true; break; }
+            }
+          }
+          if (insideWrap) continue;
+        }
+        // Walk forward looking for LDA X ; STA Y.  Conservative bail
+        // on any non-tracked memory op (indirect pointer access,
+        // DP/abs ops, etc.) which could alias slot Y via memory.
+        bool ok = true;
+        int64_t Y = -1;
+        MachineInstr *LdaX = nullptr;
+        MachineInstr *StaY = nullptr;
+        for (auto Walker = std::next(It); Walker != MBB.end(); ++Walker) {
+          if (Walker->isDebugInstr()) continue;
+          if (Walker->isCall() || Walker->isInlineAsm() ||
+              Walker->isBranch() || Walker->isReturn()) {
+            ok = false; break;
+          }
+          // Found LDA X?
+          int64_t Off;
+          if (isLdaSr(*Walker) && srAccess2(*Walker, Off) && Off == X) {
+            LdaX = &*Walker;
+            auto Next = std::next(Walker);
+            while (Next != MBB.end() && Next->isDebugInstr()) ++Next;
+            if (Next == MBB.end() || !isStaSr(*Next) ||
+                !srAccess2(*Next, Y) || Y == X) {
+              ok = false;
+            } else {
+              StaY = &*Next;
+            }
+            break;
+          }
+          // Stack-rel access to X (write or read): bail.
+          if (srAccess2(*Walker, Off) && Off == X) {
+            ok = false; break;
+          }
+          // Any memory-touching op that's NOT a tracked stack-rel
+          // access — bail.  Indirect pointer stores/loads (DPIndY /
+          // DPIndLong / abs / etc.) could alias slot Y via a pointer
+          // we can't trace, and the safety check below would miss it.
+          if ((Walker->mayLoad() || Walker->mayStore()) &&
+              !isStackRelMC2(Walker->getOpcode())) {
+            ok = false; break;
+          }
+          // SP-modifying ops shift the stack-rel addressing window —
+          // a later `lda X, s` reads a DIFFERENT byte than the earlier
+          // `sta X, s` (or worse, the new stack pointer points into
+          // saved P/retaddr).  Bail on TCS (direct SP write) and on
+          // any stack push/pop (PHx/PLx/PEA/PEI/COP/BRK).  Also bail
+          // on PHP/PLP because the wrap pass already bumped in-wrap
+          // stack-rel ops by +1 — our inserted STA after STA X writes
+          // at the un-bumped offset which gets the WRONG slot.
+          {
+            unsigned WO = Walker->getOpcode();
+            if (WO == W65816::TCS  || WO == W65816::PHA ||
+                WO == W65816::PLA  || WO == W65816::PHX ||
+                WO == W65816::PLX  || WO == W65816::PHY ||
+                WO == W65816::PLY  || WO == W65816::PHP ||
+                WO == W65816::PLP  || WO == W65816::PHB ||
+                WO == W65816::PLB  || WO == W65816::PHD ||
+                WO == W65816::PLD  || WO == W65816::PHK ||
+                WO == W65816::PEA  || WO == W65816::PEI_DP) {
+              ok = false; break;
+            }
+          }
+        }
+        if (!ok || !LdaX || !StaY) continue;
+        if (g_fireLimit >= 0 && g_fireCount >= g_fireLimit) continue;
+        g_fireCount++;
+        errs() << "SF FIRE " << g_fireCount << " in " << MF.getName()
+               << " MBB " << MBB.getNumber()
+               << " X=" << X << " Y=" << StaY->getOperand(0).getImm()
+               << "\n";
+        // Now re-walk from std::next(It) up to LdaX and verify no
+        // access to slot Y in that gap.
+        ok = true;
+        for (auto W2 = std::next(It); W2 != LdaX->getIterator(); ++W2) {
+          if (W2->isDebugInstr()) continue;
+          int64_t Off;
+          if (srAccess2(*W2, Off) && Off == Y) { ok = false; break; }
+        }
+        if (!ok) continue;
+        // Safe to apply: schedule the StaY-after-StaX insert, and
+        // erase LdaX and StaY.
+        ToInsert.push_back({StaX, Y});
+        ToErase.push_back(LdaX);
+        ToErase.push_back(StaY);
+        Changed = true;
+      }
+    }
+    // Apply (insertions first; iterators stay valid through erase).
+    for (auto &P : ToInsert) {
+      MachineInstr *StaX = std::get<0>(P);
+      int64_t Y = std::get<1>(P);
+      MachineBasicBlock *MBB = StaX->getParent();
+      DebugLoc DL = StaX->getDebugLoc();
+      auto NextIt = std::next(StaX->getIterator());
+      BuildMI(*MBB, NextIt, DL, TII.get(W65816::STA_StackRel))
+          .addImm(Y);
+    }
+    for (MachineInstr *MI : ToErase) MI->eraseFromParent();
+  }
+  #endif
+  // (Redundant CMP #0 elimination — disabled, hit VLA sum_n
+  // regression.  Carry-flag bookkeeping across the CMP turned out to
+  // have more cases than my forward-walk modeled.  See
+  // feedback_cmp_zero_elim.md.)
+  #if 0
+  {
+    auto isNZSetOnA = [](unsigned Op) {
+      switch (Op) {
+      case W65816::DEA_PSEUDO: case W65816::INA_PSEUDO:
+      case W65816::ADC_StackRel: case W65816::ADC_DP: case W65816::ADC_Imm16:
+      case W65816::SBC_StackRel: case W65816::SBC_DP: case W65816::SBC_Imm16:
+      case W65816::AND_StackRel: case W65816::AND_DP: case W65816::AND_Imm16:
+      case W65816::ORA_StackRel: case W65816::ORA_DP: case W65816::ORA_Imm16:
+      case W65816::EOR_StackRel: case W65816::EOR_DP: case W65816::EOR_Imm16:
+      case W65816::LDA_StackRel: case W65816::LDA_DP:
+      case W65816::LDAi16imm: case W65816::LDA_Imm16:
+      case W65816::TXA: case W65816::TYA:
+      case W65816::ADCi16imm: case W65816::ADCEi16imm:
+      case W65816::SBCi16imm: case W65816::SBCEi16imm:
+        return true;
+      default:
+        return false;
+      }
+    };
+    auto isCmpZero = [](const MachineInstr &MI) {
+      if (MI.getOpcode() != W65816::CMPi16imm) return false;
+      // Operand layout: lhs (Acc16), imm.  Find the imm.
+      for (const MachineOperand &MO : MI.operands()) {
+        if (MO.isImm()) return MO.getImm() == 0;
+      }
+      return false;
+    };
+    auto modifiesA = [](const MachineInstr &MI) {
+      for (const MachineOperand &MO : MI.operands()) {
+        if (MO.isReg() && MO.getReg() == W65816::A && MO.isDef())
+          return true;
+      }
+      return false;
+    };
+    auto readsC = [](const MachineInstr &MI) {
+      // We don't model individual flag bits; approximate by checking
+      // if the MI reads $p AND is one of the carry-consuming ops.
+      unsigned Op = MI.getOpcode();
+      switch (Op) {
+      case W65816::ADC_StackRel: case W65816::ADC_DP: case W65816::ADC_Imm16:
+      case W65816::SBC_StackRel: case W65816::SBC_DP: case W65816::SBC_Imm16:
+      case W65816::ADCEi16imm: case W65816::SBCEi16imm:
+      case W65816::BCC: case W65816::BCS:
+      case W65816::ROL_A: case W65816::ROR_A:
+        return true;
+      default:
+        return false;
+      }
+    };
+    SmallVector<MachineInstr *, 4> CmpsToErase;
+    for (MachineBasicBlock &MBB : MF) {
+      for (MachineInstr &MI : MBB) {
+        if (!isCmpZero(MI)) continue;
+        // Walk backward, skipping flag-preserving instructions.
+        bool foundProducer = false;
+        auto Back = MI.getIterator();
+        while (Back != MBB.begin()) {
+          --Back;
+          if (Back->isDebugInstr()) continue;
+          if (Back->isCall() || Back->isInlineAsm()) break;
+          if (modifiesA(*Back)) {
+            foundProducer = isNZSetOnA(Back->getOpcode());
+            break;
+          }
+          bool defsP = false;
+          for (const MachineOperand &MO : Back->operands()) {
+            if (MO.isReg() && MO.getReg() == W65816::P && MO.isDef()) {
+              defsP = true; break;
+            }
+          }
+          if (defsP) break;
+        }
+        if (!foundProducer) continue;
+        // Walk FORWARD from CMP: until the next C-defining MI, no MI
+        // reads C.
+        bool cConsumed = false;
+        for (auto Fwd = std::next(MI.getIterator()); Fwd != MBB.end(); ++Fwd) {
+          if (Fwd->isDebugInstr()) continue;
+          if (readsC(*Fwd)) { cConsumed = true; break; }
+          // Next def of $p: subsequent reads aren't ours.
+          bool defsP = false;
+          for (const MachineOperand &MO : Fwd->operands()) {
+            if (MO.isReg() && MO.getReg() == W65816::P && MO.isDef()) {
+              defsP = true; break;
+            }
+          }
+          if (defsP) break;
+        }
+        if (cConsumed) continue;
+        CmpsToErase.push_back(&MI);
+      }
+    }
+    for (MachineInstr *MI : CmpsToErase) MI->eraseFromParent();
+    if (!CmpsToErase.empty()) Changed = true;
+  }
+  #endif
+  // (Narrow PHI-copy slot collapse — disabled, qsort regression.)
+  #if 0
+  {
+    auto isStackRelMC2 = [](unsigned Op) {
+      return Op == W65816::LDA_StackRel || Op == W65816::STA_StackRel ||
+             Op == W65816::ADC_StackRel || Op == W65816::SBC_StackRel ||
+             Op == W65816::AND_StackRel || Op == W65816::ORA_StackRel ||
+             Op == W65816::EOR_StackRel || Op == W65816::CMP_StackRel;
+    };
+    auto srAccess2 = [&](const MachineInstr &MI, int64_t &Off) {
+      if (!isStackRelMC2(MI.getOpcode())) return false;
+      if (MI.getNumOperands() < 1 || !MI.getOperand(0).isImm()) return false;
+      Off = MI.getOperand(0).getImm();
+      return true;
+    };
+    DenseMap<int64_t, unsigned> Refs;
+    DenseMap<int64_t, MachineInstr *> StaInst, LdaInst;
+    DenseMap<int64_t, unsigned> NSta, NLda;
+    for (MachineBasicBlock &MBB : MF) {
+      for (MachineInstr &MI : MBB) {
+        int64_t Off;
+        if (!srAccess2(MI, Off)) continue;
+        Refs[Off]++;
+        if (MI.getOpcode() == W65816::STA_StackRel) {
+          NSta[Off]++; StaInst[Off] = &MI;
+        } else if (MI.getOpcode() == W65816::LDA_StackRel) {
+          NLda[Off]++; LdaInst[Off] = &MI;
+        }
+      }
+    }
+    SmallVector<MachineInstr *, 4> ToErase;
+    for (auto &P : Refs) {
+      int64_t X = P.first;
+      if (P.second != 2) continue;          // exactly 2 references
+      if (NSta[X] != 1 || NLda[X] != 1) continue;
+      MachineInstr *Sta = StaInst[X];
+      MachineInstr *Lda = LdaInst[X];
+      if (Sta->getParent() != Lda->getParent()) continue;
+      MachineBasicBlock *MBB = Sta->getParent();
+      // Sta must be before Lda.
+      bool staBefore = false;
+      for (auto It = MBB->begin(); It != MBB->end(); ++It) {
+        if (&*It == Sta) { staBefore = true; break; }
+        if (&*It == Lda) break;
+      }
+      if (!staBefore) continue;
+      // Next after Lda must be STA Y where Y != X.
+      auto NextIt = std::next(Lda->getIterator());
+      while (NextIt != MBB->end() && NextIt->isDebugInstr()) ++NextIt;
+      if (NextIt == MBB->end()) continue;
+      int64_t Y;
+      if (NextIt->getOpcode() != W65816::STA_StackRel ||
+          !srAccess2(*NextIt, Y) || Y == X) continue;
+      // Between Sta and Lda, no read/write of slot Y, no call, no
+      // anything that would re-set slot Y's value mid-flight.
+      bool ok = true;
+      for (auto It = std::next(Sta->getIterator()); It != Lda->getIterator();
+           ++It) {
+        if (It->isDebugInstr()) continue;
+        if (It->isCall() || It->isInlineAsm()) { ok = false; break; }
+        int64_t Off;
+        if (srAccess2(*It, Off) && Off == Y) { ok = false; break; }
+      }
+      if (!ok) continue;
+      // Redirect the original STA to write to Y; delete the LDA-STA pair.
+      Sta->getOperand(0).setImm(Y);
+      ToErase.push_back(Lda);
+      ToErase.push_back(&*NextIt);
+      Changed = true;
+    }
+    for (MachineInstr *MI : ToErase) MI->eraseFromParent();
+  }
+  #endif
+
   return Changed;
 }

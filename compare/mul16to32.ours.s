@@ -11,7 +11,6 @@ mul16to32:                              ; @mul16to32
 	jsl	__umulhisi3
 	ply
 	sta	0x1, s
-	lda	0x1, s
 	ply
 	rtl
 .Lfunc_end0:

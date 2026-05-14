@@ -246,20 +246,21 @@ which runs correctly under MAME (apple2gs).
 
 - `scripts/benchCyclesPrecise.sh` measures per-call cycle counts
   via MAME's emulated time counter.  Eight benchmarks under
-  `benchmarks/`.  Current numbers (2026-05-13 after the umulhisi3 /
-  TAX-TXA / store-bypass / PHI-hoist landings): popcount 3478,
-  bsearch 852, memcmp 1091, strcpy 2558, dotProduct 2302,
-  fib(10) 12617, sumOfSquares 18755.  Speed is the optimization
-  priority, not size.
+  `benchmarks/`.  Current numbers (after W65816StackSlotMerge):
+  popcount 3376, bsearch 852, memcmp 1091, strcpy 2387,
+  dotProduct 2302, fib(10) 12617, sumOfSquares 17391.  Speed is
+  the optimization priority, not size.
 
 - `compare/` holds three side-by-side C tests with our asm and
   Calypsi's listing for static-size comparison:
   `sumSquares`/`evalAt`/`mul16to32`.  `bash compare/regen.sh`
   recompiles each under both `clang --target=w65816 -O2 -S` and
   `cc65816 --speed -O 2 --64bit-doubles` and prints an
-  ours/Calypsi instruction-count ratio.  Current ratios:
-  sumSquares 2.32x, evalAt 2.10x, mul16to32 2.50x.  See
-  `compare/README.md`.
+  ours/Calypsi instruction-count ratio.  Current ratios (post
+  W65816StackSlotMerge Phase 5/6 + extracted Phase 6/6a per-MBB
+  peepholes + Pass 1c PHP-wrap CMP elim for SP-rel functions):
+  sumSquares 1.81x (56 inst), evalAt 2.10x (534 inst), mul16to32
+  2.25x (9 inst).  See `compare/README.md`.
 
 **Backend register allocation:**
 
@@ -339,6 +340,46 @@ for the common-case C / minimal-C++ workload.  Priority is speed
   LSR's `*p++ → base+offset` rewrite remains unaddressed; tried
   `-disable-lsr` and `isLSRCostLess` override, both regressed
   dotProduct.
+
+- **W65816StackSlotMerge — value-equivalent stack slot coalesce**
+  (2026-05-13).  Pre-emit pass that merges PHI src/dst stack-slot
+  pairs which LLVM's StackSlotColoring can't see (they're
+  simultaneously live but hold the same value).  Detects the
+  canonical loop-body `LDA X ; STA Y` PHI-copy in a self-looped
+  MBB, verifies value equivalence via bidirectional twin-pairing
+  (Case 1: same A in same MBB / Case 2: PHI-copy reload pattern /
+  Case 3: matching `LDA #const` init in different MBBs), and
+  renames slot X→Y function-wide.  Runs AFTER SepRepCleanup so the
+  PHI copies are out of their PHP/PLP wraps and offsets are stable.
+  **A-define detection is opcode-based, not operand-based** —
+  LDA_DP / LDA_Abs / LDA_Long etc. omit the `implicit-def $a`
+  annotation in tablegen but semantically write A; the
+  `semanticallyDefsA` helper falls back to an opcode whitelist.
+  sumSquares static: 65 → 61 inst (1.97x — under 2x Calypsi for
+  the first time).  sumOfSquares cyc/call: 18755 → 17391
+  (**−7.3%**).  strcpy: 2558 → 2387 (−6.7%).  See
+  W65816StackSlotMerge.cpp.
+
+- **LSR-widened i32 IV narrowing** (`W65816NarrowI32Mul` Phase 2,
+  2026-05-13).  After rewriting `mul i32 X, Y` to a `__umulhisi3`
+  call, scan for i32 PHIs whose only uses are (a) the truncs the
+  rewrite emitted and (b) a single self-feeding `add %P, const`.
+  When SCEV bounds the PHI to u16, build an i16 PHI + i16 add in
+  place, replace truncs, and erase the i32 chain.  Care needed
+  to break the PN ↔ Incr use-cycle before erasing.  sumSquares
+  frame: 14B → 12B; loop-internal `i++` shrinks from 7→3 inst.
+
+- **PHI-hoist accepts LDA_Imm16 / LDAi16imm** (2026-05-13).
+  Init blocks contain `lda #const ; sta slot,s` pairs wrapped in
+  PHP/PLP around the pre-loop CMP — same shape as a PHI-copy
+  wrap but with an immediate load instead of a memory load.
+  Matcher extended to accept both the MC opcode (`LDA_Imm16`) and
+  the surviving pseudo (`LDAi16imm`), with an added **$a-live-out
+  guard**: if any successor MBB has $a in its live-in set, bail —
+  the LDA's A-value is a fall-through register-PHI consumed by
+  the successor's first STA, and hoisting clobbers it.  Caught
+  by `sumTable` where `lda #0 ; sta 0x9,s` (wrap+trailing) ALSO
+  supplied A=0 to `bb.2`'s `sta 0x1,s`.
 
 - **16x16→32 multiply via `__umulhisi3` + `W65816NarrowI32Mul` IR
   pass** (2026-05-13).  Added `__umulhisi3` (unsigned 16x16→32) to
