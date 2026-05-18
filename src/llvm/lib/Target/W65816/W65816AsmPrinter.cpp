@@ -301,6 +301,25 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     EmitToStreamer(*OutStreamer, Ldx);
     return;
   }
+  case W65816::LDAi16imm_bank: {
+    // Bank-byte materialization for the HIGH half of a `&symbol` 32-bit
+    // pointer.  At runtime crt0 sets $00:00BE = PBR (placement bank)
+    // and $00:00BF = 0 (pad), so `lda $BE` in 16-bit M reads the 16-bit
+    // value $00PBR — exactly the bank|pad word we want.
+    //
+    // Why not a fixup_bank16 reloc that the OMF Loader patches?  Tried
+    // first; the Loader's cRELOC `BitShift=16` mechanism doesn't track
+    // the placed bank (segPlacedBase appears 16-bit-only in the formula
+    // it actually uses).  `lda $BE` is also 2 bytes vs 3 for `lda #imm`
+    // so this is a size win too.  The symbol operand on the pseudo is
+    // ignored — only the SDNode's value-type matters, which is i16
+    // bank|pad.
+    MCInst Lda;
+    Lda.setOpcode(W65816::LDA_DP);
+    Lda.addOperand(MCOperand::createImm(0xBE));
+    EmitToStreamer(*OutStreamer, Lda);
+    return;
+  }
   case W65816::LDAi16imm: {
     // Peek at the next non-debug MI for two peephole patterns:
     //   (1) LDAi16imm 0 + STAabs $g  -> STZ_Abs $g (saves 3B)
@@ -322,23 +341,30 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     if (IsZero && It != MI->getParent()->end() &&
         It->getOpcode() == W65816::STAabs &&
         It->getOperand(0).isReg() && It->getOperand(0).isKill()) {
-      MCInst Stz;
-      Stz.setOpcode(W65816::STZ_Abs);
-      Stz.addOperand(lowerOperand(It->getOperand(1), MCInstLowering));
-      EmitToStreamer(*OutStreamer, Stz);
-      SkipNextStaAbs = true;
-      return;
+      // Only collapse to STZ when the address fits in 16 bits.  STZ
+      // has no long-form (24-bit) variant — STZ_Abs is DBR-relative
+      // 3-byte and would drop a non-zero bank byte.  When the user
+      // writes `*(uint16 *)0xE19E00UL = 0` we MUST keep the
+      // LDA #0 + STA_Long pair so the bank-explicit form survives.
+      bool AddrFitsIn16 = !It->getOperand(1).isImm() ||
+                          (It->getOperand(1).getImm() & 0xFF0000) == 0;
+      if (AddrFitsIn16) {
+        MCInst Stz;
+        Stz.setOpcode(W65816::STZ_Abs);
+        Stz.addOperand(lowerOperand(It->getOperand(1), MCInstLowering));
+        EmitToStreamer(*OutStreamer, Stz);
+        SkipNextStaAbs = true;
+        return;
+      }
     }
 
     // PEA peephole: LDAi16imm + PUSH16 -> PEA.  Safe iff A is dead
-    // after the PUSH16 — the next instruction must redefine A (so the
-    // value PUSH16 read is genuinely dead).  We use modifiesRegister
-    // which handles both explicit defs and implicit-defs (e.g. JSL
-    // clobbers A as part of the calling convention).  Falls through
-    // to a normal LDA #imm; PHA pair if A might be live afterward.
-    // Note: physreg use-kill flags on PUSH16's implicit-$a are not
-    // reliably set at AsmPrinter time, so we can't gate on them
-    // directly; checking the next instruction's def-set is robust.
+    // after the PUSH16 — the next instruction must redefine A WITHOUT
+    // reading A first.  JSL has implicit-def $a (caller-save) AND
+    // implicit-use $a when A is an arg (the W65816 calling convention).
+    // The peephole must NOT fire when the next op USES A: dropping
+    // the LDA would leave A undefined going into the callee.  Same
+    // shape as the PEI peephole below.
     if (It != MI->getParent()->end() && It->getOpcode() == W65816::PUSH16) {
       auto It2 = std::next(It);
       while (It2 != MI->getParent()->end() && It2->isDebugInstr()) ++It2;
@@ -346,7 +372,8 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
       if (It2 != MI->getParent()->end()) {
         const TargetRegisterInfo *TRI =
             MI->getParent()->getParent()->getSubtarget().getRegisterInfo();
-        if (It2->modifiesRegister(W65816::A, TRI))
+        if (It2->modifiesRegister(W65816::A, TRI) &&
+            !It2->readsRegister(W65816::A, TRI))
           ADead = true;
       } else {
         // PUSH16 is the last instruction in the BB.  A is dead at
@@ -451,18 +478,35 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     return;
   }
   case W65816::LDAabs: {
+    // Same bank-byte detection as STAabs above.  `*(uint16 *)0xE19E00UL`
+    // needs LDA_Long; `*(uint16 *)0x5000` stays DBR-relative.
+    const MachineOperand &AddrOp = MI->getOperand(1);
+    bool UseLong = false;
+    if (AddrOp.isImm() && (AddrOp.getImm() & 0xFF0000) != 0)
+      UseLong = true;
     MCInst Lda;
-    Lda.setOpcode(W65816::LDA_Abs);
-    Lda.addOperand(lowerOperand(MI->getOperand(1), MCInstLowering));
+    Lda.setOpcode(UseLong ? W65816::LDA_Long : W65816::LDA_Abs);
+    Lda.addOperand(lowerOperand(AddrOp, MCInstLowering));
     EmitToStreamer(*OutStreamer, Lda);
     return;
   }
   case W65816::STAabs: {
     // STAabs is (outs), (ins Acc16:$src, addr:$addr).  The MC STA_Abs
     // takes only $addr; $src lives in the implicit A.
+    //
+    // If the address is an immediate with a non-zero bank byte (e.g.
+    // `*(uint16 *)0xE19E00UL = v` for an SHR palette write), emit
+    // STA_Long (4-byte, bank-explicit) instead of STA_Abs (3-byte,
+    // DBR-relative).  Without this the bank byte gets dropped and
+    // the store lands in whatever bank DBR happens to be — wrong for
+    // any IIgs hardware region outside bank 0.
+    const MachineOperand &AddrOp = MI->getOperand(1);
+    bool UseLong = false;
+    if (AddrOp.isImm() && (AddrOp.getImm() & 0xFF0000) != 0)
+      UseLong = true;
     MCInst Sta;
-    Sta.setOpcode(W65816::STA_Abs);
-    Sta.addOperand(lowerOperand(MI->getOperand(1), MCInstLowering));
+    Sta.setOpcode(UseLong ? W65816::STA_Long : W65816::STA_Abs);
+    Sta.addOperand(lowerOperand(AddrOp, MCInstLowering));
     EmitToStreamer(*OutStreamer, Sta);
     return;
   }
@@ -596,6 +640,36 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     }
     Lda.addOperand(Addr);
     EmitToStreamer(*OutStreamer, Lda);
+    MCInst Rep; Rep.setOpcode(W65816::REP);
+    Rep.addOperand(MCOperand::createImm(0x20));
+    EmitToStreamer(*OutStreamer, Rep);
+    return;
+  }
+  case W65816::LDA8absX: {
+    // i8 indexed-global load: SEP #0x20 ; LDA <addr>, X ; REP #0x20
+    // X holds the index (set up by CopyToReg before this MI).
+    MCInst Sep; Sep.setOpcode(W65816::SEP);
+    Sep.addOperand(MCOperand::createImm(0x20));
+    EmitToStreamer(*OutStreamer, Sep);
+    MCInst Lda;
+    Lda.setOpcode(W65816::LDA_AbsX);
+    Lda.addOperand(lowerOperand(MI->getOperand(0), MCInstLowering));
+    EmitToStreamer(*OutStreamer, Lda);
+    MCInst Rep; Rep.setOpcode(W65816::REP);
+    Rep.addOperand(MCOperand::createImm(0x20));
+    EmitToStreamer(*OutStreamer, Rep);
+    return;
+  }
+  case W65816::STA8absX: {
+    // i8 indexed-global store: SEP #0x20 ; STA <addr>, X ; REP #0x20
+    // A holds the value, X holds the index.
+    MCInst Sep; Sep.setOpcode(W65816::SEP);
+    Sep.addOperand(MCOperand::createImm(0x20));
+    EmitToStreamer(*OutStreamer, Sep);
+    MCInst Sta;
+    Sta.setOpcode(W65816::STA_AbsX);
+    Sta.addOperand(lowerOperand(MI->getOperand(0), MCInstLowering));
+    EmitToStreamer(*OutStreamer, Sta);
     MCInst Rep; Rep.setOpcode(W65816::REP);
     Rep.addOperand(MCOperand::createImm(0x20));
     EmitToStreamer(*OutStreamer, Rep);

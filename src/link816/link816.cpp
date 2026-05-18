@@ -116,6 +116,13 @@ static constexpr uint8_t R_W65816_IMM16    = 2;
 static constexpr uint8_t R_W65816_IMM24    = 3;
 static constexpr uint8_t R_W65816_PCREL8   = 4;
 static constexpr uint8_t R_W65816_PCREL16  = 5;
+// Bank byte of a 24-bit absolute address.  Patches 2 bytes:
+// byte 0 = (target >> 16) & 0xFF, byte 1 = 0.  Used for the high
+// half of `&symbol` 32-bit pointers so the bank tracks the actual
+// OMF Loader segment placement at runtime.  cRELOC emission uses
+// ByteCnt=2 BitShift=16 so the Loader patches with
+// (segPlacedBase + offsetRef) >> 16.
+static constexpr uint8_t R_W65816_BANK16   = 6;
 
 // ---------------------------------------------------------------- Helpers
 
@@ -321,7 +328,8 @@ struct Layout {
 struct Imm24Site {
     uint32_t patchOff;   // offset within text image (== patchAddr - textBase)
     uint32_t offsetRef;  // offset within text image of target symbol
-    uint8_t  byteCnt;    // 2 = IMM16, 3 = IMM24
+    uint8_t  byteCnt;    // 2 = IMM16 or BANK16, 3 = IMM24
+    uint8_t  bitShift;   // 0 for IMM16/IMM24, 16 for BANK16
 };
 static std::vector<Imm24Site> gImm24Sites;
 static uint32_t gTextBaseForSites = 0;
@@ -363,6 +371,27 @@ static void applyReloc(std::vector<uint8_t> &buf, uint32_t off,
                 // (3). Imm24Site struct is reused — emitOmf will
                 // emit cRELOC ByteCnt=2 for this.
                 s.byteCnt   = 2;
+                s.bitShift  = 0;
+                gImm24Sites.push_back(s);
+            }
+        }
+        break;
+    case R_W65816_BANK16:
+        // 2-byte patch: byte 0 = bank of target, byte 1 = 0 (pad).
+        // The Loader's cRELOC pass overwrites these bytes with
+        // (segPlacedBase + offsetRef) >> 16 at load time, so at runtime
+        // the value reflects the actually-placed bank.
+        buf[off]     = static_cast<uint8_t>((target >> 16) & 0xFF);
+        buf[off + 1] = 0;
+        if (gRecordSites) {
+            uint32_t targetBank = target & 0xFF0000;
+            uint32_t baseBank   = gTextBaseForSites & 0xFF0000;
+            if (targetBank == baseBank) {
+                Imm24Site s;
+                s.patchOff  = patchAddr - gTextBaseForSites;
+                s.offsetRef = target    - gTextBaseForSites;
+                s.byteCnt   = 2;
+                s.bitShift  = 16;
                 gImm24Sites.push_back(s);
             }
         }
@@ -389,6 +418,7 @@ static void applyReloc(std::vector<uint8_t> &buf, uint32_t off,
                 s.patchOff  = patchAddr - gTextBaseForSites;
                 s.offsetRef = target    - gTextBaseForSites;
                 s.byteCnt   = 3;
+                s.bitShift  = 0;
                 gImm24Sites.push_back(s);
             }
         }
@@ -1487,23 +1517,28 @@ int main(int argc, char **argv) {
     if (!mapPath.empty()) linker.writeMap(mapPath);
     if (!debugOutPath.empty()) linker.writeDebugSidecar(debugOutPath);
     if (!relocOutPath.empty()) {
-        // Sidecar binary format (v2):
+        // Sidecar binary format (v3):
         //   u32 count
-        //   { u32 patchOff; u32 offsetRef; u8 byteCnt; u8 pad[3]; } × count
+        //   { u32 patchOff; u32 offsetRef; u8 byteCnt; u8 bitShift;
+        //     u8 pad[2]; } × count
         // Both offsets are within the segment image (== link-time addr
-        // minus textBase).  byteCnt = 2 for IMM16, 3 for IMM24.
-        // Consumed by omfEmit --relocs to emit cRELOC opcodes.
+        // minus textBase).  byteCnt = 2 for IMM16 or BANK16, 3 for IMM24.
+        // bitShift = 0 normally, 16 for BANK16 (so the Loader patches
+        // with the bank byte instead of the offset).  v2 used pad[0]=0
+        // for byteCnt 2/3, so v3 is backwards-compatible: pad[0] was
+        // always 0 then, equivalent to bitShift=0.
         std::ofstream rf(relocOutPath, std::ios::binary);
         if (!rf) die("cannot open '" + relocOutPath + "' for writing");
         uint32_t count = (uint32_t)gImm24Sites.size();
         rf.write(reinterpret_cast<const char *>(&count), 4);
         for (const auto &s : gImm24Sites) {
             uint32_t po = s.patchOff, off = s.offsetRef;
-            uint8_t  bc = s.byteCnt, pad[3] = {0, 0, 0};
+            uint8_t  bc = s.byteCnt, bs = s.bitShift, pad[2] = {0, 0};
             rf.write(reinterpret_cast<const char *>(&po), 4);
             rf.write(reinterpret_cast<const char *>(&off), 4);
             rf.write(reinterpret_cast<const char *>(&bc), 1);
-            rf.write(reinterpret_cast<const char *>(pad), 3);
+            rf.write(reinterpret_cast<const char *>(&bs), 1);
+            rf.write(reinterpret_cast<const char *>(pad), 2);
         }
     }
     // Multi-segment: write per-segment images + manifest if there's

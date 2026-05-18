@@ -33,6 +33,18 @@ __start:
 	; wrong bank without this. PHK + PLB copies PBR into DBR.
 	phk
 	plb
+	; Diagnostic: stash a marker at $00:007F via `sta long` (bank-
+	; explicit, immune to DBR uncertainty) immediately on entry.
+	; Runtime probes use this to detect whether the Loader actually
+	; reached our code or silently rejected the OMF earlier.
+	; The assembler doesn't track SEP/REP state, so the LDA #imm
+	; needs explicit `.byte` form: the standard `lda #$7F` would
+	; assemble as 3 bytes (16-bit imm) and the trailing $00 would
+	; execute as BRK at runtime once M=8.
+	sep #0x20
+	.byte 0xa9, 0x7f                 ; lda #$7F (8-bit imm)
+	.byte 0x8f, 0x7f, 0x00, 0x00     ; sta long $00:007F
+	rep #0x20
 
 	; Set DP=0. The C compiler assumes DP=0 for all `sta dp` and
 	; `[dp],y`-style accesses; GS/OS hands us a Memory-Manager-
@@ -51,6 +63,18 @@ __start:
 	phk
 	pla
 	sta 0xbe
+	stz 0xbf      ; pad byte so `lda 0xbe` in 16-bit M reads $00PBR
+	              ; (codegen uses this as the bank-half of `&symbol`
+	              ; 32-bit pointers — see W65816AsmPrinter
+	              ; LDAi16imm_bank expansion)
+	rep #0x20
+
+	; --- Diagnostic markers between crt0 phases.  Bank-explicit
+	; `sta long` to $00:007E so they're visible from a host probe
+	; regardless of DBR/PBR.
+	sep #0x20
+	.byte 0xa9, 0x7e               ; lda #$7E
+	.byte 0x8f, 0x7e, 0x00, 0x00   ; sta long $00:007E  (post-DP)
 	rep #0x20
 
 	; BSS zero-init. With DBR=our bank, `stz abs,X` writes to
@@ -67,6 +91,10 @@ __start:
 	inx
 	bra .Lbss_loop
 .Lbss_done:
+	sep #0x20
+	.byte 0xa9, 0x7d               ; lda #$7D
+	.byte 0x8f, 0x7d, 0x00, 0x00   ; sta long $00:007D  (post-BSS)
+	rep #0x20
 
 	; Walk .init_array (C++ ctors).
 	;
@@ -98,6 +126,12 @@ __start:
 	inx
 	bra .Linit_loop
 .Linit_done:
+
+	; Marker: about to JSL main.
+	sep #0x20
+	.byte 0xa9, 0x7c               ; lda #$7C
+	.byte 0x8f, 0x7c, 0x00, 0x00   ; sta long $00:007C  (about to call main)
+	rep #0x20
 
 	; Call main. Standard W65816 C ABI: arg0 in A; we pass none.
 	rep #0x30

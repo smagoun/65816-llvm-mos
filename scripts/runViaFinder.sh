@@ -37,7 +37,7 @@ done
 shift
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CADIUS=${CADIUS:-/tmp/cadius/cadius}
+CADIUS=${CADIUS:-$PROJECT_ROOT/tools/cadius/cadius}
 SYSDISK=${SYSDISK:-$PROJECT_ROOT/tools/gsos/sys602.po}
 
 [ -x "$CADIUS" ]   || { echo "cadius not found at $CADIUS" >&2; exit 2; }

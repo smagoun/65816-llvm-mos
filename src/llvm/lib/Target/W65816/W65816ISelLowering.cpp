@@ -314,6 +314,23 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
     setOperationAction(ISD::TRUNCATE,    MVT::i8,  Custom);
     setOperationAction(ISD::LOAD,  MVT::i32, Custom);
     setOperationAction(ISD::STORE, MVT::i32, Custom);
+    // Also Custom for i16/i8 LOAD/STORE in ptr32 mode so LowerLoad/
+    // LowerStore can fold Wide32(Wrapper, WrapperBank) of the same
+    // global (or a raw GlobalAddress) to a plain abs-16 access
+    // (DBR-relative).  Without this, every `g` access for a
+    // same-segment global goes through the 14-byte [dp],y
+    // indirect-long path even though the bank is implicit in DBR.
+    setOperationAction(ISD::STORE, MVT::i16, Custom);
+    setOperationAction(ISD::STORE, MVT::i8,  Custom);
+    setOperationAction(ISD::LOAD,  MVT::i16, Custom);
+    setOperationAction(ISD::LOAD,  MVT::i8,  Custom);
+    // ZEXTLOAD i16-from-i8 also Custom — the DAG combiner folds
+    // (zext (load i8 @g)) into one zextload SDNode, so we need to
+    // apply the same global-address fold there.  SEXTLOAD/EXTLOAD
+    // already have Expand actions from earlier setLoadExtAction
+    // calls; leave those alone (Custom would require parallel
+    // tablegen patterns we don't have).
+    setLoadExtAction(ISD::ZEXTLOAD, MVT::i16, MVT::i8, Custom);
     setOperationAction(ISD::SETCC,     MVT::i32, Custom);
     setOperationAction(ISD::BR_CC,     MVT::i32, Custom);
     setOperationAction(ISD::SELECT_CC, MVT::i32, Custom);
@@ -536,6 +553,20 @@ static SDValue extractWide32Lo(SelectionDAG &DAG, const SDLoc &DL, SDValue X) {
   if (auto *C = dyn_cast<ConstantSDNode>(X)) {
     return DAG.getConstant(C->getZExtValue() & 0xFFFFu, DL, MVT::i16);
   }
+  // For un-lowered GlobalAddress / ExternalSymbol nodes (which reach
+  // here when the store-lowering runs before LowerOperation has split
+  // the constant into a Wide32 pair), emit a fresh Wrapper / WrapperBank
+  // pair directly.  getTargetExtractSubreg on a GlobalAddress node
+  // produces a malformed result (no sub-reg info on a non-register).
+  if (auto *GA = dyn_cast<GlobalAddressSDNode>(X)) {
+    SDValue T = DAG.getTargetGlobalAddress(GA->getGlobal(), DL, MVT::i16,
+                                           GA->getOffset());
+    return DAG.getNode(W65816ISD::Wrapper, DL, MVT::i16, T);
+  }
+  if (auto *ES = dyn_cast<ExternalSymbolSDNode>(X)) {
+    SDValue T = DAG.getTargetExternalSymbol(ES->getSymbol(), MVT::i16);
+    return DAG.getNode(W65816ISD::Wrapper, DL, MVT::i16, T);
+  }
   if (SDValue Half = lookThroughRegSeq(X, llvm::sub_lo))
     return Half;
   return DAG.getTargetExtractSubreg(llvm::sub_lo, DL, MVT::i16, X);
@@ -543,6 +574,15 @@ static SDValue extractWide32Lo(SelectionDAG &DAG, const SDLoc &DL, SDValue X) {
 static SDValue extractWide32Hi(SelectionDAG &DAG, const SDLoc &DL, SDValue X) {
   if (auto *C = dyn_cast<ConstantSDNode>(X)) {
     return DAG.getConstant((C->getZExtValue() >> 16) & 0xFFFFu, DL, MVT::i16);
+  }
+  if (auto *GA = dyn_cast<GlobalAddressSDNode>(X)) {
+    SDValue T = DAG.getTargetGlobalAddress(GA->getGlobal(), DL, MVT::i16,
+                                           GA->getOffset());
+    return DAG.getNode(W65816ISD::WrapperBank, DL, MVT::i16, T);
+  }
+  if (auto *ES = dyn_cast<ExternalSymbolSDNode>(X)) {
+    SDValue T = DAG.getTargetExternalSymbol(ES->getSymbol(), MVT::i16);
+    return DAG.getNode(W65816ISD::WrapperBank, DL, MVT::i16, T);
   }
   if (SDValue Half = lookThroughRegSeq(X, llvm::sub_hi))
     return Half;
@@ -816,6 +856,58 @@ SDValue W65816TargetLowering::LowerLoad(SDValue Op,
     return DAG.getMergeValues({Val, NewChain}, DL);
   }
 
+  // Same fold as LowerStore: a Wide32 ptr built from Wrapper +
+  // WrapperBank of the same global, OR a raw GlobalAddress, lets us
+  // emit an abs-16 (DBR-relative) load (LDA / LDA8abs) instead of
+  // the slower [dp],Y indirect-long.  Our globals are in the load
+  // segment that crt0 pins to DBR.
+  SDValue FoldedLo;
+  if (auto *GA = dyn_cast<GlobalAddressSDNode>(Ptr)) {
+    FoldedLo = DAG.getNode(W65816ISD::Wrapper, DL, MVT::i16,
+        DAG.getTargetGlobalAddress(GA->getGlobal(), DL, MVT::i16,
+                                    GA->getOffset()));
+  } else if (auto *ES = dyn_cast<ExternalSymbolSDNode>(Ptr)) {
+    FoldedLo = DAG.getNode(W65816ISD::Wrapper, DL, MVT::i16,
+        DAG.getTargetExternalSymbol(ES->getSymbol(), MVT::i16));
+  } else if (Ptr.getNode()->isMachineOpcode() &&
+             Ptr.getMachineOpcode() == TargetOpcode::REG_SEQUENCE) {
+    SDValue PLo, PHi;
+    for (unsigned i = 1; i + 1 < Ptr.getNumOperands(); i += 2) {
+      if (auto *CIdx = dyn_cast<ConstantSDNode>(Ptr.getOperand(i + 1))) {
+        if (CIdx->getZExtValue() == llvm::sub_lo) PLo = Ptr.getOperand(i);
+        else if (CIdx->getZExtValue() == llvm::sub_hi) PHi = Ptr.getOperand(i);
+      }
+    }
+    if (PLo && PHi &&
+        PLo.getOpcode() == W65816ISD::Wrapper &&
+        PHi.getOpcode() == W65816ISD::WrapperBank) {
+      SDValue WLo = PLo.getOperand(0);
+      SDValue WHi = PHi.getOperand(0);
+      auto *GLo = dyn_cast<GlobalAddressSDNode>(WLo);
+      auto *GHi = dyn_cast<GlobalAddressSDNode>(WHi);
+      auto *ELo = dyn_cast<ExternalSymbolSDNode>(WLo);
+      auto *EHi = dyn_cast<ExternalSymbolSDNode>(WHi);
+      bool SameGlobal = (GLo && GHi && GLo->getGlobal() == GHi->getGlobal() &&
+                         GLo->getOffset() == GHi->getOffset());
+      bool SameExtern = (ELo && EHi &&
+                         StringRef(ELo->getSymbol()) == EHi->getSymbol());
+      if (SameGlobal || SameExtern)
+        FoldedLo = PLo;
+    }
+  }
+  if (FoldedLo) {
+    EVT MemVT = Ld->getMemoryVT();
+    ISD::LoadExtType ExtType = Ld->getExtensionType();
+    if (ExtType == ISD::NON_EXTLOAD && MemVT == Op.getValueType()) {
+      return DAG.getLoad(Op.getValueType(), DL, Chain, FoldedLo,
+                         Ld->getPointerInfo(),
+                         Ld->getAlign(),
+                         Ld->getMemOperand()->getFlags());
+    }
+    return DAG.getExtLoad(ExtType, DL, Op.getValueType(), Chain, FoldedLo,
+                          MemVT, Ld->getMemOperand());
+  }
+
   // ptr16 mode: address is i16, let the default selection handle it.
   if (Ptr.getValueType() != MVT::i32)
     return SDValue();
@@ -823,8 +915,14 @@ SDValue W65816TargetLowering::LowerLoad(SDValue Op,
   EVT MemVT = Ld->getMemoryVT();
   SDVTList VTs = DAG.getVTList(MVT::i16, MVT::Other);
   SDValue Ops[] = { Chain, Ptr };
+  // memVT for the LD_PTR memintrinsic must match MMO's size (i8 vs
+  // i16) — getMemIntrinsicNode asserts memvt.getStoreSize() <= MMO
+  // size.  Pre-fix this branch hardcoded i16 because only i32-result
+  // LOADs reached here.  Now that LOAD i16/i8 are Custom too (so the
+  // global-fold can fire), byte loads via i32 ptrs land here with
+  // MemVT=i8 and a 1-byte MMO.
   SDValue LdNode = DAG.getMemIntrinsicNode(W65816ISD::LD_PTR, DL, VTs, Ops,
-                                           MVT::i16, Ld->getMemOperand());
+                                           MemVT, Ld->getMemOperand());
   SDValue Val = LdNode;
   // Byte memory access: mask the high byte for zextload, leave anyext.
   if (MemVT == MVT::i8) {
@@ -1109,6 +1207,65 @@ SDValue W65816TargetLowering::LowerStore(SDValue Op,
     return StHi;
   }
 
+  // Optimization: if the store goes through a global address (raw
+  // GlobalAddress/ExternalSymbol, or a Wide32 built from Wrapper +
+  // WrapperBank of the same symbol), lower to a plain i16/i8 store
+  // through a single Wrapper@symbol so the tablegen pattern
+  //   (store Acc8/Acc16, (W65816Wrapper tglobaladdr:$g))
+  // selects STA8abs / STAabs (DBR-relative).  Our globals live in
+  // the load segment that crt0 pins to DBR, so abs-16 reaches them.
+  // This avoids the 14-byte [dp],y indirect-long path AND re-enables
+  // the STZ peephole that the indirect path defeats.
+  SDValue FoldedLo;
+  if (auto *GA = dyn_cast<GlobalAddressSDNode>(Ptr)) {
+    FoldedLo = DAG.getNode(W65816ISD::Wrapper, DL, MVT::i16,
+        DAG.getTargetGlobalAddress(GA->getGlobal(), DL, MVT::i16,
+                                    GA->getOffset()));
+  } else if (auto *ES = dyn_cast<ExternalSymbolSDNode>(Ptr)) {
+    FoldedLo = DAG.getNode(W65816ISD::Wrapper, DL, MVT::i16,
+        DAG.getTargetExternalSymbol(ES->getSymbol(), MVT::i16));
+  } else if (Ptr.getNode()->isMachineOpcode() &&
+             Ptr.getMachineOpcode() == TargetOpcode::REG_SEQUENCE) {
+    SDValue PLo, PHi;
+    for (unsigned i = 1; i + 1 < Ptr.getNumOperands(); i += 2) {
+      if (auto *CIdx = dyn_cast<ConstantSDNode>(Ptr.getOperand(i + 1))) {
+        if (CIdx->getZExtValue() == llvm::sub_lo) PLo = Ptr.getOperand(i);
+        else if (CIdx->getZExtValue() == llvm::sub_hi) PHi = Ptr.getOperand(i);
+      }
+    }
+    if (PLo && PHi &&
+        PLo.getOpcode() == W65816ISD::Wrapper &&
+        PHi.getOpcode() == W65816ISD::WrapperBank) {
+      SDValue WLo = PLo.getOperand(0);
+      SDValue WHi = PHi.getOperand(0);
+      auto *GLo = dyn_cast<GlobalAddressSDNode>(WLo);
+      auto *GHi = dyn_cast<GlobalAddressSDNode>(WHi);
+      auto *ELo = dyn_cast<ExternalSymbolSDNode>(WLo);
+      auto *EHi = dyn_cast<ExternalSymbolSDNode>(WHi);
+      bool SameGlobal = (GLo && GHi && GLo->getGlobal() == GHi->getGlobal() &&
+                         GLo->getOffset() == GHi->getOffset());
+      bool SameExtern = (ELo && EHi &&
+                         StringRef(ELo->getSymbol()) == EHi->getSymbol());
+      if (SameGlobal || SameExtern)
+        FoldedLo = PLo;
+    }
+  }
+  if (FoldedLo) {
+    // Preserve memVT — original may be a truncating store (e.g.,
+    // i16 value into i8 memory).  getStore picks memVT from Val's
+    // type, which can mismatch the original MachineMemOperand size.
+    if (MemVT == Val.getValueType()) {
+      return DAG.getStore(Chain, DL, Val, FoldedLo,
+                          St->getPointerInfo(), St->getAlign(),
+                          St->getMemOperand()->getFlags());
+    }
+    return DAG.getTruncStore(Chain, DL, Val, FoldedLo, MemVT,
+                             St->getMemOperand());
+  }
+
+  // No i32 ptr → nothing for us to do; let the default ISD::STORE
+  // path handle it.  (Also avoids accidentally wrapping an i16 ptr
+  // store into ST_PTR below, whose ptr operand must be i32.)
   if (Ptr.getValueType() != MVT::i32)
     return SDValue();
 
@@ -1418,20 +1575,20 @@ SDValue W65816TargetLowering::LowerShift(SDValue Op, SelectionDAG &DAG) const {
 
   bool IsI32 = Op.getValueType() == MVT::i32;
 
-  // Inline i32 shift-by-small-constant.  The libcall path is ~300+ cyc;
-  // unrolling N i16 ops (N <= 4) plus carry propagation runs in ~20-80
-  // cyc.  popcount, BigInt-style code, and CRC routines all hit this.
-  // Larger N falls through to the libcall — the unrolled cost grows
-  // linearly while the libcall is constant.  Cutoff chosen empirically:
-  // N=4 expands to ~32 i16 ops, comparable to the libcall's overhead.
-  // SRA needs an arithmetic-fill shift on the high half (i16 SRA by 1
-  // is tablegen-supported); the low half is filled from the high's
-  // departing bit just like SRL.
+  // Inline i32 shift-by-small-constant.  The libcall path is ~140 cyc
+  // (post-tightening); unrolling N i16 ops plus carry propagation runs
+  // in ~30-90 cyc.  popcount, djb2-style hashes, BigInt-style code, and
+  // CRC routines all hit this.  Larger N falls through to the libcall —
+  // the unrolled cost grows linearly while the libcall is constant.
+  // Cutoff at N=5 chosen empirically: djb2's `(h << 5) + h` is the
+  // common one that benefits.  SRA needs an arithmetic-fill shift on
+  // the high half (i16 SRA by 1 is tablegen-supported); the low half is
+  // filled from the high's departing bit just like SRL.
   if (IsI32) {
     if (auto *C = dyn_cast<ConstantSDNode>(Amount)) {
       uint64_t N = C->getZExtValue();
       unsigned Op0 = Op.getOpcode();
-      if (N >= 1 && N <= 4 &&
+      if (N >= 1 && N <= 5 &&
           (Op0 == ISD::SHL || Op0 == ISD::SRL || Op0 == ISD::SRA)) {
         SDLoc DL(Op);
         SDValue X = Op.getOperand(0);
@@ -1505,14 +1662,16 @@ SDValue W65816TargetLowering::LowerGlobalAddress(SDValue Op,
   EVT PtrVT = Op.getValueType();   // i16 in ptr16 mode, i32 in ptr32 mode
   if (PtrVT == MVT::i32) {
     // i32 GlobalAddress: build Wide32 from (i16 offset, i16 bank).
-    // The i16 offset goes through W65816ISD::Wrapper as before — IMM16
-    // cRELOC rewrites the offset under Loader.  The bank half is set to
-    // 0 here, but crt0Gsos's $BE-init or a future per-pointer bank
-    // relocation can be threaded through.  TODO: wire bank cRELOC.
+    //   Lo  = Wrapper(target)      → fixup_16        (offset bytes)
+    //   Hi  = WrapperBank(target)  → fixup_bank16    (bank byte + 0 pad)
+    // The linker / OMF Loader patch both halves so the runtime
+    // pointer reflects the actual placed segment, not the link-time
+    // text-base.  Resolves the long-standing "ldx #0 is hardcoded"
+    // bug that broke toolbox-call pointer args.
     SDValue OffTgt = DAG.getTargetGlobalAddress(GA->getGlobal(), DL,
                                                 MVT::i16, GA->getOffset());
     SDValue Lo = DAG.getNode(W65816ISD::Wrapper, DL, MVT::i16, OffTgt);
-    SDValue Hi = DAG.getConstant(0, DL, MVT::i16);
+    SDValue Hi = DAG.getNode(W65816ISD::WrapperBank, DL, MVT::i16, OffTgt);
     return buildWide32(DAG, DL, Lo, Hi);
   }
   SDValue Tgt = DAG.getTargetGlobalAddress(GA->getGlobal(), DL, PtrVT,
@@ -1528,7 +1687,7 @@ SDValue W65816TargetLowering::LowerExternalSymbol(SDValue Op,
   if (PtrVT == MVT::i32) {
     SDValue OffTgt = DAG.getTargetExternalSymbol(ES->getSymbol(), MVT::i16);
     SDValue Lo = DAG.getNode(W65816ISD::Wrapper, DL, MVT::i16, OffTgt);
-    SDValue Hi = DAG.getConstant(0, DL, MVT::i16);
+    SDValue Hi = DAG.getNode(W65816ISD::WrapperBank, DL, MVT::i16, OffTgt);
     return buildWide32(DAG, DL, Lo, Hi);
   }
   SDValue Tgt = DAG.getTargetExternalSymbol(ES->getSymbol(), PtrVT);
@@ -2134,6 +2293,60 @@ W65816TargetLowering::PerformDAGCombine(SDNode *N,
         return DAG.getTruncStore(St->getChain(), DL, St->getValue(), I16Ptr,
                                  MemVT, St->getMemOperand());
       }
+      // Global+i16-idx fast path for STORES (companion to the LOAD
+      // branch below).  Ptr = REG_SEQUENCE(ADDC(Wrapper, idx), ADDE(...)).
+      // Rewrite to CopyToReg($a, val) + CopyToReg($x, idx) + STA_AbsX.
+      if ((MemVT == MVT::i16 || MemVT == MVT::i8) &&
+          Ptr.getNode() && Ptr.isMachineOpcode() &&
+          Ptr.getMachineOpcode() == TargetOpcode::REG_SEQUENCE) {
+        SDValue Lo = lookThroughRegSeq(Ptr, llvm::sub_lo);
+        if (Lo && Lo.getOpcode() == ISD::ADDC) {
+          auto lookThroughExtractSubLo = [](SDValue V) -> SDValue {
+            if (V.getNode() && V.isMachineOpcode() &&
+                V.getMachineOpcode() == TargetOpcode::EXTRACT_SUBREG) {
+              SDValue Src = V.getOperand(0);
+              if (Src.isMachineOpcode() &&
+                  Src.getMachineOpcode() == TargetOpcode::REG_SEQUENCE) {
+                if (SDValue X = lookThroughRegSeq(Src, llvm::sub_lo))
+                  return X;
+              }
+            }
+            return V;
+          };
+          SDValue A = lookThroughExtractSubLo(Lo.getOperand(0));
+          SDValue B = lookThroughExtractSubLo(Lo.getOperand(1));
+          auto isWrapperGlobal = [](SDValue V) {
+            if (V.getOpcode() != W65816ISD::Wrapper) return false;
+            unsigned Op = V.getOperand(0).getOpcode();
+            return Op == ISD::TargetGlobalAddress ||
+                   Op == ISD::TargetExternalSymbol;
+          };
+          SDValue Sym, Idx;
+          if (isWrapperGlobal(A))      { Sym = A.getOperand(0); Idx = B; }
+          else if (isWrapperGlobal(B)) { Sym = B.getOperand(0); Idx = A; }
+          if (Sym && Idx.getValueType() == MVT::i16) {
+            SelectionDAG &DAG = DCI.DAG;
+            SDLoc DL(N);
+            SDValue Chain = St->getChain();
+            SDValue Val = St->getValue();
+            // STA8absX copies $a register at i16 width (M=0); the SEP
+            // wraps narrow it.  Promote i8 stored value to i16.
+            if (Val.getValueType() == MVT::i8)
+              Val = DAG.getNode(ISD::ANY_EXTEND, DL, MVT::i16, Val);
+            SDValue Glue;
+            SDValue C1 = DAG.getCopyToReg(Chain, DL, W65816::X, Idx, Glue);
+            Glue = C1.getValue(1);
+            SDValue C2 = DAG.getCopyToReg(C1, DL, W65816::A, Val, Glue);
+            Glue = C2.getValue(1);
+            SDVTList StaVTs = DAG.getVTList(MVT::Other, MVT::Glue);
+            unsigned Opc = (MemVT == MVT::i8) ? W65816::STA8absX
+                                              : W65816::STA_AbsX;
+            SDNode *Sta = DAG.getMachineNode(Opc, DL, StaVTs,
+                                             {Sym, C2, Glue});
+            return SDValue(Sta, 0);
+          }
+        }
+      }
     }
     // i8 const-addr → STA8long (timm pattern); i16 const-addr →
     // STAabs (timm pattern, DBR-relative).  Wrap as TargetConstant so
@@ -2166,6 +2379,84 @@ W65816TargetLowering::PerformDAGCombine(SDNode *N,
         return DAG.getExtLoad(Ld->getExtensionType(), DL, VT,
                               Ld->getChain(), I16Ptr, MemVT,
                               Ld->getMemOperand());
+      }
+      // Global+i16-idx fast path: Ptr is REG_SEQUENCE produced by
+      // LowerI32Bin from `(add (Wrapper sym) (zext i16 idx))`.
+      //   sub_lo = ADDC(Wrapper, idx) — operands are TargetExtractSubreg
+      //                                 wrapping each side's Wide32
+      //   sub_hi = ADDE(0, 0, carry) — ignored (idx fits in 16 bits,
+      //                                 so any carry stays in bank)
+      // Rewrite the LOAD to a CopyToReg($x, idx) + LDA_AbsX(sym)
+      // sequence.  Saves ~45 bytes / ~70 cyc vs the 24-bit [dp],Y deref.
+      // Correct under the data-bank invariant (DBR = global's bank).
+      if ((MemVT == MVT::i16 || MemVT == MVT::i8) &&
+          Ptr.getNode() && Ptr.isMachineOpcode() &&
+          Ptr.getMachineOpcode() == TargetOpcode::REG_SEQUENCE) {
+        SDValue Lo = lookThroughRegSeq(Ptr, llvm::sub_lo);
+        if (Lo && Lo.getOpcode() == ISD::ADDC) {
+          auto lookThroughExtractSubLo = [](SDValue V) -> SDValue {
+            if (V.getNode() && V.isMachineOpcode() &&
+                V.getMachineOpcode() == TargetOpcode::EXTRACT_SUBREG) {
+              SDValue Src = V.getOperand(0);
+              if (Src.isMachineOpcode() &&
+                  Src.getMachineOpcode() == TargetOpcode::REG_SEQUENCE) {
+                if (SDValue X = lookThroughRegSeq(Src, llvm::sub_lo))
+                  return X;
+              }
+            }
+            return V;
+          };
+          SDValue A = lookThroughExtractSubLo(Lo.getOperand(0));
+          SDValue B = lookThroughExtractSubLo(Lo.getOperand(1));
+          auto isWrapperGlobal = [](SDValue V) {
+            if (V.getOpcode() != W65816ISD::Wrapper) return false;
+            unsigned Op = V.getOperand(0).getOpcode();
+            return Op == ISD::TargetGlobalAddress ||
+                   Op == ISD::TargetExternalSymbol;
+          };
+          SDValue Sym, Idx;
+          if (isWrapperGlobal(A))      { Sym = A.getOperand(0); Idx = B; }
+          else if (isWrapperGlobal(B)) { Sym = B.getOperand(0); Idx = A; }
+          if (Sym && Idx.getValueType() == MVT::i16) {
+            SelectionDAG &DAG = DCI.DAG;
+            SDLoc DL(N);
+            SDValue Chain = Ld->getChain();
+            SDValue Glue;
+            SDValue NewChain = DAG.getCopyToReg(Chain, DL, W65816::X, Idx,
+                                                Glue);
+            Glue = NewChain.getValue(1);
+            SDVTList LdaVTs = DAG.getVTList(MVT::Other, MVT::Glue);
+            unsigned Opc = (MemVT == MVT::i8) ? W65816::LDA8absX
+                                              : W65816::LDA_AbsX;
+            SDNode *Lda = DAG.getMachineNode(Opc, DL, LdaVTs,
+                                             {Sym, NewChain, Glue});
+            SDValue LdaChain = SDValue(Lda, 0);
+            SDValue LdaGlue  = SDValue(Lda, 1);
+            // Read A as the original LOAD's result VT directly.  For
+            // i8 LOAD with i8 VT: read i8.  For i8 LOAD with i16 VT
+            // (zext/sext): read i16 (high byte is whatever was in $a
+            // before — wrong for zext, fine for sext, depends on the
+            // M=8 LDA behavior).  M=8 LDA only writes the low byte of
+            // $a, leaving the high byte intact.  Safe wrt liveness
+            // because we're reading $a immediately after SEP/REP
+            // around the load, but the high byte is now whatever
+            // pre-LDA value $a held — for zext we must mask it.
+            SDValue Val = DAG.getCopyFromReg(LdaChain, DL, W65816::A,
+                                             VT, LdaGlue);
+            SDValue Chain2 = Val.getValue(1);
+            if (MemVT == MVT::i8 && VT == MVT::i16) {
+              if (Ld->getExtensionType() == ISD::ZEXTLOAD) {
+                Val = DAG.getNode(ISD::AND, DL, MVT::i16, Val,
+                                  DAG.getConstant(0xFF, DL, MVT::i16));
+              } else if (Ld->getExtensionType() == ISD::SEXTLOAD) {
+                Val = DAG.getNode(ISD::SIGN_EXTEND_INREG, DL, MVT::i16,
+                                  Val, DAG.getValueType(MVT::i8));
+              }
+              // EXTLOAD: high byte don't-care, leave alone.
+            }
+            return DAG.getMergeValues({Val, Chain2}, DL);
+          }
+        }
       }
     }
     // Only the i8 const-addr path has dedicated tablegen patterns

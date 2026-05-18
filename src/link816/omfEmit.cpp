@@ -46,6 +46,7 @@ struct RelocSite {
     uint16_t patchOff;
     uint16_t offsetRef;
     uint8_t  byteCnt;
+    uint8_t  bitShift;   // 0 for offset relocs, 16 for BANK16
 };
 } // close namespace
 std::vector<RelocSite> gReloc24Sites;
@@ -110,16 +111,33 @@ static std::vector<uint8_t> emitOneSeg(const std::vector<uint8_t> &image,
                                        uint32_t org,
                                        uint16_t segNum,
                                        uint16_t kind,
-                                       const std::string &name) {
+                                       const std::string &name,
+                                       uint32_t bssSize = 0,
+                                       uint32_t bssGap = 0) {
     std::vector<uint8_t> body;
-    if (!image.empty()) {
+    // Combined image: caller's LCONST data + zero-padding to bss-start
+    // offset + bssSize zero bytes.  We embed BSS-as-zeros in the LCONST
+    // rather than relying on RESSPC zero-fill, because the GS/OS Loader's
+    // ExpressLoad fast path doesn't reliably honor RESSPC for KIND=CODE
+    // segments — writes past image.size() (= into RESSPC) were silently
+    // lost (they went to GS/OS-owned memory).  Embedding BSS as zeros
+    // forces the Loader to allocate enough memory and read it from the
+    // file.  Caller passes bssGap = bytes of padding between LCONST and
+    // BSS so BSS lands at the link-layout address (link816 page-aligns
+    // bss-start up from rodata-end).
+    std::vector<uint8_t> combined;
+    combined.reserve(image.size() + bssGap + bssSize);
+    combined.insert(combined.end(), image.begin(), image.end());
+    combined.insert(combined.end(), bssGap, 0);
+    combined.insert(combined.end(), bssSize, 0);
+    if (!combined.empty()) {
         // LCONST opcode 0xF2: takes a NUMLEN-byte count followed by N
         // literal bytes. With NUMLEN=4 (standard for v2.1), the count
         // field is 4 bytes. Verified empirically against real /SYSTEM/
         // START on GS/OS 6.0.2: every segment uses 0xF2 + 4-byte count.
         body.push_back(0xF2);                       // LCONST opcode
-        put32(body, static_cast<uint32_t>(image.size()));
-        body.insert(body.end(), image.begin(), image.end());
+        put32(body, static_cast<uint32_t>(combined.size()));
+        body.insert(body.end(), combined.begin(), combined.end());
     }
     // cRELOC opcodes (0xF5): one per IMM24 reloc site. Format per
     // Merlin32's BuildOMFFile:
@@ -135,7 +153,7 @@ static std::vector<uint8_t> emitOneSeg(const std::vector<uint8_t> &image,
     for (const auto &s : ::gReloc24Sites) {
         body.push_back(0xF5);
         body.push_back(s.byteCnt);                  // ByteCnt (2 or 3)
-        body.push_back(0);                          // BitShift
+        body.push_back(s.bitShift);                 // BitShift (0 or 16)
         put16(body, s.patchOff);                    // OffsetPatch
         put16(body, s.offsetRef);                   // OffsetReference
     }
@@ -161,7 +179,12 @@ static std::vector<uint8_t> emitOneSeg(const std::vector<uint8_t> &image,
     constexpr uint16_t DISPNAME = 44;
     const uint16_t DISPDATA = static_cast<uint16_t>(
         DISPNAME + loadName.size() + segName.size());
-    const uint32_t LENGTH   = static_cast<uint32_t>(image.size());
+    // LENGTH = in-memory segment size = LCONST data size (BSS already
+    // appended as zeros to `combined` above).  RESSPC = 0 because the
+    // BSS bytes are part of LCONST — the Loader's normal LCONST processing
+    // allocates and fills the memory.  Tried RESSPC > 0 first, but the
+    // ExpressLoad fast path doesn't honor RESSPC for CODE-KIND segments.
+    const uint32_t LENGTH   = static_cast<uint32_t>(combined.size());
     const uint32_t BYTECNT  = DISPDATA + static_cast<uint32_t>(body.size());
     const uint32_t RESSPC   = 0;
     // BANKSIZE = 0x10000 — segment fits in one 64KB bank.
@@ -296,10 +319,12 @@ static std::vector<uint8_t> emitDpStackSeg(uint32_t length, uint16_t segNum) {
 static std::vector<uint8_t> emitOMF(const std::vector<uint8_t> &image,
                                      uint32_t entryOffset,
                                      const std::string &name,
-                                     uint32_t stackSize = 0) {
+                                     uint32_t stackSize = 0,
+                                     uint32_t bssSize = 0,
+                                     uint32_t bssGap = 0) {
     if (stackSize == 0) {
         return emitOneSeg(image, entryOffset, /*org*/0, /*segNum*/1,
-                          /*kind*/0x1000, name);
+                          /*kind*/0x1000, name, bssSize, bssGap);
     }
     // DP/Stack segment ordering: Apple's `makedirect` reference utility
     // assigns the DP/Stack as SEGNUM 1 (its own object); when linked
@@ -309,7 +334,7 @@ static std::vector<uint8_t> emitOMF(const std::vector<uint8_t> &image,
     // sets DP and SP appropriately when entering our code.
     auto dpSeg   = emitDpStackSeg(stackSize, /*segNum*/1);
     auto codeSeg = emitOneSeg(image, entryOffset, /*org*/0, /*segNum*/2,
-                              /*kind*/0x1000, name);
+                              /*kind*/0x1000, name, bssSize, bssGap);
     std::vector<uint8_t> out;
     out.insert(out.end(), dpSeg.begin(), dpSeg.end());
     out.insert(out.end(), codeSeg.begin(), codeSeg.end());
@@ -356,13 +381,15 @@ static std::vector<uint8_t> emitOmfExpressLoad(
     const std::vector<uint8_t> &image,
     uint32_t entryOffset,
     const std::string &userSegName,
-    uint32_t stackSize = 0) {
+    uint32_t stackSize = 0,
+    uint32_t bssSize = 0,
+    uint32_t bssGap = 0) {
 
     // Step 1: build the user segment using KIND=0x1000 (CODE|PRIV).
     // Same KIND emitOMF uses for single-segment apps. Verified
     // Loader-launchable via the Finder smoke path.
     auto userSeg = emitOneSeg(image, entryOffset, /*org*/0, /*segNum*/2,
-                              /*kind*/0x1000, userSegName);
+                              /*kind*/0x1000, userSegName, bssSize, bssGap);
 
     // Step 2: figure out the file offsets we'll need to bake into the
     // load script. We don't know the ExpressLoad segment's total size
@@ -431,8 +458,12 @@ static std::vector<uint8_t> emitOmfExpressLoad(
     put16(elData, 2);
 
     // Header info entry for the user segment.
+    // data length = LCONST data size in the file.  emitOneSeg embeds
+    // bssGap bytes of zero padding + bssSize bytes of BSS-as-zeros in
+    // the LCONST after the caller's image, so the on-disk data is
+    // image.size() + bssGap + bssSize bytes.
     put32(elData, userDataOff);                    // data offset in file
-    put32(elData, (uint32_t)image.size());         // data length
+    put32(elData, (uint32_t)image.size() + bssGap + bssSize); // data length
     // cRELOC opcodes (if any) are emitted by emitOneSeg directly after
     // the LCONST data and before the END opcode.  Tell ExpressLoad
     // where they live so the Loader can apply them — without this the
@@ -444,7 +475,7 @@ static std::vector<uint8_t> emitOmfExpressLoad(
     } else {
         const uint32_t crelocBytesPerSite = 7;     // 0xF5 + 1+1+2+2
         const uint32_t crelocOff =
-            userDataOff + (uint32_t)image.size();
+            userDataOff + (uint32_t)image.size() + bssGap + bssSize;
         const uint32_t crelocLen =
             crelocBytesPerSite * (uint32_t)gReloc24Sites.size();
         put32(elData, crelocOff);
@@ -700,8 +731,10 @@ int main(int argc, char **argv) {
     }
 
     // Load reloc list, if provided.
-    // Sidecar v2 layout: u32 count + 12 bytes per entry
-    //   { u32 patchOff; u32 offsetRef; u8 byteCnt; u8 pad[3]; }
+    // Sidecar v3 layout: u32 count + 12 bytes per entry
+    //   { u32 patchOff; u32 offsetRef; u8 byteCnt; u8 bitShift; u8 pad[2]; }
+    // v2 used pad[3]=0 — v3 keeps the same size by repurposing pad[0] as
+    // bitShift.  v2 sidecars are read transparently (bitShift = pad[0]=0).
     if (!relocFile.empty()) {
         auto raw = readFile(relocFile);
         if (raw.size() < 4) die("--relocs file too small");
@@ -720,14 +753,18 @@ int main(int argc, char **argv) {
             uint32_t offRef   = (uint32_t)raw[off+4] | ((uint32_t)raw[off+5] << 8)
                               | ((uint32_t)raw[off+6] << 16) | ((uint32_t)raw[off+7] << 24);
             uint8_t  byteCnt  = raw[off+8];
+            uint8_t  bitShift = raw[off+9];
             if (patchOff > 0xFFFF || offRef > 0xFFFF)
                 die("reloc site out of 16-bit range — segment too large?");
             if (byteCnt != 2 && byteCnt != 3)
                 die("reloc site byteCnt=" + std::to_string(byteCnt) + " (must be 2 or 3)");
+            if (bitShift != 0 && bitShift != 16)
+                die("reloc site bitShift=" + std::to_string(bitShift) + " (must be 0 or 16)");
             RelocSite s;
             s.patchOff  = (uint16_t)patchOff;
             s.offsetRef = (uint16_t)offRef;
             s.byteCnt   = byteCnt;
+            s.bitShift  = bitShift;
             gReloc24Sites.push_back(s);
         }
     }
@@ -786,9 +823,25 @@ int main(int argc, char **argv) {
         name = (dot == std::string::npos) ? base_n : base_n.substr(0, dot);
     }
 
+    // Pull BSS info from the link816 .map.  We embed BSS as zero bytes
+    // in the LCONST data so the OMF Loader allocates and fills the
+    // memory directly (RESSPC zero-fill was unreliable via ExpressLoad
+    // for KIND=CODE segs).  link816 page-aligns __bss_start upward
+    // from rodata-end so there's typically a gap; we pad with zeros.
+    uint32_t bssSize = 0, bssStart = 0, bssGap = 0;
+    auto bssSizeIt  = syms.find("__bss_size");
+    auto bssStartIt = syms.find("__bss_start");
+    if (bssSizeIt != syms.end())  bssSize  = bssSizeIt->second;
+    if (bssStartIt != syms.end()) bssStart = bssStartIt->second;
+    if (bssStart >= base) {
+        uint32_t bssOffInImage = bssStart - base;
+        if (bssOffInImage > image.size())
+            bssGap = bssOffInImage - (uint32_t)image.size();
+    }
+
     auto blob = expressload
-        ? emitOmfExpressLoad(image, entryOff, name, stackSize)
-        : emitOMF(image, entryOff, name, stackSize);
+        ? emitOmfExpressLoad(image, entryOff, name, stackSize, bssSize, bssGap)
+        : emitOMF(image, entryOff, name, stackSize, bssSize, bssGap);
     std::ofstream f(output, std::ios::binary);
     if (!f) die("cannot open '" + output + "' for writing");
     f.write(reinterpret_cast<const char *>(blob.data()), blob.size());

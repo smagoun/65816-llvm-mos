@@ -25,6 +25,7 @@
 //===---------------------------------------------------------------------===//
 
 #include "W65816.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/InitializePasses.h"
@@ -151,7 +152,7 @@ bool W65816NarrowI32Mul::runOnFunction(Function &F) {
   };
 
   FunctionCallee Callee = getUmulhisi3(*M);
-  SmallVector<Instruction *, 8> MaybeDead;
+  SmallPtrSet<Instruction *, 8> MaybeDeadSet;
   for (BinaryOperator *BO : Worklist) {
     IRBuilder<> B(BO);
     Value *AOp = BO->getOperand(0);
@@ -162,12 +163,13 @@ bool W65816NarrowI32Mul::runOnFunction(Function &F) {
     BO->replaceAllUsesWith(Call);
     BO->eraseFromParent();
     // If the original operands were zext/sext nodes, they may now be
-    // dead.  Add them to the cleanup worklist.
-    if (auto *I = dyn_cast<Instruction>(AOp)) MaybeDead.push_back(I);
-    if (auto *I = dyn_cast<Instruction>(BOp)) MaybeDead.push_back(I);
+    // dead.  Add to a SET — `mul %x, %x` would push the same node
+    // twice, and the cleanup loop would then double-free.
+    if (auto *I = dyn_cast<Instruction>(AOp)) MaybeDeadSet.insert(I);
+    if (auto *I = dyn_cast<Instruction>(BOp)) MaybeDeadSet.insert(I);
   }
   // Cleanup: any extension that's now use-less can be deleted.
-  for (Instruction *I : MaybeDead) {
+  for (Instruction *I : MaybeDeadSet) {
     if (I->use_empty() && (isa<ZExtInst>(I) || isa<SExtInst>(I) ||
                             isa<TruncInst>(I))) {
       I->eraseFromParent();

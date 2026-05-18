@@ -148,26 +148,164 @@ servers/CI runners.
 
 ### The bank-switch idiom
 
-Bank 0 (`$00:0000-$00:FFFF`) has the I/O window at `$C000-$CFFF`
-that interferes with normal data access. The convention is to
-switch the data bank register (DBR) to bank 2 (`$02:0000`) before
-doing any data work:
+#### Background — why this is necessary
+
+The 65816 has two registers that select which bank a memory access
+goes to:
+
+- **PBR** (Program Bank Register) — selects the bank for instruction
+  fetches. Set by `jsl long_addr` and `rtl`.
+- **DBR** (Data Bank Register) — selects the bank for data accesses
+  like `lda $5000`, `sta $5000`, etc.
+
+When the IIgs boots, DBR defaults to `$00`. Bank `$00` (the same
+bank as the language card / IIe-compatibility area) contains the
+**I/O window at `$C000-$CFFF`**. Any data access to addresses in
+that range goes to the soft-switches and slot ROMs, NOT to RAM.
+This is the same I/O hole the Apple IIe has, inherited by the IIgs
+for backward compatibility.
+
+Concretely: if your DBR is `$00` and you write to address `$C100`,
+you're poking the slot-1 ROM enable register — definitely not what
+you want. Similarly, `$5000` in bank 0 is the language card area
+and may or may not be RAM depending on soft-switch state.
+
+Banks `$01`-`$DF` are full 64K RAM banks (`$E0`/`$E1` are aux/main
+shadow, `$E0`-`$FF` reserved). To do reliable data work, switch
+the DBR to any of these "normal" banks. **`$02`** is conventional
+in this codebase because:
+
+1. `$01:0000-$01:FFFF` overlaps the stack page (`$0100-$01FF` in
+   any bank ends up in the same physical RAM as bank `$00`'s
+   stack page — confusing).
+2. `$02:0000-$02:FFFF` is the first "clean" bank above the
+   special-purpose banks.
+3. The smoke-test convention is to write a result word to
+   `$02:5000` so `runInMame.sh` can read it back.
+
+If your program needs more than 64 KB of data, switch DBR to
+different banks as needed.
+
+#### What the assembly does, line by line
 
 ```c
 __attribute__((noinline)) void switchToBank2(void) {
     __asm__ volatile (
-        "sep #0x20\n"        // 8-bit accumulator
-        ".byte 0xa9,0x02\n"  // lda #2 (force as bytes — llvm-mc bug)
-        "pha\n"
-        "plb\n"              // DBR = 2
-        "rep #0x20\n"        // back to 16-bit
+        "sep #0x20\n"        // (1) Switch A to 8-bit
+        ".byte 0xa9,0x02\n"  // (2) lda #2 (8-bit immediate)
+        "pha\n"              // (3) Push A onto stack (1 byte)
+        "plb\n"              // (4) Pop into DBR (1 byte from stack)
+        "rep #0x20\n"        // (5) Restore A to 16-bit
     );
 }
 ```
 
-After `switchToBank2()`, your data lives at `$02:0000` upward.
-The `runInMame.sh` `--check 0x025000=...` address is `$02:5000`
-— accessible via a normal store in bank 2.
+1. **`sep #0x20`** — sets the `M` bit in the status register `P`.
+   `M=1` makes A behave as 8-bit (and immediate operands become
+   1 byte). We need this so the next `lda #2` pushes 1 byte
+   (matching what `plb` expects to pop). Calling-convention
+   prologues always run in M=0 (16-bit), so this `sep` is
+   required.
+
+2. **`.byte 0xa9,0x02`** — raw bytes for `lda #$02`. We hand-encode
+   because llvm-mc can't yet emit an 8-bit immediate `lda #$02`
+   that knows it's 1 byte; the assembler keeps treating it as
+   16-bit. `0xa9` is the LDA-immediate opcode; `0x02` is the
+   1-byte operand. Result: A = `$02` (8-bit).
+
+3. **`pha`** — pushes A. In M=1 mode, PHA pushes exactly 1 byte
+   (the low half of A). Stack now has `$02` on top.
+
+4. **`plb`** — pops 1 byte from the stack and stores it in DBR.
+   DBR is now `$02`. All subsequent data accesses go to bank 2.
+
+5. **`rep #0x20`** — clears the `M` bit. A returns to 16-bit mode,
+   matching the calling-convention contract for the rest of the
+   function.
+
+The DBR change persists across function returns. Once
+`switchToBank2()` returns, all data reads/writes in your program
+target bank 2 — until you switch DBR again.
+
+#### When you need it
+
+You need to switch DBR whenever you want to access data at an
+absolute address `$XXXX` and need it to land in a specific bank.
+Common cases:
+
+- **MMIO from the test harness** — `*(volatile uint16 *)0x5000 = x;`
+  Without DBR=2, this would go to bank 0's `$5000` (which is in
+  the language card area). With DBR=2, it goes to `$02:5000`
+  where `runInMame.sh --check 0x025000=...` reads from.
+- **Anything in `$C000-$CFFF`** — bank 0 has soft-switches here.
+  Bank 2 has plain RAM.
+- **Global arrays declared at link-time at fixed addresses** —
+  the linker may place them in bank 2 BSS (`--bss-base 0x020000`).
+  Your DBR must match.
+
+You DON'T need DBR=2 for:
+
+- **Local variables on the stack** — the stack is always
+  bank-relative-to-DBR-ignored; `lda $4,s` reads from the stack
+  page regardless of DBR.
+- **Direct-page accesses** — `lda $D0` reads from `$00:00D0`
+  (always bank 0). DP is anchored to bank 0.
+- **Indirect-long pointers via `[dp],y`** — these include their
+  own bank byte and ignore DBR.
+- **Function calls** — `jsl` uses PBR + a long destination
+  address. PBR is updated automatically.
+
+#### Other ways to access non-bank-0 data
+
+If you only need to write to a single non-bank-0 address, you can
+emit the store as `STA_Long` (24-bit absolute) which encodes the
+bank inline:
+
+```c
+*(volatile unsigned short *)0x025000 = 42;   // becomes sta $025000
+```
+
+The W65816 backend recognizes `const-int pointer + integer offset`
+and lowers to `sta long` if the address has a bank byte. No
+`switchToBank2()` needed.
+
+For frequent data work in a bank, switching DBR once and using
+plain `sta $5000` (2 bytes) is smaller and faster than `sta $025000`
+(4 bytes) per access.
+
+#### Caveats
+
+- **Save/restore is your problem.** `switchToBank2()` never
+  restores DBR. If your caller expected DBR=0, you've broken its
+  expectation. For long-running programs, that's usually fine
+  (you just set DBR=2 once and stay there). For toolbox calls, GS/OS
+  might assume DBR=0 — check the call's documentation.
+- **The stack is in bank 0 regardless.** Don't try to put the
+  stack elsewhere; the 65816's stack-relative addressing modes
+  ignore DBR.
+- **In M=1 mode, INTERRUPTS may behave differently.** The `sep`
+  affects A's width but not the bank-switching machinery itself.
+  Keep the sep/rep window short.
+- **PBR vs DBR** are independent. Code execution stays where it
+  was; only data accesses change.
+
+#### How `runInMame.sh --check 0x025000=...` works
+
+The check address `0x025000` is a 24-bit address: bank `$02`,
+offset `$5000`. The MAME Lua runner reads this byte (and the next
+byte if you specify a 2-byte value) directly from physical RAM,
+bypassing DBR entirely. So the convention is:
+
+1. Your program switches DBR to bank 2.
+2. Your program writes its result to `*(volatile X *)0x5000`,
+   which becomes `sta $5000` — landing in bank 2 because of DBR.
+3. MAME reads bank 2's `$5000` via the absolute 24-bit address.
+4. The runner compares to your expected value.
+
+If you forget `switchToBank2()`, your store goes to the language
+card area (bank 0's `$5000`), MAME's check reads bank 2's
+unchanged `$5000` (likely `$00` or whatever was there), and the
+test fails.
 
 ## Examples
 

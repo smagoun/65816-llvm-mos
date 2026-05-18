@@ -28,6 +28,7 @@ typedef struct {
     u16    pCount;
     u16    refNum;
     void  *pathname;
+    u16    requestAccess;
 } __GsosOpenParm;
 typedef struct {
     u16            pCount;
@@ -229,13 +230,27 @@ int puts(const char *s) {
     return 0;
 }
 
-// ---- input stubs ----
+// ---- input ----
 //
-// getchar reads from the keyboard; real input would route through
-// the IIgs Event Manager.  Returns -1 (EOF) for now.  fgetc/fgets/
-// ungetc are defined further down alongside the FILE-table-backed
-// fopen/fread/etc.
-int getchar(void) { return -1; /* EOF */ }
+// getchar polls the IIgs hardware keyboard register at $C000.  Bit 7
+// is the "key ready" strobe; bits 0..6 are the ASCII code.  Reading
+// $C010 clears the strobe so the next keypress can be detected.  This
+// blocks until a key is pressed and returns the (7-bit) ASCII value.
+// It works in any execution context (raw boot, ProDOS-16, GS/OS app)
+// because $C000 is hardware I/O, not toolbox-mediated.
+//
+// Callers wanting non-blocking input or Event Manager integration
+// should call ReadCh/GetNextEvent directly via iigs/toolbox.h.
+int getchar(void) {
+    volatile unsigned char *kbd  = (volatile unsigned char *)0xC000;
+    volatile unsigned char *strb = (volatile unsigned char *)0xC010;
+    while (((*kbd) & 0x80) == 0) {
+        // Spin until a key is ready.  No yield — single-threaded.
+    }
+    int c = (*kbd) & 0x7F;
+    (void)*strb;  // clear strobe
+    return c;
+}
 
 // ---- minimal printf ----
 
@@ -1288,7 +1303,18 @@ FILE *fopen(const char *path, const char *mode) {
     // → NULL.
     if (!__gsosAvailable()) return (FILE *)0;
     if (__buildGSString(path) < 0) return (FILE *)0;
-    __GsosOpenParm op = { 2, 0, &__gsosPathBuf };
+    // pCount=3 covers refNum + pathname + requestAccess.  GS/OS 6.0.2
+    // Open ($2010) requires requestAccess to be non-zero for any actual
+    // open; passing only pCount=2 (refNum + pathname) leaves the access
+    // word indeterminate and the Open silently fails with a "bad access"
+    // status.  requestAccess values: $0001 = read, $0002 = write,
+    // $0003 = read+write.  We pick read or read+write based on the
+    // mode string.  The remaining optional params (resourceNumber,
+    // accessMode, fileType, auxType, storageType, createDate, modDate,
+    // optionList) are left out — GS/OS treats their absence as
+    // "default values".
+    u16 access = (u16)(wantWrite ? (wantRead ? 3 : 2) : 1);
+    __GsosOpenParm op = { 3, 0, &__gsosPathBuf, access };
     if (gsosOpen(&op) != 0) return (FILE *)0;
 
     f->kind     = FILE_KIND_GSOS;

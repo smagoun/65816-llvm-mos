@@ -245,6 +245,74 @@ static bool splitMultiBranchMBBs(MachineFunction &MF,
 // when the branches were emitted by the W65816 SELECT_CC inserter or
 // by codegenprepare on an `br i1 %c, label %X, label %X` IR shape.
 // Returns true if any MI was deleted.
+// Invert a conditional branch when its taken-target equals the
+// immediately-following MBB in layout order.  Pattern:
+//
+//   MBB ends with:
+//     Bxx CondTarget
+//     BRA UncondTarget
+//   next-laid-out MBB == CondTarget
+//
+// Rewrite to (no BRA, fall through to CondTarget which is the next MBB):
+//
+//     Bxx_inverted UncondTarget
+//     <fall through to CondTarget>
+//
+// Common pattern: tight loops `beq exit ; bra loop` where the exit
+// block is placed right after the loop body.  After this, the backedge
+// becomes a single `bne loop` (3 cyc taken) instead of `beq exit + bra
+// loop` (6 cyc when looping).  sumOfSquares hits this 50× per call.
+static bool invertCondToFallThrough(MachineFunction &MF,
+                                    const TargetInstrInfo *TII) {
+  bool Changed = false;
+  auto MBBIt = MF.begin();
+  while (MBBIt != MF.end()) {
+    MachineBasicBlock &MBB = *MBBIt;
+    auto NextMBB = std::next(MBBIt);
+    ++MBBIt;
+    if (NextMBB == MF.end()) {
+      continue;
+    }
+    auto T = MBB.getFirstTerminator();
+    if (T == MBB.end()) {
+      continue;
+    }
+    unsigned CondOpc = T->getOpcode();
+    unsigned InvOpc = invertedConditional(CondOpc);
+    if (InvOpc == 0) {
+      continue;
+    }
+    if (T->getNumOperands() < 1 || !T->getOperand(0).isMBB()) {
+      continue;
+    }
+    MachineBasicBlock *CondTarget = T->getOperand(0).getMBB();
+    auto N = std::next(T);
+    if (N == MBB.end()) {
+      continue;
+    }
+    unsigned UncondOpc = N->getOpcode();
+    if (UncondOpc != W65816::BRA && UncondOpc != W65816::BRL) {
+      continue;
+    }
+    if (N->getNumOperands() < 1 || !N->getOperand(0).isMBB()) {
+      continue;
+    }
+    MachineBasicBlock *UncondTarget = N->getOperand(0).getMBB();
+    if (CondTarget != &*NextMBB) {
+      continue;
+    }
+    if (CondTarget == UncondTarget) {
+      continue;
+    }
+    T->setDesc(TII->get(InvOpc));
+    T->getOperand(0).setMBB(UncondTarget);
+    N->eraseFromParent();
+    Changed = true;
+  }
+  return Changed;
+}
+
+
 static bool dropDeadConditionalsToBRATarget(MachineFunction &MF) {
   bool Changed = false;
   for (auto &MBB : MF) {
@@ -275,6 +343,10 @@ bool W65816BranchExpand::runOnMachineFunction(MachineFunction &MF) {
   const auto &STI = MF.getSubtarget<W65816Subtarget>();
   const auto *TII = STI.getInstrInfo();
   bool AnyChanged = false;
+
+  // Step -1: invert Bxx + BRA when cond target is the next MBB.  Saves
+  // 3 cyc per backedge in tight loops (sumOfSquares 50 iters: -150 cyc).
+  AnyChanged |= invertCondToFallThrough(MF, TII);
 
   // Step 0: drop dead conditionals (Bxx X immediately followed by BRA X
   // — both edges to the same MBB).  Cheap and removes false-positive

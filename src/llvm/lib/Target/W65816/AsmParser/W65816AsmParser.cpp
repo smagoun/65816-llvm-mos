@@ -377,6 +377,16 @@ bool W65816AsmParser::parseInstruction(ParseInstructionInfo &Info,
   // If there are no operands, we're done (covers nop, rts, rtl, clc, etc.
   // and the implied-accumulator forms handled above).
   if (getLexer().is(AsmToken::EndOfStatement)) {
+    // Bare shorthand for accumulator-implied shift/rotate/inc/dec.
+    // The canonical 65816 syntax is `asl a` / `inc a`, but most
+    // assemblers accept the bare mnemonic.  Inject the A register
+    // operand so the matcher routes to the ASL_A / INA / etc. def.
+    StringRef Lower = Name.lower();
+    if (Lower == "asl" || Lower == "lsr" || Lower == "rol" ||
+        Lower == "ror" || Lower == "inc" || Lower == "dec") {
+      SMLoc EOS = getLexer().getTok().getLoc();
+      Operands.push_back(W65816Operand::createReg(W65816::A, EOS, EOS));
+    }
     Parser.Lex();
     return false;
   }

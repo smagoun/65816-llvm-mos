@@ -31,7 +31,7 @@ import re
 import sys
 from pathlib import Path
 
-ORCA_DIR = Path("/tmp/orca-headers")
+ORCA_DIR = Path("/home/scott/claude/llvm816/tools/orca-c/ORCACDefs")
 OUT_HEADER = Path("/home/scott/claude/llvm816/runtime/include/iigs/toolbox.h")
 OUT_ASM = Path("/home/scott/claude/llvm816/runtime/src/iigsToolbox.s")
 
@@ -297,6 +297,11 @@ def emit(decls):
             # Generate asm body.
             sLines.append(f"; {name}({', '.join(argTypes) or 'void'}) -> {retType}")
             sLines.append(f"; tool 0x{tool:04X}, set 0x{tool & 0xFF:02X} ({TOOLSET_NAME.get(tool & 0xFF, '?')})")
+            # One section per wrapper so link816's --gc-sections can
+            # drop the ~880 wrappers the user's demo doesn't reference.
+            # Without this the entire 45 KB toolbox.s gets linked into
+            # every binary.
+            sLines.append(f"\t.section .text.{name},\"ax\"")
             sLines.append(f"\t.globl {name}")
             sLines.append(f"{name}:")
 
@@ -310,6 +315,11 @@ def emit(decls):
             # scratch; stx scratch+2'.  void-arg functions skip this entirely
             # — emitting a phantom `pha` for arg0 corrupts the dispatcher's
             # stack frame (caught when GetTick crashed under Loader).
+            #
+            # No PBR-bank workaround here anymore: the backend now emits a
+            # proper R_W65816_BANK16 relocation on the high half of &symbol
+            # so the OMF Loader patches it with our actual placement bank
+            # at load time.  See feedback_pointer_constant_bank_zero.md.
             scratchDP = 0xE0  # libcall scratch zone
             if argInfo:
                 sLines.append(f"\t; --- stash arg0 (in A{'/X' if firstArgIs32 else ''}) ---")
@@ -323,8 +333,15 @@ def emit(decls):
                 for _ in range((retSize + 1) // 2):
                     sLines.append(f"\tpea 0")
 
-            # Push args in Pascal order (L-to-R, but each multi-byte value
-            # pushed lo-word first then hi-word per ORCA convention).
+            # Push args in Pascal order (L-to-R).  For multi-byte values
+            # the toolbox expects HIGH word first then LOW word (matches
+            # ORCA-C's PushLong macro: `pea ^addr ; pea addr`).  After
+            # the two pushes, memory at (S+1..S+4) is in little-endian
+            # long-value order (byte 0 low at lowest address) so a
+            # `pull long` / 32-bit indirect read sees the value
+            # correctly.  Earlier "lo first then hi" emission left the
+            # high word at the wrong stack offset and the toolbox saw
+            # garbage (NewHandle returned NULL for a $900-byte request).
             # Tracker: how many bytes have we pushed beyond the original
             # caller-stack so all stack-arg loads need to add (pushed) to
             # their original offset.
@@ -332,13 +349,14 @@ def emit(decls):
             # arg0 first (if any args).
             if argInfo:
                 sLines.append(f"\t; --- arg0 ---")
-                sLines.append(f"\tlda 0x{scratchDP:02X}")
-                sLines.append(f"\tpha")
-                pushedBytes += 2
                 if firstArgIs32:
+                    # HIGH word first (Long convention).
                     sLines.append(f"\tlda 0x{scratchDP + 2:02X}")
                     sLines.append(f"\tpha")
                     pushedBytes += 2
+                sLines.append(f"\tlda 0x{scratchDP:02X}")
+                sLines.append(f"\tpha")
+                pushedBytes += 2
 
             # arg1, arg2, ... — each loaded from caller stack at original
             # offset + pushedBytes.
@@ -357,10 +375,15 @@ def emit(decls):
                     pushedBytes += 2
                     stackArgOffset += 2
                 elif size == 4:
-                    # Load lo, push; load hi, push.
-                    sLines.append(f"\tlda {stackArgOffset + pushedBytes}, s")
+                    # Long: push HIGH word first, then LOW word (ORCA
+                    # PushLong convention; same fix as the arg0 Long path).
+                    # HI is at caller offset (stackArgOffset + 2); LO at
+                    # stackArgOffset.  After the HI PHA, both halves'
+                    # current stack-rel offsets shift +2.
+                    sLines.append(f"\tlda {stackArgOffset + pushedBytes + 2}, s")
                     sLines.append(f"\tpha")
                     pushedBytes += 2
+                    # LO at original offset stackArgOffset; current = +pushedBytes.
                     sLines.append(f"\tlda {stackArgOffset + pushedBytes}, s")
                     sLines.append(f"\tpha")
                     pushedBytes += 2

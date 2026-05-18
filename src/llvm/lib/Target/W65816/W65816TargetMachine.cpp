@@ -108,6 +108,7 @@ public:
   }
 
   bool addInstSelector() override;
+  void addIRPasses() override;
   void addPreRegAlloc() override;
   void addPostRegAlloc() override;
   void addPreEmitPass() override;
@@ -137,6 +138,16 @@ public:
 
 TargetPassConfig *W65816TargetMachine::createPassConfig(PassManagerBase &PM) {
   return new W65816PassConfig(*this, PM);
+}
+
+void W65816PassConfig::addIRPasses() {
+  TargetPassConfig::addIRPasses();
+  // After LSR: undo LSR's pointer-walking transform for global-array
+  // loops, where the W65816's `lda <global>, X` indexed addressing is
+  // cheaper than the 24-bit `[dp],Y` deref LSR produces.  Doesn't
+  // affect pointer-arg loops (where LSR's transform is genuinely
+  // faster) — the pass only matches `phi ptr [GlobalAddress, ...]`.
+  addPass(createW65816UnLSR());
 }
 
 void W65816PassConfig::addISelPrepare() {

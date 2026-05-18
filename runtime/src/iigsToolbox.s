@@ -14,6 +14,7 @@
 
 ; ACEInfo(Word) -> LongWord
 ; tool 0x071D, set 0x1D (ACETools)
+	.section .text.ACEInfo,"ax"
 	.globl ACEInfo
 ACEInfo:
 	; --- stash arg0 (in A) ---
@@ -32,28 +33,29 @@ ACEInfo:
 
 ; ACECompress(Handle, Long, Handle, Long, Word, Word) -> void
 ; tool 0x091D, set 0x1D (ACETools)
+	.section .text.ACECompress,"ax"
 	.globl ACECompress
 ACECompress:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Long, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (Handle, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
 	; --- arg3 (Long, 4B) ---
-	lda 24, s
+	lda 26, s
 	pha
 	lda 26, s
 	pha
@@ -69,28 +71,29 @@ ACECompress:
 
 ; ACEExpand(Handle, Long, Handle, Long, Word, Word) -> void
 ; tool 0x0A1D, set 0x1D (ACETools)
+	.section .text.ACEExpand,"ax"
 	.globl ACEExpand
 ACEExpand:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Long, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (Handle, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
 	; --- arg3 (Long, 4B) ---
-	lda 24, s
+	lda 26, s
 	pha
 	lda 26, s
 	pha
@@ -106,15 +109,16 @@ ACEExpand:
 
 ; GetACEExpState(Ptr) -> void
 ; tool 0x0D1D, set 0x1D (ACETools)
+	.section .text.GetACEExpState,"ax"
 	.globl GetACEExpState
 GetACEExpState:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0D1D
 	jsl 0xe10000
@@ -122,15 +126,16 @@ GetACEExpState:
 
 ; SetACEExpState(Ptr) -> void
 ; tool 0x0E1D, set 0x1D (ACETools)
+	.section .text.SetACEExpState,"ax"
 	.globl SetACEExpState
 SetACEExpState:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0E1D
 	jsl 0xe10000
@@ -138,15 +143,16 @@ SetACEExpState:
 
 ; AsyncADBReceive(Pointer, Word) -> void
 ; tool 0x0D09, set 0x09 (AppleDeskBus)
+	.section .text.AsyncADBReceive,"ax"
 	.globl AsyncADBReceive
 AsyncADBReceive:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -157,15 +163,16 @@ AsyncADBReceive:
 
 ; GetAbsScale(ScaleRecPtr) -> void
 ; tool 0x1309, set 0x09 (AppleDeskBus)
+	.section .text.GetAbsScale,"ax"
 	.globl GetAbsScale
 GetAbsScale:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1309
 	jsl 0xe10000
@@ -173,6 +180,7 @@ GetAbsScale:
 
 ; ReadKeyMicroData(Word, Pointer, Word) -> void
 ; tool 0x0A09, set 0x09 (AppleDeskBus)
+	.section .text.ReadKeyMicroData,"ax"
 	.globl ReadKeyMicroData
 ReadKeyMicroData:
 	; --- stash arg0 (in A) ---
@@ -181,7 +189,7 @@ ReadKeyMicroData:
 	lda 0xE0
 	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -194,18 +202,19 @@ ReadKeyMicroData:
 
 ; ReadKeyMicroMemory(Pointer, Pointer, Word) -> void
 ; tool 0x0B09, set 0x09 (AppleDeskBus)
+	.section .text.ReadKeyMicroMemory,"ax"
 	.globl ReadKeyMicroMemory
 ReadKeyMicroMemory:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -218,6 +227,7 @@ ReadKeyMicroMemory:
 
 ; SendInfo(Word, Pointer, Word) -> void
 ; tool 0x0909, set 0x09 (AppleDeskBus)
+	.section .text.SendInfo,"ax"
 	.globl SendInfo
 SendInfo:
 	; --- stash arg0 (in A) ---
@@ -226,7 +236,7 @@ SendInfo:
 	lda 0xE0
 	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -239,15 +249,16 @@ SendInfo:
 
 ; SetAbsScale(ScaleRecPtr) -> void
 ; tool 0x1209, set 0x09 (AppleDeskBus)
+	.section .text.SetAbsScale,"ax"
 	.globl SetAbsScale
 SetAbsScale:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1209
 	jsl 0xe10000
@@ -255,15 +266,16 @@ SetAbsScale:
 
 ; SRQPoll(Pointer, Word) -> void
 ; tool 0x1409, set 0x09 (AppleDeskBus)
+	.section .text.SRQPoll,"ax"
 	.globl SRQPoll
 SRQPoll:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -274,6 +286,7 @@ SRQPoll:
 
 ; SyncADBReceive(Word, Pointer, Word) -> void
 ; tool 0x0E09, set 0x09 (AppleDeskBus)
+	.section .text.SyncADBReceive,"ax"
 	.globl SyncADBReceive
 SyncADBReceive:
 	; --- stash arg0 (in A) ---
@@ -282,7 +295,7 @@ SyncADBReceive:
 	lda 0xE0
 	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -295,6 +308,7 @@ SyncADBReceive:
 
 ; CtlStartUp(Word, Word) -> void
 ; tool 0x0210, set 0x10 (ControlManager)
+	.section .text.CtlStartUp,"ax"
 	.globl CtlStartUp
 CtlStartUp:
 	; --- stash arg0 (in A) ---
@@ -311,15 +325,16 @@ CtlStartUp:
 
 ; DisposeControl(CtlRecHndl) -> void
 ; tool 0x0A10, set 0x10 (ControlManager)
+	.section .text.DisposeControl,"ax"
 	.globl DisposeControl
 DisposeControl:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0A10
 	jsl 0xe10000
@@ -327,6 +342,7 @@ DisposeControl:
 
 ; DragControl(Integer, Integer, Rect, Rect, Word, CtlRecHndl) -> void
 ; tool 0x1710, set 0x10 (ControlManager)
+	.section .text.DragControl,"ax"
 	.globl DragControl
 DragControl:
 	; --- stash arg0 (in A) ---
@@ -338,12 +354,12 @@ DragControl:
 	lda 6, s
 	pha
 	; --- arg2 (Rect, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
 	; --- arg3 (Rect, 4B) ---
-	lda 18, s
+	lda 20, s
 	pha
 	lda 20, s
 	pha
@@ -351,7 +367,7 @@ DragControl:
 	lda 26, s
 	pha
 	; --- arg5 (CtlRecHndl, 4B) ---
-	lda 30, s
+	lda 32, s
 	pha
 	lda 32, s
 	pha
@@ -361,6 +377,7 @@ DragControl:
 
 ; DragRect(VoidProcPtr, Pattern, Integer, Integer, Rect, Rect, Rect, Word) -> Point
 ; tool 0x1D10, set 0x10 (ControlManager)
+	.section .text.DragRect,"ax"
 	.globl DragRect
 DragRect:
 	; --- stash arg0 (in A/X) ---
@@ -370,12 +387,12 @@ DragRect:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pattern, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -386,17 +403,17 @@ DragRect:
 	lda 24, s
 	pha
 	; --- arg4 (Rect, 4B) ---
-	lda 28, s
+	lda 30, s
 	pha
 	lda 30, s
 	pha
 	; --- arg5 (Rect, 4B) ---
-	lda 36, s
+	lda 38, s
 	pha
 	lda 38, s
 	pha
 	; --- arg6 (Rect, 4B) ---
-	lda 44, s
+	lda 46, s
 	pha
 	lda 46, s
 	pha
@@ -411,15 +428,16 @@ DragRect:
 
 ; DrawControls(GrafPortPtr) -> void
 ; tool 0x1010, set 0x10 (ControlManager)
+	.section .text.DrawControls,"ax"
 	.globl DrawControls
 DrawControls:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1010
 	jsl 0xe10000
@@ -427,15 +445,16 @@ DrawControls:
 
 ; DrawOneCtl(CtlRecHndl) -> void
 ; tool 0x2510, set 0x10 (ControlManager)
+	.section .text.DrawOneCtl,"ax"
 	.globl DrawOneCtl
 DrawOneCtl:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2510
 	jsl 0xe10000
@@ -443,15 +462,16 @@ DrawOneCtl:
 
 ; EraseControl(CtlRecHndl) -> void
 ; tool 0x2410, set 0x10 (ControlManager)
+	.section .text.EraseControl,"ax"
 	.globl EraseControl
 EraseControl:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2410
 	jsl 0xe10000
@@ -459,6 +479,7 @@ EraseControl:
 
 ; FindControl(CtlRecHndl, Integer, Integer, GrafPortPtr) -> Word
 ; tool 0x1310, set 0x10 (ControlManager)
+	.section .text.FindControl,"ax"
 	.globl FindControl
 FindControl:
 	; --- stash arg0 (in A/X) ---
@@ -467,9 +488,9 @@ FindControl:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Integer, 2B) ---
 	lda 10, s
@@ -478,7 +499,7 @@ FindControl:
 	lda 14, s
 	pha
 	; --- arg3 (GrafPortPtr, 4B) ---
-	lda 18, s
+	lda 20, s
 	pha
 	lda 20, s
 	pha
@@ -489,6 +510,7 @@ FindControl:
 
 ; GetCtlAction(CtlRecHndl) -> LongProcPtr
 ; tool 0x2110, set 0x10 (ControlManager)
+	.section .text.GetCtlAction,"ax"
 	.globl GetCtlAction
 GetCtlAction:
 	; --- stash arg0 (in A/X) ---
@@ -498,9 +520,9 @@ GetCtlAction:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2110
 	jsl 0xe10000
@@ -510,6 +532,7 @@ GetCtlAction:
 
 ; GetCtlParams(CtlRecHndl) -> LongWord
 ; tool 0x1C10, set 0x10 (ControlManager)
+	.section .text.GetCtlParams,"ax"
 	.globl GetCtlParams
 GetCtlParams:
 	; --- stash arg0 (in A/X) ---
@@ -519,9 +542,9 @@ GetCtlParams:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1C10
 	jsl 0xe10000
@@ -531,6 +554,7 @@ GetCtlParams:
 
 ; GetCtlRefCon(CtlRecHndl) -> LongWord
 ; tool 0x2310, set 0x10 (ControlManager)
+	.section .text.GetCtlRefCon,"ax"
 	.globl GetCtlRefCon
 GetCtlRefCon:
 	; --- stash arg0 (in A/X) ---
@@ -540,9 +564,9 @@ GetCtlRefCon:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2310
 	jsl 0xe10000
@@ -552,6 +576,7 @@ GetCtlRefCon:
 
 ; GetCtlTitle(CtlRecHndl) -> Pointer
 ; tool 0x0D10, set 0x10 (ControlManager)
+	.section .text.GetCtlTitle,"ax"
 	.globl GetCtlTitle
 GetCtlTitle:
 	; --- stash arg0 (in A/X) ---
@@ -561,9 +586,9 @@ GetCtlTitle:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0D10
 	jsl 0xe10000
@@ -573,6 +598,7 @@ GetCtlTitle:
 
 ; GetCtlValue(CtlRecHndl) -> Word
 ; tool 0x1A10, set 0x10 (ControlManager)
+	.section .text.GetCtlValue,"ax"
 	.globl GetCtlValue
 GetCtlValue:
 	; --- stash arg0 (in A/X) ---
@@ -581,9 +607,9 @@ GetCtlValue:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1A10
 	jsl 0xe10000
@@ -592,6 +618,7 @@ GetCtlValue:
 
 ; GrowSize(void) -> LongWord
 ; tool 0x1E10, set 0x10 (ControlManager)
+	.section .text.GrowSize,"ax"
 	.globl GrowSize
 GrowSize:
 	; --- result space (4 bytes) ---
@@ -605,15 +632,16 @@ GrowSize:
 
 ; HideControl(CtlRecHndl) -> void
 ; tool 0x0E10, set 0x10 (ControlManager)
+	.section .text.HideControl,"ax"
 	.globl HideControl
 HideControl:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0E10
 	jsl 0xe10000
@@ -621,6 +649,7 @@ HideControl:
 
 ; HiliteControl(Word, CtlRecHndl) -> void
 ; tool 0x1110, set 0x10 (ControlManager)
+	.section .text.HiliteControl,"ax"
 	.globl HiliteControl
 HiliteControl:
 	; --- stash arg0 (in A) ---
@@ -629,7 +658,7 @@ HiliteControl:
 	lda 0xE0
 	pha
 	; --- arg1 (CtlRecHndl, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -639,15 +668,16 @@ HiliteControl:
 
 ; KillControls(GrafPortPtr) -> void
 ; tool 0x0B10, set 0x10 (ControlManager)
+	.section .text.KillControls,"ax"
 	.globl KillControls
 KillControls:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0B10
 	jsl 0xe10000
@@ -655,6 +685,7 @@ KillControls:
 
 ; MoveControl(Integer, Integer, CtlRecHndl) -> void
 ; tool 0x1610, set 0x10 (ControlManager)
+	.section .text.MoveControl,"ax"
 	.globl MoveControl
 MoveControl:
 	; --- stash arg0 (in A) ---
@@ -666,7 +697,7 @@ MoveControl:
 	lda 6, s
 	pha
 	; --- arg2 (CtlRecHndl, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -676,6 +707,7 @@ MoveControl:
 
 ; NewControl(GrafPortPtr, Rect, Pointer, Word, Word, Word, Word, LongProcPtr, Longint, Pointer) -> CtlRecHndl
 ; tool 0x0910, set 0x10 (ControlManager)
+	.section .text.NewControl,"ax"
 	.globl NewControl
 NewControl:
 	; --- stash arg0 (in A/X) ---
@@ -685,17 +717,17 @@ NewControl:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
 	; --- arg2 (Pointer, 4B) ---
-	lda 20, s
+	lda 22, s
 	pha
 	lda 22, s
 	pha
@@ -712,17 +744,17 @@ NewControl:
 	lda 40, s
 	pha
 	; --- arg7 (LongProcPtr, 4B) ---
-	lda 44, s
+	lda 46, s
 	pha
 	lda 46, s
 	pha
 	; --- arg8 (Longint, 4B) ---
-	lda 52, s
+	lda 54, s
 	pha
 	lda 54, s
 	pha
 	; --- arg9 (Pointer, 4B) ---
-	lda 60, s
+	lda 62, s
 	pha
 	lda 62, s
 	pha
@@ -734,18 +766,19 @@ NewControl:
 
 ; SetCtlAction(LongProcPtr, CtlRecHndl) -> void
 ; tool 0x2010, set 0x10 (ControlManager)
+	.section .text.SetCtlAction,"ax"
 	.globl SetCtlAction
 SetCtlAction:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (CtlRecHndl, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -755,6 +788,7 @@ SetCtlAction:
 
 ; SetCtlIcons(FontHndl) -> FontHndl
 ; tool 0x1810, set 0x10 (ControlManager)
+	.section .text.SetCtlIcons,"ax"
 	.globl SetCtlIcons
 SetCtlIcons:
 	; --- stash arg0 (in A/X) ---
@@ -764,9 +798,9 @@ SetCtlIcons:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1810
 	jsl 0xe10000
@@ -776,6 +810,7 @@ SetCtlIcons:
 
 ; SetCtlParams(Word, Word, CtlRecHndl) -> void
 ; tool 0x1B10, set 0x10 (ControlManager)
+	.section .text.SetCtlParams,"ax"
 	.globl SetCtlParams
 SetCtlParams:
 	; --- stash arg0 (in A) ---
@@ -787,7 +822,7 @@ SetCtlParams:
 	lda 6, s
 	pha
 	; --- arg2 (CtlRecHndl, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -797,18 +832,19 @@ SetCtlParams:
 
 ; SetCtlRefCon(Longint, CtlRecHndl) -> void
 ; tool 0x2210, set 0x10 (ControlManager)
+	.section .text.SetCtlRefCon,"ax"
 	.globl SetCtlRefCon
 SetCtlRefCon:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (CtlRecHndl, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -818,18 +854,19 @@ SetCtlRefCon:
 
 ; SetCtlTitle(Pointer, Handle) -> void
 ; tool 0x0C10, set 0x10 (ControlManager)
+	.section .text.SetCtlTitle,"ax"
 	.globl SetCtlTitle
 SetCtlTitle:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Handle, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -839,6 +876,7 @@ SetCtlTitle:
 
 ; SetCtlValue(Word, CtlRecHndl) -> void
 ; tool 0x1910, set 0x10 (ControlManager)
+	.section .text.SetCtlValue,"ax"
 	.globl SetCtlValue
 SetCtlValue:
 	; --- stash arg0 (in A) ---
@@ -847,7 +885,7 @@ SetCtlValue:
 	lda 0xE0
 	pha
 	; --- arg1 (CtlRecHndl, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -857,15 +895,16 @@ SetCtlValue:
 
 ; ShowControl(CtlRecHndl) -> void
 ; tool 0x0F10, set 0x10 (ControlManager)
+	.section .text.ShowControl,"ax"
 	.globl ShowControl
 ShowControl:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0F10
 	jsl 0xe10000
@@ -873,6 +912,7 @@ ShowControl:
 
 ; TestControl(Integer, Integer, CtlRecHndl) -> Word
 ; tool 0x1410, set 0x10 (ControlManager)
+	.section .text.TestControl,"ax"
 	.globl TestControl
 TestControl:
 	; --- stash arg0 (in A) ---
@@ -886,7 +926,7 @@ TestControl:
 	lda 8, s
 	pha
 	; --- arg2 (CtlRecHndl, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -897,6 +937,7 @@ TestControl:
 
 ; TrackControl(Integer, Integer, LongProcPtr, CtlRecHndl) -> Word
 ; tool 0x1510, set 0x10 (ControlManager)
+	.section .text.TrackControl,"ax"
 	.globl TrackControl
 TrackControl:
 	; --- stash arg0 (in A) ---
@@ -910,12 +951,12 @@ TrackControl:
 	lda 8, s
 	pha
 	; --- arg2 (LongProcPtr, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
 	; --- arg3 (CtlRecHndl, 4B) ---
-	lda 20, s
+	lda 22, s
 	pha
 	lda 22, s
 	pha
@@ -926,6 +967,7 @@ TrackControl:
 
 ; CallCtlDefProc(CtlRecHndl, Word, Long) -> LongWord
 ; tool 0x2C10, set 0x10 (ControlManager)
+	.section .text.CallCtlDefProc,"ax"
 	.globl CallCtlDefProc
 CallCtlDefProc:
 	; --- stash arg0 (in A/X) ---
@@ -935,15 +977,15 @@ CallCtlDefProc:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 12, s
 	pha
 	; --- arg2 (Long, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -955,6 +997,7 @@ CallCtlDefProc:
 
 ; CMLoadResource(Word, Long) -> Handle
 ; tool 0x3210, set 0x10 (ControlManager)
+	.section .text.CMLoadResource,"ax"
 	.globl CMLoadResource
 CMLoadResource:
 	; --- stash arg0 (in A) ---
@@ -966,7 +1009,7 @@ CMLoadResource:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -978,6 +1021,7 @@ CMLoadResource:
 
 ; CMReleaseResource(Word, Long) -> void
 ; tool 0x3310, set 0x10 (ControlManager)
+	.section .text.CMReleaseResource,"ax"
 	.globl CMReleaseResource
 CMReleaseResource:
 	; --- stash arg0 (in A) ---
@@ -986,7 +1030,7 @@ CMReleaseResource:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -996,6 +1040,7 @@ CMReleaseResource:
 
 ; FindTargetCtl(void) -> CtlRecHndl
 ; tool 0x2610, set 0x10 (ControlManager)
+	.section .text.FindTargetCtl,"ax"
 	.globl FindTargetCtl
 FindTargetCtl:
 	; --- result space (4 bytes) ---
@@ -1009,6 +1054,7 @@ FindTargetCtl:
 
 ; GetCtlHandleFromID(WindowPtr, Long) -> CtlRecHndl
 ; tool 0x3010, set 0x10 (ControlManager)
+	.section .text.GetCtlHandleFromID,"ax"
 	.globl GetCtlHandleFromID
 GetCtlHandleFromID:
 	; --- stash arg0 (in A/X) ---
@@ -1018,12 +1064,12 @@ GetCtlHandleFromID:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Long, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -1035,6 +1081,7 @@ GetCtlHandleFromID:
 
 ; GetCtlID(CtlRecHndl) -> LongWord
 ; tool 0x2A10, set 0x10 (ControlManager)
+	.section .text.GetCtlID,"ax"
 	.globl GetCtlID
 GetCtlID:
 	; --- stash arg0 (in A/X) ---
@@ -1044,9 +1091,9 @@ GetCtlID:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2A10
 	jsl 0xe10000
@@ -1056,6 +1103,7 @@ GetCtlID:
 
 ; GetCtlMoreFlags(CtlRecHndl) -> Word
 ; tool 0x2E10, set 0x10 (ControlManager)
+	.section .text.GetCtlMoreFlags,"ax"
 	.globl GetCtlMoreFlags
 GetCtlMoreFlags:
 	; --- stash arg0 (in A/X) ---
@@ -1064,9 +1112,9 @@ GetCtlMoreFlags:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2E10
 	jsl 0xe10000
@@ -1075,6 +1123,7 @@ GetCtlMoreFlags:
 
 ; GetCtlParamPtr(void) -> Pointer
 ; tool 0x3510, set 0x10 (ControlManager)
+	.section .text.GetCtlParamPtr,"ax"
 	.globl GetCtlParamPtr
 GetCtlParamPtr:
 	; --- result space (4 bytes) ---
@@ -1088,15 +1137,16 @@ GetCtlParamPtr:
 
 ; InvalCtls(WindowPtr) -> void
 ; tool 0x3710, set 0x10 (ControlManager)
+	.section .text.InvalCtls,"ax"
 	.globl InvalCtls
 InvalCtls:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x3710
 	jsl 0xe10000
@@ -1104,6 +1154,7 @@ InvalCtls:
 
 ; MakeNextCtlTarget(void) -> CtlRecHndl
 ; tool 0x2710, set 0x10 (ControlManager)
+	.section .text.MakeNextCtlTarget,"ax"
 	.globl MakeNextCtlTarget
 MakeNextCtlTarget:
 	; --- result space (4 bytes) ---
@@ -1117,15 +1168,16 @@ MakeNextCtlTarget:
 
 ; MakeThisCtlTarget(CtlRecHndl) -> void
 ; tool 0x2810, set 0x10 (ControlManager)
+	.section .text.MakeThisCtlTarget,"ax"
 	.globl MakeThisCtlTarget
 MakeThisCtlTarget:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2810
 	jsl 0xe10000
@@ -1133,6 +1185,7 @@ MakeThisCtlTarget:
 
 ; NewControl2(WindowPtr, Word, Ref) -> CtlRecHndl
 ; tool 0x3110, set 0x10 (ControlManager)
+	.section .text.NewControl2,"ax"
 	.globl NewControl2
 NewControl2:
 	; --- stash arg0 (in A/X) ---
@@ -1142,15 +1195,15 @@ NewControl2:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 12, s
 	pha
 	; --- arg2 (Ref, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -1162,6 +1215,7 @@ NewControl2:
 
 ; NotifyControls(Word, Word, Long, WindowPtr) -> void
 ; tool 0x2D10, set 0x10 (ControlManager)
+	.section .text.NotifyControls,"ax"
 	.globl NotifyControls
 NotifyControls:
 	; --- stash arg0 (in A) ---
@@ -1173,12 +1227,12 @@ NotifyControls:
 	lda 6, s
 	pha
 	; --- arg2 (Long, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
 	; --- arg3 (WindowPtr, 4B) ---
-	lda 18, s
+	lda 20, s
 	pha
 	lda 20, s
 	pha
@@ -1188,6 +1242,7 @@ NotifyControls:
 
 ; NotifyCtls(Word, Word, Long, WindowPtr) -> void
 ; tool 0x2D10, set 0x10 (ControlManager)
+	.section .text.NotifyCtls,"ax"
 	.globl NotifyCtls
 NotifyCtls:
 	; --- stash arg0 (in A) ---
@@ -1199,12 +1254,12 @@ NotifyCtls:
 	lda 6, s
 	pha
 	; --- arg2 (Long, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
 	; --- arg3 (WindowPtr, 4B) ---
-	lda 18, s
+	lda 20, s
 	pha
 	lda 20, s
 	pha
@@ -1214,6 +1269,7 @@ NotifyCtls:
 
 ; SendEventToCtl(Boolean, WindowPtr, EventRecordPtr) -> Boolean
 ; tool 0x2910, set 0x10 (ControlManager)
+	.section .text.SendEventToCtl,"ax"
 	.globl SendEventToCtl
 SendEventToCtl:
 	; --- stash arg0 (in A) ---
@@ -1224,12 +1280,12 @@ SendEventToCtl:
 	lda 0xE0
 	pha
 	; --- arg1 (WindowPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (EventRecordPtr, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -1240,18 +1296,19 @@ SendEventToCtl:
 
 ; SetCtlID(Long, CtlRecHndl) -> void
 ; tool 0x2B10, set 0x10 (ControlManager)
+	.section .text.SetCtlID,"ax"
 	.globl SetCtlID
 SetCtlID:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (CtlRecHndl, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -1261,6 +1318,7 @@ SetCtlID:
 
 ; SetCtlMoreFlags(Word, CtlRecHndl) -> void
 ; tool 0x2F10, set 0x10 (ControlManager)
+	.section .text.SetCtlMoreFlags,"ax"
 	.globl SetCtlMoreFlags
 SetCtlMoreFlags:
 	; --- stash arg0 (in A) ---
@@ -1269,7 +1327,7 @@ SetCtlMoreFlags:
 	lda 0xE0
 	pha
 	; --- arg1 (CtlRecHndl, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -1279,15 +1337,16 @@ SetCtlMoreFlags:
 
 ; SetCtlParamPtr(Pointer) -> void
 ; tool 0x3410, set 0x10 (ControlManager)
+	.section .text.SetCtlParamPtr,"ax"
 	.globl SetCtlParamPtr
 SetCtlParamPtr:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x3410
 	jsl 0xe10000
@@ -1295,6 +1354,7 @@ SetCtlParamPtr:
 
 ; FindRadioButton(WindowPtr, Word) -> Word
 ; tool 0x3910, set 0x10 (ControlManager)
+	.section .text.FindRadioButton,"ax"
 	.globl FindRadioButton
 FindRadioButton:
 	; --- stash arg0 (in A/X) ---
@@ -1303,9 +1363,9 @@ FindRadioButton:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 10, s
@@ -1317,23 +1377,24 @@ FindRadioButton:
 
 ; GetLETextByID(WindowPtr, Long, StringPtr) -> void
 ; tool 0x3B10, set 0x10 (ControlManager)
+	.section .text.GetLETextByID,"ax"
 	.globl GetLETextByID
 GetLETextByID:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Long, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (StringPtr, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -1343,23 +1404,24 @@ GetLETextByID:
 
 ; SetLETextByID(WindowPtr, Long, StringPtr) -> void
 ; tool 0x3A10, set 0x10 (ControlManager)
+	.section .text.SetLETextByID,"ax"
 	.globl SetLETextByID
 SetLETextByID:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Long, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (StringPtr, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -1369,6 +1431,7 @@ SetLETextByID:
 
 ; SetCtlValueByID(Word, GrafPortPtr, Long) -> void
 ; tool 0x3C10, set 0x10 (ControlManager)
+	.section .text.SetCtlValueByID,"ax"
 	.globl SetCtlValueByID
 SetCtlValueByID:
 	; --- stash arg0 (in A) ---
@@ -1377,12 +1440,12 @@ SetCtlValueByID:
 	lda 0xE0
 	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
 	; --- arg2 (Long, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -1392,6 +1455,7 @@ SetCtlValueByID:
 
 ; GetCtlValueByID(GrafPortPtr, Long) -> Word
 ; tool 0x3D10, set 0x10 (ControlManager)
+	.section .text.GetCtlValueByID,"ax"
 	.globl GetCtlValueByID
 GetCtlValueByID:
 	; --- stash arg0 (in A/X) ---
@@ -1400,12 +1464,12 @@ GetCtlValueByID:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Long, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -1416,18 +1480,19 @@ GetCtlValueByID:
 
 ; InvalOneCtlByID(GrafPortPtr, Long) -> void
 ; tool 0x3E10, set 0x10 (ControlManager)
+	.section .text.InvalOneCtlByID,"ax"
 	.globl InvalOneCtlByID
 InvalOneCtlByID:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Long, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -1437,6 +1502,7 @@ InvalOneCtlByID:
 
 ; HiliteCtlByID(Word, GrafPortPtr, Long) -> void
 ; tool 0x3F10, set 0x10 (ControlManager)
+	.section .text.HiliteCtlByID,"ax"
 	.globl HiliteCtlByID
 HiliteCtlByID:
 	; --- stash arg0 (in A) ---
@@ -1445,12 +1511,12 @@ HiliteCtlByID:
 	lda 0xE0
 	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
 	; --- arg2 (Long, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -1460,15 +1526,16 @@ HiliteCtlByID:
 
 ; CloseNDAbyWinPtr(GrafPortPtr) -> void
 ; tool 0x1C05, set 0x05 (DeskManager)
+	.section .text.CloseNDAbyWinPtr,"ax"
 	.globl CloseNDAbyWinPtr
 CloseNDAbyWinPtr:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1C05
 	jsl 0xe10000
@@ -1476,15 +1543,16 @@ CloseNDAbyWinPtr:
 
 ; CloseNDAByWinPtr(GrafPortPtr) -> void
 ; tool 0x1C05, set 0x05 (DeskManager)
+	.section .text.CloseNDAByWinPtr,"ax"
 	.globl CloseNDAByWinPtr
 CloseNDAByWinPtr:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1C05
 	jsl 0xe10000
@@ -1492,6 +1560,7 @@ CloseNDAByWinPtr:
 
 ; GetDAStrPtr(void) -> Pointer
 ; tool 0x1405, set 0x05 (DeskManager)
+	.section .text.GetDAStrPtr,"ax"
 	.globl GetDAStrPtr
 GetDAStrPtr:
 	; --- result space (4 bytes) ---
@@ -1505,15 +1574,16 @@ GetDAStrPtr:
 
 ; InstallCDA(Handle) -> void
 ; tool 0x0F05, set 0x05 (DeskManager)
+	.section .text.InstallCDA,"ax"
 	.globl InstallCDA
 InstallCDA:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0F05
 	jsl 0xe10000
@@ -1521,15 +1591,16 @@ InstallCDA:
 
 ; InstallNDA(Handle) -> void
 ; tool 0x0E05, set 0x05 (DeskManager)
+	.section .text.InstallNDA,"ax"
 	.globl InstallNDA
 InstallNDA:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0E05
 	jsl 0xe10000
@@ -1537,18 +1608,19 @@ InstallNDA:
 
 ; SetDAStrPtr(Handle, Pointer) -> void
 ; tool 0x1305, set 0x05 (DeskManager)
+	.section .text.SetDAStrPtr,"ax"
 	.globl SetDAStrPtr
 SetDAStrPtr:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -1558,18 +1630,19 @@ SetDAStrPtr:
 
 ; SystemClick(EventRecordPtr, GrafPortPtr, Word) -> void
 ; tool 0x1705, set 0x05 (DeskManager)
+	.section .text.SystemClick,"ax"
 	.globl SystemClick
 SystemClick:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -1582,6 +1655,7 @@ SystemClick:
 
 ; SystemEvent(Word, Long, Long, Point, Word) -> Boolean
 ; tool 0x1A05, set 0x05 (DeskManager)
+	.section .text.SystemEvent,"ax"
 	.globl SystemEvent
 SystemEvent:
 	; --- stash arg0 (in A) ---
@@ -1592,17 +1666,17 @@ SystemEvent:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (Long, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
 	; --- arg3 (Point, 4B) ---
-	lda 24, s
+	lda 26, s
 	pha
 	lda 26, s
 	pha
@@ -1616,15 +1690,16 @@ SystemEvent:
 
 ; AddToRunQ(Pointer) -> void
 ; tool 0x1F05, set 0x05 (DeskManager)
+	.section .text.AddToRunQ,"ax"
 	.globl AddToRunQ
 AddToRunQ:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1F05
 	jsl 0xe10000
@@ -1632,15 +1707,16 @@ AddToRunQ:
 
 ; RemoveCDA(Handle) -> void
 ; tool 0x2105, set 0x05 (DeskManager)
+	.section .text.RemoveCDA,"ax"
 	.globl RemoveCDA
 RemoveCDA:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2105
 	jsl 0xe10000
@@ -1648,15 +1724,16 @@ RemoveCDA:
 
 ; RemoveFromRunQ(Pointer) -> void
 ; tool 0x2005, set 0x05 (DeskManager)
+	.section .text.RemoveFromRunQ,"ax"
 	.globl RemoveFromRunQ
 RemoveFromRunQ:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2005
 	jsl 0xe10000
@@ -1664,15 +1741,16 @@ RemoveFromRunQ:
 
 ; RemoveNDA(Handle) -> void
 ; tool 0x2205, set 0x05 (DeskManager)
+	.section .text.RemoveNDA,"ax"
 	.globl RemoveNDA
 RemoveNDA:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2205
 	jsl 0xe10000
@@ -1680,6 +1758,7 @@ RemoveNDA:
 
 ; CallDeskAcc(Word, Long, Word, Long) -> Word
 ; tool 0x2405, set 0x05 (DeskManager)
+	.section .text.CallDeskAcc,"ax"
 	.globl CallDeskAcc
 CallDeskAcc:
 	; --- stash arg0 (in A) ---
@@ -1690,7 +1769,7 @@ CallDeskAcc:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -1698,7 +1777,7 @@ CallDeskAcc:
 	lda 16, s
 	pha
 	; --- arg3 (Long, 4B) ---
-	lda 20, s
+	lda 22, s
 	pha
 	lda 22, s
 	pha
@@ -1709,6 +1788,7 @@ CallDeskAcc:
 
 ; GetDeskAccInfo(Word, Long, Word, Ptr) -> void
 ; tool 0x2305, set 0x05 (DeskManager)
+	.section .text.GetDeskAccInfo,"ax"
 	.globl GetDeskAccInfo
 GetDeskAccInfo:
 	; --- stash arg0 (in A) ---
@@ -1717,7 +1797,7 @@ GetDeskAccInfo:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -1725,7 +1805,7 @@ GetDeskAccInfo:
 	lda 14, s
 	pha
 	; --- arg3 (Ptr, 4B) ---
-	lda 18, s
+	lda 20, s
 	pha
 	lda 20, s
 	pha
@@ -1735,6 +1815,7 @@ GetDeskAccInfo:
 
 ; GetDeskGlobal(Word) -> LongWord
 ; tool 0x2505, set 0x05 (DeskManager)
+	.section .text.GetDeskGlobal,"ax"
 	.globl GetDeskGlobal
 GetDeskGlobal:
 	; --- stash arg0 (in A) ---
@@ -1753,6 +1834,7 @@ GetDeskGlobal:
 
 ; Alert(AlertTempPtr, WordProcPtr) -> Word
 ; tool 0x1715, set 0x15 (DialogManager)
+	.section .text.Alert,"ax"
 	.globl Alert
 Alert:
 	; --- stash arg0 (in A/X) ---
@@ -1761,12 +1843,12 @@ Alert:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (WordProcPtr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -1777,6 +1859,7 @@ Alert:
 
 ; CautionAlert(AlertTempPtr, WordProcPtr) -> Word
 ; tool 0x1A15, set 0x15 (DialogManager)
+	.section .text.CautionAlert,"ax"
 	.globl CautionAlert
 CautionAlert:
 	; --- stash arg0 (in A/X) ---
@@ -1785,12 +1868,12 @@ CautionAlert:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (WordProcPtr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -1801,15 +1884,16 @@ CautionAlert:
 
 ; CloseDialog(GrafPortPtr) -> void
 ; tool 0x0C15, set 0x15 (DialogManager)
+	.section .text.CloseDialog,"ax"
 	.globl CloseDialog
 CloseDialog:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0C15
 	jsl 0xe10000
@@ -1817,6 +1901,7 @@ CloseDialog:
 
 ; DefaultFilter(GrafPortPtr, EventRecordPtr, Word) -> Boolean
 ; tool 0x3615, set 0x15 (DialogManager)
+	.section .text.DefaultFilter,"ax"
 	.globl DefaultFilter
 DefaultFilter:
 	; --- stash arg0 (in A/X) ---
@@ -1825,12 +1910,12 @@ DefaultFilter:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (EventRecordPtr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -1844,6 +1929,7 @@ DefaultFilter:
 
 ; DialogSelect(EventRecordPtr, GrafPortPtr, Word) -> Boolean
 ; tool 0x1115, set 0x15 (DialogManager)
+	.section .text.DialogSelect,"ax"
 	.globl DialogSelect
 DialogSelect:
 	; --- stash arg0 (in A/X) ---
@@ -1852,12 +1938,12 @@ DialogSelect:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -1871,15 +1957,16 @@ DialogSelect:
 
 ; DisableDItem(GrafPortPtr, Word) -> void
 ; tool 0x3915, set 0x15 (DialogManager)
+	.section .text.DisableDItem,"ax"
 	.globl DisableDItem
 DisableDItem:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -1890,15 +1977,16 @@ DisableDItem:
 
 ; DlgCopy(GrafPortPtr) -> void
 ; tool 0x1315, set 0x15 (DialogManager)
+	.section .text.DlgCopy,"ax"
 	.globl DlgCopy
 DlgCopy:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1315
 	jsl 0xe10000
@@ -1906,15 +1994,16 @@ DlgCopy:
 
 ; DlgCut(GrafPortPtr) -> void
 ; tool 0x1215, set 0x15 (DialogManager)
+	.section .text.DlgCut,"ax"
 	.globl DlgCut
 DlgCut:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1215
 	jsl 0xe10000
@@ -1922,15 +2011,16 @@ DlgCut:
 
 ; DlgDelete(GrafPortPtr) -> void
 ; tool 0x1515, set 0x15 (DialogManager)
+	.section .text.DlgDelete,"ax"
 	.globl DlgDelete
 DlgDelete:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1515
 	jsl 0xe10000
@@ -1938,15 +2028,16 @@ DlgDelete:
 
 ; DlgPaste(GrafPortPtr) -> void
 ; tool 0x1415, set 0x15 (DialogManager)
+	.section .text.DlgPaste,"ax"
 	.globl DlgPaste
 DlgPaste:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1415
 	jsl 0xe10000
@@ -1954,15 +2045,16 @@ DlgPaste:
 
 ; DrawDialog(GrafPortPtr) -> void
 ; tool 0x1615, set 0x15 (DialogManager)
+	.section .text.DrawDialog,"ax"
 	.globl DrawDialog
 DrawDialog:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1615
 	jsl 0xe10000
@@ -1970,15 +2062,16 @@ DrawDialog:
 
 ; EnableDItem(GrafPortPtr, Word) -> void
 ; tool 0x3A15, set 0x15 (DialogManager)
+	.section .text.EnableDItem,"ax"
 	.globl EnableDItem
 EnableDItem:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -1989,15 +2082,16 @@ EnableDItem:
 
 ; ErrorSound(VoidProcPtr) -> void
 ; tool 0x0915, set 0x15 (DialogManager)
+	.section .text.ErrorSound,"ax"
 	.globl ErrorSound
 ErrorSound:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0915
 	jsl 0xe10000
@@ -2005,6 +2099,7 @@ ErrorSound:
 
 ; FindDItem(GrafPortPtr, Point) -> Word
 ; tool 0x2415, set 0x15 (DialogManager)
+	.section .text.FindDItem,"ax"
 	.globl FindDItem
 FindDItem:
 	; --- stash arg0 (in A/X) ---
@@ -2013,12 +2108,12 @@ FindDItem:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Point, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -2029,6 +2124,7 @@ FindDItem:
 
 ; GetControlDItem(GrafPortPtr, Word) -> CtlRecHndl
 ; tool 0x1E15, set 0x15 (DialogManager)
+	.section .text.GetControlDItem,"ax"
 	.globl GetControlDItem
 GetControlDItem:
 	; --- stash arg0 (in A/X) ---
@@ -2038,9 +2134,9 @@ GetControlDItem:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 12, s
@@ -2053,6 +2149,7 @@ GetControlDItem:
 
 ; GetDefButton(GrafPortPtr) -> Word
 ; tool 0x3715, set 0x15 (DialogManager)
+	.section .text.GetDefButton,"ax"
 	.globl GetDefButton
 GetDefButton:
 	; --- stash arg0 (in A/X) ---
@@ -2061,9 +2158,9 @@ GetDefButton:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x3715
 	jsl 0xe10000
@@ -2072,21 +2169,22 @@ GetDefButton:
 
 ; GetDItemBox(GrafPortPtr, Word, Rect) -> void
 ; tool 0x2815, set 0x15 (DialogManager)
+	.section .text.GetDItemBox,"ax"
 	.globl GetDItemBox
 GetDItemBox:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
 	pha
 	; --- arg2 (Rect, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -2096,6 +2194,7 @@ GetDItemBox:
 
 ; GetDItemType(GrafPortPtr, Word) -> Word
 ; tool 0x2615, set 0x15 (DialogManager)
+	.section .text.GetDItemType,"ax"
 	.globl GetDItemType
 GetDItemType:
 	; --- stash arg0 (in A/X) ---
@@ -2104,9 +2203,9 @@ GetDItemType:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 10, s
@@ -2118,6 +2217,7 @@ GetDItemType:
 
 ; GetDItemValue(GrafPortPtr, Word) -> Word
 ; tool 0x2E15, set 0x15 (DialogManager)
+	.section .text.GetDItemValue,"ax"
 	.globl GetDItemValue
 GetDItemValue:
 	; --- stash arg0 (in A/X) ---
@@ -2126,9 +2226,9 @@ GetDItemValue:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 10, s
@@ -2140,6 +2240,7 @@ GetDItemValue:
 
 ; GetFirstDItem(GrafPortPtr) -> Word
 ; tool 0x2A15, set 0x15 (DialogManager)
+	.section .text.GetFirstDItem,"ax"
 	.globl GetFirstDItem
 GetFirstDItem:
 	; --- stash arg0 (in A/X) ---
@@ -2148,9 +2249,9 @@ GetFirstDItem:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2A15
 	jsl 0xe10000
@@ -2159,21 +2260,22 @@ GetFirstDItem:
 
 ; GetIText(GrafPortPtr, Word, Pointer) -> void
 ; tool 0x1F15, set 0x15 (DialogManager)
+	.section .text.GetIText,"ax"
 	.globl GetIText
 GetIText:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
 	pha
 	; --- arg2 (Pointer, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -2183,18 +2285,19 @@ GetIText:
 
 ; GetNewDItem(GrafPortPtr, ItemTempPtr) -> void
 ; tool 0x3315, set 0x15 (DialogManager)
+	.section .text.GetNewDItem,"ax"
 	.globl GetNewDItem
 GetNewDItem:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (ItemTempPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -2204,6 +2307,7 @@ GetNewDItem:
 
 ; GetNewModalDialog(DlgTempPtr) -> DialogPtr
 ; tool 0x3215, set 0x15 (DialogManager)
+	.section .text.GetNewModalDialog,"ax"
 	.globl GetNewModalDialog
 GetNewModalDialog:
 	; --- stash arg0 (in A/X) ---
@@ -2213,9 +2317,9 @@ GetNewModalDialog:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x3215
 	jsl 0xe10000
@@ -2225,6 +2329,7 @@ GetNewModalDialog:
 
 ; GetNextDItem(GrafPortPtr, Word) -> Word
 ; tool 0x2B15, set 0x15 (DialogManager)
+	.section .text.GetNextDItem,"ax"
 	.globl GetNextDItem
 GetNextDItem:
 	; --- stash arg0 (in A/X) ---
@@ -2233,9 +2338,9 @@ GetNextDItem:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 10, s
@@ -2247,15 +2352,16 @@ GetNextDItem:
 
 ; HideDItem(GrafPortPtr, Word) -> void
 ; tool 0x2215, set 0x15 (DialogManager)
+	.section .text.HideDItem,"ax"
 	.globl HideDItem
 HideDItem:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -2266,6 +2372,7 @@ HideDItem:
 
 ; IsDialogEvent(EventRecordPtr) -> Boolean
 ; tool 0x1015, set 0x15 (DialogManager)
+	.section .text.IsDialogEvent,"ax"
 	.globl IsDialogEvent
 IsDialogEvent:
 	; --- stash arg0 (in A/X) ---
@@ -2274,9 +2381,9 @@ IsDialogEvent:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1015
 	jsl 0xe10000
@@ -2285,6 +2392,7 @@ IsDialogEvent:
 
 ; ModalDialog(WordProcPtr) -> Word
 ; tool 0x0F15, set 0x15 (DialogManager)
+	.section .text.ModalDialog,"ax"
 	.globl ModalDialog
 ModalDialog:
 	; --- stash arg0 (in A/X) ---
@@ -2293,9 +2401,9 @@ ModalDialog:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0F15
 	jsl 0xe10000
@@ -2304,6 +2412,7 @@ ModalDialog:
 
 ; ModalDialog2(WordProcPtr) -> LongWord
 ; tool 0x2C15, set 0x15 (DialogManager)
+	.section .text.ModalDialog2,"ax"
 	.globl ModalDialog2
 ModalDialog2:
 	; --- stash arg0 (in A/X) ---
@@ -2313,9 +2422,9 @@ ModalDialog2:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2C15
 	jsl 0xe10000
@@ -2325,21 +2434,22 @@ ModalDialog2:
 
 ; NewDItem(GrafPortPtr, Word, Rect, Word, Pointer, Word, Word, Pointer) -> void
 ; tool 0x0D15, set 0x15 (DialogManager)
+	.section .text.NewDItem,"ax"
 	.globl NewDItem
 NewDItem:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
 	pha
 	; --- arg2 (Rect, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -2347,7 +2457,7 @@ NewDItem:
 	lda 20, s
 	pha
 	; --- arg4 (Pointer, 4B) ---
-	lda 24, s
+	lda 26, s
 	pha
 	lda 26, s
 	pha
@@ -2358,7 +2468,7 @@ NewDItem:
 	lda 36, s
 	pha
 	; --- arg7 (Pointer, 4B) ---
-	lda 40, s
+	lda 42, s
 	pha
 	lda 42, s
 	pha
@@ -2368,6 +2478,7 @@ NewDItem:
 
 ; NewModalDialog(Rect, Boolean, LongWord) -> DialogPtr
 ; tool 0x0A15, set 0x15 (DialogManager)
+	.section .text.NewModalDialog,"ax"
 	.globl NewModalDialog
 NewModalDialog:
 	; --- stash arg0 (in A/X) ---
@@ -2377,15 +2488,15 @@ NewModalDialog:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Boolean, 2B) ---
 	lda 12, s
 	pha
 	; --- arg2 (LongWord, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -2397,6 +2508,7 @@ NewModalDialog:
 
 ; NewModelessDialog(Rect, Pointer, GrafPortPtr, Word, LongWord, Rect) -> DialogPtr
 ; tool 0x0B15, set 0x15 (DialogManager)
+	.section .text.NewModelessDialog,"ax"
 	.globl NewModelessDialog
 NewModelessDialog:
 	; --- stash arg0 (in A/X) ---
@@ -2406,17 +2518,17 @@ NewModelessDialog:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
 	; --- arg2 (GrafPortPtr, 4B) ---
-	lda 20, s
+	lda 22, s
 	pha
 	lda 22, s
 	pha
@@ -2424,12 +2536,12 @@ NewModelessDialog:
 	lda 28, s
 	pha
 	; --- arg4 (LongWord, 4B) ---
-	lda 32, s
+	lda 34, s
 	pha
 	lda 34, s
 	pha
 	; --- arg5 (Rect, 4B) ---
-	lda 40, s
+	lda 42, s
 	pha
 	lda 42, s
 	pha
@@ -2441,6 +2553,7 @@ NewModelessDialog:
 
 ; NoteAlert(AlertTempPtr, WordProcPtr) -> Word
 ; tool 0x1915, set 0x15 (DialogManager)
+	.section .text.NoteAlert,"ax"
 	.globl NoteAlert
 NoteAlert:
 	; --- stash arg0 (in A/X) ---
@@ -2449,12 +2562,12 @@ NoteAlert:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (WordProcPtr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -2465,28 +2578,29 @@ NoteAlert:
 
 ; ParamText(Pointer, Pointer, Pointer, Pointer) -> void
 ; tool 0x1B15, set 0x15 (DialogManager)
+	.section .text.ParamText,"ax"
 	.globl ParamText
 ParamText:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (Pointer, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
 	; --- arg3 (Pointer, 4B) ---
-	lda 24, s
+	lda 26, s
 	pha
 	lda 26, s
 	pha
@@ -2496,15 +2610,16 @@ ParamText:
 
 ; RemoveDItem(GrafPortPtr, Word) -> void
 ; tool 0x0E15, set 0x15 (DialogManager)
+	.section .text.RemoveDItem,"ax"
 	.globl RemoveDItem
 RemoveDItem:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -2515,15 +2630,16 @@ RemoveDItem:
 
 ; SelectIText(GrafPortPtr, Word, Word, Word) -> void
 ; tool 0x2115, set 0x15 (DialogManager)
+	.section .text.SelectIText,"ax"
 	.globl SelectIText
 SelectIText:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -2540,15 +2656,16 @@ SelectIText:
 
 ; SelIText(GrafPortPtr, Word, Word, Word) -> void
 ; tool 0x2115, set 0x15 (DialogManager)
+	.section .text.SelIText,"ax"
 	.globl SelIText
 SelIText:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -2565,15 +2682,16 @@ SelIText:
 
 ; SetDAFont(FontHndl) -> void
 ; tool 0x1C15, set 0x15 (DialogManager)
+	.section .text.SetDAFont,"ax"
 	.globl SetDAFont
 SetDAFont:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1C15
 	jsl 0xe10000
@@ -2581,6 +2699,7 @@ SetDAFont:
 
 ; SetDefButton(Word, GrafPortPtr) -> void
 ; tool 0x3815, set 0x15 (DialogManager)
+	.section .text.SetDefButton,"ax"
 	.globl SetDefButton
 SetDefButton:
 	; --- stash arg0 (in A) ---
@@ -2589,7 +2708,7 @@ SetDefButton:
 	lda 0xE0
 	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -2599,21 +2718,22 @@ SetDefButton:
 
 ; SetDItemBox(GrafPortPtr, Word, Rect) -> void
 ; tool 0x2915, set 0x15 (DialogManager)
+	.section .text.SetDItemBox,"ax"
 	.globl SetDItemBox
 SetDItemBox:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
 	pha
 	; --- arg2 (Rect, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -2623,6 +2743,7 @@ SetDItemBox:
 
 ; SetDItemType(Word, GrafPortPtr, Word) -> void
 ; tool 0x2715, set 0x15 (DialogManager)
+	.section .text.SetDItemType,"ax"
 	.globl SetDItemType
 SetDItemType:
 	; --- stash arg0 (in A) ---
@@ -2631,7 +2752,7 @@ SetDItemType:
 	lda 0xE0
 	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -2644,6 +2765,7 @@ SetDItemType:
 
 ; SetDItemValue(Word, GrafPortPtr, Word) -> void
 ; tool 0x2F15, set 0x15 (DialogManager)
+	.section .text.SetDItemValue,"ax"
 	.globl SetDItemValue
 SetDItemValue:
 	; --- stash arg0 (in A) ---
@@ -2652,7 +2774,7 @@ SetDItemValue:
 	lda 0xE0
 	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -2665,21 +2787,22 @@ SetDItemValue:
 
 ; SetIText(GrafPortPtr, Word, Pointer) -> void
 ; tool 0x2015, set 0x15 (DialogManager)
+	.section .text.SetIText,"ax"
 	.globl SetIText
 SetIText:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
 	pha
 	; --- arg2 (Pointer, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -2689,15 +2812,16 @@ SetIText:
 
 ; ShowDItem(GrafPortPtr, Word) -> void
 ; tool 0x2315, set 0x15 (DialogManager)
+	.section .text.ShowDItem,"ax"
 	.globl ShowDItem
 ShowDItem:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -2708,6 +2832,7 @@ ShowDItem:
 
 ; StopAlert(AlertTempPtr, WordProcPtr) -> Word
 ; tool 0x1815, set 0x15 (DialogManager)
+	.section .text.StopAlert,"ax"
 	.globl StopAlert
 StopAlert:
 	; --- stash arg0 (in A/X) ---
@@ -2716,12 +2841,12 @@ StopAlert:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (WordProcPtr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -2732,18 +2857,19 @@ StopAlert:
 
 ; UpdateDialog(GrafPortPtr, Handle) -> void
 ; tool 0x2515, set 0x15 (DialogManager)
+	.section .text.UpdateDialog,"ax"
 	.globl UpdateDialog
 UpdateDialog:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Handle, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -2753,6 +2879,7 @@ UpdateDialog:
 
 ; EMStartUp(Word, Word, Integer, Integer, Integer, Integer, Word) -> void
 ; tool 0x0206, set 0x06 (EventManager)
+	.section .text.EMStartUp,"ax"
 	.globl EMStartUp
 EMStartUp:
 	; --- stash arg0 (in A) ---
@@ -2784,6 +2911,7 @@ EMStartUp:
 
 ; EventAvail(Word, EventRecordPtr) -> Boolean
 ; tool 0x0B06, set 0x06 (EventManager)
+	.section .text.EventAvail,"ax"
 	.globl EventAvail
 EventAvail:
 	; --- stash arg0 (in A) ---
@@ -2794,7 +2922,7 @@ EventAvail:
 	lda 0xE0
 	pha
 	; --- arg1 (EventRecordPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -2805,6 +2933,7 @@ EventAvail:
 
 ; FakeMouse(Word, Word, Integer, Integer, Word) -> void
 ; tool 0x1906, set 0x06 (EventManager)
+	.section .text.FakeMouse,"ax"
 	.globl FakeMouse
 FakeMouse:
 	; --- stash arg0 (in A) ---
@@ -2830,6 +2959,7 @@ FakeMouse:
 
 ; FlushEvents(Word, Word) -> Word
 ; tool 0x1506, set 0x06 (EventManager)
+	.section .text.FlushEvents,"ax"
 	.globl FlushEvents
 FlushEvents:
 	; --- stash arg0 (in A) ---
@@ -2849,6 +2979,7 @@ FlushEvents:
 
 ; GetCaretTime(void) -> LongWord
 ; tool 0x1206, set 0x06 (EventManager)
+	.section .text.GetCaretTime,"ax"
 	.globl GetCaretTime
 GetCaretTime:
 	; --- result space (4 bytes) ---
@@ -2862,6 +2993,7 @@ GetCaretTime:
 
 ; GetDblTime(void) -> LongWord
 ; tool 0x1106, set 0x06 (EventManager)
+	.section .text.GetDblTime,"ax"
 	.globl GetDblTime
 GetDblTime:
 	; --- result space (4 bytes) ---
@@ -2875,15 +3007,16 @@ GetDblTime:
 
 ; GetMouse(Point) -> void
 ; tool 0x0C06, set 0x06 (EventManager)
+	.section .text.GetMouse,"ax"
 	.globl GetMouse
 GetMouse:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0C06
 	jsl 0xe10000
@@ -2891,6 +3024,7 @@ GetMouse:
 
 ; GetNextEvent(Word, EventRecordPtr) -> Boolean
 ; tool 0x0A06, set 0x06 (EventManager)
+	.section .text.GetNextEvent,"ax"
 	.globl GetNextEvent
 GetNextEvent:
 	; --- stash arg0 (in A) ---
@@ -2901,7 +3035,7 @@ GetNextEvent:
 	lda 0xE0
 	pha
 	; --- arg1 (EventRecordPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -2912,6 +3046,7 @@ GetNextEvent:
 
 ; GetOSEvent(Word, EventRecordPtr) -> Boolean
 ; tool 0x1606, set 0x06 (EventManager)
+	.section .text.GetOSEvent,"ax"
 	.globl GetOSEvent
 GetOSEvent:
 	; --- stash arg0 (in A) ---
@@ -2922,7 +3057,7 @@ GetOSEvent:
 	lda 0xE0
 	pha
 	; --- arg1 (EventRecordPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -2933,6 +3068,7 @@ GetOSEvent:
 
 ; OSEventAvail(Word, EventRecordPtr) -> Boolean
 ; tool 0x1706, set 0x06 (EventManager)
+	.section .text.OSEventAvail,"ax"
 	.globl OSEventAvail
 OSEventAvail:
 	; --- stash arg0 (in A) ---
@@ -2943,7 +3079,7 @@ OSEventAvail:
 	lda 0xE0
 	pha
 	; --- arg1 (EventRecordPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -2954,6 +3090,7 @@ OSEventAvail:
 
 ; PostEvent(Word, LongWord) -> Word
 ; tool 0x1406, set 0x06 (EventManager)
+	.section .text.PostEvent,"ax"
 	.globl PostEvent
 PostEvent:
 	; --- stash arg0 (in A) ---
@@ -2964,7 +3101,7 @@ PostEvent:
 	lda 0xE0
 	pha
 	; --- arg1 (LongWord, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -2975,6 +3112,7 @@ PostEvent:
 
 ; TickCount(void) -> LongWord
 ; tool 0x1006, set 0x06 (EventManager)
+	.section .text.TickCount,"ax"
 	.globl TickCount
 TickCount:
 	; --- result space (4 bytes) ---
@@ -2988,6 +3126,7 @@ TickCount:
 
 ; FMStartUp(Word, Word) -> void
 ; tool 0x021B, set 0x1B (FontManager)
+	.section .text.FMStartUp,"ax"
 	.globl FMStartUp
 FMStartUp:
 	; --- stash arg0 (in A) ---
@@ -3004,6 +3143,7 @@ FMStartUp:
 
 ; AddFamily(Word, Pointer) -> void
 ; tool 0x0D1B, set 0x1B (FontManager)
+	.section .text.AddFamily,"ax"
 	.globl AddFamily
 AddFamily:
 	; --- stash arg0 (in A) ---
@@ -3012,7 +3152,7 @@ AddFamily:
 	lda 0xE0
 	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -3022,15 +3162,16 @@ AddFamily:
 
 ; AddFontVar(FontHndl, Word) -> void
 ; tool 0x141B, set 0x1B (FontManager)
+	.section .text.AddFontVar,"ax"
 	.globl AddFontVar
 AddFontVar:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -3041,6 +3182,7 @@ AddFontVar:
 
 ; ChooseFont(FontID, Word) -> LongWord
 ; tool 0x161B, set 0x1B (FontManager)
+	.section .text.ChooseFont,"ax"
 	.globl ChooseFont
 ChooseFont:
 	; --- stash arg0 (in A/X) ---
@@ -3050,9 +3192,9 @@ ChooseFont:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 12, s
@@ -3065,6 +3207,7 @@ ChooseFont:
 
 ; CountFonts(FontID, Word) -> Word
 ; tool 0x101B, set 0x1B (FontManager)
+	.section .text.CountFonts,"ax"
 	.globl CountFonts
 CountFonts:
 	; --- stash arg0 (in A/X) ---
@@ -3073,9 +3216,9 @@ CountFonts:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 10, s
@@ -3087,6 +3230,7 @@ CountFonts:
 
 ; FindFamily(Word, Word, Pointer) -> Word
 ; tool 0x0A1B, set 0x1B (FontManager)
+	.section .text.FindFamily,"ax"
 	.globl FindFamily
 FindFamily:
 	; --- stash arg0 (in A) ---
@@ -3100,7 +3244,7 @@ FindFamily:
 	lda 8, s
 	pha
 	; --- arg2 (Pointer, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -3111,15 +3255,16 @@ FindFamily:
 
 ; FindFontStats(FontID, Word, Word, FontStatRecPtr) -> void
 ; tool 0x111B, set 0x1B (FontManager)
+	.section .text.FindFontStats,"ax"
 	.globl FindFontStats
 FindFontStats:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -3128,7 +3273,7 @@ FindFontStats:
 	lda 12, s
 	pha
 	; --- arg3 (FontStatRecPtr, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -3138,6 +3283,7 @@ FindFontStats:
 
 ; FixFontMenu(Word, Word, Word) -> void
 ; tool 0x151B, set 0x1B (FontManager)
+	.section .text.FixFontMenu,"ax"
 	.globl FixFontMenu
 FixFontMenu:
 	; --- stash arg0 (in A) ---
@@ -3157,6 +3303,7 @@ FixFontMenu:
 
 ; FMGetCurFID(void) -> LongWord
 ; tool 0x1A1B, set 0x1B (FontManager)
+	.section .text.FMGetCurFID,"ax"
 	.globl FMGetCurFID
 FMGetCurFID:
 	; --- result space (4 bytes) ---
@@ -3170,6 +3317,7 @@ FMGetCurFID:
 
 ; FMGetSysFID(void) -> LongWord
 ; tool 0x191B, set 0x1B (FontManager)
+	.section .text.FMGetSysFID,"ax"
 	.globl FMGetSysFID
 FMGetSysFID:
 	; --- result space (4 bytes) ---
@@ -3183,15 +3331,16 @@ FMGetSysFID:
 
 ; FMSetSysFont(FontID) -> void
 ; tool 0x181B, set 0x1B (FontManager)
+	.section .text.FMSetSysFont,"ax"
 	.globl FMSetSysFont
 FMSetSysFont:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x181B
 	jsl 0xe10000
@@ -3199,6 +3348,7 @@ FMSetSysFont:
 
 ; GetFamInfo(Word, Pointer) -> Word
 ; tool 0x0B1B, set 0x1B (FontManager)
+	.section .text.GetFamInfo,"ax"
 	.globl GetFamInfo
 GetFamInfo:
 	; --- stash arg0 (in A) ---
@@ -3209,7 +3359,7 @@ GetFamInfo:
 	lda 0xE0
 	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -3220,6 +3370,7 @@ GetFamInfo:
 
 ; GetFamNum(Pointer) -> Word
 ; tool 0x0C1B, set 0x1B (FontManager)
+	.section .text.GetFamNum,"ax"
 	.globl GetFamNum
 GetFamNum:
 	; --- stash arg0 (in A/X) ---
@@ -3228,9 +3379,9 @@ GetFamNum:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0C1B
 	jsl 0xe10000
@@ -3239,15 +3390,16 @@ GetFamNum:
 
 ; InstallFont(FontID, Word) -> void
 ; tool 0x0E1B, set 0x1B (FontManager)
+	.section .text.InstallFont,"ax"
 	.globl InstallFont
 InstallFont:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -3258,15 +3410,16 @@ InstallFont:
 
 ; LoadFont(FontID, Word, Word, FontStatRecPtr) -> void
 ; tool 0x121B, set 0x1B (FontManager)
+	.section .text.LoadFont,"ax"
 	.globl LoadFont
 LoadFont:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -3275,7 +3428,7 @@ LoadFont:
 	lda 12, s
 	pha
 	; --- arg3 (FontStatRecPtr, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -3285,15 +3438,16 @@ LoadFont:
 
 ; SetPurgeStat(FontID, Word) -> void
 ; tool 0x0F1B, set 0x1B (FontManager)
+	.section .text.SetPurgeStat,"ax"
 	.globl SetPurgeStat
 SetPurgeStat:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -3304,21 +3458,22 @@ SetPurgeStat:
 
 ; InstallWithStats(FontID, Word, Pointer) -> void
 ; tool 0x1C1B, set 0x1B (FontManager)
+	.section .text.InstallWithStats,"ax"
 	.globl InstallWithStats
 InstallWithStats:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
 	pha
 	; --- arg2 (Pointer, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -3328,15 +3483,16 @@ InstallWithStats:
 
 ; DebugStr(Pointer) -> void
 ; tool 0x09FF, set 0xFF (?)
+	.section .text.DebugStr,"ax"
 	.globl DebugStr
 DebugStr:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x09FF
 	jsl 0xe10000
@@ -3344,15 +3500,16 @@ DebugStr:
 
 ; SetMileStone(Pointer) -> void
 ; tool 0x0AFF, set 0xFF (?)
+	.section .text.SetMileStone,"ax"
 	.globl SetMileStone
 SetMileStone:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0AFF
 	jsl 0xe10000
@@ -3360,15 +3517,16 @@ SetMileStone:
 
 ; DebugSetHook(VoidProcPtr) -> void
 ; tool 0x0BFF, set 0xFF (?)
+	.section .text.DebugSetHook,"ax"
 	.globl DebugSetHook
 DebugSetHook:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0BFF
 	jsl 0xe10000
@@ -3376,6 +3534,7 @@ DebugSetHook:
 
 ; DebugGetInfo(Word) -> LongWord
 ; tool 0x0CFF, set 0xFF (?)
+	.section .text.DebugGetInfo,"ax"
 	.globl DebugGetInfo
 DebugGetInfo:
 	; --- stash arg0 (in A) ---
@@ -3394,6 +3553,7 @@ DebugGetInfo:
 
 ; EvalExpr(Str255) -> Handle
 ; tool 0x0002, set 0x02 (MemoryManager)
+	.section .text.EvalExpr,"ax"
 	.globl EvalExpr
 EvalExpr:
 	; --- stash arg0 (in A/X) ---
@@ -3403,9 +3563,9 @@ EvalExpr:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0002
 	jsl 0xe100a8
@@ -3415,15 +3575,16 @@ EvalExpr:
 
 ; SendCardMessage(Str255) -> void
 ; tool 0x0001, set 0x01 (ToolLocator)
+	.section .text.SendCardMessage,"ax"
 	.globl SendCardMessage
 SendCardMessage:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0001
 	jsl 0xe100a8
@@ -3431,15 +3592,16 @@ SendCardMessage:
 
 ; SendHCMessage(Str255) -> void
 ; tool 0x0005, set 0x05 (DeskManager)
+	.section .text.SendHCMessage,"ax"
 	.globl SendHCMessage
 SendHCMessage:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0005
 	jsl 0xe100a8
@@ -3447,6 +3609,7 @@ SendHCMessage:
 
 ; GetGlobal(Str255) -> Handle
 ; tool 0x0012, set 0x12 (QDAuxiliary)
+	.section .text.GetGlobal,"ax"
 	.globl GetGlobal
 GetGlobal:
 	; --- stash arg0 (in A/X) ---
@@ -3456,9 +3619,9 @@ GetGlobal:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0012
 	jsl 0xe100a8
@@ -3468,18 +3631,19 @@ GetGlobal:
 
 ; SetGlobal(Str255, Handle) -> void
 ; tool 0x0013, set 0x13 (PrintManager)
+	.section .text.SetGlobal,"ax"
 	.globl SetGlobal
 SetGlobal:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Handle, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -3489,18 +3653,19 @@ SetGlobal:
 
 ; ZeroBytes(Ptr, long) -> void
 ; tool 0x0006, set 0x06 (EventManager)
+	.section .text.ZeroBytes,"ax"
 	.globl ZeroBytes
 ZeroBytes:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (long, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -3510,6 +3675,7 @@ ZeroBytes:
 
 ; GSStringEqual(GSString255Hndl, GSString255Hndl) -> Boolean
 ; tool 0x0022, set 0x22 (TextEdit)
+	.section .text.GSStringEqual,"ax"
 	.globl GSStringEqual
 GSStringEqual:
 	; --- stash arg0 (in A/X) ---
@@ -3518,12 +3684,12 @@ GSStringEqual:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (GSString255Hndl, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -3534,15 +3700,16 @@ GSStringEqual:
 
 ; ScanToReturn(Ptr) -> void
 ; tool 0x001C, set 0x1C (ListManager)
+	.section .text.ScanToReturn,"ax"
 	.globl ScanToReturn
 ScanToReturn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x001C
 	jsl 0xe100a8
@@ -3550,15 +3717,16 @@ ScanToReturn:
 
 ; ScanToZero(Ptr) -> void
 ; tool 0x001D, set 0x1D (ACETools)
+	.section .text.ScanToZero,"ax"
 	.globl ScanToZero
 ScanToZero:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x001D
 	jsl 0xe100a8
@@ -3566,6 +3734,7 @@ ScanToZero:
 
 ; StringEqual(Str255, Str255) -> Boolean
 ; tool 0x001A, set 0x1A (NoteSequencer)
+	.section .text.StringEqual,"ax"
 	.globl StringEqual
 StringEqual:
 	; --- stash arg0 (in A/X) ---
@@ -3574,12 +3743,12 @@ StringEqual:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Str255, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -3590,6 +3759,7 @@ StringEqual:
 
 ; StringLength(Ptr) -> Longint
 ; tool 0x0003, set 0x03 (MiscTools)
+	.section .text.StringLength,"ax"
 	.globl StringLength
 StringLength:
 	; --- stash arg0 (in A/X) ---
@@ -3599,9 +3769,9 @@ StringLength:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0003
 	jsl 0xe100a8
@@ -3611,6 +3781,7 @@ StringLength:
 
 ; StringMatch(Str255, Ptr) -> Ptr
 ; tool 0x0004, set 0x04 (QuickDraw)
+	.section .text.StringMatch,"ax"
 	.globl StringMatch
 StringMatch:
 	; --- stash arg0 (in A/X) ---
@@ -3620,12 +3791,12 @@ StringMatch:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Ptr, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -3637,6 +3808,7 @@ StringMatch:
 
 ; BoolToStr(Boolean) -> Str31
 ; tool 0x0010, set 0x10 (ControlManager)
+	.section .text.BoolToStr,"ax"
 	.globl BoolToStr
 BoolToStr:
 	; --- stash arg0 (in A) ---
@@ -3655,6 +3827,7 @@ BoolToStr:
 
 ; CopyGSString(GSString255Hndl) -> GSString255Hndl
 ; tool 0x0020, set 0x20 (VideoOverlay)
+	.section .text.CopyGSString,"ax"
 	.globl CopyGSString
 CopyGSString:
 	; --- stash arg0 (in A/X) ---
@@ -3664,9 +3837,9 @@ CopyGSString:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0020
 	jsl 0xe100a8
@@ -3676,6 +3849,7 @@ CopyGSString:
 
 ; ExtToStr(Extended) -> Str31
 ; tool 0x0011, set 0x11 (Loader)
+	.section .text.ExtToStr,"ax"
 	.globl ExtToStr
 ExtToStr:
 	; --- stash arg0 (in A) ---
@@ -3694,6 +3868,7 @@ ExtToStr:
 
 ; GSConcat(GSString255Hndl, GSString255Hndl) -> GSString255Hndl
 ; tool 0x0021, set 0x21 (Teletext)
+	.section .text.GSConcat,"ax"
 	.globl GSConcat
 GSConcat:
 	; --- stash arg0 (in A/X) ---
@@ -3703,12 +3878,12 @@ GSConcat:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (GSString255Hndl, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -3720,6 +3895,7 @@ GSConcat:
 
 ; GSToPString(GSString255Hndl) -> Str255
 ; tool 0x001E, set 0x1E (ResourceManager)
+	.section .text.GSToPString,"ax"
 	.globl GSToPString
 GSToPString:
 	; --- stash arg0 (in A/X) ---
@@ -3729,9 +3905,9 @@ GSToPString:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x001E
 	jsl 0xe100a8
@@ -3741,6 +3917,7 @@ GSToPString:
 
 ; GSToZero(GSString255Hndl) -> Handle
 ; tool 0x0023, set 0x23 (MediaControl)
+	.section .text.GSToZero,"ax"
 	.globl GSToZero
 GSToZero:
 	; --- stash arg0 (in A/X) ---
@@ -3750,9 +3927,9 @@ GSToZero:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0023
 	jsl 0xe100a8
@@ -3762,6 +3939,7 @@ GSToZero:
 
 ; LongToStr(Longint) -> Str31
 ; tool 0x000D, set 0x0D (?)
+	.section .text.LongToStr,"ax"
 	.globl LongToStr
 LongToStr:
 	; --- stash arg0 (in A/X) ---
@@ -3771,9 +3949,9 @@ LongToStr:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x000D
 	jsl 0xe100a8
@@ -3783,6 +3961,7 @@ LongToStr:
 
 ; NumToHex(Longint, word) -> Str19
 ; tool 0x000F, set 0x0F (MenuManager)
+	.section .text.NumToHex,"ax"
 	.globl NumToHex
 NumToHex:
 	; --- stash arg0 (in A/X) ---
@@ -3792,12 +3971,12 @@ NumToHex:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (word, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -3809,6 +3988,7 @@ NumToHex:
 
 ; NumToStr(Longint) -> Str31
 ; tool 0x000E, set 0x0E (WindowManager)
+	.section .text.NumToStr,"ax"
 	.globl NumToStr
 NumToStr:
 	; --- stash arg0 (in A/X) ---
@@ -3818,9 +3998,9 @@ NumToStr:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x000E
 	jsl 0xe100a8
@@ -3830,18 +4010,19 @@ NumToStr:
 
 ; PointToStr(Point, Str255) -> void
 ; tool 0x002D, set 0x2D (?)
+	.section .text.PointToStr,"ax"
 	.globl PointToStr
 PointToStr:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Str255, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -3851,6 +4032,7 @@ PointToStr:
 
 ; PasToZero(Str255) -> Handle
 ; tool 0x0007, set 0x07 (Scheduler)
+	.section .text.PasToZero,"ax"
 	.globl PasToZero
 PasToZero:
 	; --- stash arg0 (in A/X) ---
@@ -3860,9 +4042,9 @@ PasToZero:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0007
 	jsl 0xe100a8
@@ -3872,6 +4054,7 @@ PasToZero:
 
 ; PToGSString(Str255) -> GSString255Hndl
 ; tool 0x001F, set 0x1F (MIDITools)
+	.section .text.PToGSString,"ax"
 	.globl PToGSString
 PToGSString:
 	; --- stash arg0 (in A/X) ---
@@ -3881,9 +4064,9 @@ PToGSString:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x001F
 	jsl 0xe100a8
@@ -3893,18 +4076,19 @@ PToGSString:
 
 ; RectToStr(Rect, Str255) -> void
 ; tool 0x002E, set 0x2E (?)
+	.section .text.RectToStr,"ax"
 	.globl RectToStr
 RectToStr:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Str255, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -3914,18 +4098,19 @@ RectToStr:
 
 ; ReturnToPas(Ptr, Str255) -> void
 ; tool 0x001B, set 0x1B (FontManager)
+	.section .text.ReturnToPas,"ax"
 	.globl ReturnToPas
 ReturnToPas:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Str255, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -3935,6 +4120,7 @@ ReturnToPas:
 
 ; StrToBool(Str31) -> Boolean
 ; tool 0x000B, set 0x0B (IntegerMath)
+	.section .text.StrToBool,"ax"
 	.globl StrToBool
 StrToBool:
 	; --- stash arg0 (in A/X) ---
@@ -3943,9 +4129,9 @@ StrToBool:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x000B
 	jsl 0xe100a8
@@ -3954,6 +4140,7 @@ StrToBool:
 
 ; StrToExt(Str31) -> extended
 ; tool 0x000C, set 0x0C (TextTools)
+	.section .text.StrToExt,"ax"
 	.globl StrToExt
 StrToExt:
 	; --- stash arg0 (in A/X) ---
@@ -3963,9 +4150,9 @@ StrToExt:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x000C
 	jsl 0xe100a8
@@ -3975,6 +4162,7 @@ StrToExt:
 
 ; StrToLong(Str31) -> Longint
 ; tool 0x0009, set 0x09 (AppleDeskBus)
+	.section .text.StrToLong,"ax"
 	.globl StrToLong
 StrToLong:
 	; --- stash arg0 (in A/X) ---
@@ -3984,9 +4172,9 @@ StrToLong:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0009
 	jsl 0xe100a8
@@ -3996,6 +4184,7 @@ StrToLong:
 
 ; StrToNum(Str31) -> Longint
 ; tool 0x000A, set 0x0A (SANE)
+	.section .text.StrToNum,"ax"
 	.globl StrToNum
 StrToNum:
 	; --- stash arg0 (in A/X) ---
@@ -4005,9 +4194,9 @@ StrToNum:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x000A
 	jsl 0xe100a8
@@ -4017,18 +4206,19 @@ StrToNum:
 
 ; StrToPoint(Str255, Point) -> void
 ; tool 0x002F, set 0x2F (?)
+	.section .text.StrToPoint,"ax"
 	.globl StrToPoint
 StrToPoint:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Point, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -4038,18 +4228,19 @@ StrToPoint:
 
 ; StrToRect(Str255, Rect) -> void
 ; tool 0x0030, set 0x30 (?)
+	.section .text.StrToRect,"ax"
 	.globl StrToRect
 StrToRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -4059,6 +4250,7 @@ StrToRect:
 
 ; ZeroToGS(Handle) -> GSString255Hndl
 ; tool 0x0024, set 0x24 (?)
+	.section .text.ZeroToGS,"ax"
 	.globl ZeroToGS
 ZeroToGS:
 	; --- stash arg0 (in A/X) ---
@@ -4068,9 +4260,9 @@ ZeroToGS:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0024
 	jsl 0xe100a8
@@ -4080,18 +4272,19 @@ ZeroToGS:
 
 ; ZeroToPas(Ptr, Str255) -> void
 ; tool 0x0008, set 0x08 (SoundManager)
+	.section .text.ZeroToPas,"ax"
 	.globl ZeroToPas
 ZeroToPas:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Str255, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -4101,6 +4294,7 @@ ZeroToPas:
 
 ; GetFieldByID(Boolean, word) -> Handle
 ; tool 0x0016, set 0x16 (ScrapManager)
+	.section .text.GetFieldByID,"ax"
 	.globl GetFieldByID
 GetFieldByID:
 	; --- stash arg0 (in A) ---
@@ -4112,7 +4306,7 @@ GetFieldByID:
 	lda 0xE0
 	pha
 	; --- arg1 (word, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -4124,6 +4318,7 @@ GetFieldByID:
 
 ; GetFieldByName(Boolean, Str255) -> Handle
 ; tool 0x0014, set 0x14 (LineEdit)
+	.section .text.GetFieldByName,"ax"
 	.globl GetFieldByName
 GetFieldByName:
 	; --- stash arg0 (in A) ---
@@ -4135,7 +4330,7 @@ GetFieldByName:
 	lda 0xE0
 	pha
 	; --- arg1 (Str255, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -4147,6 +4342,7 @@ GetFieldByName:
 
 ; GetFieldByNum(Boolean, word) -> Handle
 ; tool 0x0015, set 0x15 (DialogManager)
+	.section .text.GetFieldByNum,"ax"
 	.globl GetFieldByNum
 GetFieldByNum:
 	; --- stash arg0 (in A) ---
@@ -4158,7 +4354,7 @@ GetFieldByNum:
 	lda 0xE0
 	pha
 	; --- arg1 (word, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -4170,6 +4366,7 @@ GetFieldByNum:
 
 ; SetFieldByID(Boolean, word, Handle) -> void
 ; tool 0x0019, set 0x19 (NoteSynth)
+	.section .text.SetFieldByID,"ax"
 	.globl SetFieldByID
 SetFieldByID:
 	; --- stash arg0 (in A) ---
@@ -4178,12 +4375,12 @@ SetFieldByID:
 	lda 0xE0
 	pha
 	; --- arg1 (word, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
 	; --- arg2 (Handle, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -4193,6 +4390,7 @@ SetFieldByID:
 
 ; SetFieldByName(Boolean, Str255, Handle) -> void
 ; tool 0x0017, set 0x17 (StandardFile)
+	.section .text.SetFieldByName,"ax"
 	.globl SetFieldByName
 SetFieldByName:
 	; --- stash arg0 (in A) ---
@@ -4201,12 +4399,12 @@ SetFieldByName:
 	lda 0xE0
 	pha
 	; --- arg1 (Str255, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
 	; --- arg2 (Handle, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -4216,6 +4414,7 @@ SetFieldByName:
 
 ; SetFieldByNum(Boolean, word, Handle) -> void
 ; tool 0x0018, set 0x18 (DiskUtil)
+	.section .text.SetFieldByNum,"ax"
 	.globl SetFieldByNum
 SetFieldByNum:
 	; --- stash arg0 (in A) ---
@@ -4224,12 +4423,12 @@ SetFieldByNum:
 	lda 0xE0
 	pha
 	; --- arg1 (word, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
 	; --- arg2 (Handle, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -4239,15 +4438,16 @@ SetFieldByNum:
 
 ; ChangedMaskAndData(word) -> void
 ; tool 0x002C, set 0x2C (?)
+	.section .text.ChangedMaskAndData,"ax"
 	.globl ChangedMaskAndData
 ChangedMaskAndData:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x002C
 	jsl 0xe100a8
@@ -4255,18 +4455,19 @@ ChangedMaskAndData:
 
 ; GetMaskAndData(LocInfoPtr, LocInfoPtr) -> void
 ; tool 0x002B, set 0x2B (?)
+	.section .text.GetMaskAndData,"ax"
 	.globl GetMaskAndData
 GetMaskAndData:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (LocInfoPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -4276,6 +4477,7 @@ GetMaskAndData:
 
 ; FindNamedResource(word, Str255, word, long) -> Boolean
 ; tool 0x0026, set 0x26 (?)
+	.section .text.FindNamedResource,"ax"
 	.globl FindNamedResource
 FindNamedResource:
 	; --- stash arg0 (in A/X) ---
@@ -4284,22 +4486,22 @@ FindNamedResource:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Str255, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
 	; --- arg2 (word, 4B) ---
-	lda 18, s
+	lda 20, s
 	pha
 	lda 20, s
 	pha
 	; --- arg3 (long, 4B) ---
-	lda 26, s
+	lda 28, s
 	pha
 	lda 28, s
 	pha
@@ -4310,6 +4512,7 @@ FindNamedResource:
 
 ; GetResourceName(word, long) -> Str255
 ; tool 0x0028, set 0x28 (?)
+	.section .text.GetResourceName,"ax"
 	.globl GetResourceName
 GetResourceName:
 	; --- stash arg0 (in A/X) ---
@@ -4319,12 +4522,12 @@ GetResourceName:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (long, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -4336,6 +4539,7 @@ GetResourceName:
 
 ; LoadNamedResource(word, Str255) -> Handle
 ; tool 0x0025, set 0x25 (?)
+	.section .text.LoadNamedResource,"ax"
 	.globl LoadNamedResource
 LoadNamedResource:
 	; --- stash arg0 (in A/X) ---
@@ -4345,12 +4549,12 @@ LoadNamedResource:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Str255, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -4362,23 +4566,24 @@ LoadNamedResource:
 
 ; SetResourceName(word, long, Str255) -> void
 ; tool 0x0027, set 0x27 (?)
+	.section .text.SetResourceName,"ax"
 	.globl SetResourceName
 SetResourceName:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (long, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (Str255, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -4388,6 +4593,7 @@ SetResourceName:
 
 ; NewXWindow(Rect, Str31, Boolean, word) -> WindowPtr
 ; tool 0x0031, set 0x31 (?)
+	.section .text.NewXWindow,"ax"
 	.globl NewXWindow
 NewXWindow:
 	; --- stash arg0 (in A/X) ---
@@ -4397,12 +4603,12 @@ NewXWindow:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Str31, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -4410,7 +4616,7 @@ NewXWindow:
 	lda 20, s
 	pha
 	; --- arg3 (word, 4B) ---
-	lda 24, s
+	lda 26, s
 	pha
 	lda 26, s
 	pha
@@ -4422,15 +4628,16 @@ NewXWindow:
 
 ; CloseXWindow(WindowPtr) -> void
 ; tool 0x0033, set 0x33 (?)
+	.section .text.CloseXWindow,"ax"
 	.globl CloseXWindow
 CloseXWindow:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0033
 	jsl 0xe100a8
@@ -4438,6 +4645,7 @@ CloseXWindow:
 
 ; GetXWindowValue(WindowPtr) -> Longint
 ; tool 0x0037, set 0x37 (?)
+	.section .text.GetXWindowValue,"ax"
 	.globl GetXWindowValue
 GetXWindowValue:
 	; --- stash arg0 (in A/X) ---
@@ -4447,9 +4655,9 @@ GetXWindowValue:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0037
 	jsl 0xe100a8
@@ -4459,18 +4667,19 @@ GetXWindowValue:
 
 ; SetXWIdleTime(WindowPtr, Longint) -> void
 ; tool 0x0032, set 0x32 (MediaControl2)
+	.section .text.SetXWIdleTime,"ax"
 	.globl SetXWIdleTime
 SetXWIdleTime:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Longint, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -4480,18 +4689,19 @@ SetXWIdleTime:
 
 ; SetXWindowValue(WindowPtr, Longint) -> void
 ; tool 0x0036, set 0x36 (?)
+	.section .text.SetXWindowValue,"ax"
 	.globl SetXWindowValue
 SetXWindowValue:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Longint, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -4501,15 +4711,16 @@ SetXWindowValue:
 
 ; XWAllowReEntrancy(WindowPtr, Boolean, Boolean) -> void
 ; tool 0x0038, set 0x38 (?)
+	.section .text.XWAllowReEntrancy,"ax"
 	.globl XWAllowReEntrancy
 XWAllowReEntrancy:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Boolean, 2B) ---
 	lda 8, s
@@ -4523,6 +4734,7 @@ XWAllowReEntrancy:
 
 ; Dec2Int(Pointer, Word, Boolean) -> Integer
 ; tool 0x280B, set 0x0B (IntegerMath)
+	.section .text.Dec2Int,"ax"
 	.globl Dec2Int
 Dec2Int:
 	; --- stash arg0 (in A/X) ---
@@ -4531,9 +4743,9 @@ Dec2Int:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 10, s
@@ -4548,6 +4760,7 @@ Dec2Int:
 
 ; Dec2Long(Pointer, Word, Boolean) -> Longint
 ; tool 0x290B, set 0x0B (IntegerMath)
+	.section .text.Dec2Long,"ax"
 	.globl Dec2Long
 Dec2Long:
 	; --- stash arg0 (in A/X) ---
@@ -4557,9 +4770,9 @@ Dec2Long:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 12, s
@@ -4575,6 +4788,7 @@ Dec2Long:
 
 ; Fix2Frac(Fixed) -> Frac
 ; tool 0x1C0B, set 0x0B (IntegerMath)
+	.section .text.Fix2Frac,"ax"
 	.globl Fix2Frac
 Fix2Frac:
 	; --- stash arg0 (in A/X) ---
@@ -4584,9 +4798,9 @@ Fix2Frac:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1C0B
 	jsl 0xe10000
@@ -4596,6 +4810,7 @@ Fix2Frac:
 
 ; Fix2Long(Fixed) -> Longint
 ; tool 0x1B0B, set 0x0B (IntegerMath)
+	.section .text.Fix2Long,"ax"
 	.globl Fix2Long
 Fix2Long:
 	; --- stash arg0 (in A/X) ---
@@ -4605,9 +4820,9 @@ Fix2Long:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1B0B
 	jsl 0xe10000
@@ -4617,18 +4832,19 @@ Fix2Long:
 
 ; Fix2X(Fixed, ExtendedPtr) -> void
 ; tool 0x1E0B, set 0x0B (IntegerMath)
+	.section .text.Fix2X,"ax"
 	.globl Fix2X
 Fix2X:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (ExtendedPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -4638,6 +4854,7 @@ Fix2X:
 
 ; FixATan2(Longint, Longint) -> Fixed
 ; tool 0x170B, set 0x0B (IntegerMath)
+	.section .text.FixATan2,"ax"
 	.globl FixATan2
 FixATan2:
 	; --- stash arg0 (in A/X) ---
@@ -4647,12 +4864,12 @@ FixATan2:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Longint, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -4664,6 +4881,7 @@ FixATan2:
 
 ; FixDiv(Longint, Longint) -> Fixed
 ; tool 0x110B, set 0x0B (IntegerMath)
+	.section .text.FixDiv,"ax"
 	.globl FixDiv
 FixDiv:
 	; --- stash arg0 (in A/X) ---
@@ -4673,12 +4891,12 @@ FixDiv:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Longint, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -4690,6 +4908,7 @@ FixDiv:
 
 ; FixMul(Fixed, Fixed) -> Fixed
 ; tool 0x0F0B, set 0x0B (IntegerMath)
+	.section .text.FixMul,"ax"
 	.globl FixMul
 FixMul:
 	; --- stash arg0 (in A/X) ---
@@ -4699,12 +4918,12 @@ FixMul:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Fixed, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -4716,6 +4935,7 @@ FixMul:
 
 ; FixRatio(Integer, Integer) -> Fixed
 ; tool 0x0E0B, set 0x0B (IntegerMath)
+	.section .text.FixRatio,"ax"
 	.globl FixRatio
 FixRatio:
 	; --- stash arg0 (in A) ---
@@ -4737,6 +4957,7 @@ FixRatio:
 
 ; FixRound(Fixed) -> Integer
 ; tool 0x130B, set 0x0B (IntegerMath)
+	.section .text.FixRound,"ax"
 	.globl FixRound
 FixRound:
 	; --- stash arg0 (in A/X) ---
@@ -4745,9 +4966,9 @@ FixRound:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x130B
 	jsl 0xe10000
@@ -4756,6 +4977,7 @@ FixRound:
 
 ; Frac2Fix(Frac) -> Fixed
 ; tool 0x1D0B, set 0x0B (IntegerMath)
+	.section .text.Frac2Fix,"ax"
 	.globl Frac2Fix
 Frac2Fix:
 	; --- stash arg0 (in A/X) ---
@@ -4765,9 +4987,9 @@ Frac2Fix:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1D0B
 	jsl 0xe10000
@@ -4777,18 +4999,19 @@ Frac2Fix:
 
 ; Frac2X(Frac, ExtendedPtr) -> void
 ; tool 0x1F0B, set 0x0B (IntegerMath)
+	.section .text.Frac2X,"ax"
 	.globl Frac2X
 Frac2X:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (ExtendedPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -4798,6 +5021,7 @@ Frac2X:
 
 ; FracCos(Fixed) -> Frac
 ; tool 0x150B, set 0x0B (IntegerMath)
+	.section .text.FracCos,"ax"
 	.globl FracCos
 FracCos:
 	; --- stash arg0 (in A/X) ---
@@ -4807,9 +5031,9 @@ FracCos:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x150B
 	jsl 0xe10000
@@ -4819,6 +5043,7 @@ FracCos:
 
 ; FracDiv(Longint, Longint) -> Frac
 ; tool 0x120B, set 0x0B (IntegerMath)
+	.section .text.FracDiv,"ax"
 	.globl FracDiv
 FracDiv:
 	; --- stash arg0 (in A/X) ---
@@ -4828,12 +5053,12 @@ FracDiv:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Longint, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -4845,6 +5070,7 @@ FracDiv:
 
 ; FracMul(Frac, Frac) -> Frac
 ; tool 0x100B, set 0x0B (IntegerMath)
+	.section .text.FracMul,"ax"
 	.globl FracMul
 FracMul:
 	; --- stash arg0 (in A/X) ---
@@ -4854,12 +5080,12 @@ FracMul:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Frac, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -4871,6 +5097,7 @@ FracMul:
 
 ; FracSin(Fixed) -> Frac
 ; tool 0x160B, set 0x0B (IntegerMath)
+	.section .text.FracSin,"ax"
 	.globl FracSin
 FracSin:
 	; --- stash arg0 (in A/X) ---
@@ -4880,9 +5107,9 @@ FracSin:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x160B
 	jsl 0xe10000
@@ -4892,6 +5119,7 @@ FracSin:
 
 ; FracSqrt(Frac) -> Frac
 ; tool 0x140B, set 0x0B (IntegerMath)
+	.section .text.FracSqrt,"ax"
 	.globl FracSqrt
 FracSqrt:
 	; --- stash arg0 (in A/X) ---
@@ -4901,9 +5129,9 @@ FracSqrt:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x140B
 	jsl 0xe10000
@@ -4913,6 +5141,7 @@ FracSqrt:
 
 ; Hex2Int(Pointer, Word) -> Word
 ; tool 0x240B, set 0x0B (IntegerMath)
+	.section .text.Hex2Int,"ax"
 	.globl Hex2Int
 Hex2Int:
 	; --- stash arg0 (in A/X) ---
@@ -4921,9 +5150,9 @@ Hex2Int:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 10, s
@@ -4935,6 +5164,7 @@ Hex2Int:
 
 ; Hex2Long(Pointer, Word) -> LongWord
 ; tool 0x250B, set 0x0B (IntegerMath)
+	.section .text.Hex2Long,"ax"
 	.globl Hex2Long
 Hex2Long:
 	; --- stash arg0 (in A/X) ---
@@ -4944,9 +5174,9 @@ Hex2Long:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 12, s
@@ -4959,6 +5189,7 @@ Hex2Long:
 
 ; HexIt(Word) -> LongWord
 ; tool 0x2A0B, set 0x0B (IntegerMath)
+	.section .text.HexIt,"ax"
 	.globl HexIt
 HexIt:
 	; --- stash arg0 (in A) ---
@@ -4977,6 +5208,7 @@ HexIt:
 
 ; HiWord(LongWord) -> Word
 ; tool 0x180B, set 0x0B (IntegerMath)
+	.section .text.HiWord,"ax"
 	.globl HiWord
 HiWord:
 	; --- stash arg0 (in A/X) ---
@@ -4985,9 +5217,9 @@ HiWord:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x180B
 	jsl 0xe10000
@@ -4996,6 +5228,7 @@ HiWord:
 
 ; Int2Dec(Integer, Pointer, Word, Boolean) -> void
 ; tool 0x260B, set 0x0B (IntegerMath)
+	.section .text.Int2Dec,"ax"
 	.globl Int2Dec
 Int2Dec:
 	; --- stash arg0 (in A) ---
@@ -5004,7 +5237,7 @@ Int2Dec:
 	lda 0xE0
 	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -5020,6 +5253,7 @@ Int2Dec:
 
 ; Int2Hex(Word, Pointer, Word) -> void
 ; tool 0x220B, set 0x0B (IntegerMath)
+	.section .text.Int2Hex,"ax"
 	.globl Int2Hex
 Int2Hex:
 	; --- stash arg0 (in A) ---
@@ -5028,7 +5262,7 @@ Int2Hex:
 	lda 0xE0
 	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -5041,18 +5275,19 @@ Int2Hex:
 
 ; Long2Dec(Longint, Pointer, Word, Boolean) -> void
 ; tool 0x270B, set 0x0B (IntegerMath)
+	.section .text.Long2Dec,"ax"
 	.globl Long2Dec
 Long2Dec:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -5068,6 +5303,7 @@ Long2Dec:
 
 ; Long2Fix(Longint) -> Fixed
 ; tool 0x1A0B, set 0x0B (IntegerMath)
+	.section .text.Long2Fix,"ax"
 	.globl Long2Fix
 Long2Fix:
 	; --- stash arg0 (in A/X) ---
@@ -5077,9 +5313,9 @@ Long2Fix:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1A0B
 	jsl 0xe10000
@@ -5089,18 +5325,19 @@ Long2Fix:
 
 ; Long2Hex(LongWord, Pointer, Word) -> void
 ; tool 0x230B, set 0x0B (IntegerMath)
+	.section .text.Long2Hex,"ax"
 	.globl Long2Hex
 Long2Hex:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -5113,6 +5350,7 @@ Long2Hex:
 
 ; LoWord(LongWord) -> Word
 ; tool 0x190B, set 0x0B (IntegerMath)
+	.section .text.LoWord,"ax"
 	.globl LoWord
 LoWord:
 	; --- stash arg0 (in A/X) ---
@@ -5121,9 +5359,9 @@ LoWord:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x190B
 	jsl 0xe10000
@@ -5132,6 +5370,7 @@ LoWord:
 
 ; Multiply(Integer, Integer) -> Longint
 ; tool 0x090B, set 0x0B (IntegerMath)
+	.section .text.Multiply,"ax"
 	.globl Multiply
 Multiply:
 	; --- stash arg0 (in A) ---
@@ -5153,6 +5392,7 @@ Multiply:
 
 ; X2Fix(ExtendedPtr) -> Fixed
 ; tool 0x200B, set 0x0B (IntegerMath)
+	.section .text.X2Fix,"ax"
 	.globl X2Fix
 X2Fix:
 	; --- stash arg0 (in A/X) ---
@@ -5162,9 +5402,9 @@ X2Fix:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x200B
 	jsl 0xe10000
@@ -5174,6 +5414,7 @@ X2Fix:
 
 ; X2Frac(ExtendedPtr) -> Frac
 ; tool 0x210B, set 0x0B (IntegerMath)
+	.section .text.X2Frac,"ax"
 	.globl X2Frac
 X2Frac:
 	; --- stash arg0 (in A/X) ---
@@ -5183,9 +5424,9 @@ X2Frac:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x210B
 	jsl 0xe10000
@@ -5195,6 +5436,7 @@ X2Frac:
 
 ; LEStartUp(Word, Word) -> void
 ; tool 0x0214, set 0x14 (LineEdit)
+	.section .text.LEStartUp,"ax"
 	.globl LEStartUp
 LEStartUp:
 	; --- stash arg0 (in A) ---
@@ -5211,15 +5453,16 @@ LEStartUp:
 
 ; LEActivate(LERecHndl) -> void
 ; tool 0x0F14, set 0x14 (LineEdit)
+	.section .text.LEActivate,"ax"
 	.globl LEActivate
 LEActivate:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0F14
 	jsl 0xe10000
@@ -5227,18 +5470,19 @@ LEActivate:
 
 ; LEClick(EventRecordPtr, LERecHndl) -> void
 ; tool 0x0D14, set 0x14 (LineEdit)
+	.section .text.LEClick,"ax"
 	.globl LEClick
 LEClick:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (LERecHndl, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -5248,15 +5492,16 @@ LEClick:
 
 ; LECopy(LERecHndl) -> void
 ; tool 0x1314, set 0x14 (LineEdit)
+	.section .text.LECopy,"ax"
 	.globl LECopy
 LECopy:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1314
 	jsl 0xe10000
@@ -5264,15 +5509,16 @@ LECopy:
 
 ; LECut(LERecHndl) -> void
 ; tool 0x1214, set 0x14 (LineEdit)
+	.section .text.LECut,"ax"
 	.globl LECut
 LECut:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1214
 	jsl 0xe10000
@@ -5280,15 +5526,16 @@ LECut:
 
 ; LEDeactivate(LERecHndl) -> void
 ; tool 0x1014, set 0x14 (LineEdit)
+	.section .text.LEDeactivate,"ax"
 	.globl LEDeactivate
 LEDeactivate:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1014
 	jsl 0xe10000
@@ -5296,15 +5543,16 @@ LEDeactivate:
 
 ; LEDelete(LERecHndl) -> void
 ; tool 0x1514, set 0x14 (LineEdit)
+	.section .text.LEDelete,"ax"
 	.globl LEDelete
 LEDelete:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1514
 	jsl 0xe10000
@@ -5312,15 +5560,16 @@ LEDelete:
 
 ; LEDispose(LERecHndl) -> void
 ; tool 0x0A14, set 0x14 (LineEdit)
+	.section .text.LEDispose,"ax"
 	.globl LEDispose
 LEDispose:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0A14
 	jsl 0xe10000
@@ -5328,6 +5577,7 @@ LEDispose:
 
 ; LEGetTextHand(LERecHndl) -> Handle
 ; tool 0x2214, set 0x14 (LineEdit)
+	.section .text.LEGetTextHand,"ax"
 	.globl LEGetTextHand
 LEGetTextHand:
 	; --- stash arg0 (in A/X) ---
@@ -5337,9 +5587,9 @@ LEGetTextHand:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2214
 	jsl 0xe10000
@@ -5349,6 +5599,7 @@ LEGetTextHand:
 
 ; LEGetTextLen(LERecHndl) -> Word
 ; tool 0x2314, set 0x14 (LineEdit)
+	.section .text.LEGetTextLen,"ax"
 	.globl LEGetTextLen
 LEGetTextLen:
 	; --- stash arg0 (in A/X) ---
@@ -5357,9 +5608,9 @@ LEGetTextLen:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2314
 	jsl 0xe10000
@@ -5368,15 +5619,16 @@ LEGetTextLen:
 
 ; LEIdle(LERecHndl) -> void
 ; tool 0x0C14, set 0x14 (LineEdit)
+	.section .text.LEIdle,"ax"
 	.globl LEIdle
 LEIdle:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0C14
 	jsl 0xe10000
@@ -5384,21 +5636,22 @@ LEIdle:
 
 ; LEInsert(Pointer, Word, LERecHndl) -> void
 ; tool 0x1614, set 0x14 (LineEdit)
+	.section .text.LEInsert,"ax"
 	.globl LEInsert
 LEInsert:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
 	pha
 	; --- arg2 (LERecHndl, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -5408,6 +5661,7 @@ LEInsert:
 
 ; LEKey(Word, Word, LERecHndl) -> void
 ; tool 0x1114, set 0x14 (LineEdit)
+	.section .text.LEKey,"ax"
 	.globl LEKey
 LEKey:
 	; --- stash arg0 (in A) ---
@@ -5419,7 +5673,7 @@ LEKey:
 	lda 6, s
 	pha
 	; --- arg2 (LERecHndl, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -5429,6 +5683,7 @@ LEKey:
 
 ; LENew(Rect, Rect, Word) -> LERecHndl
 ; tool 0x0914, set 0x14 (LineEdit)
+	.section .text.LENew,"ax"
 	.globl LENew
 LENew:
 	; --- stash arg0 (in A/X) ---
@@ -5438,12 +5693,12 @@ LENew:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -5458,15 +5713,16 @@ LENew:
 
 ; LEPaste(LERecHndl) -> void
 ; tool 0x1414, set 0x14 (LineEdit)
+	.section .text.LEPaste,"ax"
 	.globl LEPaste
 LEPaste:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1414
 	jsl 0xe10000
@@ -5474,6 +5730,7 @@ LEPaste:
 
 ; LEScrapHandle(void) -> Handle
 ; tool 0x1B14, set 0x14 (LineEdit)
+	.section .text.LEScrapHandle,"ax"
 	.globl LEScrapHandle
 LEScrapHandle:
 	; --- result space (4 bytes) ---
@@ -5487,18 +5744,19 @@ LEScrapHandle:
 
 ; LESetCaret(VoidProcPtr, LERecHndl) -> void
 ; tool 0x1F14, set 0x14 (LineEdit)
+	.section .text.LESetCaret,"ax"
 	.globl LESetCaret
 LESetCaret:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (LERecHndl, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -5508,18 +5766,19 @@ LESetCaret:
 
 ; LESetHilite(VoidProcPtr, LERecHndl) -> void
 ; tool 0x1E14, set 0x14 (LineEdit)
+	.section .text.LESetHilite,"ax"
 	.globl LESetHilite
 LESetHilite:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (LERecHndl, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -5529,6 +5788,7 @@ LESetHilite:
 
 ; LESetJust(Word, LERecHndl) -> void
 ; tool 0x2114, set 0x14 (LineEdit)
+	.section .text.LESetJust,"ax"
 	.globl LESetJust
 LESetJust:
 	; --- stash arg0 (in A) ---
@@ -5537,7 +5797,7 @@ LESetJust:
 	lda 0xE0
 	pha
 	; --- arg1 (LERecHndl, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -5547,6 +5807,7 @@ LESetJust:
 
 ; LESetSelect(Word, Word, LERecHndl) -> void
 ; tool 0x0E14, set 0x14 (LineEdit)
+	.section .text.LESetSelect,"ax"
 	.globl LESetSelect
 LESetSelect:
 	; --- stash arg0 (in A) ---
@@ -5558,7 +5819,7 @@ LESetSelect:
 	lda 6, s
 	pha
 	; --- arg2 (LERecHndl, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -5568,21 +5829,22 @@ LESetSelect:
 
 ; LESetText(Pointer, Word, LERecHndl) -> void
 ; tool 0x0B14, set 0x14 (LineEdit)
+	.section .text.LESetText,"ax"
 	.globl LESetText
 LESetText:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
 	pha
 	; --- arg2 (LERecHndl, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -5592,21 +5854,22 @@ LESetText:
 
 ; LETextBox(Pointer, Word, Rect, Word) -> void
 ; tool 0x1814, set 0x14 (LineEdit)
+	.section .text.LETextBox,"ax"
 	.globl LETextBox
 LETextBox:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
 	pha
 	; --- arg2 (Rect, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -5619,21 +5882,22 @@ LETextBox:
 
 ; LETextBox2(Pointer, Word, Rect, Word) -> void
 ; tool 0x2014, set 0x14 (LineEdit)
+	.section .text.LETextBox2,"ax"
 	.globl LETextBox2
 LETextBox2:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
 	pha
 	; --- arg2 (Rect, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -5646,15 +5910,16 @@ LETextBox2:
 
 ; LEUpdate(LERecHndl) -> void
 ; tool 0x1714, set 0x14 (LineEdit)
+	.section .text.LEUpdate,"ax"
 	.globl LEUpdate
 LEUpdate:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1714
 	jsl 0xe10000
@@ -5662,6 +5927,7 @@ LEUpdate:
 
 ; GetLEDefProc(void) -> Pointer
 ; tool 0x2414, set 0x14 (LineEdit)
+	.section .text.GetLEDefProc,"ax"
 	.globl GetLEDefProc
 GetLEDefProc:
 	; --- result space (4 bytes) ---
@@ -5675,6 +5941,7 @@ GetLEDefProc:
 
 ; LEClassifyKey(EventRecordPtr) -> Word
 ; tool 0x2514, set 0x14 (LineEdit)
+	.section .text.LEClassifyKey,"ax"
 	.globl LEClassifyKey
 LEClassifyKey:
 	; --- stash arg0 (in A/X) ---
@@ -5683,9 +5950,9 @@ LEClassifyKey:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2514
 	jsl 0xe10000
@@ -5694,6 +5961,7 @@ LEClassifyKey:
 
 ; CreateList(GrafPortPtr, ListRecPtr) -> ListCtlRecHndl
 ; tool 0x091C, set 0x1C (ListManager)
+	.section .text.CreateList,"ax"
 	.globl CreateList
 CreateList:
 	; --- stash arg0 (in A/X) ---
@@ -5703,12 +5971,12 @@ CreateList:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (ListRecPtr, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -5720,18 +5988,19 @@ CreateList:
 
 ; DrawMember(MemRecPtr, ListRecPtr) -> void
 ; tool 0x0C1C, set 0x1C (ListManager)
+	.section .text.DrawMember,"ax"
 	.globl DrawMember
 DrawMember:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (ListRecPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -5741,6 +6010,7 @@ DrawMember:
 
 ; GetListDefProc(void) -> LongProcPtr
 ; tool 0x0E1C, set 0x1C (ListManager)
+	.section .text.GetListDefProc,"ax"
 	.globl GetListDefProc
 GetListDefProc:
 	; --- result space (4 bytes) ---
@@ -5754,18 +6024,19 @@ GetListDefProc:
 
 ; NewList(MemRecPtr, ListRecPtr) -> void
 ; tool 0x101C, set 0x1C (ListManager)
+	.section .text.NewList,"ax"
 	.globl NewList
 NewList:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (ListRecPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -5775,6 +6046,7 @@ NewList:
 
 ; NextMember(MemRecPtr, ListRecPtr) -> MemRecPtr
 ; tool 0x0B1C, set 0x1C (ListManager)
+	.section .text.NextMember,"ax"
 	.globl NextMember
 NextMember:
 	; --- stash arg0 (in A/X) ---
@@ -5784,12 +6056,12 @@ NextMember:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (ListRecPtr, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -5801,6 +6073,7 @@ NextMember:
 
 ; ResetMember(ListRecPtr) -> MemRecPtr
 ; tool 0x0F1C, set 0x1C (ListManager)
+	.section .text.ResetMember,"ax"
 	.globl ResetMember
 ResetMember:
 	; --- stash arg0 (in A/X) ---
@@ -5810,9 +6083,9 @@ ResetMember:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0F1C
 	jsl 0xe10000
@@ -5822,18 +6095,19 @@ ResetMember:
 
 ; SelectMember(MemRecPtr, ListRecPtr) -> void
 ; tool 0x0D1C, set 0x1C (ListManager)
+	.section .text.SelectMember,"ax"
 	.globl SelectMember
 SelectMember:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (ListRecPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -5843,18 +6117,19 @@ SelectMember:
 
 ; SortList(VoidProcPtr, ListRecPtr) -> void
 ; tool 0x0A1C, set 0x1C (ListManager)
+	.section .text.SortList,"ax"
 	.globl SortList
 SortList:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (ListRecPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -5864,6 +6139,7 @@ SortList:
 
 ; DrawMember2(Word, Handle) -> void
 ; tool 0x111C, set 0x1C (ListManager)
+	.section .text.DrawMember2,"ax"
 	.globl DrawMember2
 DrawMember2:
 	; --- stash arg0 (in A) ---
@@ -5872,7 +6148,7 @@ DrawMember2:
 	lda 0xE0
 	pha
 	; --- arg1 (Handle, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -5882,21 +6158,22 @@ DrawMember2:
 
 ; NewList2(Pointer, Word, Ref, Word, Word, Handle) -> void
 ; tool 0x161C, set 0x1C (ListManager)
+	.section .text.NewList2,"ax"
 	.globl NewList2
 NewList2:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
 	pha
 	; --- arg2 (Ref, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -5907,7 +6184,7 @@ NewList2:
 	lda 24, s
 	pha
 	; --- arg5 (Handle, 4B) ---
-	lda 28, s
+	lda 30, s
 	pha
 	lda 30, s
 	pha
@@ -5917,6 +6194,7 @@ NewList2:
 
 ; NextMember2(Word, Handle) -> Word
 ; tool 0x121C, set 0x1C (ListManager)
+	.section .text.NextMember2,"ax"
 	.globl NextMember2
 NextMember2:
 	; --- stash arg0 (in A) ---
@@ -5927,7 +6205,7 @@ NextMember2:
 	lda 0xE0
 	pha
 	; --- arg1 (Handle, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -5938,6 +6216,7 @@ NextMember2:
 
 ; ResetMember2(Handle) -> Word
 ; tool 0x131C, set 0x1C (ListManager)
+	.section .text.ResetMember2,"ax"
 	.globl ResetMember2
 ResetMember2:
 	; --- stash arg0 (in A/X) ---
@@ -5946,9 +6225,9 @@ ResetMember2:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x131C
 	jsl 0xe10000
@@ -5957,6 +6236,7 @@ ResetMember2:
 
 ; SelectMember2(Word, Handle) -> void
 ; tool 0x141C, set 0x1C (ListManager)
+	.section .text.SelectMember2,"ax"
 	.globl SelectMember2
 SelectMember2:
 	; --- stash arg0 (in A) ---
@@ -5965,7 +6245,7 @@ SelectMember2:
 	lda 0xE0
 	pha
 	; --- arg1 (Handle, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -5975,18 +6255,19 @@ SelectMember2:
 
 ; SortList2(Pointer, Handle) -> void
 ; tool 0x151C, set 0x1C (ListManager)
+	.section .text.SortList2,"ax"
 	.globl SortList2
 SortList2:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Handle, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -5996,6 +6277,7 @@ SortList2:
 
 ; CompareStrings(Word, Ptr, Ptr) -> Word
 ; tool 0x181C, set 0x1C (ListManager)
+	.section .text.CompareStrings,"ax"
 	.globl CompareStrings
 CompareStrings:
 	; --- stash arg0 (in A) ---
@@ -6006,12 +6288,12 @@ CompareStrings:
 	lda 0xE0
 	pha
 	; --- arg1 (Ptr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (Ptr, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -6022,6 +6304,7 @@ CompareStrings:
 
 ; ListKey(Word, EventRecordPtr, CtlRecHndl) -> void
 ; tool 0x171C, set 0x1C (ListManager)
+	.section .text.ListKey,"ax"
 	.globl ListKey
 ListKey:
 	; --- stash arg0 (in A) ---
@@ -6030,12 +6313,12 @@ ListKey:
 	lda 0xE0
 	pha
 	; --- arg1 (EventRecordPtr, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
 	; --- arg2 (CtlRecHndl, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -6045,6 +6328,7 @@ ListKey:
 
 ; GetLoadSegInfo(Word, Word, Word, Pointer) -> void
 ; tool 0x0F11, set 0x11 (Loader)
+	.section .text.GetLoadSegInfo,"ax"
 	.globl GetLoadSegInfo
 GetLoadSegInfo:
 	; --- stash arg0 (in A) ---
@@ -6059,7 +6343,7 @@ GetLoadSegInfo:
 	lda 10, s
 	pha
 	; --- arg3 (Pointer, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -6069,6 +6353,7 @@ GetLoadSegInfo:
 
 ; GetUserID(Pointer) -> Word
 ; tool 0x1011, set 0x11 (Loader)
+	.section .text.GetUserID,"ax"
 	.globl GetUserID
 GetUserID:
 	; --- stash arg0 (in A/X) ---
@@ -6077,9 +6362,9 @@ GetUserID:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1011
 	jsl 0xe10000
@@ -6088,6 +6373,7 @@ GetUserID:
 
 ; GetUserID2(Pointer) -> Word
 ; tool 0x2111, set 0x11 (Loader)
+	.section .text.GetUserID2,"ax"
 	.globl GetUserID2
 GetUserID2:
 	; --- stash arg0 (in A/X) ---
@@ -6096,9 +6382,9 @@ GetUserID2:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2111
 	jsl 0xe10000
@@ -6107,6 +6393,7 @@ GetUserID2:
 
 ; LGetPathname(Word, Word) -> Pointer
 ; tool 0x1111, set 0x11 (Loader)
+	.section .text.LGetPathname,"ax"
 	.globl LGetPathname
 LGetPathname:
 	; --- stash arg0 (in A) ---
@@ -6128,6 +6415,7 @@ LGetPathname:
 
 ; LGetPathname2(Word, Word) -> Pointer
 ; tool 0x2211, set 0x11 (Loader)
+	.section .text.LGetPathname2,"ax"
 	.globl LGetPathname2
 LGetPathname2:
 	; --- stash arg0 (in A) ---
@@ -6149,6 +6437,7 @@ LGetPathname2:
 
 ; LoadSegNum(Word, Word, Word) -> Pointer
 ; tool 0x0B11, set 0x11 (Loader)
+	.section .text.LoadSegNum,"ax"
 	.globl LoadSegNum
 LoadSegNum:
 	; --- stash arg0 (in A) ---
@@ -6173,18 +6462,19 @@ LoadSegNum:
 
 ; RenamePathname(Pointer, Pointer) -> void
 ; tool 0x1311, set 0x11 (Loader)
+	.section .text.RenamePathname,"ax"
 	.globl RenamePathname
 RenamePathname:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -6194,6 +6484,7 @@ RenamePathname:
 
 ; UnloadSegNum(Word, Word, Word) -> void
 ; tool 0x0C11, set 0x11 (Loader)
+	.section .text.UnloadSegNum,"ax"
 	.globl UnloadSegNum
 UnloadSegNum:
 	; --- stash arg0 (in A) ---
@@ -6213,6 +6504,7 @@ UnloadSegNum:
 
 ; UserShutDown(Word, Word) -> Word
 ; tool 0x1211, set 0x11 (Loader)
+	.section .text.UserShutDown,"ax"
 	.globl UserShutDown
 UserShutDown:
 	; --- stash arg0 (in A) ---
@@ -6232,6 +6524,7 @@ UserShutDown:
 
 ; GetPathname(void) -> Pointer
 ; tool 0x1111, set 0x11 (Loader)
+	.section .text.GetPathname,"ax"
 	.globl GetPathname
 GetPathname:
 	; --- result space (4 bytes) ---
@@ -6245,6 +6538,7 @@ GetPathname:
 
 ; GetPathname2(void) -> Pointer
 ; tool 0x2211, set 0x11 (Loader)
+	.section .text.GetPathname2,"ax"
 	.globl GetPathname2
 GetPathname2:
 	; --- result space (4 bytes) ---
@@ -6258,6 +6552,7 @@ GetPathname2:
 
 ; GetFuncPtr(Word, Word) -> Pointer
 ; tool 0x0B01, set 0x01 (ToolLocator)
+	.section .text.GetFuncPtr,"ax"
 	.globl GetFuncPtr
 GetFuncPtr:
 	; --- stash arg0 (in A) ---
@@ -6279,6 +6574,7 @@ GetFuncPtr:
 
 ; GetTSPtr(Word, Word) -> Pointer
 ; tool 0x0901, set 0x01 (ToolLocator)
+	.section .text.GetTSPtr,"ax"
 	.globl GetTSPtr
 GetTSPtr:
 	; --- stash arg0 (in A) ---
@@ -6300,6 +6596,7 @@ GetTSPtr:
 
 ; GetWAP(Word, Word) -> Pointer
 ; tool 0x0C01, set 0x01 (ToolLocator)
+	.section .text.GetWAP,"ax"
 	.globl GetWAP
 GetWAP:
 	; --- stash arg0 (in A) ---
@@ -6321,6 +6618,7 @@ GetWAP:
 
 ; LoadOneTool(Word, Word) -> void
 ; tool 0x0F01, set 0x01 (ToolLocator)
+	.section .text.LoadOneTool,"ax"
 	.globl LoadOneTool
 LoadOneTool:
 	; --- stash arg0 (in A) ---
@@ -6337,15 +6635,16 @@ LoadOneTool:
 
 ; LoadTools(Pointer) -> void
 ; tool 0x0E01, set 0x01 (ToolLocator)
+	.section .text.LoadTools,"ax"
 	.globl LoadTools
 LoadTools:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0E01
 	jsl 0xe10000
@@ -6353,6 +6652,7 @@ LoadTools:
 
 ; MessageCenter(Word, Word, Handle) -> void
 ; tool 0x1501, set 0x01 (ToolLocator)
+	.section .text.MessageCenter,"ax"
 	.globl MessageCenter
 MessageCenter:
 	; --- stash arg0 (in A) ---
@@ -6364,7 +6664,7 @@ MessageCenter:
 	lda 6, s
 	pha
 	; --- arg2 (Handle, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -6374,15 +6674,16 @@ MessageCenter:
 
 ; RestoreTextState(Handle) -> void
 ; tool 0x1401, set 0x01 (ToolLocator)
+	.section .text.RestoreTextState,"ax"
 	.globl RestoreTextState
 RestoreTextState:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1401
 	jsl 0xe10000
@@ -6390,6 +6691,7 @@ RestoreTextState:
 
 ; SaveTextState(void) -> Handle
 ; tool 0x1301, set 0x01 (ToolLocator)
+	.section .text.SaveTextState,"ax"
 	.globl SaveTextState
 SaveTextState:
 	; --- result space (4 bytes) ---
@@ -6403,6 +6705,7 @@ SaveTextState:
 
 ; SetTSPtr(Word, Word, Pointer) -> void
 ; tool 0x0A01, set 0x01 (ToolLocator)
+	.section .text.SetTSPtr,"ax"
 	.globl SetTSPtr
 SetTSPtr:
 	; --- stash arg0 (in A) ---
@@ -6414,7 +6717,7 @@ SetTSPtr:
 	lda 6, s
 	pha
 	; --- arg2 (Pointer, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -6424,6 +6727,7 @@ SetTSPtr:
 
 ; SetWAP(Word, Word, Pointer) -> void
 ; tool 0x0D01, set 0x01 (ToolLocator)
+	.section .text.SetWAP,"ax"
 	.globl SetWAP
 SetWAP:
 	; --- stash arg0 (in A) ---
@@ -6435,7 +6739,7 @@ SetWAP:
 	lda 6, s
 	pha
 	; --- arg2 (Pointer, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -6445,6 +6749,7 @@ SetWAP:
 
 ; TLMountVolume(Integer, Integer, Pointer, Pointer, Pointer, Pointer) -> Word
 ; tool 0x1101, set 0x01 (ToolLocator)
+	.section .text.TLMountVolume,"ax"
 	.globl TLMountVolume
 TLMountVolume:
 	; --- stash arg0 (in A) ---
@@ -6458,22 +6763,22 @@ TLMountVolume:
 	lda 8, s
 	pha
 	; --- arg2 (Pointer, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
 	; --- arg3 (Pointer, 4B) ---
-	lda 20, s
+	lda 22, s
 	pha
 	lda 22, s
 	pha
 	; --- arg4 (Pointer, 4B) ---
-	lda 28, s
+	lda 30, s
 	pha
 	lda 30, s
 	pha
 	; --- arg5 (Pointer, 4B) ---
-	lda 36, s
+	lda 38, s
 	pha
 	lda 38, s
 	pha
@@ -6484,6 +6789,7 @@ TLMountVolume:
 
 ; TLTextMountVolume(Pointer, Pointer, Pointer, Pointer) -> Word
 ; tool 0x1201, set 0x01 (ToolLocator)
+	.section .text.TLTextMountVolume,"ax"
 	.globl TLTextMountVolume
 TLTextMountVolume:
 	; --- stash arg0 (in A/X) ---
@@ -6492,22 +6798,22 @@ TLTextMountVolume:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
 	; --- arg2 (Pointer, 4B) ---
-	lda 18, s
+	lda 20, s
 	pha
 	lda 20, s
 	pha
 	; --- arg3 (Pointer, 4B) ---
-	lda 26, s
+	lda 28, s
 	pha
 	lda 28, s
 	pha
@@ -6518,6 +6824,7 @@ TLTextMountVolume:
 
 ; MessageByName(Boolean, Pointer) -> ResponseRecord
 ; tool 0x1701, set 0x01 (ToolLocator)
+	.section .text.MessageByName,"ax"
 	.globl MessageByName
 MessageByName:
 	; --- stash arg0 (in A) ---
@@ -6529,7 +6836,7 @@ MessageByName:
 	lda 0xE0
 	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -6541,6 +6848,7 @@ MessageByName:
 
 ; ShutDownTools(Word, Ref) -> void
 ; tool 0x1901, set 0x01 (ToolLocator)
+	.section .text.ShutDownTools,"ax"
 	.globl ShutDownTools
 ShutDownTools:
 	; --- stash arg0 (in A) ---
@@ -6549,7 +6857,7 @@ ShutDownTools:
 	lda 0xE0
 	pha
 	; --- arg1 (Ref, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -6559,6 +6867,7 @@ ShutDownTools:
 
 ; StartUpTools(Word, Word, Ref) -> Ref
 ; tool 0x1801, set 0x01 (ToolLocator)
+	.section .text.StartUpTools,"ax"
 	.globl StartUpTools
 StartUpTools:
 	; --- stash arg0 (in A) ---
@@ -6573,7 +6882,7 @@ StartUpTools:
 	lda 10, s
 	pha
 	; --- arg2 (Ref, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -6585,21 +6894,22 @@ StartUpTools:
 
 ; AcceptRequests(Pointer, Word, WordProcPtr) -> void
 ; tool 0x1B01, set 0x01 (ToolLocator)
+	.section .text.AcceptRequests,"ax"
 	.globl AcceptRequests
 AcceptRequests:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
 	pha
 	; --- arg2 (WordProcPtr, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -6609,6 +6919,7 @@ AcceptRequests:
 
 ; GetMsgHandle(Word, Long) -> Handle
 ; tool 0x1A01, set 0x01 (ToolLocator)
+	.section .text.GetMsgHandle,"ax"
 	.globl GetMsgHandle
 GetMsgHandle:
 	; --- stash arg0 (in A) ---
@@ -6620,7 +6931,7 @@ GetMsgHandle:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -6632,6 +6943,7 @@ GetMsgHandle:
 
 ; SendRequest(Word, Word, Long, Long, Ptr) -> void
 ; tool 0x1C01, set 0x01 (ToolLocator)
+	.section .text.SendRequest,"ax"
 	.globl SendRequest
 SendRequest:
 	; --- stash arg0 (in A) ---
@@ -6643,17 +6955,17 @@ SendRequest:
 	lda 6, s
 	pha
 	; --- arg2 (Long, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
 	; --- arg3 (Long, 4B) ---
-	lda 18, s
+	lda 20, s
 	pha
 	lda 20, s
 	pha
 	; --- arg4 (Ptr, 4B) ---
-	lda 26, s
+	lda 28, s
 	pha
 	lda 28, s
 	pha
@@ -6663,6 +6975,7 @@ SendRequest:
 
 ; MCBinToTime(Long) -> Long
 ; tool 0x0D26, set 0x26 (?)
+	.section .text.MCBinToTime,"ax"
 	.globl MCBinToTime
 MCBinToTime:
 	; --- stash arg0 (in A/X) ---
@@ -6672,9 +6985,9 @@ MCBinToTime:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0D26
 	jsl 0xe10000
@@ -6684,6 +6997,7 @@ MCBinToTime:
 
 ; MCControl(Word, Word) -> void
 ; tool 0x1B26, set 0x26 (?)
+	.section .text.MCControl,"ax"
 	.globl MCControl
 MCControl:
 	; --- stash arg0 (in A) ---
@@ -6700,6 +7014,7 @@ MCControl:
 
 ; MCDStartUp(Word, Ptr, Word) -> void
 ; tool 0x1426, set 0x26 (?)
+	.section .text.MCDStartUp,"ax"
 	.globl MCDStartUp
 MCDStartUp:
 	; --- stash arg0 (in A) ---
@@ -6708,7 +7023,7 @@ MCDStartUp:
 	lda 0xE0
 	pha
 	; --- arg1 (Ptr, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -6721,6 +7036,7 @@ MCDStartUp:
 
 ; MCGetDiscID(Word) -> Long
 ; tool 0x2826, set 0x26 (?)
+	.section .text.MCGetDiscID,"ax"
 	.globl MCGetDiscID
 MCGetDiscID:
 	; --- stash arg0 (in A) ---
@@ -6739,18 +7055,19 @@ MCGetDiscID:
 
 ; MCGetDiscTitle(Long, Ptr) -> void
 ; tool 0x1226, set 0x26 (?)
+	.section .text.MCGetDiscTitle,"ax"
 	.globl MCGetDiscTitle
 MCGetDiscTitle:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Ptr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -6760,6 +7077,7 @@ MCGetDiscTitle:
 
 ; MCGetDiscTOC(Word, Word) -> Long
 ; tool 0x2726, set 0x26 (?)
+	.section .text.MCGetDiscTOC,"ax"
 	.globl MCGetDiscTOC
 MCGetDiscTOC:
 	; --- stash arg0 (in A) ---
@@ -6781,6 +7099,7 @@ MCGetDiscTOC:
 
 ; MCGetErrorMsg(Word, Ptr) -> void
 ; tool 0x0926, set 0x26 (?)
+	.section .text.MCGetErrorMsg,"ax"
 	.globl MCGetErrorMsg
 MCGetErrorMsg:
 	; --- stash arg0 (in A) ---
@@ -6789,7 +7108,7 @@ MCGetErrorMsg:
 	lda 0xE0
 	pha
 	; --- arg1 (Ptr, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -6799,6 +7118,7 @@ MCGetErrorMsg:
 
 ; MCGetFeatures(Word, Word) -> Long
 ; tool 0x1626, set 0x26 (?)
+	.section .text.MCGetFeatures,"ax"
 	.globl MCGetFeatures
 MCGetFeatures:
 	; --- stash arg0 (in A) ---
@@ -6820,6 +7140,7 @@ MCGetFeatures:
 
 ; MCGetName(Word, Ptr) -> void
 ; tool 0x2D26, set 0x26 (?)
+	.section .text.MCGetName,"ax"
 	.globl MCGetName
 MCGetName:
 	; --- stash arg0 (in A) ---
@@ -6828,7 +7149,7 @@ MCGetName:
 	lda 0xE0
 	pha
 	; --- arg1 (Ptr, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -6838,6 +7159,7 @@ MCGetName:
 
 ; MCGetPosition(Word, Word) -> Long
 ; tool 0x2426, set 0x26 (?)
+	.section .text.MCGetPosition,"ax"
 	.globl MCGetPosition
 MCGetPosition:
 	; --- stash arg0 (in A) ---
@@ -6859,18 +7181,19 @@ MCGetPosition:
 
 ; MCGetProgram(Long, Ptr) -> void
 ; tool 0x1026, set 0x26 (?)
+	.section .text.MCGetProgram,"ax"
 	.globl MCGetProgram
 MCGetProgram:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Ptr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -6880,6 +7203,7 @@ MCGetProgram:
 
 ; MCGetSpeeds(Word, Ptr) -> void
 ; tool 0x1D26, set 0x26 (?)
+	.section .text.MCGetSpeeds,"ax"
 	.globl MCGetSpeeds
 MCGetSpeeds:
 	; --- stash arg0 (in A) ---
@@ -6888,7 +7212,7 @@ MCGetSpeeds:
 	lda 0xE0
 	pha
 	; --- arg1 (Ptr, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -6898,6 +7222,7 @@ MCGetSpeeds:
 
 ; MCGetStatus(Word, Word) -> Word
 ; tool 0x1A26, set 0x26 (?)
+	.section .text.MCGetStatus,"ax"
 	.globl MCGetStatus
 MCGetStatus:
 	; --- stash arg0 (in A) ---
@@ -6917,6 +7242,7 @@ MCGetStatus:
 
 ; MCGetTimes(Word, Word) -> Long
 ; tool 0x2626, set 0x26 (?)
+	.section .text.MCGetTimes,"ax"
 	.globl MCGetTimes
 MCGetTimes:
 	; --- stash arg0 (in A) ---
@@ -6938,21 +7264,22 @@ MCGetTimes:
 
 ; MCGetTrackTitle(Long, Word, Ptr) -> void
 ; tool 0x0E26, set 0x26 (?)
+	.section .text.MCGetTrackTitle,"ax"
 	.globl MCGetTrackTitle
 MCGetTrackTitle:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
 	pha
 	; --- arg2 (Ptr, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -6962,6 +7289,7 @@ MCGetTrackTitle:
 
 ; MCJog(Word, Long, Word) -> void
 ; tool 0x2026, set 0x26 (?)
+	.section .text.MCJog,"ax"
 	.globl MCJog
 MCJog:
 	; --- stash arg0 (in A) ---
@@ -6970,7 +7298,7 @@ MCJog:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -6983,6 +7311,7 @@ MCJog:
 
 ; MCScan(Word, Word) -> void
 ; tool 0x1C26, set 0x26 (?)
+	.section .text.MCScan,"ax"
 	.globl MCScan
 MCScan:
 	; --- stash arg0 (in A) ---
@@ -6999,6 +7328,7 @@ MCScan:
 
 ; MCSearchTo(Word, Word, Long) -> void
 ; tool 0x2126, set 0x26 (?)
+	.section .text.MCSearchTo,"ax"
 	.globl MCSearchTo
 MCSearchTo:
 	; --- stash arg0 (in A) ---
@@ -7010,7 +7340,7 @@ MCSearchTo:
 	lda 6, s
 	pha
 	; --- arg2 (Long, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -7020,6 +7350,7 @@ MCSearchTo:
 
 ; MCSendRawData(Word, Long) -> void
 ; tool 0x1926, set 0x26 (?)
+	.section .text.MCSendRawData,"ax"
 	.globl MCSendRawData
 MCSendRawData:
 	; --- stash arg0 (in A) ---
@@ -7028,7 +7359,7 @@ MCSendRawData:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -7038,6 +7369,7 @@ MCSendRawData:
 
 ; MCSetAudio(Word, Word) -> void
 ; tool 0x2526, set 0x26 (?)
+	.section .text.MCSetAudio,"ax"
 	.globl MCSetAudio
 MCSetAudio:
 	; --- stash arg0 (in A) ---
@@ -7054,18 +7386,19 @@ MCSetAudio:
 
 ; MCSetDiscTitle(Long, Long) -> void
 ; tool 0x1326, set 0x26 (?)
+	.section .text.MCSetDiscTitle,"ax"
 	.globl MCSetDiscTitle
 MCSetDiscTitle:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Long, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -7075,18 +7408,19 @@ MCSetDiscTitle:
 
 ; MCSetProgram(Long, Long) -> void
 ; tool 0x1126, set 0x26 (?)
+	.section .text.MCSetProgram,"ax"
 	.globl MCSetProgram
 MCSetProgram:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Long, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -7096,21 +7430,22 @@ MCSetProgram:
 
 ; MCSetTrackTitle(Long, Word, Ptr) -> void
 ; tool 0x0F26, set 0x26 (?)
+	.section .text.MCSetTrackTitle,"ax"
 	.globl MCSetTrackTitle
 MCSetTrackTitle:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
 	pha
 	; --- arg2 (Ptr, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -7120,6 +7455,7 @@ MCSetTrackTitle:
 
 ; MCSetVolume(Word, Word, Word) -> void
 ; tool 0x2E26, set 0x26 (?)
+	.section .text.MCSetVolume,"ax"
 	.globl MCSetVolume
 MCSetVolume:
 	; --- stash arg0 (in A) ---
@@ -7139,6 +7475,7 @@ MCSetVolume:
 
 ; MCSpeed(Word, Word) -> void
 ; tool 0x1E26, set 0x26 (?)
+	.section .text.MCSpeed,"ax"
 	.globl MCSpeed
 MCSpeed:
 	; --- stash arg0 (in A) ---
@@ -7155,6 +7492,7 @@ MCSpeed:
 
 ; MCStopAt(Word, Word, Long) -> void
 ; tool 0x1F26, set 0x26 (?)
+	.section .text.MCStopAt,"ax"
 	.globl MCStopAt
 MCStopAt:
 	; --- stash arg0 (in A) ---
@@ -7166,7 +7504,7 @@ MCStopAt:
 	lda 6, s
 	pha
 	; --- arg2 (Long, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -7176,6 +7514,7 @@ MCStopAt:
 
 ; MCTimeToBin(Long) -> Long
 ; tool 0x0C26, set 0x26 (?)
+	.section .text.MCTimeToBin,"ax"
 	.globl MCTimeToBin
 MCTimeToBin:
 	; --- stash arg0 (in A/X) ---
@@ -7185,9 +7524,9 @@ MCTimeToBin:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0C26
 	jsl 0xe10000
@@ -7197,6 +7536,7 @@ MCTimeToBin:
 
 ; MCWaitRawData(Word, Ptr, Word, Word) -> void
 ; tool 0x2C26, set 0x26 (?)
+	.section .text.MCWaitRawData,"ax"
 	.globl MCWaitRawData
 MCWaitRawData:
 	; --- stash arg0 (in A) ---
@@ -7205,7 +7545,7 @@ MCWaitRawData:
 	lda 0xE0
 	pha
 	; --- arg1 (Ptr, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -7221,23 +7561,24 @@ MCWaitRawData:
 
 ; BlockMove(Pointer, Pointer, LongWord) -> void
 ; tool 0x2B02, set 0x02 (MemoryManager)
+	.section .text.BlockMove,"ax"
 	.globl BlockMove
 BlockMove:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (LongWord, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -7247,15 +7588,16 @@ BlockMove:
 
 ; CheckHandle(Handle) -> void
 ; tool 0x1E02, set 0x02 (MemoryManager)
+	.section .text.CheckHandle,"ax"
 	.globl CheckHandle
 CheckHandle:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1E02
 	jsl 0xe10000
@@ -7263,15 +7605,16 @@ CheckHandle:
 
 ; DisposeHandle(Handle) -> void
 ; tool 0x1002, set 0x02 (MemoryManager)
+	.section .text.DisposeHandle,"ax"
 	.globl DisposeHandle
 DisposeHandle:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1002
 	jsl 0xe10000
@@ -7279,6 +7622,7 @@ DisposeHandle:
 
 ; FindHandle(Pointer) -> Handle
 ; tool 0x1A02, set 0x02 (MemoryManager)
+	.section .text.FindHandle,"ax"
 	.globl FindHandle
 FindHandle:
 	; --- stash arg0 (in A/X) ---
@@ -7288,9 +7632,9 @@ FindHandle:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1A02
 	jsl 0xe10000
@@ -7300,6 +7644,7 @@ FindHandle:
 
 ; FreeMem(void) -> LongWord
 ; tool 0x1B02, set 0x02 (MemoryManager)
+	.section .text.FreeMem,"ax"
 	.globl FreeMem
 FreeMem:
 	; --- result space (4 bytes) ---
@@ -7313,6 +7658,7 @@ FreeMem:
 
 ; GetHandleSize(Handle) -> LongWord
 ; tool 0x1802, set 0x02 (MemoryManager)
+	.section .text.GetHandleSize,"ax"
 	.globl GetHandleSize
 GetHandleSize:
 	; --- stash arg0 (in A/X) ---
@@ -7322,9 +7668,9 @@ GetHandleSize:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1802
 	jsl 0xe10000
@@ -7334,23 +7680,24 @@ GetHandleSize:
 
 ; HandToHand(Handle, Handle, LongWord) -> void
 ; tool 0x2A02, set 0x02 (MemoryManager)
+	.section .text.HandToHand,"ax"
 	.globl HandToHand
 HandToHand:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Handle, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (LongWord, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -7360,23 +7707,24 @@ HandToHand:
 
 ; HandToPtr(Handle, Pointer, LongWord) -> void
 ; tool 0x2902, set 0x02 (MemoryManager)
+	.section .text.HandToPtr,"ax"
 	.globl HandToPtr
 HandToPtr:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (LongWord, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -7386,15 +7734,16 @@ HandToPtr:
 
 ; HLock(Handle) -> void
 ; tool 0x2002, set 0x02 (MemoryManager)
+	.section .text.HLock,"ax"
 	.globl HLock
 HLock:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2002
 	jsl 0xe10000
@@ -7402,15 +7751,16 @@ HLock:
 
 ; HUnlock(Handle) -> void
 ; tool 0x2202, set 0x02 (MemoryManager)
+	.section .text.HUnlock,"ax"
 	.globl HUnlock
 HUnlock:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2202
 	jsl 0xe10000
@@ -7418,6 +7768,7 @@ HUnlock:
 
 ; MaxBlock(void) -> LongWord
 ; tool 0x1C02, set 0x02 (MemoryManager)
+	.section .text.MaxBlock,"ax"
 	.globl MaxBlock
 MaxBlock:
 	; --- result space (4 bytes) ---
@@ -7431,6 +7782,7 @@ MaxBlock:
 
 ; NewHandle(LongWord, Word, Word, Pointer) -> Handle
 ; tool 0x0902, set 0x02 (MemoryManager)
+	.section .text.NewHandle,"ax"
 	.globl NewHandle
 NewHandle:
 	; --- stash arg0 (in A/X) ---
@@ -7440,9 +7792,9 @@ NewHandle:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 12, s
@@ -7451,7 +7803,7 @@ NewHandle:
 	lda 16, s
 	pha
 	; --- arg3 (Pointer, 4B) ---
-	lda 20, s
+	lda 22, s
 	pha
 	lda 22, s
 	pha
@@ -7463,23 +7815,24 @@ NewHandle:
 
 ; PtrToHand(Pointer, Handle, LongWord) -> void
 ; tool 0x2802, set 0x02 (MemoryManager)
+	.section .text.PtrToHand,"ax"
 	.globl PtrToHand
 PtrToHand:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Handle, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (LongWord, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -7489,15 +7842,16 @@ PtrToHand:
 
 ; PurgeHandle(Handle) -> void
 ; tool 0x1202, set 0x02 (MemoryManager)
+	.section .text.PurgeHandle,"ax"
 	.globl PurgeHandle
 PurgeHandle:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1202
 	jsl 0xe10000
@@ -7505,15 +7859,16 @@ PurgeHandle:
 
 ; ReAllocHandle(LongWord, Word, Word, Pointer, Handle) -> void
 ; tool 0x0A02, set 0x02 (MemoryManager)
+	.section .text.ReAllocHandle,"ax"
 	.globl ReAllocHandle
 ReAllocHandle:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -7522,12 +7877,12 @@ ReAllocHandle:
 	lda 12, s
 	pha
 	; --- arg3 (Pointer, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
 	; --- arg4 (Handle, 4B) ---
-	lda 24, s
+	lda 26, s
 	pha
 	lda 26, s
 	pha
@@ -7537,15 +7892,16 @@ ReAllocHandle:
 
 ; RestoreHandle(Handle) -> void
 ; tool 0x0B02, set 0x02 (MemoryManager)
+	.section .text.RestoreHandle,"ax"
 	.globl RestoreHandle
 RestoreHandle:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0B02
 	jsl 0xe10000
@@ -7553,18 +7909,19 @@ RestoreHandle:
 
 ; SetHandleSize(LongWord, Handle) -> void
 ; tool 0x1902, set 0x02 (MemoryManager)
+	.section .text.SetHandleSize,"ax"
 	.globl SetHandleSize
 SetHandleSize:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Handle, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -7574,6 +7931,7 @@ SetHandleSize:
 
 ; SetPurge(Word, Handle) -> void
 ; tool 0x2402, set 0x02 (MemoryManager)
+	.section .text.SetPurge,"ax"
 	.globl SetPurge
 SetPurge:
 	; --- stash arg0 (in A) ---
@@ -7582,7 +7940,7 @@ SetPurge:
 	lda 0xE0
 	pha
 	; --- arg1 (Handle, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -7592,6 +7950,7 @@ SetPurge:
 
 ; SetPurgeAll(Word, Word) -> void
 ; tool 0x2502, set 0x02 (MemoryManager)
+	.section .text.SetPurgeAll,"ax"
 	.globl SetPurgeAll
 SetPurgeAll:
 	; --- stash arg0 (in A) ---
@@ -7608,6 +7967,7 @@ SetPurgeAll:
 
 ; TotalMem(void) -> LongWord
 ; tool 0x1D02, set 0x02 (MemoryManager)
+	.section .text.TotalMem,"ax"
 	.globl TotalMem
 TotalMem:
 	; --- result space (4 bytes) ---
@@ -7621,15 +7981,16 @@ TotalMem:
 
 ; AddToOOMQueue(Pointer) -> void
 ; tool 0x0C02, set 0x02 (MemoryManager)
+	.section .text.AddToOOMQueue,"ax"
 	.globl AddToOOMQueue
 AddToOOMQueue:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0C02
 	jsl 0xe10000
@@ -7637,6 +7998,7 @@ AddToOOMQueue:
 
 ; RealFreeMem(void) -> LongWord
 ; tool 0x2F02, set 0x02 (MemoryManager)
+	.section .text.RealFreeMem,"ax"
 	.globl RealFreeMem
 RealFreeMem:
 	; --- result space (4 bytes) ---
@@ -7650,15 +8012,16 @@ RealFreeMem:
 
 ; RemoveFromOOMQueue(Pointer) -> void
 ; tool 0x0D02, set 0x02 (MemoryManager)
+	.section .text.RemoveFromOOMQueue,"ax"
 	.globl RemoveFromOOMQueue
 RemoveFromOOMQueue:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0D02
 	jsl 0xe10000
@@ -7666,6 +8029,7 @@ RemoveFromOOMQueue:
 
 ; SetHandleID(Word, Handle) -> Word
 ; tool 0x3002, set 0x02 (MemoryManager)
+	.section .text.SetHandleID,"ax"
 	.globl SetHandleID
 SetHandleID:
 	; --- stash arg0 (in A) ---
@@ -7676,7 +8040,7 @@ SetHandleID:
 	lda 0xE0
 	pha
 	; --- arg1 (Handle, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -7687,6 +8051,7 @@ SetHandleID:
 
 ; MenuStartUp(Word, Word) -> void
 ; tool 0x020F, set 0x0F (MenuManager)
+	.section .text.MenuStartUp,"ax"
 	.globl MenuStartUp
 MenuStartUp:
 	; --- stash arg0 (in A) ---
@@ -7703,6 +8068,7 @@ MenuStartUp:
 
 ; CalcMenuSize(Word, Word, Word) -> void
 ; tool 0x1C0F, set 0x0F (MenuManager)
+	.section .text.CalcMenuSize,"ax"
 	.globl CalcMenuSize
 CalcMenuSize:
 	; --- stash arg0 (in A) ---
@@ -7722,6 +8088,7 @@ CalcMenuSize:
 
 ; CheckMItem(Boolean, Word) -> void
 ; tool 0x320F, set 0x0F (MenuManager)
+	.section .text.CheckMItem,"ax"
 	.globl CheckMItem
 CheckMItem:
 	; --- stash arg0 (in A) ---
@@ -7738,15 +8105,16 @@ CheckMItem:
 
 ; DisposeMenu(MenuRecHndl) -> void
 ; tool 0x2E0F, set 0x0F (MenuManager)
+	.section .text.DisposeMenu,"ax"
 	.globl DisposeMenu
 DisposeMenu:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2E0F
 	jsl 0xe10000
@@ -7754,6 +8122,7 @@ DisposeMenu:
 
 ; GetBarColors(void) -> LongWord
 ; tool 0x180F, set 0x0F (MenuManager)
+	.section .text.GetBarColors,"ax"
 	.globl GetBarColors
 GetBarColors:
 	; --- result space (4 bytes) ---
@@ -7767,6 +8136,7 @@ GetBarColors:
 
 ; GetMenuBar(void) -> MenuBarRecHndl
 ; tool 0x0A0F, set 0x0F (MenuManager)
+	.section .text.GetMenuBar,"ax"
 	.globl GetMenuBar
 GetMenuBar:
 	; --- result space (4 bytes) ---
@@ -7780,6 +8150,7 @@ GetMenuBar:
 
 ; GetMenuMgrPort(void) -> GrafPortPtr
 ; tool 0x1B0F, set 0x0F (MenuManager)
+	.section .text.GetMenuMgrPort,"ax"
 	.globl GetMenuMgrPort
 GetMenuMgrPort:
 	; --- result space (4 bytes) ---
@@ -7793,6 +8164,7 @@ GetMenuMgrPort:
 
 ; GetMenuTitle(Word) -> Pointer
 ; tool 0x220F, set 0x0F (MenuManager)
+	.section .text.GetMenuTitle,"ax"
 	.globl GetMenuTitle
 GetMenuTitle:
 	; --- stash arg0 (in A) ---
@@ -7811,6 +8183,7 @@ GetMenuTitle:
 
 ; GetMHandle(Word) -> MenuRecHndl
 ; tool 0x160F, set 0x0F (MenuManager)
+	.section .text.GetMHandle,"ax"
 	.globl GetMHandle
 GetMHandle:
 	; --- stash arg0 (in A) ---
@@ -7829,6 +8202,7 @@ GetMHandle:
 
 ; GetMItem(Word) -> StringPtr
 ; tool 0x250F, set 0x0F (MenuManager)
+	.section .text.GetMItem,"ax"
 	.globl GetMItem
 GetMItem:
 	; --- stash arg0 (in A) ---
@@ -7847,6 +8221,7 @@ GetMItem:
 
 ; GetMItemStyle(Word) -> TextStyle
 ; tool 0x360F, set 0x0F (MenuManager)
+	.section .text.GetMItemStyle,"ax"
 	.globl GetMItemStyle
 GetMItemStyle:
 	; --- stash arg0 (in A) ---
@@ -7865,6 +8240,7 @@ GetMItemStyle:
 
 ; GetSysBar(void) -> MenuBarRecHndl
 ; tool 0x110F, set 0x0F (MenuManager)
+	.section .text.GetSysBar,"ax"
 	.globl GetSysBar
 GetSysBar:
 	; --- result space (4 bytes) ---
@@ -7878,6 +8254,7 @@ GetSysBar:
 
 ; HiliteMenu(Boolean, Word) -> void
 ; tool 0x2C0F, set 0x0F (MenuManager)
+	.section .text.HiliteMenu,"ax"
 	.globl HiliteMenu
 HiliteMenu:
 	; --- stash arg0 (in A) ---
@@ -7894,15 +8271,16 @@ HiliteMenu:
 
 ; InsertMenu(MenuRecHndl, Word) -> void
 ; tool 0x0D0F, set 0x0F (MenuManager)
+	.section .text.InsertMenu,"ax"
 	.globl InsertMenu
 InsertMenu:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -7913,15 +8291,16 @@ InsertMenu:
 
 ; InsertMItem(Pointer, Word, Word) -> void
 ; tool 0x0F0F, set 0x0F (MenuManager)
+	.section .text.InsertMItem,"ax"
 	.globl InsertMItem
 InsertMItem:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -7935,18 +8314,19 @@ InsertMItem:
 
 ; MenuKey(WmTaskRecPtr, MenuRecHndl) -> void
 ; tool 0x090F, set 0x0F (MenuManager)
+	.section .text.MenuKey,"ax"
 	.globl MenuKey
 MenuKey:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (MenuRecHndl, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -7956,15 +8336,16 @@ MenuKey:
 
 ; MenuRefresh(VoidProcPtr) -> void
 ; tool 0x0B0F, set 0x0F (MenuManager)
+	.section .text.MenuRefresh,"ax"
 	.globl MenuRefresh
 MenuRefresh:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0B0F
 	jsl 0xe10000
@@ -7972,18 +8353,19 @@ MenuRefresh:
 
 ; MenuSelect(WmTaskRecPtr, MenuRecHndl) -> void
 ; tool 0x2B0F, set 0x0F (MenuManager)
+	.section .text.MenuSelect,"ax"
 	.globl MenuSelect
 MenuSelect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (MenuRecHndl, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -7993,6 +8375,7 @@ MenuSelect:
 
 ; NewMenu(Pointer) -> MenuRecHndl
 ; tool 0x2D0F, set 0x0F (MenuManager)
+	.section .text.NewMenu,"ax"
 	.globl NewMenu
 NewMenu:
 	; --- stash arg0 (in A/X) ---
@@ -8002,9 +8385,9 @@ NewMenu:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2D0F
 	jsl 0xe10000
@@ -8014,6 +8397,7 @@ NewMenu:
 
 ; NewMenuBar(GrafPortPtr) -> MenuBarRecHndl
 ; tool 0x150F, set 0x0F (MenuManager)
+	.section .text.NewMenuBar,"ax"
 	.globl NewMenuBar
 NewMenuBar:
 	; --- stash arg0 (in A/X) ---
@@ -8023,9 +8407,9 @@ NewMenuBar:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x150F
 	jsl 0xe10000
@@ -8035,6 +8419,7 @@ NewMenuBar:
 
 ; SetBarColors(Word, Word, Word) -> void
 ; tool 0x170F, set 0x0F (MenuManager)
+	.section .text.SetBarColors,"ax"
 	.globl SetBarColors
 SetBarColors:
 	; --- stash arg0 (in A) ---
@@ -8054,15 +8439,16 @@ SetBarColors:
 
 ; SetMenuBar(MenuBarRecHndl) -> void
 ; tool 0x390F, set 0x0F (MenuManager)
+	.section .text.SetMenuBar,"ax"
 	.globl SetMenuBar
 SetMenuBar:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x390F
 	jsl 0xe10000
@@ -8070,6 +8456,7 @@ SetMenuBar:
 
 ; SetMenuFlag(Word, Word) -> void
 ; tool 0x1F0F, set 0x0F (MenuManager)
+	.section .text.SetMenuFlag,"ax"
 	.globl SetMenuFlag
 SetMenuFlag:
 	; --- stash arg0 (in A) ---
@@ -8086,6 +8473,7 @@ SetMenuFlag:
 
 ; SetMenuID(Word, Word) -> void
 ; tool 0x370F, set 0x0F (MenuManager)
+	.section .text.SetMenuID,"ax"
 	.globl SetMenuID
 SetMenuID:
 	; --- stash arg0 (in A) ---
@@ -8102,15 +8490,16 @@ SetMenuID:
 
 ; SetMenuTitle(Pointer, Word) -> void
 ; tool 0x210F, set 0x0F (MenuManager)
+	.section .text.SetMenuTitle,"ax"
 	.globl SetMenuTitle
 SetMenuTitle:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -8121,15 +8510,16 @@ SetMenuTitle:
 
 ; SetMItem(Pointer, Word) -> void
 ; tool 0x240F, set 0x0F (MenuManager)
+	.section .text.SetMItem,"ax"
 	.globl SetMItem
 SetMItem:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -8140,6 +8530,7 @@ SetMItem:
 
 ; SetMItemFlag(Word, Word) -> void
 ; tool 0x260F, set 0x0F (MenuManager)
+	.section .text.SetMItemFlag,"ax"
 	.globl SetMItemFlag
 SetMItemFlag:
 	; --- stash arg0 (in A) ---
@@ -8156,6 +8547,7 @@ SetMItemFlag:
 
 ; SetMItemID(Word, Word) -> void
 ; tool 0x380F, set 0x0F (MenuManager)
+	.section .text.SetMItemID,"ax"
 	.globl SetMItemID
 SetMItemID:
 	; --- stash arg0 (in A) ---
@@ -8172,6 +8564,7 @@ SetMItemID:
 
 ; SetMItemMark(Word, Word) -> void
 ; tool 0x330F, set 0x0F (MenuManager)
+	.section .text.SetMItemMark,"ax"
 	.globl SetMItemMark
 SetMItemMark:
 	; --- stash arg0 (in A) ---
@@ -8188,15 +8581,16 @@ SetMItemMark:
 
 ; SetMItemName(Pointer, Word) -> void
 ; tool 0x3A0F, set 0x0F (MenuManager)
+	.section .text.SetMItemName,"ax"
 	.globl SetMItemName
 SetMItemName:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -8207,15 +8601,16 @@ SetMItemName:
 
 ; SetMItemStyle(TextStyle, Word) -> void
 ; tool 0x350F, set 0x0F (MenuManager)
+	.section .text.SetMItemStyle,"ax"
 	.globl SetMItemStyle
 SetMItemStyle:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -8226,6 +8621,7 @@ SetMItemStyle:
 
 ; SetMTitleWidth(Word, Word) -> void
 ; tool 0x1D0F, set 0x0F (MenuManager)
+	.section .text.SetMTitleWidth,"ax"
 	.globl SetMTitleWidth
 SetMTitleWidth:
 	; --- stash arg0 (in A) ---
@@ -8242,15 +8638,16 @@ SetMTitleWidth:
 
 ; SetSysBar(MenuBarRecHndl) -> void
 ; tool 0x120F, set 0x0F (MenuManager)
+	.section .text.SetSysBar,"ax"
 	.globl SetSysBar
 SetSysBar:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x120F
 	jsl 0xe10000
@@ -8258,6 +8655,7 @@ SetSysBar:
 
 ; GetPopUpDefProc(void) -> Pointer
 ; tool 0x3B0F, set 0x0F (MenuManager)
+	.section .text.GetPopUpDefProc,"ax"
 	.globl GetPopUpDefProc
 GetPopUpDefProc:
 	; --- result space (4 bytes) ---
@@ -8271,6 +8669,7 @@ GetPopUpDefProc:
 
 ; InsertMItem2(Word, Ref, Word, Word) -> void
 ; tool 0x3F0F, set 0x0F (MenuManager)
+	.section .text.InsertMItem2,"ax"
 	.globl InsertMItem2
 InsertMItem2:
 	; --- stash arg0 (in A) ---
@@ -8279,7 +8678,7 @@ InsertMItem2:
 	lda 0xE0
 	pha
 	; --- arg1 (Ref, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -8295,6 +8694,7 @@ InsertMItem2:
 
 ; NewMenu2(Word, Ref) -> MenuRecHndl
 ; tool 0x3E0F, set 0x0F (MenuManager)
+	.section .text.NewMenu2,"ax"
 	.globl NewMenu2
 NewMenu2:
 	; --- stash arg0 (in A) ---
@@ -8306,7 +8706,7 @@ NewMenu2:
 	lda 0xE0
 	pha
 	; --- arg1 (Ref, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -8318,6 +8718,7 @@ NewMenu2:
 
 ; NewMenuBar2(Word, Ref, Pointer) -> MenuBarRecHndl
 ; tool 0x430F, set 0x0F (MenuManager)
+	.section .text.NewMenuBar2,"ax"
 	.globl NewMenuBar2
 NewMenuBar2:
 	; --- stash arg0 (in A) ---
@@ -8329,12 +8730,12 @@ NewMenuBar2:
 	lda 0xE0
 	pha
 	; --- arg1 (Ref, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
 	; --- arg2 (Pointer, 4B) ---
-	lda 18, s
+	lda 20, s
 	pha
 	lda 20, s
 	pha
@@ -8346,6 +8747,7 @@ NewMenuBar2:
 
 ; PopUpMenuSelect(Word, Word, Word, Word, MenuRecHndl) -> Word
 ; tool 0x3C0F, set 0x0F (MenuManager)
+	.section .text.PopUpMenuSelect,"ax"
 	.globl PopUpMenuSelect
 PopUpMenuSelect:
 	; --- stash arg0 (in A) ---
@@ -8365,7 +8767,7 @@ PopUpMenuSelect:
 	lda 16, s
 	pha
 	; --- arg4 (MenuRecHndl, 4B) ---
-	lda 20, s
+	lda 22, s
 	pha
 	lda 22, s
 	pha
@@ -8376,6 +8778,7 @@ PopUpMenuSelect:
 
 ; SetMenuTitle2(Word, Ref, Word) -> void
 ; tool 0x400F, set 0x0F (MenuManager)
+	.section .text.SetMenuTitle2,"ax"
 	.globl SetMenuTitle2
 SetMenuTitle2:
 	; --- stash arg0 (in A) ---
@@ -8384,7 +8787,7 @@ SetMenuTitle2:
 	lda 0xE0
 	pha
 	; --- arg1 (Ref, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -8397,6 +8800,7 @@ SetMenuTitle2:
 
 ; SetMItem2(Word, Ref, Word) -> void
 ; tool 0x410F, set 0x0F (MenuManager)
+	.section .text.SetMItem2,"ax"
 	.globl SetMItem2
 SetMItem2:
 	; --- stash arg0 (in A) ---
@@ -8405,7 +8809,7 @@ SetMItem2:
 	lda 0xE0
 	pha
 	; --- arg1 (Ref, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -8418,6 +8822,7 @@ SetMItem2:
 
 ; SetMItemName2(Word, Ref, Word) -> void
 ; tool 0x420F, set 0x0F (MenuManager)
+	.section .text.SetMItemName2,"ax"
 	.globl SetMItemName2
 SetMItemName2:
 	; --- stash arg0 (in A) ---
@@ -8426,7 +8831,7 @@ SetMItemName2:
 	lda 0xE0
 	pha
 	; --- arg1 (Ref, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -8439,6 +8844,7 @@ SetMItemName2:
 
 ; GetMItemIcon(Word) -> Ref
 ; tool 0x480F, set 0x0F (MenuManager)
+	.section .text.GetMItemIcon,"ax"
 	.globl GetMItemIcon
 GetMItemIcon:
 	; --- stash arg0 (in A) ---
@@ -8457,6 +8863,7 @@ GetMItemIcon:
 
 ; GetMItemStruct(Word) -> Ref
 ; tool 0x4A0F, set 0x0F (MenuManager)
+	.section .text.GetMItemStruct,"ax"
 	.globl GetMItemStruct
 GetMItemStruct:
 	; --- stash arg0 (in A) ---
@@ -8475,6 +8882,7 @@ GetMItemStruct:
 
 ; InsertPathMItems(Word, Pointer, Word, Word, Word, Word, Ptr) -> void
 ; tool 0x500F, set 0x0F (MenuManager)
+	.section .text.InsertPathMItems,"ax"
 	.globl InsertPathMItems
 InsertPathMItems:
 	; --- stash arg0 (in A) ---
@@ -8483,7 +8891,7 @@ InsertPathMItems:
 	lda 0xE0
 	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -8500,7 +8908,7 @@ InsertPathMItems:
 	lda 26, s
 	pha
 	; --- arg6 (Ptr, 4B) ---
-	lda 30, s
+	lda 32, s
 	pha
 	lda 32, s
 	pha
@@ -8510,6 +8918,7 @@ InsertPathMItems:
 
 ; SetMItemFlag2(Word, Word) -> void
 ; tool 0x4D0F, set 0x0F (MenuManager)
+	.section .text.SetMItemFlag2,"ax"
 	.globl SetMItemFlag2
 SetMItemFlag2:
 	; --- stash arg0 (in A) ---
@@ -8526,6 +8935,7 @@ SetMItemFlag2:
 
 ; SetMItemIcon(Word, Ref, Word) -> void
 ; tool 0x470F, set 0x0F (MenuManager)
+	.section .text.SetMItemIcon,"ax"
 	.globl SetMItemIcon
 SetMItemIcon:
 	; --- stash arg0 (in A) ---
@@ -8534,7 +8944,7 @@ SetMItemIcon:
 	lda 0xE0
 	pha
 	; --- arg1 (Ref, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -8547,6 +8957,7 @@ SetMItemIcon:
 
 ; SetMItemStruct(Word, Ref, Word) -> void
 ; tool 0x490F, set 0x0F (MenuManager)
+	.section .text.SetMItemStruct,"ax"
 	.globl SetMItemStruct
 SetMItemStruct:
 	; --- stash arg0 (in A) ---
@@ -8555,7 +8966,7 @@ SetMItemStruct:
 	lda 0xE0
 	pha
 	; --- arg1 (Ref, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -8568,6 +8979,7 @@ SetMItemStruct:
 
 ; MidiStartUp(Word, Word) -> void
 ; tool 0x0220, set 0x20 (VideoOverlay)
+	.section .text.MidiStartUp,"ax"
 	.globl MidiStartUp
 MidiStartUp:
 	; --- stash arg0 (in A) ---
@@ -8584,6 +8996,7 @@ MidiStartUp:
 
 ; MidiClock(Word, Long) -> void
 ; tool 0x0B20, set 0x20 (VideoOverlay)
+	.section .text.MidiClock,"ax"
 	.globl MidiClock
 MidiClock:
 	; --- stash arg0 (in A) ---
@@ -8592,7 +9005,7 @@ MidiClock:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -8602,6 +9015,7 @@ MidiClock:
 
 ; MidiControl(Word, Long) -> void
 ; tool 0x0920, set 0x20 (VideoOverlay)
+	.section .text.MidiControl,"ax"
 	.globl MidiControl
 MidiControl:
 	; --- stash arg0 (in A) ---
@@ -8610,7 +9024,7 @@ MidiControl:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -8620,6 +9034,7 @@ MidiControl:
 
 ; MidiDevice(Word, Pointer) -> void
 ; tool 0x0A20, set 0x20 (VideoOverlay)
+	.section .text.MidiDevice,"ax"
 	.globl MidiDevice
 MidiDevice:
 	; --- stash arg0 (in A) ---
@@ -8628,7 +9043,7 @@ MidiDevice:
 	lda 0xE0
 	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -8638,6 +9053,7 @@ MidiDevice:
 
 ; MidiInfo(Word) -> LongWord
 ; tool 0x0C20, set 0x20 (VideoOverlay)
+	.section .text.MidiInfo,"ax"
 	.globl MidiInfo
 MidiInfo:
 	; --- stash arg0 (in A) ---
@@ -8656,6 +9072,7 @@ MidiInfo:
 
 ; MidiReadPacket(Pointer, Word) -> Word
 ; tool 0x0D20, set 0x20 (VideoOverlay)
+	.section .text.MidiReadPacket,"ax"
 	.globl MidiReadPacket
 MidiReadPacket:
 	; --- stash arg0 (in A/X) ---
@@ -8664,9 +9081,9 @@ MidiReadPacket:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 10, s
@@ -8678,6 +9095,7 @@ MidiReadPacket:
 
 ; MidiWritePacket(Pointer) -> Word
 ; tool 0x0E20, set 0x20 (VideoOverlay)
+	.section .text.MidiWritePacket,"ax"
 	.globl MidiWritePacket
 MidiWritePacket:
 	; --- stash arg0 (in A/X) ---
@@ -8686,9 +9104,9 @@ MidiWritePacket:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0E20
 	jsl 0xe10000
@@ -8697,6 +9115,7 @@ MidiWritePacket:
 
 ; MSVersion(void) -> word
 ; tool 0x0423, set 0x23 (MediaControl)
+	.section .text.MSVersion,"ax"
 	.globl MSVersion
 MSVersion:
 	; --- result space (4 bytes) ---
@@ -8710,6 +9129,7 @@ MSVersion:
 
 ; MSStatus(void) -> word
 ; tool 0x0623, set 0x23 (MediaControl)
+	.section .text.MSStatus,"ax"
 	.globl MSStatus
 MSStatus:
 	; --- result space (4 bytes) ---
@@ -8723,6 +9143,7 @@ MSStatus:
 
 ; ConvertToTime(Word, Word, Word, Word) -> long
 ; tool 0x2023, set 0x23 (MediaControl)
+	.section .text.ConvertToTime,"ax"
 	.globl ConvertToTime
 ConvertToTime:
 	; --- stash arg0 (in A) ---
@@ -8750,6 +9171,7 @@ ConvertToTime:
 
 ; DeleteTrack(Word, Ptr) -> void
 ; tool 0x1D23, set 0x23 (MediaControl)
+	.section .text.DeleteTrack,"ax"
 	.globl DeleteTrack
 DeleteTrack:
 	; --- stash arg0 (in A) ---
@@ -8758,7 +9180,7 @@ DeleteTrack:
 	lda 0xE0
 	pha
 	; --- arg1 (Ptr, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -8768,15 +9190,16 @@ DeleteTrack:
 
 ; GetTuningTable(Ptr) -> void
 ; tool 0x2523, set 0x23 (MediaControl)
+	.section .text.GetTuningTable,"ax"
 	.globl GetTuningTable
 GetTuningTable:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2523
 	jsl 0xe10000
@@ -8784,6 +9207,7 @@ GetTuningTable:
 
 ; InitMIDIDriver(Word, Word, Word, ProcPtr) -> void
 ; tool 0x2723, set 0x23 (MediaControl)
+	.section .text.InitMIDIDriver,"ax"
 	.globl InitMIDIDriver
 InitMIDIDriver:
 	; --- stash arg0 (in A) ---
@@ -8798,7 +9222,7 @@ InitMIDIDriver:
 	lda 10, s
 	pha
 	; --- arg3 (ProcPtr, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -8808,6 +9232,7 @@ InitMIDIDriver:
 
 ; Locate(Long, Ptr) -> SeqItemRecPtr
 ; tool 0x1123, set 0x23 (MediaControl)
+	.section .text.Locate,"ax"
 	.globl Locate
 Locate:
 	; --- stash arg0 (in A/X) ---
@@ -8817,12 +9242,12 @@ Locate:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Ptr, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -8834,6 +9259,7 @@ Locate:
 
 ; LocateEnd(Ptr) -> pointer
 ; tool 0x1B23, set 0x23 (MediaControl)
+	.section .text.LocateEnd,"ax"
 	.globl LocateEnd
 LocateEnd:
 	; --- stash arg0 (in A/X) ---
@@ -8843,9 +9269,9 @@ LocateEnd:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1B23
 	jsl 0xe10000
@@ -8855,18 +9281,19 @@ LocateEnd:
 
 ; Merge(Ptr, Ptr) -> void
 ; tool 0x1C23, set 0x23 (MediaControl)
+	.section .text.Merge,"ax"
 	.globl Merge
 Merge:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Ptr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -8876,6 +9303,7 @@ Merge:
 
 ; MIDIMessage(Word, Word, Word, Word, Word) -> void
 ; tool 0x1A23, set 0x23 (MediaControl)
+	.section .text.MIDIMessage,"ax"
 	.globl MIDIMessage
 MIDIMessage:
 	; --- stash arg0 (in A) ---
@@ -8901,6 +9329,7 @@ MIDIMessage:
 
 ; PlayNote(Word, Word, Word) -> void
 ; tool 0x0B23, set 0x23 (MediaControl)
+	.section .text.PlayNote,"ax"
 	.globl PlayNote
 PlayNote:
 	; --- stash arg0 (in A) ---
@@ -8920,15 +9349,16 @@ PlayNote:
 
 ; SeqPlayer(SeqPlayRecPtr) -> void
 ; tool 0x1523, set 0x23 (MediaControl)
+	.section .text.SeqPlayer,"ax"
 	.globl SeqPlayer
 SeqPlayer:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1523
 	jsl 0xe10000
@@ -8936,15 +9366,16 @@ SeqPlayer:
 
 ; SetCallBack(CallBackRecPtr) -> void
 ; tool 0x1723, set 0x23 (MediaControl)
+	.section .text.SetCallBack,"ax"
 	.globl SetCallBack
 SetCallBack:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1723
 	jsl 0xe10000
@@ -8952,15 +9383,16 @@ SetCallBack:
 
 ; SetInstrument(InstrumentRecPtr, Word) -> void
 ; tool 0x1423, set 0x23 (MediaControl)
+	.section .text.SetInstrument,"ax"
 	.globl SetInstrument
 SetInstrument:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -8971,6 +9403,7 @@ SetInstrument:
 
 ; SetMetro(Word, Word, Ptr) -> void
 ; tool 0x1E23, set 0x23 (MediaControl)
+	.section .text.SetMetro,"ax"
 	.globl SetMetro
 SetMetro:
 	; --- stash arg0 (in A) ---
@@ -8982,7 +9415,7 @@ SetMetro:
 	lda 6, s
 	pha
 	; --- arg2 (Ptr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -8992,6 +9425,7 @@ SetMetro:
 
 ; SetMIDIPort(Boolean, Boolean) -> void
 ; tool 0x1323, set 0x23 (MediaControl)
+	.section .text.SetMIDIPort,"ax"
 	.globl SetMIDIPort
 SetMIDIPort:
 	; --- stash arg0 (in A) ---
@@ -9008,6 +9442,7 @@ SetMIDIPort:
 
 ; SetPlayTrack(Word, Boolean) -> void
 ; tool 0x0F23, set 0x23 (MediaControl)
+	.section .text.SetPlayTrack,"ax"
 	.globl SetPlayTrack
 SetPlayTrack:
 	; --- stash arg0 (in A) ---
@@ -9024,6 +9459,7 @@ SetPlayTrack:
 
 ; SetTrackOut(Word, Word) -> void
 ; tool 0x2623, set 0x23 (MediaControl)
+	.section .text.SetTrackOut,"ax"
 	.globl SetTrackOut
 SetTrackOut:
 	; --- stash arg0 (in A) ---
@@ -9040,15 +9476,16 @@ SetTrackOut:
 
 ; SetTuningTable(Ptr) -> void
 ; tool 0x2423, set 0x23 (MediaControl)
+	.section .text.SetTuningTable,"ax"
 	.globl SetTuningTable
 SetTuningTable:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2423
 	jsl 0xe10000
@@ -9056,6 +9493,7 @@ SetTuningTable:
 
 ; StopNote(Word, Word) -> void
 ; tool 0x0C23, set 0x23 (MediaControl)
+	.section .text.StopNote,"ax"
 	.globl StopNote
 StopNote:
 	; --- stash arg0 (in A) ---
@@ -9072,21 +9510,22 @@ StopNote:
 
 ; SysExOut(Ptr, Word, ProcPtr) -> void
 ; tool 0x1823, set 0x23 (MediaControl)
+	.section .text.SysExOut,"ax"
 	.globl SysExOut
 SysExOut:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
 	pha
 	; --- arg2 (ProcPtr, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -9096,6 +9535,7 @@ SysExOut:
 
 ; TrackToChannel(Word, Word) -> void
 ; tool 0x1023, set 0x23 (MediaControl)
+	.section .text.TrackToChannel,"ax"
 	.globl TrackToChannel
 TrackToChannel:
 	; --- stash arg0 (in A) ---
@@ -9112,15 +9552,16 @@ TrackToChannel:
 
 ; WriteBRam(Pointer) -> void
 ; tool 0x0903, set 0x03 (MiscTools)
+	.section .text.WriteBRam,"ax"
 	.globl WriteBRam
 WriteBRam:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0903
 	jsl 0xe10000
@@ -9128,15 +9569,16 @@ WriteBRam:
 
 ; ReadBRam(Pointer) -> void
 ; tool 0x0A03, set 0x03 (MiscTools)
+	.section .text.ReadBRam,"ax"
 	.globl ReadBRam
 ReadBRam:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0A03
 	jsl 0xe10000
@@ -9144,6 +9586,7 @@ ReadBRam:
 
 ; WriteBParam(Word, Word) -> void
 ; tool 0x0B03, set 0x03 (MiscTools)
+	.section .text.WriteBParam,"ax"
 	.globl WriteBParam
 WriteBParam:
 	; --- stash arg0 (in A) ---
@@ -9160,15 +9603,16 @@ WriteBParam:
 
 ; WriteTimeHex(HexTime) -> void
 ; tool 0x0E03, set 0x03 (MiscTools)
+	.section .text.WriteTimeHex,"ax"
 	.globl WriteTimeHex
 WriteTimeHex:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0E03
 	jsl 0xe10000
@@ -9176,15 +9620,16 @@ WriteTimeHex:
 
 ; ReadAsciiTime(Pointer) -> void
 ; tool 0x0F03, set 0x03 (MiscTools)
+	.section .text.ReadAsciiTime,"ax"
 	.globl ReadAsciiTime
 ReadAsciiTime:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0F03
 	jsl 0xe10000
@@ -9192,6 +9637,7 @@ ReadAsciiTime:
 
 ; GetAddr(Word) -> Pointer
 ; tool 0x1603, set 0x03 (MiscTools)
+	.section .text.GetAddr,"ax"
 	.globl GetAddr
 GetAddr:
 	; --- stash arg0 (in A) ---
@@ -9210,6 +9656,7 @@ GetAddr:
 
 ; GetTick(void) -> LongWord
 ; tool 0x2503, set 0x03 (MiscTools)
+	.section .text.GetTick,"ax"
 	.globl GetTick
 GetTick:
 	; --- result space (4 bytes) ---
@@ -9223,6 +9670,7 @@ GetTick:
 
 ; ClampMouse(Word, Word, Word, Word) -> void
 ; tool 0x1C03, set 0x03 (MiscTools)
+	.section .text.ClampMouse,"ax"
 	.globl ClampMouse
 ClampMouse:
 	; --- stash arg0 (in A) ---
@@ -9245,6 +9693,7 @@ ClampMouse:
 
 ; PosMouse(Integer, Integer) -> void
 ; tool 0x1E03, set 0x03 (MiscTools)
+	.section .text.PosMouse,"ax"
 	.globl PosMouse
 PosMouse:
 	; --- stash arg0 (in A) ---
@@ -9261,6 +9710,7 @@ PosMouse:
 
 ; PackBytes(Handle, Word, Pointer, Word) -> Word
 ; tool 0x2603, set 0x03 (MiscTools)
+	.section .text.PackBytes,"ax"
 	.globl PackBytes
 PackBytes:
 	; --- stash arg0 (in A/X) ---
@@ -9269,15 +9719,15 @@ PackBytes:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 10, s
 	pha
 	; --- arg2 (Pointer, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -9291,6 +9741,7 @@ PackBytes:
 
 ; UnPackBytes(Pointer, Word, Handle, Word) -> Word
 ; tool 0x2703, set 0x03 (MiscTools)
+	.section .text.UnPackBytes,"ax"
 	.globl UnPackBytes
 UnPackBytes:
 	; --- stash arg0 (in A/X) ---
@@ -9299,15 +9750,15 @@ UnPackBytes:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 10, s
 	pha
 	; --- arg2 (Handle, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -9321,6 +9772,7 @@ UnPackBytes:
 
 ; Munger(Handle, Word, Pointer, Word, Pointer, Word, Pointer) -> Word
 ; tool 0x2803, set 0x03 (MiscTools)
+	.section .text.Munger,"ax"
 	.globl Munger
 Munger:
 	; --- stash arg0 (in A/X) ---
@@ -9329,15 +9781,15 @@ Munger:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 10, s
 	pha
 	; --- arg2 (Pointer, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -9345,7 +9797,7 @@ Munger:
 	lda 22, s
 	pha
 	; --- arg4 (Pointer, 4B) ---
-	lda 26, s
+	lda 28, s
 	pha
 	lda 28, s
 	pha
@@ -9353,7 +9805,7 @@ Munger:
 	lda 34, s
 	pha
 	; --- arg6 (Pointer, 4B) ---
-	lda 38, s
+	lda 40, s
 	pha
 	lda 40, s
 	pha
@@ -9364,15 +9816,16 @@ Munger:
 
 ; SetHeartBeat(Pointer) -> void
 ; tool 0x1203, set 0x03 (MiscTools)
+	.section .text.SetHeartBeat,"ax"
 	.globl SetHeartBeat
 SetHeartBeat:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1203
 	jsl 0xe10000
@@ -9380,15 +9833,16 @@ SetHeartBeat:
 
 ; DelHeartBeat(Pointer) -> void
 ; tool 0x1303, set 0x03 (MiscTools)
+	.section .text.DelHeartBeat,"ax"
 	.globl DelHeartBeat
 DelHeartBeat:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1303
 	jsl 0xe10000
@@ -9396,6 +9850,7 @@ DelHeartBeat:
 
 ; SysFailMgr(Word, Pointer) -> void
 ; tool 0x1503, set 0x03 (MiscTools)
+	.section .text.SysFailMgr,"ax"
 	.globl SysFailMgr
 SysFailMgr:
 	; --- stash arg0 (in A) ---
@@ -9404,7 +9859,7 @@ SysFailMgr:
 	lda 0xE0
 	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -9414,6 +9869,7 @@ SysFailMgr:
 
 ; SetVector(Word, Pointer) -> void
 ; tool 0x1003, set 0x03 (MiscTools)
+	.section .text.SetVector,"ax"
 	.globl SetVector
 SetVector:
 	; --- stash arg0 (in A) ---
@@ -9422,7 +9878,7 @@ SetVector:
 	lda 0xE0
 	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -9432,6 +9888,7 @@ SetVector:
 
 ; GetVector(Word) -> Pointer
 ; tool 0x1103, set 0x03 (MiscTools)
+	.section .text.GetVector,"ax"
 	.globl GetVector
 GetVector:
 	; --- stash arg0 (in A) ---
@@ -9450,18 +9907,19 @@ GetVector:
 
 ; AddToQueue(Pointer, Pointer) -> void
 ; tool 0x2E03, set 0x03 (MiscTools)
+	.section .text.AddToQueue,"ax"
 	.globl AddToQueue
 AddToQueue:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -9471,18 +9929,19 @@ AddToQueue:
 
 ; DeleteFromQueue(Pointer, Pointer) -> void
 ; tool 0x2F03, set 0x03 (MiscTools)
+	.section .text.DeleteFromQueue,"ax"
 	.globl DeleteFromQueue
 DeleteFromQueue:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -9492,6 +9951,7 @@ DeleteFromQueue:
 
 ; GetCodeResConverter(void) -> ProcPtr
 ; tool 0x3403, set 0x03 (MiscTools)
+	.section .text.GetCodeResConverter,"ax"
 	.globl GetCodeResConverter
 GetCodeResConverter:
 	; --- result space (4 bytes) ---
@@ -9505,15 +9965,16 @@ GetCodeResConverter:
 
 ; GetInterruptState(Pointer, Word) -> void
 ; tool 0x3103, set 0x03 (MiscTools)
+	.section .text.GetInterruptState,"ax"
 	.globl GetInterruptState
 GetInterruptState:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -9524,15 +9985,16 @@ GetInterruptState:
 
 ; SetInterruptState(Pointer, Word) -> void
 ; tool 0x3003, set 0x03 (MiscTools)
+	.section .text.SetInterruptState,"ax"
 	.globl SetInterruptState
 SetInterruptState:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -9543,6 +10005,7 @@ SetInterruptState:
 
 ; ConvSeconds(Word, Long, Pointer) -> LongWord
 ; tool 0x3703, set 0x03 (MiscTools)
+	.section .text.ConvSeconds,"ax"
 	.globl ConvSeconds
 ConvSeconds:
 	; --- stash arg0 (in A) ---
@@ -9554,12 +10017,12 @@ ConvSeconds:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
 	; --- arg2 (Pointer, 4B) ---
-	lda 18, s
+	lda 20, s
 	pha
 	lda 20, s
 	pha
@@ -9571,18 +10034,19 @@ ConvSeconds:
 
 ; ShowBootInfo(Pointer, Pointer) -> void
 ; tool 0x3C03, set 0x03 (MiscTools)
+	.section .text.ShowBootInfo,"ax"
 	.globl ShowBootInfo
 ShowBootInfo:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -9592,6 +10056,7 @@ ShowBootInfo:
 
 ; StringToText(Word, Ptr, Word, Ptr) -> LongWord
 ; tool 0x3B03, set 0x03 (MiscTools)
+	.section .text.StringToText,"ax"
 	.globl StringToText
 StringToText:
 	; --- stash arg0 (in A) ---
@@ -9603,7 +10068,7 @@ StringToText:
 	lda 0xE0
 	pha
 	; --- arg1 (Ptr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -9611,7 +10076,7 @@ StringToText:
 	lda 18, s
 	pha
 	; --- arg3 (Ptr, 4B) ---
-	lda 22, s
+	lda 24, s
 	pha
 	lda 24, s
 	pha
@@ -9623,6 +10088,7 @@ StringToText:
 
 ; VersionString(Word, Long, Ptr) -> void
 ; tool 0x3903, set 0x03 (MiscTools)
+	.section .text.VersionString,"ax"
 	.globl VersionString
 VersionString:
 	; --- stash arg0 (in A) ---
@@ -9631,12 +10097,12 @@ VersionString:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
 	; --- arg2 (Ptr, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -9646,6 +10112,7 @@ VersionString:
 
 ; WaitUntil(Word, Word) -> Word
 ; tool 0x3A03, set 0x03 (MiscTools)
+	.section .text.WaitUntil,"ax"
 	.globl WaitUntil
 WaitUntil:
 	; --- stash arg0 (in A) ---
@@ -9665,6 +10132,7 @@ WaitUntil:
 
 ; AlertMessage(Ptr, Word, Ptr) -> Word
 ; tool 0x3E03, set 0x03 (MiscTools)
+	.section .text.AlertMessage,"ax"
 	.globl AlertMessage
 AlertMessage:
 	; --- stash arg0 (in A/X) ---
@@ -9673,15 +10141,15 @@ AlertMessage:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 10, s
 	pha
 	; --- arg2 (Ptr, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -9692,6 +10160,7 @@ AlertMessage:
 
 ; DoSysPrefs(Word, Word) -> Word
 ; tool 0x3F03, set 0x03 (MiscTools)
+	.section .text.DoSysPrefs,"ax"
 	.globl DoSysPrefs
 DoSysPrefs:
 	; --- stash arg0 (in A) ---
@@ -9711,6 +10180,7 @@ DoSysPrefs:
 
 ; SeqStartUp(Word, Word, Word, Word) -> void
 ; tool 0x021A, set 0x1A (NoteSequencer)
+	.section .text.SeqStartUp,"ax"
 	.globl SeqStartUp
 SeqStartUp:
 	; --- stash arg0 (in A) ---
@@ -9733,15 +10203,16 @@ SeqStartUp:
 
 ; SetInstTable(Handle) -> void
 ; tool 0x121A, set 0x1A (NoteSequencer)
+	.section .text.SetInstTable,"ax"
 	.globl SetInstTable
 SetInstTable:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x121A
 	jsl 0xe10000
@@ -9749,6 +10220,7 @@ SetInstTable:
 
 ; SetTrkInfo(Word, Word, Word) -> void
 ; tool 0x0E1A, set 0x1A (NoteSequencer)
+	.section .text.SetTrkInfo,"ax"
 	.globl SetTrkInfo
 SetTrkInfo:
 	; --- stash arg0 (in A) ---
@@ -9768,23 +10240,24 @@ SetTrkInfo:
 
 ; StartSeq(Pointer, Pointer, Handle) -> void
 ; tool 0x0F1A, set 0x1A (NoteSequencer)
+	.section .text.StartSeq,"ax"
 	.globl StartSeq
 StartSeq:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (Handle, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -9794,23 +10267,24 @@ StartSeq:
 
 ; StartSeqRel(Pointer, Pointer, Handle) -> void
 ; tool 0x151A, set 0x1A (NoteSequencer)
+	.section .text.StartSeqRel,"ax"
 	.globl StartSeqRel
 StartSeqRel:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (Handle, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -9820,6 +10294,7 @@ StartSeqRel:
 
 ; NSStartUp(Word, Pointer) -> void
 ; tool 0x0219, set 0x19 (NoteSynth)
+	.section .text.NSStartUp,"ax"
 	.globl NSStartUp
 NSStartUp:
 	; --- stash arg0 (in A) ---
@@ -9828,7 +10303,7 @@ NSStartUp:
 	lda 0xE0
 	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -9838,6 +10313,7 @@ NSStartUp:
 
 ; NoteOff(Word, Word) -> void
 ; tool 0x0C19, set 0x19 (NoteSynth)
+	.section .text.NoteOff,"ax"
 	.globl NoteOff
 NoteOff:
 	; --- stash arg0 (in A) ---
@@ -9854,6 +10330,7 @@ NoteOff:
 
 ; NoteOn(Word, Word, Word, Pointer) -> void
 ; tool 0x0B19, set 0x19 (NoteSynth)
+	.section .text.NoteOn,"ax"
 	.globl NoteOn
 NoteOn:
 	; --- stash arg0 (in A) ---
@@ -9868,7 +10345,7 @@ NoteOn:
 	lda 10, s
 	pha
 	; --- arg3 (Pointer, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -9878,6 +10355,7 @@ NoteOn:
 
 ; NSSetUserUpdateRtn(Pointer) -> VoidProcPtr
 ; tool 0x0F19, set 0x19 (NoteSynth)
+	.section .text.NSSetUserUpdateRtn,"ax"
 	.globl NSSetUserUpdateRtn
 NSSetUserUpdateRtn:
 	; --- stash arg0 (in A/X) ---
@@ -9887,9 +10365,9 @@ NSSetUserUpdateRtn:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0F19
 	jsl 0xe10000
@@ -9899,6 +10377,7 @@ NSSetUserUpdateRtn:
 
 ; PMStartUp(Word, Word) -> void
 ; tool 0x0213, set 0x13 (PrintManager)
+	.section .text.PMStartUp,"ax"
 	.globl PMStartUp
 PMStartUp:
 	; --- stash arg0 (in A) ---
@@ -9915,15 +10394,16 @@ PMStartUp:
 
 ; PrCloseDoc(GrafPortPtr) -> void
 ; tool 0x0F13, set 0x13 (PrintManager)
+	.section .text.PrCloseDoc,"ax"
 	.globl PrCloseDoc
 PrCloseDoc:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0F13
 	jsl 0xe10000
@@ -9931,15 +10411,16 @@ PrCloseDoc:
 
 ; PrClosePage(GrafPortPtr) -> void
 ; tool 0x1113, set 0x13 (PrintManager)
+	.section .text.PrClosePage,"ax"
 	.globl PrClosePage
 PrClosePage:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1113
 	jsl 0xe10000
@@ -9947,15 +10428,16 @@ PrClosePage:
 
 ; PrDefault(PrRecHndl) -> void
 ; tool 0x0913, set 0x13 (PrintManager)
+	.section .text.PrDefault,"ax"
 	.globl PrDefault
 PrDefault:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0913
 	jsl 0xe10000
@@ -9963,6 +10445,7 @@ PrDefault:
 
 ; PrJobDialog(PrRecHndl) -> Boolean
 ; tool 0x0C13, set 0x13 (PrintManager)
+	.section .text.PrJobDialog,"ax"
 	.globl PrJobDialog
 PrJobDialog:
 	; --- stash arg0 (in A/X) ---
@@ -9971,9 +10454,9 @@ PrJobDialog:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0C13
 	jsl 0xe10000
@@ -9982,6 +10465,7 @@ PrJobDialog:
 
 ; PrOpenDoc(PrRecHndl, GrafPortPtr) -> GrafPortPtr
 ; tool 0x0E13, set 0x13 (PrintManager)
+	.section .text.PrOpenDoc,"ax"
 	.globl PrOpenDoc
 PrOpenDoc:
 	; --- stash arg0 (in A/X) ---
@@ -9991,12 +10475,12 @@ PrOpenDoc:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -10008,18 +10492,19 @@ PrOpenDoc:
 
 ; PrOpenPage(GrafPortPtr, Rect) -> void
 ; tool 0x1013, set 0x13 (PrintManager)
+	.section .text.PrOpenPage,"ax"
 	.globl PrOpenPage
 PrOpenPage:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -10029,23 +10514,24 @@ PrOpenPage:
 
 ; PrPicFile(PrRecHndl, GrafPortPtr, PrStatusRecPtr) -> void
 ; tool 0x1213, set 0x13 (PrintManager)
+	.section .text.PrPicFile,"ax"
 	.globl PrPicFile
 PrPicFile:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (PrStatusRecPtr, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -10055,18 +10541,19 @@ PrPicFile:
 
 ; PrPixelMap(LocInfoPtr, RectPtr, Boolean) -> void
 ; tool 0x0D13, set 0x13 (PrintManager)
+	.section .text.PrPixelMap,"ax"
 	.globl PrPixelMap
 PrPixelMap:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (RectPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -10079,6 +10566,7 @@ PrPixelMap:
 
 ; PrStlDialog(PrRecHndl) -> Boolean
 ; tool 0x0B13, set 0x13 (PrintManager)
+	.section .text.PrStlDialog,"ax"
 	.globl PrStlDialog
 PrStlDialog:
 	; --- stash arg0 (in A/X) ---
@@ -10087,9 +10575,9 @@ PrStlDialog:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0B13
 	jsl 0xe10000
@@ -10098,6 +10586,7 @@ PrStlDialog:
 
 ; PrValidate(PrRecHndl) -> Boolean
 ; tool 0x0A13, set 0x13 (PrintManager)
+	.section .text.PrValidate,"ax"
 	.globl PrValidate
 PrValidate:
 	; --- stash arg0 (in A/X) ---
@@ -10106,9 +10595,9 @@ PrValidate:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0A13
 	jsl 0xe10000
@@ -10117,6 +10606,7 @@ PrValidate:
 
 ; PrGetDocName(void) -> StringPtr
 ; tool 0x3613, set 0x13 (PrintManager)
+	.section .text.PrGetDocName,"ax"
 	.globl PrGetDocName
 PrGetDocName:
 	; --- result space (4 bytes) ---
@@ -10130,6 +10620,7 @@ PrGetDocName:
 
 ; PrGetPgOrientation(PrRecHndl) -> Word
 ; tool 0x3813, set 0x13 (PrintManager)
+	.section .text.PrGetPgOrientation,"ax"
 	.globl PrGetPgOrientation
 PrGetPgOrientation:
 	; --- stash arg0 (in A/X) ---
@@ -10138,9 +10629,9 @@ PrGetPgOrientation:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x3813
 	jsl 0xe10000
@@ -10149,6 +10640,7 @@ PrGetPgOrientation:
 
 ; PrGetPrinterSpecs(void) -> long
 ; tool 0x1813, set 0x13 (PrintManager)
+	.section .text.PrGetPrinterSpecs,"ax"
 	.globl PrGetPrinterSpecs
 PrGetPrinterSpecs:
 	; --- result space (4 bytes) ---
@@ -10162,15 +10654,16 @@ PrGetPrinterSpecs:
 
 ; PrSetDocName(Pointer) -> void
 ; tool 0x3713, set 0x13 (PrintManager)
+	.section .text.PrSetDocName,"ax"
 	.globl PrSetDocName
 PrSetDocName:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x3713
 	jsl 0xe10000
@@ -10178,6 +10671,7 @@ PrSetDocName:
 
 ; PrGetNetworkName(void) -> StringPtr
 ; tool 0x2B13, set 0x13 (PrintManager)
+	.section .text.PrGetNetworkName,"ax"
 	.globl PrGetNetworkName
 PrGetNetworkName:
 	; --- result space (4 bytes) ---
@@ -10191,6 +10685,7 @@ PrGetNetworkName:
 
 ; PrGetPortDvrName(void) -> StringPtr
 ; tool 0x2913, set 0x13 (PrintManager)
+	.section .text.PrGetPortDvrName,"ax"
 	.globl PrGetPortDvrName
 PrGetPortDvrName:
 	; --- result space (4 bytes) ---
@@ -10204,6 +10699,7 @@ PrGetPortDvrName:
 
 ; PrGetPrinterDvrName(void) -> StringPtr
 ; tool 0x2813, set 0x13 (PrintManager)
+	.section .text.PrGetPrinterDvrName,"ax"
 	.globl PrGetPrinterDvrName
 PrGetPrinterDvrName:
 	; --- result space (4 bytes) ---
@@ -10217,6 +10713,7 @@ PrGetPrinterDvrName:
 
 ; PrGetUserName(void) -> StringPtr
 ; tool 0x2A13, set 0x13 (PrintManager)
+	.section .text.PrGetUserName,"ax"
 	.globl PrGetUserName
 PrGetUserName:
 	; --- result space (4 bytes) ---
@@ -10230,6 +10727,7 @@ PrGetUserName:
 
 ; PrGetZoneName(void) -> StringPtr
 ; tool 0x2513, set 0x13 (PrintManager)
+	.section .text.PrGetZoneName,"ax"
 	.globl PrGetZoneName
 PrGetZoneName:
 	; --- result space (4 bytes) ---
@@ -10243,28 +10741,29 @@ PrGetZoneName:
 
 ; CopyPixels(LocInfoPtr, LocInfoPtr, Rect, Rect, Word, RegionHndl) -> void
 ; tool 0x0912, set 0x12 (QDAuxiliary)
+	.section .text.CopyPixels,"ax"
 	.globl CopyPixels
 CopyPixels:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (LocInfoPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (Rect, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
 	; --- arg3 (Rect, 4B) ---
-	lda 24, s
+	lda 26, s
 	pha
 	lda 26, s
 	pha
@@ -10272,7 +10771,7 @@ CopyPixels:
 	lda 32, s
 	pha
 	; --- arg5 (RegionHndl, 4B) ---
-	lda 36, s
+	lda 38, s
 	pha
 	lda 38, s
 	pha
@@ -10282,15 +10781,16 @@ CopyPixels:
 
 ; DrawIcon(Pointer, Word, Word, Word) -> void
 ; tool 0x0B12, set 0x12 (QDAuxiliary)
+	.section .text.DrawIcon,"ax"
 	.globl DrawIcon
 DrawIcon:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -10307,18 +10807,19 @@ DrawIcon:
 
 ; DrawPicture(Handle, Rect) -> void
 ; tool 0xBA04, set 0x04 (QuickDraw)
+	.section .text.DrawPicture,"ax"
 	.globl DrawPicture
 DrawPicture:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -10328,15 +10829,16 @@ DrawPicture:
 
 ; KillPicture(Handle) -> void
 ; tool 0xBB04, set 0x04 (QuickDraw)
+	.section .text.KillPicture,"ax"
 	.globl KillPicture
 KillPicture:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0xBB04
 	jsl 0xe10000
@@ -10344,6 +10846,7 @@ KillPicture:
 
 ; OpenPicture(Pointer) -> PicHndl
 ; tool 0xB704, set 0x04 (QuickDraw)
+	.section .text.OpenPicture,"ax"
 	.globl OpenPicture
 OpenPicture:
 	; --- stash arg0 (in A/X) ---
@@ -10353,9 +10856,9 @@ OpenPicture:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0xB704
 	jsl 0xe10000
@@ -10365,6 +10868,7 @@ OpenPicture:
 
 ; PicComment(Integer, Integer, Handle) -> void
 ; tool 0xB804, set 0x04 (QuickDraw)
+	.section .text.PicComment,"ax"
 	.globl PicComment
 PicComment:
 	; --- stash arg0 (in A) ---
@@ -10376,7 +10880,7 @@ PicComment:
 	lda 6, s
 	pha
 	; --- arg2 (Handle, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -10386,28 +10890,29 @@ PicComment:
 
 ; CalcMask(LocInfoPtr, Rect, LocInfoPtr, Rect, Word, PatternPtr, Pointer) -> void
 ; tool 0x0E12, set 0x12 (QDAuxiliary)
+	.section .text.CalcMask,"ax"
 	.globl CalcMask
 CalcMask:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (LocInfoPtr, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
 	; --- arg3 (Rect, 4B) ---
-	lda 24, s
+	lda 26, s
 	pha
 	lda 26, s
 	pha
@@ -10415,12 +10920,12 @@ CalcMask:
 	lda 32, s
 	pha
 	; --- arg5 (PatternPtr, 4B) ---
-	lda 36, s
+	lda 38, s
 	pha
 	lda 38, s
 	pha
 	; --- arg6 (Pointer, 4B) ---
-	lda 44, s
+	lda 46, s
 	pha
 	lda 46, s
 	pha
@@ -10430,28 +10935,29 @@ CalcMask:
 
 ; SeedFill(LocInfoPtr, Rect, LocInfoPtr, Rect, Word, Word, Word, PatternPtr, Pointer) -> void
 ; tool 0x0D12, set 0x12 (QDAuxiliary)
+	.section .text.SeedFill,"ax"
 	.globl SeedFill
 SeedFill:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (LocInfoPtr, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
 	; --- arg3 (Rect, 4B) ---
-	lda 24, s
+	lda 26, s
 	pha
 	lda 26, s
 	pha
@@ -10465,12 +10971,12 @@ SeedFill:
 	lda 40, s
 	pha
 	; --- arg7 (PatternPtr, 4B) ---
-	lda 44, s
+	lda 46, s
 	pha
 	lda 46, s
 	pha
 	; --- arg8 (Pointer, 4B) ---
-	lda 52, s
+	lda 54, s
 	pha
 	lda 54, s
 	pha
@@ -10480,15 +10986,16 @@ SeedFill:
 
 ; SpecialRect(Rect, Word, Word) -> void
 ; tool 0x0C12, set 0x12 (QDAuxiliary)
+	.section .text.SpecialRect,"ax"
 	.globl SpecialRect
 SpecialRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -10502,6 +11009,7 @@ SpecialRect:
 
 ; GetSysIcon(Word, Word, Long) -> QDIconRecordPtr
 ; tool 0x0F12, set 0x12 (QDAuxiliary)
+	.section .text.GetSysIcon,"ax"
 	.globl GetSysIcon
 GetSysIcon:
 	; --- stash arg0 (in A) ---
@@ -10516,7 +11024,7 @@ GetSysIcon:
 	lda 10, s
 	pha
 	; --- arg2 (Long, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -10528,6 +11036,7 @@ GetSysIcon:
 
 ; PixelMap2Rgn(LocInfoPtr, Word, Word) -> RegionHndl
 ; tool 0x1012, set 0x12 (QDAuxiliary)
+	.section .text.PixelMap2Rgn,"ax"
 	.globl PixelMap2Rgn
 PixelMap2Rgn:
 	; --- stash arg0 (in A/X) ---
@@ -10537,9 +11046,9 @@ PixelMap2Rgn:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 12, s
@@ -10555,23 +11064,24 @@ PixelMap2Rgn:
 
 ; WhooshRect(Long, Rect, Rect) -> void
 ; tool 0x1412, set 0x12 (QDAuxiliary)
+	.section .text.WhooshRect,"ax"
 	.globl WhooshRect
 WhooshRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (Rect, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -10581,6 +11091,7 @@ WhooshRect:
 
 ; DrawStringWidth(Word, Ref, Word) -> void
 ; tool 0x1512, set 0x12 (QDAuxiliary)
+	.section .text.DrawStringWidth,"ax"
 	.globl DrawStringWidth
 DrawStringWidth:
 	; --- stash arg0 (in A) ---
@@ -10589,7 +11100,7 @@ DrawStringWidth:
 	lda 0xE0
 	pha
 	; --- arg1 (Ref, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -10602,6 +11113,7 @@ DrawStringWidth:
 
 ; UseColorTable(Word, ColorTablePtr, Word) -> Handle
 ; tool 0x1612, set 0x12 (QDAuxiliary)
+	.section .text.UseColorTable,"ax"
 	.globl UseColorTable
 UseColorTable:
 	; --- stash arg0 (in A) ---
@@ -10613,7 +11125,7 @@ UseColorTable:
 	lda 0xE0
 	pha
 	; --- arg1 (ColorTablePtr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -10628,15 +11140,16 @@ UseColorTable:
 
 ; RestoreColorTable(Handle, Word) -> void
 ; tool 0x1712, set 0x12 (QDAuxiliary)
+	.section .text.RestoreColorTable,"ax"
 	.globl RestoreColorTable
 RestoreColorTable:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -10647,6 +11160,7 @@ RestoreColorTable:
 
 ; QDStartUp(Word, Word, Word, Word) -> void
 ; tool 0x0204, set 0x04 (QuickDraw)
+	.section .text.QDStartUp,"ax"
 	.globl QDStartUp
 QDStartUp:
 	; --- stash arg0 (in A) ---
@@ -10669,18 +11183,19 @@ QDStartUp:
 
 ; AddPt(Point, Point) -> void
 ; tool 0x8004, set 0x04 (QuickDraw)
+	.section .text.AddPt,"ax"
 	.globl AddPt
 AddPt:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Point, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -10690,6 +11205,7 @@ AddPt:
 
 ; CharBounds(Word, Rect) -> void
 ; tool 0xAC04, set 0x04 (QuickDraw)
+	.section .text.CharBounds,"ax"
 	.globl CharBounds
 CharBounds:
 	; --- stash arg0 (in A) ---
@@ -10698,7 +11214,7 @@ CharBounds:
 	lda 0xE0
 	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -10708,15 +11224,16 @@ CharBounds:
 
 ; ClipRect(Rect) -> void
 ; tool 0x2604, set 0x04 (QuickDraw)
+	.section .text.ClipRect,"ax"
 	.globl ClipRect
 ClipRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2604
 	jsl 0xe10000
@@ -10724,15 +11241,16 @@ ClipRect:
 
 ; ClosePort(GrafPortPtr) -> void
 ; tool 0x1A04, set 0x04 (QuickDraw)
+	.section .text.ClosePort,"ax"
 	.globl ClosePort
 ClosePort:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1A04
 	jsl 0xe10000
@@ -10740,15 +11258,16 @@ ClosePort:
 
 ; CloseRgn(RegionHndl) -> void
 ; tool 0x6E04, set 0x04 (QuickDraw)
+	.section .text.CloseRgn,"ax"
 	.globl CloseRgn
 CloseRgn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x6E04
 	jsl 0xe10000
@@ -10756,18 +11275,19 @@ CloseRgn:
 
 ; CopyRgn(RegionHndl, RegionHndl) -> void
 ; tool 0x6904, set 0x04 (QuickDraw)
+	.section .text.CopyRgn,"ax"
 	.globl CopyRgn
 CopyRgn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (RegionHndl, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -10777,18 +11297,19 @@ CopyRgn:
 
 ; CStringBounds(Pointer, Rect) -> void
 ; tool 0xAE04, set 0x04 (QuickDraw)
+	.section .text.CStringBounds,"ax"
 	.globl CStringBounds
 CStringBounds:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -10798,6 +11319,7 @@ CStringBounds:
 
 ; CStringWidth(Pointer) -> Word
 ; tool 0xAA04, set 0x04 (QuickDraw)
+	.section .text.CStringWidth,"ax"
 	.globl CStringWidth
 CStringWidth:
 	; --- stash arg0 (in A/X) ---
@@ -10806,9 +11328,9 @@ CStringWidth:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0xAA04
 	jsl 0xe10000
@@ -10817,23 +11339,24 @@ CStringWidth:
 
 ; DiffRgn(RegionHndl, RegionHndl, RegionHndl) -> void
 ; tool 0x7304, set 0x04 (QuickDraw)
+	.section .text.DiffRgn,"ax"
 	.globl DiffRgn
 DiffRgn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (RegionHndl, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (RegionHndl, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -10843,15 +11366,16 @@ DiffRgn:
 
 ; DisposeRgn(RegionHndl) -> void
 ; tool 0x6804, set 0x04 (QuickDraw)
+	.section .text.DisposeRgn,"ax"
 	.globl DisposeRgn
 DisposeRgn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x6804
 	jsl 0xe10000
@@ -10859,15 +11383,16 @@ DisposeRgn:
 
 ; DrawCString(Pointer) -> void
 ; tool 0xA604, set 0x04 (QuickDraw)
+	.section .text.DrawCString,"ax"
 	.globl DrawCString
 DrawCString:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0xA604
 	jsl 0xe10000
@@ -10875,15 +11400,16 @@ DrawCString:
 
 ; DrawString(Pointer) -> void
 ; tool 0xA504, set 0x04 (QuickDraw)
+	.section .text.DrawString,"ax"
 	.globl DrawString
 DrawString:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0xA504
 	jsl 0xe10000
@@ -10891,15 +11417,16 @@ DrawString:
 
 ; DrawText(Pointer, Word) -> void
 ; tool 0xA704, set 0x04 (QuickDraw)
+	.section .text.DrawText,"ax"
 	.globl DrawText
 DrawText:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -10910,6 +11437,7 @@ DrawText:
 
 ; EmptyRgn(RegionHndl) -> Boolean
 ; tool 0x7804, set 0x04 (QuickDraw)
+	.section .text.EmptyRgn,"ax"
 	.globl EmptyRgn
 EmptyRgn:
 	; --- stash arg0 (in A/X) ---
@@ -10918,9 +11446,9 @@ EmptyRgn:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x7804
 	jsl 0xe10000
@@ -10929,6 +11457,7 @@ EmptyRgn:
 
 ; EqualPt(Point, Point) -> Boolean
 ; tool 0x8304, set 0x04 (QuickDraw)
+	.section .text.EqualPt,"ax"
 	.globl EqualPt
 EqualPt:
 	; --- stash arg0 (in A/X) ---
@@ -10937,12 +11466,12 @@ EqualPt:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Point, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -10953,6 +11482,7 @@ EqualPt:
 
 ; EqualRect(Rect, Rect) -> Boolean
 ; tool 0x5104, set 0x04 (QuickDraw)
+	.section .text.EqualRect,"ax"
 	.globl EqualRect
 EqualRect:
 	; --- stash arg0 (in A/X) ---
@@ -10961,12 +11491,12 @@ EqualRect:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -10977,6 +11507,7 @@ EqualRect:
 
 ; EqualRgn(RegionHndl, RegionHndl) -> Boolean
 ; tool 0x7704, set 0x04 (QuickDraw)
+	.section .text.EqualRgn,"ax"
 	.globl EqualRgn
 EqualRgn:
 	; --- stash arg0 (in A/X) ---
@@ -10985,12 +11516,12 @@ EqualRgn:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (RegionHndl, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -11001,15 +11532,16 @@ EqualRgn:
 
 ; EraseArc(Rect, Integer, Integer) -> void
 ; tool 0x6404, set 0x04 (QuickDraw)
+	.section .text.EraseArc,"ax"
 	.globl EraseArc
 EraseArc:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Integer, 2B) ---
 	lda 8, s
@@ -11023,15 +11555,16 @@ EraseArc:
 
 ; EraseOval(Rect) -> void
 ; tool 0x5A04, set 0x04 (QuickDraw)
+	.section .text.EraseOval,"ax"
 	.globl EraseOval
 EraseOval:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x5A04
 	jsl 0xe10000
@@ -11039,15 +11572,16 @@ EraseOval:
 
 ; ErasePoly(Handle) -> void
 ; tool 0xBE04, set 0x04 (QuickDraw)
+	.section .text.ErasePoly,"ax"
 	.globl ErasePoly
 ErasePoly:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0xBE04
 	jsl 0xe10000
@@ -11055,15 +11589,16 @@ ErasePoly:
 
 ; EraseRect(Rect) -> void
 ; tool 0x5504, set 0x04 (QuickDraw)
+	.section .text.EraseRect,"ax"
 	.globl EraseRect
 EraseRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x5504
 	jsl 0xe10000
@@ -11071,15 +11606,16 @@ EraseRect:
 
 ; EraseRgn(RegionHndl) -> void
 ; tool 0x7B04, set 0x04 (QuickDraw)
+	.section .text.EraseRgn,"ax"
 	.globl EraseRgn
 EraseRgn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x7B04
 	jsl 0xe10000
@@ -11087,15 +11623,16 @@ EraseRgn:
 
 ; EraseRRect(Rect, Word, Word) -> void
 ; tool 0x5F04, set 0x04 (QuickDraw)
+	.section .text.EraseRRect,"ax"
 	.globl EraseRRect
 EraseRRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -11109,15 +11646,16 @@ EraseRRect:
 
 ; FillArc(Rect, Integer, Integer, Pattern) -> void
 ; tool 0x6604, set 0x04 (QuickDraw)
+	.section .text.FillArc,"ax"
 	.globl FillArc
 FillArc:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Integer, 2B) ---
 	lda 8, s
@@ -11126,7 +11664,7 @@ FillArc:
 	lda 12, s
 	pha
 	; --- arg3 (Pattern, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -11136,18 +11674,19 @@ FillArc:
 
 ; FillOval(Rect, Pattern) -> void
 ; tool 0x5C04, set 0x04 (QuickDraw)
+	.section .text.FillOval,"ax"
 	.globl FillOval
 FillOval:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pattern, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -11157,18 +11696,19 @@ FillOval:
 
 ; FillPoly(Handle, Pattern) -> void
 ; tool 0xC004, set 0x04 (QuickDraw)
+	.section .text.FillPoly,"ax"
 	.globl FillPoly
 FillPoly:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pattern, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -11178,18 +11718,19 @@ FillPoly:
 
 ; FillRect(Rect, Pattern) -> void
 ; tool 0x5704, set 0x04 (QuickDraw)
+	.section .text.FillRect,"ax"
 	.globl FillRect
 FillRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pattern, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -11199,18 +11740,19 @@ FillRect:
 
 ; FillRgn(RegionHndl, Pattern) -> void
 ; tool 0x7D04, set 0x04 (QuickDraw)
+	.section .text.FillRgn,"ax"
 	.globl FillRgn
 FillRgn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pattern, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -11220,15 +11762,16 @@ FillRgn:
 
 ; FillRRect(Rect, Word, Word, Pattern) -> void
 ; tool 0x6104, set 0x04 (QuickDraw)
+	.section .text.FillRRect,"ax"
 	.globl FillRRect
 FillRRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -11237,7 +11780,7 @@ FillRRect:
 	lda 12, s
 	pha
 	; --- arg3 (Pattern, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -11247,6 +11790,7 @@ FillRRect:
 
 ; ForceBufDims(Word, Word, Word) -> void
 ; tool 0xCC04, set 0x04 (QuickDraw)
+	.section .text.ForceBufDims,"ax"
 	.globl ForceBufDims
 ForceBufDims:
 	; --- stash arg0 (in A) ---
@@ -11266,15 +11810,16 @@ ForceBufDims:
 
 ; FrameArc(Rect, Integer, Integer) -> void
 ; tool 0x6204, set 0x04 (QuickDraw)
+	.section .text.FrameArc,"ax"
 	.globl FrameArc
 FrameArc:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Integer, 2B) ---
 	lda 8, s
@@ -11288,15 +11833,16 @@ FrameArc:
 
 ; FrameOval(Rect) -> void
 ; tool 0x5804, set 0x04 (QuickDraw)
+	.section .text.FrameOval,"ax"
 	.globl FrameOval
 FrameOval:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x5804
 	jsl 0xe10000
@@ -11304,15 +11850,16 @@ FrameOval:
 
 ; FramePoly(Handle) -> void
 ; tool 0xBC04, set 0x04 (QuickDraw)
+	.section .text.FramePoly,"ax"
 	.globl FramePoly
 FramePoly:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0xBC04
 	jsl 0xe10000
@@ -11320,15 +11867,16 @@ FramePoly:
 
 ; FrameRect(Rect) -> void
 ; tool 0x5304, set 0x04 (QuickDraw)
+	.section .text.FrameRect,"ax"
 	.globl FrameRect
 FrameRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x5304
 	jsl 0xe10000
@@ -11336,15 +11884,16 @@ FrameRect:
 
 ; FrameRgn(RegionHndl) -> void
 ; tool 0x7904, set 0x04 (QuickDraw)
+	.section .text.FrameRgn,"ax"
 	.globl FrameRgn
 FrameRgn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x7904
 	jsl 0xe10000
@@ -11352,15 +11901,16 @@ FrameRgn:
 
 ; FrameRRect(Rect, Word, Word) -> void
 ; tool 0x5D04, set 0x04 (QuickDraw)
+	.section .text.FrameRRect,"ax"
 	.globl FrameRRect
 FrameRRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -11374,6 +11924,7 @@ FrameRRect:
 
 ; GetAddress(Word) -> Pointer
 ; tool 0x0904, set 0x04 (QuickDraw)
+	.section .text.GetAddress,"ax"
 	.globl GetAddress
 GetAddress:
 	; --- stash arg0 (in A) ---
@@ -11392,15 +11943,16 @@ GetAddress:
 
 ; GetBackPat(Pattern) -> void
 ; tool 0x3504, set 0x04 (QuickDraw)
+	.section .text.GetBackPat,"ax"
 	.globl GetBackPat
 GetBackPat:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x3504
 	jsl 0xe10000
@@ -11408,6 +11960,7 @@ GetBackPat:
 
 ; GetCharExtra(void) -> Fixed
 ; tool 0xD504, set 0x04 (QuickDraw)
+	.section .text.GetCharExtra,"ax"
 	.globl GetCharExtra
 GetCharExtra:
 	; --- result space (4 bytes) ---
@@ -11421,15 +11974,16 @@ GetCharExtra:
 
 ; GetClip(RegionHndl) -> void
 ; tool 0x2504, set 0x04 (QuickDraw)
+	.section .text.GetClip,"ax"
 	.globl GetClip
 GetClip:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2504
 	jsl 0xe10000
@@ -11437,6 +11991,7 @@ GetClip:
 
 ; GetClipHandle(void) -> RegionHndl
 ; tool 0xC704, set 0x04 (QuickDraw)
+	.section .text.GetClipHandle,"ax"
 	.globl GetClipHandle
 GetClipHandle:
 	; --- result space (4 bytes) ---
@@ -11450,6 +12005,7 @@ GetClipHandle:
 
 ; GetColorEntry(Word, Word) -> Word
 ; tool 0x1104, set 0x04 (QuickDraw)
+	.section .text.GetColorEntry,"ax"
 	.globl GetColorEntry
 GetColorEntry:
 	; --- stash arg0 (in A) ---
@@ -11469,6 +12025,7 @@ GetColorEntry:
 
 ; GetColorTable(Word, ColorTable) -> void
 ; tool 0x0F04, set 0x04 (QuickDraw)
+	.section .text.GetColorTable,"ax"
 	.globl GetColorTable
 GetColorTable:
 	; --- stash arg0 (in A) ---
@@ -11477,7 +12034,7 @@ GetColorTable:
 	lda 0xE0
 	pha
 	; --- arg1 (ColorTable, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -11487,6 +12044,7 @@ GetColorTable:
 
 ; GetCursorAdr(void) -> Pointer
 ; tool 0x8F04, set 0x04 (QuickDraw)
+	.section .text.GetCursorAdr,"ax"
 	.globl GetCursorAdr
 GetCursorAdr:
 	; --- result space (4 bytes) ---
@@ -11500,6 +12058,7 @@ GetCursorAdr:
 
 ; GetFont(void) -> FontHndl
 ; tool 0x9504, set 0x04 (QuickDraw)
+	.section .text.GetFont,"ax"
 	.globl GetFont
 GetFont:
 	; --- result space (4 bytes) ---
@@ -11513,15 +12072,16 @@ GetFont:
 
 ; GetFontGlobals(FontGlobalsRecPtr) -> void
 ; tool 0x9704, set 0x04 (QuickDraw)
+	.section .text.GetFontGlobals,"ax"
 	.globl GetFontGlobals
 GetFontGlobals:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x9704
 	jsl 0xe10000
@@ -11529,6 +12089,7 @@ GetFontGlobals:
 
 ; GetFontID(void) -> Long
 ; tool 0xD104, set 0x04 (QuickDraw)
+	.section .text.GetFontID,"ax"
 	.globl GetFontID
 GetFontID:
 	; --- result space (4 bytes) ---
@@ -11542,15 +12103,16 @@ GetFontID:
 
 ; GetFontInfo(FontInfoRecPtr) -> void
 ; tool 0x9604, set 0x04 (QuickDraw)
+	.section .text.GetFontInfo,"ax"
 	.globl GetFontInfo
 GetFontInfo:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x9604
 	jsl 0xe10000
@@ -11558,6 +12120,7 @@ GetFontInfo:
 
 ; GetFontLore(FontGlobalsRecPtr, Word) -> Word
 ; tool 0xD904, set 0x04 (QuickDraw)
+	.section .text.GetFontLore,"ax"
 	.globl GetFontLore
 GetFontLore:
 	; --- stash arg0 (in A/X) ---
@@ -11566,9 +12129,9 @@ GetFontLore:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 10, s
@@ -11580,6 +12143,7 @@ GetFontLore:
 
 ; GetGrafProcs(void) -> QDProcsPtr
 ; tool 0x4504, set 0x04 (QuickDraw)
+	.section .text.GetGrafProcs,"ax"
 	.globl GetGrafProcs
 GetGrafProcs:
 	; --- result space (4 bytes) ---
@@ -11593,15 +12157,16 @@ GetGrafProcs:
 
 ; GetPen(Point) -> void
 ; tool 0x2904, set 0x04 (QuickDraw)
+	.section .text.GetPen,"ax"
 	.globl GetPen
 GetPen:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2904
 	jsl 0xe10000
@@ -11609,15 +12174,16 @@ GetPen:
 
 ; GetPenMask(Mask) -> void
 ; tool 0x3304, set 0x04 (QuickDraw)
+	.section .text.GetPenMask,"ax"
 	.globl GetPenMask
 GetPenMask:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x3304
 	jsl 0xe10000
@@ -11625,15 +12191,16 @@ GetPenMask:
 
 ; GetPenPat(Pattern) -> void
 ; tool 0x3104, set 0x04 (QuickDraw)
+	.section .text.GetPenPat,"ax"
 	.globl GetPenPat
 GetPenPat:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x3104
 	jsl 0xe10000
@@ -11641,15 +12208,16 @@ GetPenPat:
 
 ; GetPenSize(Point) -> void
 ; tool 0x2D04, set 0x04 (QuickDraw)
+	.section .text.GetPenSize,"ax"
 	.globl GetPenSize
 GetPenSize:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2D04
 	jsl 0xe10000
@@ -11657,15 +12225,16 @@ GetPenSize:
 
 ; GetPenState(PenStatePtr) -> void
 ; tool 0x2B04, set 0x04 (QuickDraw)
+	.section .text.GetPenState,"ax"
 	.globl GetPenState
 GetPenState:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2B04
 	jsl 0xe10000
@@ -11673,6 +12242,7 @@ GetPenState:
 
 ; GetPicSave(void) -> Longint
 ; tool 0x3F04, set 0x04 (QuickDraw)
+	.section .text.GetPicSave,"ax"
 	.globl GetPicSave
 GetPicSave:
 	; --- result space (4 bytes) ---
@@ -11686,6 +12256,7 @@ GetPicSave:
 
 ; GetPixel(Integer, Integer) -> Word
 ; tool 0x8804, set 0x04 (QuickDraw)
+	.section .text.GetPixel,"ax"
 	.globl GetPixel
 GetPixel:
 	; --- stash arg0 (in A) ---
@@ -11705,6 +12276,7 @@ GetPixel:
 
 ; GetPolySave(void) -> LongWord
 ; tool 0x4304, set 0x04 (QuickDraw)
+	.section .text.GetPolySave,"ax"
 	.globl GetPolySave
 GetPolySave:
 	; --- result space (4 bytes) ---
@@ -11718,6 +12290,7 @@ GetPolySave:
 
 ; GetPort(void) -> GrafPortPtr
 ; tool 0x1C04, set 0x04 (QuickDraw)
+	.section .text.GetPort,"ax"
 	.globl GetPort
 GetPort:
 	; --- result space (4 bytes) ---
@@ -11731,15 +12304,16 @@ GetPort:
 
 ; GetPortLoc(LocInfoPtr) -> void
 ; tool 0x1E04, set 0x04 (QuickDraw)
+	.section .text.GetPortLoc,"ax"
 	.globl GetPortLoc
 GetPortLoc:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1E04
 	jsl 0xe10000
@@ -11747,15 +12321,16 @@ GetPortLoc:
 
 ; GetPortRect(Rect) -> void
 ; tool 0x2004, set 0x04 (QuickDraw)
+	.section .text.GetPortRect,"ax"
 	.globl GetPortRect
 GetPortRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2004
 	jsl 0xe10000
@@ -11763,6 +12338,7 @@ GetPortRect:
 
 ; GetRgnSave(void) -> LongWord
 ; tool 0x4104, set 0x04 (QuickDraw)
+	.section .text.GetRgnSave,"ax"
 	.globl GetRgnSave
 GetRgnSave:
 	; --- result space (4 bytes) ---
@@ -11776,15 +12352,16 @@ GetRgnSave:
 
 ; GetROMFont(RomFontRecPtr) -> void
 ; tool 0xD804, set 0x04 (QuickDraw)
+	.section .text.GetROMFont,"ax"
 	.globl GetROMFont
 GetROMFont:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0xD804
 	jsl 0xe10000
@@ -11792,15 +12369,16 @@ GetROMFont:
 
 ; GetRomFont(RomFontRecPtr) -> void
 ; tool 0xD804, set 0x04 (QuickDraw)
+	.section .text.GetRomFont,"ax"
 	.globl GetRomFont
 GetRomFont:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0xD804
 	jsl 0xe10000
@@ -11808,6 +12386,7 @@ GetRomFont:
 
 ; GetSpaceExtra(void) -> Fixed
 ; tool 0x9F04, set 0x04 (QuickDraw)
+	.section .text.GetSpaceExtra,"ax"
 	.globl GetSpaceExtra
 GetSpaceExtra:
 	; --- result space (4 bytes) ---
@@ -11821,6 +12400,7 @@ GetSpaceExtra:
 
 ; GetSysField(void) -> Longint
 ; tool 0x4904, set 0x04 (QuickDraw)
+	.section .text.GetSysField,"ax"
 	.globl GetSysField
 GetSysField:
 	; --- result space (4 bytes) ---
@@ -11834,6 +12414,7 @@ GetSysField:
 
 ; GetSysFont(void) -> FontHndl
 ; tool 0xB304, set 0x04 (QuickDraw)
+	.section .text.GetSysFont,"ax"
 	.globl GetSysFont
 GetSysFont:
 	; --- result space (4 bytes) ---
@@ -11847,6 +12428,7 @@ GetSysFont:
 
 ; GetTextFace(void) -> TextStyle
 ; tool 0x9B04, set 0x04 (QuickDraw)
+	.section .text.GetTextFace,"ax"
 	.globl GetTextFace
 GetTextFace:
 	; --- result space (4 bytes) ---
@@ -11860,6 +12442,7 @@ GetTextFace:
 
 ; GetUserField(void) -> Longint
 ; tool 0x4704, set 0x04 (QuickDraw)
+	.section .text.GetUserField,"ax"
 	.globl GetUserField
 GetUserField:
 	; --- result space (4 bytes) ---
@@ -11873,6 +12456,7 @@ GetUserField:
 
 ; GetVisHandle(void) -> RegionHndl
 ; tool 0xC904, set 0x04 (QuickDraw)
+	.section .text.GetVisHandle,"ax"
 	.globl GetVisHandle
 GetVisHandle:
 	; --- result space (4 bytes) ---
@@ -11886,15 +12470,16 @@ GetVisHandle:
 
 ; GetVisRgn(RegionHndl) -> void
 ; tool 0xB504, set 0x04 (QuickDraw)
+	.section .text.GetVisRgn,"ax"
 	.globl GetVisRgn
 GetVisRgn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0xB504
 	jsl 0xe10000
@@ -11902,15 +12487,16 @@ GetVisRgn:
 
 ; GlobalToLocal(Point) -> void
 ; tool 0x8504, set 0x04 (QuickDraw)
+	.section .text.GlobalToLocal,"ax"
 	.globl GlobalToLocal
 GlobalToLocal:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x8504
 	jsl 0xe10000
@@ -11918,6 +12504,7 @@ GlobalToLocal:
 
 ; InflateTextBuffer(Word, Word) -> void
 ; tool 0xD704, set 0x04 (QuickDraw)
+	.section .text.InflateTextBuffer,"ax"
 	.globl InflateTextBuffer
 InflateTextBuffer:
 	; --- stash arg0 (in A) ---
@@ -11934,15 +12521,16 @@ InflateTextBuffer:
 
 ; InitColorTable(ColorTable) -> void
 ; tool 0x0D04, set 0x04 (QuickDraw)
+	.section .text.InitColorTable,"ax"
 	.globl InitColorTable
 InitColorTable:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0D04
 	jsl 0xe10000
@@ -11950,15 +12538,16 @@ InitColorTable:
 
 ; InitPort(GrafPortPtr) -> void
 ; tool 0x1904, set 0x04 (QuickDraw)
+	.section .text.InitPort,"ax"
 	.globl InitPort
 InitPort:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1904
 	jsl 0xe10000
@@ -11966,15 +12555,16 @@ InitPort:
 
 ; InsetRect(Rect, Integer, Integer) -> void
 ; tool 0x4C04, set 0x04 (QuickDraw)
+	.section .text.InsetRect,"ax"
 	.globl InsetRect
 InsetRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Integer, 2B) ---
 	lda 8, s
@@ -11988,15 +12578,16 @@ InsetRect:
 
 ; InsetRgn(RegionHndl, Integer, Integer) -> void
 ; tool 0x7004, set 0x04 (QuickDraw)
+	.section .text.InsetRgn,"ax"
 	.globl InsetRgn
 InsetRgn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Integer, 2B) ---
 	lda 8, s
@@ -12010,15 +12601,16 @@ InsetRgn:
 
 ; InvertArc(Rect, Integer, Integer) -> void
 ; tool 0x6504, set 0x04 (QuickDraw)
+	.section .text.InvertArc,"ax"
 	.globl InvertArc
 InvertArc:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Integer, 2B) ---
 	lda 8, s
@@ -12032,15 +12624,16 @@ InvertArc:
 
 ; InvertOval(Rect) -> void
 ; tool 0x5B04, set 0x04 (QuickDraw)
+	.section .text.InvertOval,"ax"
 	.globl InvertOval
 InvertOval:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x5B04
 	jsl 0xe10000
@@ -12048,15 +12641,16 @@ InvertOval:
 
 ; InvertPoly(Handle) -> void
 ; tool 0xBF04, set 0x04 (QuickDraw)
+	.section .text.InvertPoly,"ax"
 	.globl InvertPoly
 InvertPoly:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0xBF04
 	jsl 0xe10000
@@ -12064,15 +12658,16 @@ InvertPoly:
 
 ; InvertRect(Rect) -> void
 ; tool 0x5604, set 0x04 (QuickDraw)
+	.section .text.InvertRect,"ax"
 	.globl InvertRect
 InvertRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x5604
 	jsl 0xe10000
@@ -12080,15 +12675,16 @@ InvertRect:
 
 ; InvertRgn(RegionHndl) -> void
 ; tool 0x7C04, set 0x04 (QuickDraw)
+	.section .text.InvertRgn,"ax"
 	.globl InvertRgn
 InvertRgn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x7C04
 	jsl 0xe10000
@@ -12096,15 +12692,16 @@ InvertRgn:
 
 ; InvertRRect(Rect, Word, Word) -> void
 ; tool 0x6004, set 0x04 (QuickDraw)
+	.section .text.InvertRRect,"ax"
 	.globl InvertRRect
 InvertRRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -12118,15 +12715,16 @@ InvertRRect:
 
 ; KillPoly(Handle) -> void
 ; tool 0xC304, set 0x04 (QuickDraw)
+	.section .text.KillPoly,"ax"
 	.globl KillPoly
 KillPoly:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0xC304
 	jsl 0xe10000
@@ -12134,6 +12732,7 @@ KillPoly:
 
 ; Line(Integer, Integer) -> void
 ; tool 0x3D04, set 0x04 (QuickDraw)
+	.section .text.Line,"ax"
 	.globl Line
 Line:
 	; --- stash arg0 (in A) ---
@@ -12150,6 +12749,7 @@ Line:
 
 ; LineTo(Integer, Integer) -> void
 ; tool 0x3C04, set 0x04 (QuickDraw)
+	.section .text.LineTo,"ax"
 	.globl LineTo
 LineTo:
 	; --- stash arg0 (in A) ---
@@ -12166,15 +12766,16 @@ LineTo:
 
 ; LocalToGlobal(Point) -> void
 ; tool 0x8404, set 0x04 (QuickDraw)
+	.section .text.LocalToGlobal,"ax"
 	.globl LocalToGlobal
 LocalToGlobal:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x8404
 	jsl 0xe10000
@@ -12182,23 +12783,24 @@ LocalToGlobal:
 
 ; MapPoly(Handle, Rect, Rect) -> void
 ; tool 0xC504, set 0x04 (QuickDraw)
+	.section .text.MapPoly,"ax"
 	.globl MapPoly
 MapPoly:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (Rect, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -12208,23 +12810,24 @@ MapPoly:
 
 ; MapPt(Point, Rect, Rect) -> void
 ; tool 0x8A04, set 0x04 (QuickDraw)
+	.section .text.MapPt,"ax"
 	.globl MapPt
 MapPt:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (Rect, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -12234,23 +12837,24 @@ MapPt:
 
 ; MapRect(Rect, Rect, Rect) -> void
 ; tool 0x8B04, set 0x04 (QuickDraw)
+	.section .text.MapRect,"ax"
 	.globl MapRect
 MapRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (Rect, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -12260,23 +12864,24 @@ MapRect:
 
 ; MapRgn(RegionHndl, Rect, Rect) -> void
 ; tool 0x8C04, set 0x04 (QuickDraw)
+	.section .text.MapRgn,"ax"
 	.globl MapRgn
 MapRgn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (Rect, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -12286,6 +12891,7 @@ MapRgn:
 
 ; Move(Integer, Integer) -> void
 ; tool 0x3B04, set 0x04 (QuickDraw)
+	.section .text.Move,"ax"
 	.globl Move
 Move:
 	; --- stash arg0 (in A) ---
@@ -12302,6 +12908,7 @@ Move:
 
 ; MovePortTo(Integer, Integer) -> void
 ; tool 0x2204, set 0x04 (QuickDraw)
+	.section .text.MovePortTo,"ax"
 	.globl MovePortTo
 MovePortTo:
 	; --- stash arg0 (in A) ---
@@ -12318,6 +12925,7 @@ MovePortTo:
 
 ; MoveTo(Integer, Integer) -> void
 ; tool 0x3A04, set 0x04 (QuickDraw)
+	.section .text.MoveTo,"ax"
 	.globl MoveTo
 MoveTo:
 	; --- stash arg0 (in A) ---
@@ -12334,6 +12942,7 @@ MoveTo:
 
 ; NewRgn(void) -> RegionHndl
 ; tool 0x6704, set 0x04 (QuickDraw)
+	.section .text.NewRgn,"ax"
 	.globl NewRgn
 NewRgn:
 	; --- result space (4 bytes) ---
@@ -12347,6 +12956,7 @@ NewRgn:
 
 ; NotEmptyRect(Rect) -> Boolean
 ; tool 0x5204, set 0x04 (QuickDraw)
+	.section .text.NotEmptyRect,"ax"
 	.globl NotEmptyRect
 NotEmptyRect:
 	; --- stash arg0 (in A/X) ---
@@ -12355,9 +12965,9 @@ NotEmptyRect:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x5204
 	jsl 0xe10000
@@ -12366,15 +12976,16 @@ NotEmptyRect:
 
 ; OffsetPoly(Handle, Integer, Integer) -> void
 ; tool 0xC404, set 0x04 (QuickDraw)
+	.section .text.OffsetPoly,"ax"
 	.globl OffsetPoly
 OffsetPoly:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Integer, 2B) ---
 	lda 8, s
@@ -12388,15 +12999,16 @@ OffsetPoly:
 
 ; OffsetRect(Rect, Integer, Integer) -> void
 ; tool 0x4B04, set 0x04 (QuickDraw)
+	.section .text.OffsetRect,"ax"
 	.globl OffsetRect
 OffsetRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Integer, 2B) ---
 	lda 8, s
@@ -12410,15 +13022,16 @@ OffsetRect:
 
 ; OffsetRgn(RegionHndl, Integer, Integer) -> void
 ; tool 0x6F04, set 0x04 (QuickDraw)
+	.section .text.OffsetRgn,"ax"
 	.globl OffsetRgn
 OffsetRgn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Integer, 2B) ---
 	lda 8, s
@@ -12432,6 +13045,7 @@ OffsetRgn:
 
 ; OpenPoly(void) -> handle
 ; tool 0xC104, set 0x04 (QuickDraw)
+	.section .text.OpenPoly,"ax"
 	.globl OpenPoly
 OpenPoly:
 	; --- result space (4 bytes) ---
@@ -12445,15 +13059,16 @@ OpenPoly:
 
 ; OpenPort(GrafPortPtr) -> void
 ; tool 0x1804, set 0x04 (QuickDraw)
+	.section .text.OpenPort,"ax"
 	.globl OpenPort
 OpenPort:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1804
 	jsl 0xe10000
@@ -12461,15 +13076,16 @@ OpenPort:
 
 ; PaintArc(Rect, Integer, Integer) -> void
 ; tool 0x6304, set 0x04 (QuickDraw)
+	.section .text.PaintArc,"ax"
 	.globl PaintArc
 PaintArc:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Integer, 2B) ---
 	lda 8, s
@@ -12483,15 +13099,16 @@ PaintArc:
 
 ; PaintOval(Rect) -> void
 ; tool 0x5904, set 0x04 (QuickDraw)
+	.section .text.PaintOval,"ax"
 	.globl PaintOval
 PaintOval:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x5904
 	jsl 0xe10000
@@ -12499,15 +13116,16 @@ PaintOval:
 
 ; PaintPixels(PaintParamPtr) -> void
 ; tool 0x7F04, set 0x04 (QuickDraw)
+	.section .text.PaintPixels,"ax"
 	.globl PaintPixels
 PaintPixels:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x7F04
 	jsl 0xe10000
@@ -12515,15 +13133,16 @@ PaintPixels:
 
 ; PaintPoly(Handle) -> void
 ; tool 0xBD04, set 0x04 (QuickDraw)
+	.section .text.PaintPoly,"ax"
 	.globl PaintPoly
 PaintPoly:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0xBD04
 	jsl 0xe10000
@@ -12531,15 +13150,16 @@ PaintPoly:
 
 ; PaintRect(Rect) -> void
 ; tool 0x5404, set 0x04 (QuickDraw)
+	.section .text.PaintRect,"ax"
 	.globl PaintRect
 PaintRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x5404
 	jsl 0xe10000
@@ -12547,15 +13167,16 @@ PaintRect:
 
 ; PaintRgn(RegionHndl) -> void
 ; tool 0x7A04, set 0x04 (QuickDraw)
+	.section .text.PaintRgn,"ax"
 	.globl PaintRgn
 PaintRgn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x7A04
 	jsl 0xe10000
@@ -12563,15 +13184,16 @@ PaintRgn:
 
 ; PaintRRect(Rect, Word, Word) -> void
 ; tool 0x5E04, set 0x04 (QuickDraw)
+	.section .text.PaintRRect,"ax"
 	.globl PaintRRect
 PaintRRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -12585,18 +13207,19 @@ PaintRRect:
 
 ; PPToPort(LocInfoPtr, Rect, Integer, Integer, Word) -> void
 ; tool 0xD604, set 0x04 (QuickDraw)
+	.section .text.PPToPort,"ax"
 	.globl PPToPort
 PPToPort:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -12615,23 +13238,24 @@ PPToPort:
 
 ; Pt2Rect(Point, Point, Rect) -> void
 ; tool 0x5004, set 0x04 (QuickDraw)
+	.section .text.Pt2Rect,"ax"
 	.globl Pt2Rect
 Pt2Rect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Point, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (Rect, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -12641,6 +13265,7 @@ Pt2Rect:
 
 ; PtInRect(Point, Rect) -> Boolean
 ; tool 0x4F04, set 0x04 (QuickDraw)
+	.section .text.PtInRect,"ax"
 	.globl PtInRect
 PtInRect:
 	; --- stash arg0 (in A/X) ---
@@ -12649,12 +13274,12 @@ PtInRect:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -12665,6 +13290,7 @@ PtInRect:
 
 ; PtInRgn(Point, RegionHndl) -> Boolean
 ; tool 0x7504, set 0x04 (QuickDraw)
+	.section .text.PtInRgn,"ax"
 	.globl PtInRgn
 PtInRgn:
 	; --- stash arg0 (in A/X) ---
@@ -12673,12 +13299,12 @@ PtInRgn:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (RegionHndl, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -12689,6 +13315,7 @@ PtInRgn:
 
 ; RectInRgn(Rect, RegionHndl) -> Boolean
 ; tool 0x7604, set 0x04 (QuickDraw)
+	.section .text.RectInRgn,"ax"
 	.globl RectInRgn
 RectInRgn:
 	; --- stash arg0 (in A/X) ---
@@ -12697,12 +13324,12 @@ RectInRgn:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (RegionHndl, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -12713,18 +13340,19 @@ RectInRgn:
 
 ; RectRgn(RegionHndl, Rect) -> void
 ; tool 0x6C04, set 0x04 (QuickDraw)
+	.section .text.RectRgn,"ax"
 	.globl RectRgn
 RectRgn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -12734,15 +13362,16 @@ RectRgn:
 
 ; RestoreBufDims(BufDimRecPtr) -> void
 ; tool 0xCE04, set 0x04 (QuickDraw)
+	.section .text.RestoreBufDims,"ax"
 	.globl RestoreBufDims
 RestoreBufDims:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0xCE04
 	jsl 0xe10000
@@ -12750,15 +13379,16 @@ RestoreBufDims:
 
 ; SaveBufDims(BufDimRecPtr) -> void
 ; tool 0xCD04, set 0x04 (QuickDraw)
+	.section .text.SaveBufDims,"ax"
 	.globl SaveBufDims
 SaveBufDims:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0xCD04
 	jsl 0xe10000
@@ -12766,23 +13396,24 @@ SaveBufDims:
 
 ; ScalePt(Point, Rect, Rect) -> void
 ; tool 0x8904, set 0x04 (QuickDraw)
+	.section .text.ScalePt,"ax"
 	.globl ScalePt
 ScalePt:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (Rect, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -12792,15 +13423,16 @@ ScalePt:
 
 ; ScrollRect(Rect, Integer, Integer, RegionHndl) -> void
 ; tool 0x7E04, set 0x04 (QuickDraw)
+	.section .text.ScrollRect,"ax"
 	.globl ScrollRect
 ScrollRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Integer, 2B) ---
 	lda 8, s
@@ -12809,7 +13441,7 @@ ScrollRect:
 	lda 12, s
 	pha
 	; --- arg3 (RegionHndl, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -12819,6 +13451,7 @@ ScrollRect:
 
 ; SectRect(Rect, Rect, Rect) -> Boolean
 ; tool 0x4D04, set 0x04 (QuickDraw)
+	.section .text.SectRect,"ax"
 	.globl SectRect
 SectRect:
 	; --- stash arg0 (in A/X) ---
@@ -12827,17 +13460,17 @@ SectRect:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
 	; --- arg2 (Rect, 4B) ---
-	lda 18, s
+	lda 20, s
 	pha
 	lda 20, s
 	pha
@@ -12848,23 +13481,24 @@ SectRect:
 
 ; SectRgn(RegionHndl, RegionHndl, RegionHndl) -> void
 ; tool 0x7104, set 0x04 (QuickDraw)
+	.section .text.SectRgn,"ax"
 	.globl SectRgn
 SectRgn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (RegionHndl, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (RegionHndl, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -12874,15 +13508,16 @@ SectRgn:
 
 ; SetBackPat(Pattern) -> void
 ; tool 0x3404, set 0x04 (QuickDraw)
+	.section .text.SetBackPat,"ax"
 	.globl SetBackPat
 SetBackPat:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x3404
 	jsl 0xe10000
@@ -12890,6 +13525,7 @@ SetBackPat:
 
 ; SetBufDims(Word, Word, Word) -> void
 ; tool 0xCB04, set 0x04 (QuickDraw)
+	.section .text.SetBufDims,"ax"
 	.globl SetBufDims
 SetBufDims:
 	; --- stash arg0 (in A) ---
@@ -12909,15 +13545,16 @@ SetBufDims:
 
 ; SetCharExtra(Fixed) -> void
 ; tool 0xD404, set 0x04 (QuickDraw)
+	.section .text.SetCharExtra,"ax"
 	.globl SetCharExtra
 SetCharExtra:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0xD404
 	jsl 0xe10000
@@ -12925,15 +13562,16 @@ SetCharExtra:
 
 ; SetClip(RegionHndl) -> void
 ; tool 0x2404, set 0x04 (QuickDraw)
+	.section .text.SetClip,"ax"
 	.globl SetClip
 SetClip:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2404
 	jsl 0xe10000
@@ -12941,15 +13579,16 @@ SetClip:
 
 ; SetClipHandle(RegionHndl) -> void
 ; tool 0xC604, set 0x04 (QuickDraw)
+	.section .text.SetClipHandle,"ax"
 	.globl SetClipHandle
 SetClipHandle:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0xC604
 	jsl 0xe10000
@@ -12957,6 +13596,7 @@ SetClipHandle:
 
 ; SetColorEntry(Word, Word, ColorValue) -> void
 ; tool 0x1004, set 0x04 (QuickDraw)
+	.section .text.SetColorEntry,"ax"
 	.globl SetColorEntry
 SetColorEntry:
 	; --- stash arg0 (in A) ---
@@ -12968,7 +13608,7 @@ SetColorEntry:
 	lda 6, s
 	pha
 	; --- arg2 (ColorValue, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -12978,6 +13618,7 @@ SetColorEntry:
 
 ; SetColorTable(Word, ColorTable) -> void
 ; tool 0x0E04, set 0x04 (QuickDraw)
+	.section .text.SetColorTable,"ax"
 	.globl SetColorTable
 SetColorTable:
 	; --- stash arg0 (in A) ---
@@ -12986,7 +13627,7 @@ SetColorTable:
 	lda 0xE0
 	pha
 	; --- arg1 (ColorTable, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -12996,15 +13637,16 @@ SetColorTable:
 
 ; SetCursor(Pointer) -> void
 ; tool 0x8E04, set 0x04 (QuickDraw)
+	.section .text.SetCursor,"ax"
 	.globl SetCursor
 SetCursor:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x8E04
 	jsl 0xe10000
@@ -13012,15 +13654,16 @@ SetCursor:
 
 ; SetEmptyRgn(RegionHndl) -> void
 ; tool 0x6A04, set 0x04 (QuickDraw)
+	.section .text.SetEmptyRgn,"ax"
 	.globl SetEmptyRgn
 SetEmptyRgn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x6A04
 	jsl 0xe10000
@@ -13028,15 +13671,16 @@ SetEmptyRgn:
 
 ; SetFont(FontHndl) -> void
 ; tool 0x9404, set 0x04 (QuickDraw)
+	.section .text.SetFont,"ax"
 	.globl SetFont
 SetFont:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x9404
 	jsl 0xe10000
@@ -13044,15 +13688,16 @@ SetFont:
 
 ; SetFontID(FontID) -> void
 ; tool 0xD004, set 0x04 (QuickDraw)
+	.section .text.SetFontID,"ax"
 	.globl SetFontID
 SetFontID:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0xD004
 	jsl 0xe10000
@@ -13060,15 +13705,16 @@ SetFontID:
 
 ; SetGrafProcs(QDProcsPtr) -> void
 ; tool 0x4404, set 0x04 (QuickDraw)
+	.section .text.SetGrafProcs,"ax"
 	.globl SetGrafProcs
 SetGrafProcs:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x4404
 	jsl 0xe10000
@@ -13076,6 +13722,7 @@ SetGrafProcs:
 
 ; SetOrigin(Integer, Integer) -> void
 ; tool 0x2304, set 0x04 (QuickDraw)
+	.section .text.SetOrigin,"ax"
 	.globl SetOrigin
 SetOrigin:
 	; --- stash arg0 (in A) ---
@@ -13092,15 +13739,16 @@ SetOrigin:
 
 ; SetPenMask(Mask) -> void
 ; tool 0x3204, set 0x04 (QuickDraw)
+	.section .text.SetPenMask,"ax"
 	.globl SetPenMask
 SetPenMask:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x3204
 	jsl 0xe10000
@@ -13108,15 +13756,16 @@ SetPenMask:
 
 ; SetPenPat(Pattern) -> void
 ; tool 0x3004, set 0x04 (QuickDraw)
+	.section .text.SetPenPat,"ax"
 	.globl SetPenPat
 SetPenPat:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x3004
 	jsl 0xe10000
@@ -13124,6 +13773,7 @@ SetPenPat:
 
 ; SetPenSize(Word, Word) -> void
 ; tool 0x2C04, set 0x04 (QuickDraw)
+	.section .text.SetPenSize,"ax"
 	.globl SetPenSize
 SetPenSize:
 	; --- stash arg0 (in A) ---
@@ -13140,15 +13790,16 @@ SetPenSize:
 
 ; SetPenState(PenStatePtr) -> void
 ; tool 0x2A04, set 0x04 (QuickDraw)
+	.section .text.SetPenState,"ax"
 	.globl SetPenState
 SetPenState:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2A04
 	jsl 0xe10000
@@ -13156,15 +13807,16 @@ SetPenState:
 
 ; SetPicSave(Longint) -> void
 ; tool 0x3E04, set 0x04 (QuickDraw)
+	.section .text.SetPicSave,"ax"
 	.globl SetPicSave
 SetPicSave:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x3E04
 	jsl 0xe10000
@@ -13172,15 +13824,16 @@ SetPicSave:
 
 ; SetPolySave(Longint) -> void
 ; tool 0x4204, set 0x04 (QuickDraw)
+	.section .text.SetPolySave,"ax"
 	.globl SetPolySave
 SetPolySave:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x4204
 	jsl 0xe10000
@@ -13188,15 +13841,16 @@ SetPolySave:
 
 ; SetPort(GrafPortPtr) -> void
 ; tool 0x1B04, set 0x04 (QuickDraw)
+	.section .text.SetPort,"ax"
 	.globl SetPort
 SetPort:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1B04
 	jsl 0xe10000
@@ -13204,15 +13858,16 @@ SetPort:
 
 ; SetPortLoc(LocInfoPtr) -> void
 ; tool 0x1D04, set 0x04 (QuickDraw)
+	.section .text.SetPortLoc,"ax"
 	.globl SetPortLoc
 SetPortLoc:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1D04
 	jsl 0xe10000
@@ -13220,15 +13875,16 @@ SetPortLoc:
 
 ; SetPortRect(Rect) -> void
 ; tool 0x1F04, set 0x04 (QuickDraw)
+	.section .text.SetPortRect,"ax"
 	.globl SetPortRect
 SetPortRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1F04
 	jsl 0xe10000
@@ -13236,6 +13892,7 @@ SetPortRect:
 
 ; SetPortSize(Word, Word) -> void
 ; tool 0x2104, set 0x04 (QuickDraw)
+	.section .text.SetPortSize,"ax"
 	.globl SetPortSize
 SetPortSize:
 	; --- stash arg0 (in A) ---
@@ -13252,15 +13909,16 @@ SetPortSize:
 
 ; SetPt(Point, Integer, Integer) -> void
 ; tool 0x8204, set 0x04 (QuickDraw)
+	.section .text.SetPt,"ax"
 	.globl SetPt
 SetPt:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Integer, 2B) ---
 	lda 8, s
@@ -13274,15 +13932,16 @@ SetPt:
 
 ; SetRandSeed(Longint) -> void
 ; tool 0x8704, set 0x04 (QuickDraw)
+	.section .text.SetRandSeed,"ax"
 	.globl SetRandSeed
 SetRandSeed:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x8704
 	jsl 0xe10000
@@ -13290,15 +13949,16 @@ SetRandSeed:
 
 ; SetRect(Rect, Integer, Integer, Integer, Integer) -> void
 ; tool 0x4A04, set 0x04 (QuickDraw)
+	.section .text.SetRect,"ax"
 	.globl SetRect
 SetRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Integer, 2B) ---
 	lda 8, s
@@ -13318,15 +13978,16 @@ SetRect:
 
 ; SetRectRgn(RegionHndl, Integer, Integer, Integer, Integer) -> void
 ; tool 0x6B04, set 0x04 (QuickDraw)
+	.section .text.SetRectRgn,"ax"
 	.globl SetRectRgn
 SetRectRgn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Integer, 2B) ---
 	lda 8, s
@@ -13346,15 +14007,16 @@ SetRectRgn:
 
 ; SetRgnSave(Handle) -> void
 ; tool 0x4004, set 0x04 (QuickDraw)
+	.section .text.SetRgnSave,"ax"
 	.globl SetRgnSave
 SetRgnSave:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x4004
 	jsl 0xe10000
@@ -13362,6 +14024,7 @@ SetRgnSave:
 
 ; SetSCB(Word, Word) -> void
 ; tool 0x1204, set 0x04 (QuickDraw)
+	.section .text.SetSCB,"ax"
 	.globl SetSCB
 SetSCB:
 	; --- stash arg0 (in A) ---
@@ -13378,15 +14041,16 @@ SetSCB:
 
 ; SetSpaceExtra(Fixed) -> void
 ; tool 0x9E04, set 0x04 (QuickDraw)
+	.section .text.SetSpaceExtra,"ax"
 	.globl SetSpaceExtra
 SetSpaceExtra:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x9E04
 	jsl 0xe10000
@@ -13394,15 +14058,16 @@ SetSpaceExtra:
 
 ; SetStdProcs(QDProcsPtr) -> void
 ; tool 0x8D04, set 0x04 (QuickDraw)
+	.section .text.SetStdProcs,"ax"
 	.globl SetStdProcs
 SetStdProcs:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x8D04
 	jsl 0xe10000
@@ -13410,15 +14075,16 @@ SetStdProcs:
 
 ; SetSysField(Longint) -> void
 ; tool 0x4804, set 0x04 (QuickDraw)
+	.section .text.SetSysField,"ax"
 	.globl SetSysField
 SetSysField:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x4804
 	jsl 0xe10000
@@ -13426,15 +14092,16 @@ SetSysField:
 
 ; SetSysFont(FontHndl) -> void
 ; tool 0xB204, set 0x04 (QuickDraw)
+	.section .text.SetSysFont,"ax"
 	.globl SetSysFont
 SetSysFont:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0xB204
 	jsl 0xe10000
@@ -13442,15 +14109,16 @@ SetSysFont:
 
 ; SetTextFace(TextStyle) -> void
 ; tool 0x9A04, set 0x04 (QuickDraw)
+	.section .text.SetTextFace,"ax"
 	.globl SetTextFace
 SetTextFace:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x9A04
 	jsl 0xe10000
@@ -13458,15 +14126,16 @@ SetTextFace:
 
 ; SetUserField(Longint) -> void
 ; tool 0x4604, set 0x04 (QuickDraw)
+	.section .text.SetUserField,"ax"
 	.globl SetUserField
 SetUserField:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x4604
 	jsl 0xe10000
@@ -13474,15 +14143,16 @@ SetUserField:
 
 ; SetVisHandle(RegionHndl) -> void
 ; tool 0xC804, set 0x04 (QuickDraw)
+	.section .text.SetVisHandle,"ax"
 	.globl SetVisHandle
 SetVisHandle:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0xC804
 	jsl 0xe10000
@@ -13490,15 +14160,16 @@ SetVisHandle:
 
 ; SetVisRgn(RegionHndl) -> void
 ; tool 0xB404, set 0x04 (QuickDraw)
+	.section .text.SetVisRgn,"ax"
 	.globl SetVisRgn
 SetVisRgn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0xB404
 	jsl 0xe10000
@@ -13506,6 +14177,7 @@ SetVisRgn:
 
 ; SolidPattern(Word, Pattern) -> void
 ; tool 0x3904, set 0x04 (QuickDraw)
+	.section .text.SolidPattern,"ax"
 	.globl SolidPattern
 SolidPattern:
 	; --- stash arg0 (in A) ---
@@ -13514,7 +14186,7 @@ SolidPattern:
 	lda 0xE0
 	pha
 	; --- arg1 (Pattern, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -13524,18 +14196,19 @@ SolidPattern:
 
 ; StringBounds(Pointer, Rect) -> void
 ; tool 0xAD04, set 0x04 (QuickDraw)
+	.section .text.StringBounds,"ax"
 	.globl StringBounds
 StringBounds:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -13545,6 +14218,7 @@ StringBounds:
 
 ; StringWidth(Pointer) -> Word
 ; tool 0xA904, set 0x04 (QuickDraw)
+	.section .text.StringWidth,"ax"
 	.globl StringWidth
 StringWidth:
 	; --- stash arg0 (in A/X) ---
@@ -13553,9 +14227,9 @@ StringWidth:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0xA904
 	jsl 0xe10000
@@ -13564,18 +14238,19 @@ StringWidth:
 
 ; SubPt(Point, Point) -> void
 ; tool 0x8104, set 0x04 (QuickDraw)
+	.section .text.SubPt,"ax"
 	.globl SubPt
 SubPt:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Point, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -13585,21 +14260,22 @@ SubPt:
 
 ; TextBounds(Pointer, Word, Rect) -> void
 ; tool 0xAF04, set 0x04 (QuickDraw)
+	.section .text.TextBounds,"ax"
 	.globl TextBounds
 TextBounds:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
 	pha
 	; --- arg2 (Rect, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -13609,6 +14285,7 @@ TextBounds:
 
 ; TextWidth(Pointer, Word) -> Word
 ; tool 0xAB04, set 0x04 (QuickDraw)
+	.section .text.TextWidth,"ax"
 	.globl TextWidth
 TextWidth:
 	; --- stash arg0 (in A/X) ---
@@ -13617,9 +14294,9 @@ TextWidth:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 10, s
@@ -13631,23 +14308,24 @@ TextWidth:
 
 ; UnionRect(Rect, Rect, Rect) -> void
 ; tool 0x4E04, set 0x04 (QuickDraw)
+	.section .text.UnionRect,"ax"
 	.globl UnionRect
 UnionRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (Rect, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -13657,23 +14335,24 @@ UnionRect:
 
 ; UnionRgn(RegionHndl, RegionHndl, RegionHndl) -> void
 ; tool 0x7204, set 0x04 (QuickDraw)
+	.section .text.UnionRgn,"ax"
 	.globl UnionRgn
 UnionRgn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (RegionHndl, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (RegionHndl, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -13683,23 +14362,24 @@ UnionRgn:
 
 ; XorRgn(RegionHndl, RegionHndl, RegionHndl) -> void
 ; tool 0x7404, set 0x04 (QuickDraw)
+	.section .text.XorRgn,"ax"
 	.globl XorRgn
 XorRgn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (RegionHndl, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (RegionHndl, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -13709,6 +14389,7 @@ XorRgn:
 
 ; Get640Colors(void) -> PatternPtr
 ; tool 0xDA04, set 0x04 (QuickDraw)
+	.section .text.Get640Colors,"ax"
 	.globl Get640Colors
 Get640Colors:
 	; --- result space (4 bytes) ---
@@ -13722,15 +14403,16 @@ Get640Colors:
 
 ; AddResource(Handle, Word, Word, Long) -> void
 ; tool 0x0C1E, set 0x1E (ResourceManager)
+	.section .text.AddResource,"ax"
 	.globl AddResource
 AddResource:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -13739,7 +14421,7 @@ AddResource:
 	lda 12, s
 	pha
 	; --- arg3 (Long, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -13749,6 +14431,7 @@ AddResource:
 
 ; CountResources(Word) -> LongWord
 ; tool 0x221E, set 0x1E (ResourceManager)
+	.section .text.CountResources,"ax"
 	.globl CountResources
 CountResources:
 	; --- stash arg0 (in A) ---
@@ -13767,15 +14450,16 @@ CountResources:
 
 ; CreateResourceFile(Long, Word, Word, Pointer) -> void
 ; tool 0x091E, set 0x1E (ResourceManager)
+	.section .text.CreateResourceFile,"ax"
 	.globl CreateResourceFile
 CreateResourceFile:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -13784,7 +14468,7 @@ CreateResourceFile:
 	lda 12, s
 	pha
 	; --- arg3 (Pointer, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -13794,6 +14478,7 @@ CreateResourceFile:
 
 ; DetachResource(Word, Long) -> void
 ; tool 0x181E, set 0x1E (ResourceManager)
+	.section .text.DetachResource,"ax"
 	.globl DetachResource
 DetachResource:
 	; --- stash arg0 (in A) ---
@@ -13802,7 +14487,7 @@ DetachResource:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -13812,6 +14497,7 @@ DetachResource:
 
 ; GetIndResource(Word, Long) -> ResID
 ; tool 0x231E, set 0x1E (ResourceManager)
+	.section .text.GetIndResource,"ax"
 	.globl GetIndResource
 GetIndResource:
 	; --- stash arg0 (in A) ---
@@ -13823,7 +14509,7 @@ GetIndResource:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -13835,6 +14521,7 @@ GetIndResource:
 
 ; GetIndType(Word) -> ResType
 ; tool 0x211E, set 0x1E (ResourceManager)
+	.section .text.GetIndType,"ax"
 	.globl GetIndType
 GetIndType:
 	; --- stash arg0 (in A) ---
@@ -13853,6 +14540,7 @@ GetIndType:
 
 ; GetMapHandle(Word) -> ResMapHndl
 ; tool 0x261E, set 0x1E (ResourceManager)
+	.section .text.GetMapHandle,"ax"
 	.globl GetMapHandle
 GetMapHandle:
 	; --- stash arg0 (in A) ---
@@ -13871,6 +14559,7 @@ GetMapHandle:
 
 ; GetResourceAttr(Word, Long) -> ResAttr
 ; tool 0x1B1E, set 0x1E (ResourceManager)
+	.section .text.GetResourceAttr,"ax"
 	.globl GetResourceAttr
 GetResourceAttr:
 	; --- stash arg0 (in A) ---
@@ -13882,7 +14571,7 @@ GetResourceAttr:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -13894,6 +14583,7 @@ GetResourceAttr:
 
 ; GetResourceSize(Word, Long) -> LongWord
 ; tool 0x1D1E, set 0x1E (ResourceManager)
+	.section .text.GetResourceSize,"ax"
 	.globl GetResourceSize
 GetResourceSize:
 	; --- stash arg0 (in A) ---
@@ -13905,7 +14595,7 @@ GetResourceSize:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -13917,6 +14607,7 @@ GetResourceSize:
 
 ; HomeResourceFile(Word, Long) -> Word
 ; tool 0x151E, set 0x1E (ResourceManager)
+	.section .text.HomeResourceFile,"ax"
 	.globl HomeResourceFile
 HomeResourceFile:
 	; --- stash arg0 (in A) ---
@@ -13927,7 +14618,7 @@ HomeResourceFile:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -13938,6 +14629,7 @@ HomeResourceFile:
 
 ; LoadAbsResource(Pointer, Long, Word, Long) -> LongWord
 ; tool 0x271E, set 0x1E (ResourceManager)
+	.section .text.LoadAbsResource,"ax"
 	.globl LoadAbsResource
 LoadAbsResource:
 	; --- stash arg0 (in A/X) ---
@@ -13947,12 +14639,12 @@ LoadAbsResource:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Long, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -13960,7 +14652,7 @@ LoadAbsResource:
 	lda 20, s
 	pha
 	; --- arg3 (Long, 4B) ---
-	lda 24, s
+	lda 26, s
 	pha
 	lda 26, s
 	pha
@@ -13972,6 +14664,7 @@ LoadAbsResource:
 
 ; LoadResource(Word, Long) -> Handle
 ; tool 0x0E1E, set 0x1E (ResourceManager)
+	.section .text.LoadResource,"ax"
 	.globl LoadResource
 LoadResource:
 	; --- stash arg0 (in A) ---
@@ -13983,7 +14676,7 @@ LoadResource:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -13995,6 +14688,7 @@ LoadResource:
 
 ; MarkResourceChange(Word, Word, Long) -> void
 ; tool 0x101E, set 0x1E (ResourceManager)
+	.section .text.MarkResourceChange,"ax"
 	.globl MarkResourceChange
 MarkResourceChange:
 	; --- stash arg0 (in A) ---
@@ -14006,7 +14700,7 @@ MarkResourceChange:
 	lda 6, s
 	pha
 	; --- arg2 (Long, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -14016,18 +14710,19 @@ MarkResourceChange:
 
 ; MatchResourceHandle(Pointer, Handle) -> void
 ; tool 0x1E1E, set 0x1E (ResourceManager)
+	.section .text.MatchResourceHandle,"ax"
 	.globl MatchResourceHandle
 MatchResourceHandle:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Handle, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -14037,6 +14732,7 @@ MatchResourceHandle:
 
 ; OpenResourceFile(Word, Pointer, Pointer) -> Word
 ; tool 0x0A1E, set 0x1E (ResourceManager)
+	.section .text.OpenResourceFile,"ax"
 	.globl OpenResourceFile
 OpenResourceFile:
 	; --- stash arg0 (in A) ---
@@ -14047,12 +14743,12 @@ OpenResourceFile:
 	lda 0xE0
 	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (Pointer, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -14063,6 +14759,7 @@ OpenResourceFile:
 
 ; ReleaseResource(Word, Word, Long) -> void
 ; tool 0x171E, set 0x1E (ResourceManager)
+	.section .text.ReleaseResource,"ax"
 	.globl ReleaseResource
 ReleaseResource:
 	; --- stash arg0 (in A) ---
@@ -14074,7 +14771,7 @@ ReleaseResource:
 	lda 6, s
 	pha
 	; --- arg2 (Long, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -14084,6 +14781,7 @@ ReleaseResource:
 
 ; RemoveResource(Word, Long) -> void
 ; tool 0x0F1E, set 0x1E (ResourceManager)
+	.section .text.RemoveResource,"ax"
 	.globl RemoveResource
 RemoveResource:
 	; --- stash arg0 (in A) ---
@@ -14092,7 +14790,7 @@ RemoveResource:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -14102,15 +14800,16 @@ RemoveResource:
 
 ; ResourceConverter(Pointer, Word, Word) -> void
 ; tool 0x281E, set 0x1E (ResourceManager)
+	.section .text.ResourceConverter,"ax"
 	.globl ResourceConverter
 ResourceConverter:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -14124,6 +14823,7 @@ ResourceConverter:
 
 ; SetResourceAttr(Word, Word, Long) -> void
 ; tool 0x1C1E, set 0x1E (ResourceManager)
+	.section .text.SetResourceAttr,"ax"
 	.globl SetResourceAttr
 SetResourceAttr:
 	; --- stash arg0 (in A) ---
@@ -14135,7 +14835,7 @@ SetResourceAttr:
 	lda 6, s
 	pha
 	; --- arg2 (Long, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -14145,21 +14845,22 @@ SetResourceAttr:
 
 ; SetResourceID(Long, Word, Long) -> void
 ; tool 0x1A1E, set 0x1E (ResourceManager)
+	.section .text.SetResourceID,"ax"
 	.globl SetResourceID
 SetResourceID:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
 	pha
 	; --- arg2 (Long, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -14169,6 +14870,7 @@ SetResourceID:
 
 ; UniqueResourceID(Word, Word) -> ResID
 ; tool 0x191E, set 0x1E (ResourceManager)
+	.section .text.UniqueResourceID,"ax"
 	.globl UniqueResourceID
 UniqueResourceID:
 	; --- stash arg0 (in A) ---
@@ -14190,6 +14892,7 @@ UniqueResourceID:
 
 ; WriteResource(Word, Long) -> void
 ; tool 0x161E, set 0x1E (ResourceManager)
+	.section .text.WriteResource,"ax"
 	.globl WriteResource
 WriteResource:
 	; --- stash arg0 (in A) ---
@@ -14198,7 +14901,7 @@ WriteResource:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -14208,6 +14911,7 @@ WriteResource:
 
 ; LoadResource2(Word, Ptr, Word, Long) -> Handle
 ; tool 0x291E, set 0x1E (ResourceManager)
+	.section .text.LoadResource2,"ax"
 	.globl LoadResource2
 LoadResource2:
 	; --- stash arg0 (in A) ---
@@ -14219,7 +14923,7 @@ LoadResource2:
 	lda 0xE0
 	pha
 	; --- arg1 (Ptr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -14227,7 +14931,7 @@ LoadResource2:
 	lda 18, s
 	pha
 	; --- arg3 (Long, 4B) ---
-	lda 22, s
+	lda 24, s
 	pha
 	lda 24, s
 	pha
@@ -14239,6 +14943,7 @@ LoadResource2:
 
 ; RMFindNamedResource(Word, Ptr, Word) -> LongWord
 ; tool 0x2A1E, set 0x1E (ResourceManager)
+	.section .text.RMFindNamedResource,"ax"
 	.globl RMFindNamedResource
 RMFindNamedResource:
 	; --- stash arg0 (in A) ---
@@ -14250,7 +14955,7 @@ RMFindNamedResource:
 	lda 0xE0
 	pha
 	; --- arg1 (Ptr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -14265,6 +14970,7 @@ RMFindNamedResource:
 
 ; RMGetResourceName(Word, Long, Ptr) -> void
 ; tool 0x2B1E, set 0x1E (ResourceManager)
+	.section .text.RMGetResourceName,"ax"
 	.globl RMGetResourceName
 RMGetResourceName:
 	; --- stash arg0 (in A) ---
@@ -14273,12 +14979,12 @@ RMGetResourceName:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
 	; --- arg2 (Ptr, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -14288,6 +14994,7 @@ RMGetResourceName:
 
 ; RMLoadNamedResource(Word, Ptr) -> Handle
 ; tool 0x2C1E, set 0x1E (ResourceManager)
+	.section .text.RMLoadNamedResource,"ax"
 	.globl RMLoadNamedResource
 RMLoadNamedResource:
 	; --- stash arg0 (in A) ---
@@ -14299,7 +15006,7 @@ RMLoadNamedResource:
 	lda 0xE0
 	pha
 	; --- arg1 (Ptr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -14311,6 +15018,7 @@ RMLoadNamedResource:
 
 ; RMSetResourceName(Word, Long, Ptr) -> void
 ; tool 0x2D1E, set 0x1E (ResourceManager)
+	.section .text.RMSetResourceName,"ax"
 	.globl RMSetResourceName
 RMSetResourceName:
 	; --- stash arg0 (in A) ---
@@ -14319,12 +15027,12 @@ RMSetResourceName:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
 	; --- arg2 (Ptr, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -14334,6 +15042,7 @@ RMSetResourceName:
 
 ; OpenResourceFileByID(Word, Word) -> Word
 ; tool 0x2E1E, set 0x1E (ResourceManager)
+	.section .text.OpenResourceFileByID,"ax"
 	.globl OpenResourceFileByID
 OpenResourceFileByID:
 	; --- stash arg0 (in A) ---
@@ -14353,6 +15062,7 @@ OpenResourceFileByID:
 
 ; CompactResourceFile(Word, Word) -> void
 ; tool 0x2F1E, set 0x1E (ResourceManager)
+	.section .text.CompactResourceFile,"ax"
 	.globl CompactResourceFile
 CompactResourceFile:
 	; --- stash arg0 (in A) ---
@@ -14369,6 +15079,7 @@ CompactResourceFile:
 
 ; SchAddTask(VoidProcPtr) -> Boolean
 ; tool 0x0907, set 0x07 (Scheduler)
+	.section .text.SchAddTask,"ax"
 	.globl SchAddTask
 SchAddTask:
 	; --- stash arg0 (in A/X) ---
@@ -14377,9 +15088,9 @@ SchAddTask:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0907
 	jsl 0xe10000
@@ -14388,15 +15099,16 @@ SchAddTask:
 
 ; GetScrap(Handle, Word) -> void
 ; tool 0x0D16, set 0x16 (ScrapManager)
+	.section .text.GetScrap,"ax"
 	.globl GetScrap
 GetScrap:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -14407,6 +15119,7 @@ GetScrap:
 
 ; GetScrapHandle(Word) -> handle
 ; tool 0x0E16, set 0x16 (ScrapManager)
+	.section .text.GetScrapHandle,"ax"
 	.globl GetScrapHandle
 GetScrapHandle:
 	; --- stash arg0 (in A) ---
@@ -14425,6 +15138,7 @@ GetScrapHandle:
 
 ; GetScrapPath(void) -> Pointer
 ; tool 0x1016, set 0x16 (ScrapManager)
+	.section .text.GetScrapPath,"ax"
 	.globl GetScrapPath
 GetScrapPath:
 	; --- result space (4 bytes) ---
@@ -14438,6 +15152,7 @@ GetScrapPath:
 
 ; GetScrapSize(Word) -> LongWord
 ; tool 0x0F16, set 0x16 (ScrapManager)
+	.section .text.GetScrapSize,"ax"
 	.globl GetScrapSize
 GetScrapSize:
 	; --- stash arg0 (in A) ---
@@ -14456,21 +15171,22 @@ GetScrapSize:
 
 ; PutScrap(LongWord, Word, Pointer) -> void
 ; tool 0x0C16, set 0x16 (ScrapManager)
+	.section .text.PutScrap,"ax"
 	.globl PutScrap
 PutScrap:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
 	pha
 	; --- arg2 (Pointer, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -14480,15 +15196,16 @@ PutScrap:
 
 ; SetScrapPath(Pointer) -> void
 ; tool 0x1116, set 0x16 (ScrapManager)
+	.section .text.SetScrapPath,"ax"
 	.globl SetScrapPath
 SetScrapPath:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1116
 	jsl 0xe10000
@@ -14496,6 +15213,7 @@ SetScrapPath:
 
 ; GetIndScrap(Word, Ptr) -> void
 ; tool 0x1416, set 0x16 (ScrapManager)
+	.section .text.GetIndScrap,"ax"
 	.globl GetIndScrap
 GetIndScrap:
 	; --- stash arg0 (in A) ---
@@ -14504,7 +15222,7 @@ GetIndScrap:
 	lda 0xE0
 	pha
 	; --- arg1 (Ptr, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -14514,6 +15232,7 @@ GetIndScrap:
 
 ; ShowClipboard(Word, Rect) -> GrafPortPtr
 ; tool 0x1516, set 0x16 (ScrapManager)
+	.section .text.ShowClipboard,"ax"
 	.globl ShowClipboard
 ShowClipboard:
 	; --- stash arg0 (in A) ---
@@ -14525,7 +15244,7 @@ ShowClipboard:
 	lda 0xE0
 	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -14537,6 +15256,7 @@ ShowClipboard:
 
 ; FFStartSound(Word, Pointer) -> void
 ; tool 0x0E08, set 0x08 (SoundManager)
+	.section .text.FFStartSound,"ax"
 	.globl FFStartSound
 FFStartSound:
 	; --- stash arg0 (in A) ---
@@ -14545,7 +15265,7 @@ FFStartSound:
 	lda 0xE0
 	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -14555,6 +15275,7 @@ FFStartSound:
 
 ; GetTableAddress(void) -> Pointer
 ; tool 0x0B08, set 0x08 (SoundManager)
+	.section .text.GetTableAddress,"ax"
 	.globl GetTableAddress
 GetTableAddress:
 	; --- result space (4 bytes) ---
@@ -14568,15 +15289,16 @@ GetTableAddress:
 
 ; ReadRamBlock(Pointer, Word, Word) -> void
 ; tool 0x0A08, set 0x08 (SoundManager)
+	.section .text.ReadRamBlock,"ax"
 	.globl ReadRamBlock
 ReadRamBlock:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -14590,15 +15312,16 @@ ReadRamBlock:
 
 ; SetSoundMIRQV(VoidProcPtr) -> void
 ; tool 0x1208, set 0x08 (SoundManager)
+	.section .text.SetSoundMIRQV,"ax"
 	.globl SetSoundMIRQV
 SetSoundMIRQV:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1208
 	jsl 0xe10000
@@ -14606,6 +15329,7 @@ SetSoundMIRQV:
 
 ; SetSoundVolume(Word, Word) -> void
 ; tool 0x0D08, set 0x08 (SoundManager)
+	.section .text.SetSoundVolume,"ax"
 	.globl SetSoundVolume
 SetSoundVolume:
 	; --- stash arg0 (in A) ---
@@ -14622,6 +15346,7 @@ SetSoundVolume:
 
 ; SetUserSoundIRQV(VoidProcPtr) -> ProcPtr
 ; tool 0x1308, set 0x08 (SoundManager)
+	.section .text.SetUserSoundIRQV,"ax"
 	.globl SetUserSoundIRQV
 SetUserSoundIRQV:
 	; --- stash arg0 (in A/X) ---
@@ -14631,9 +15356,9 @@ SetUserSoundIRQV:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1308
 	jsl 0xe10000
@@ -14643,15 +15368,16 @@ SetUserSoundIRQV:
 
 ; WriteRamBlock(Pointer, Word, Word) -> void
 ; tool 0x0908, set 0x08 (SoundManager)
+	.section .text.WriteRamBlock,"ax"
 	.globl WriteRamBlock
 WriteRamBlock:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -14665,6 +15391,7 @@ WriteRamBlock:
 
 ; FFSetUpSound(Word, Pointer) -> void
 ; tool 0x1508, set 0x08 (SoundManager)
+	.section .text.FFSetUpSound,"ax"
 	.globl FFSetUpSound
 FFSetUpSound:
 	; --- stash arg0 (in A) ---
@@ -14673,7 +15400,7 @@ FFSetUpSound:
 	lda 0xE0
 	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -14683,15 +15410,16 @@ FFSetUpSound:
 
 ; ReadDOCReg(Pointer) -> void
 ; tool 0x1808, set 0x08 (SoundManager)
+	.section .text.ReadDOCReg,"ax"
 	.globl ReadDOCReg
 ReadDOCReg:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1808
 	jsl 0xe10000
@@ -14699,15 +15427,16 @@ ReadDOCReg:
 
 ; SetDOCReg(Pointer) -> void
 ; tool 0x1708, set 0x08 (SoundManager)
+	.section .text.SetDOCReg,"ax"
 	.globl SetDOCReg
 SetDOCReg:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1708
 	jsl 0xe10000
@@ -14715,6 +15444,7 @@ SetDOCReg:
 
 ; SFStartUp(Word, Word) -> void
 ; tool 0x0217, set 0x17 (StandardFile)
+	.section .text.SFStartUp,"ax"
 	.globl SFStartUp
 SFStartUp:
 	; --- stash arg0 (in A) ---
@@ -14731,6 +15461,7 @@ SFStartUp:
 
 ; SFGetFile(Integer, Integer, Pointer, WordProcPtr, Pointer, SFReplyRecPtr) -> void
 ; tool 0x0917, set 0x17 (StandardFile)
+	.section .text.SFGetFile,"ax"
 	.globl SFGetFile
 SFGetFile:
 	; --- stash arg0 (in A) ---
@@ -14742,22 +15473,22 @@ SFGetFile:
 	lda 6, s
 	pha
 	; --- arg2 (Pointer, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
 	; --- arg3 (WordProcPtr, 4B) ---
-	lda 18, s
+	lda 20, s
 	pha
 	lda 20, s
 	pha
 	; --- arg4 (Pointer, 4B) ---
-	lda 26, s
+	lda 28, s
 	pha
 	lda 28, s
 	pha
 	; --- arg5 (SFReplyRecPtr, 4B) ---
-	lda 34, s
+	lda 36, s
 	pha
 	lda 36, s
 	pha
@@ -14767,6 +15498,7 @@ SFGetFile:
 
 ; SFPGetFile(Integer, Integer, Pointer, WordProcPtr, Pointer, Pointer, VoidProcPtr, SFReplyRecPtr) -> void
 ; tool 0x0B17, set 0x17 (StandardFile)
+	.section .text.SFPGetFile,"ax"
 	.globl SFPGetFile
 SFPGetFile:
 	; --- stash arg0 (in A) ---
@@ -14778,32 +15510,32 @@ SFPGetFile:
 	lda 6, s
 	pha
 	; --- arg2 (Pointer, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
 	; --- arg3 (WordProcPtr, 4B) ---
-	lda 18, s
+	lda 20, s
 	pha
 	lda 20, s
 	pha
 	; --- arg4 (Pointer, 4B) ---
-	lda 26, s
+	lda 28, s
 	pha
 	lda 28, s
 	pha
 	; --- arg5 (Pointer, 4B) ---
-	lda 34, s
+	lda 36, s
 	pha
 	lda 36, s
 	pha
 	; --- arg6 (VoidProcPtr, 4B) ---
-	lda 42, s
+	lda 44, s
 	pha
 	lda 44, s
 	pha
 	; --- arg7 (SFReplyRecPtr, 4B) ---
-	lda 50, s
+	lda 52, s
 	pha
 	lda 52, s
 	pha
@@ -14813,6 +15545,7 @@ SFPGetFile:
 
 ; SFPPutFile(Integer, Integer, Pointer, Pointer, Word, Pointer, VoidProcPtr, SFReplyRecPtr) -> void
 ; tool 0x0C17, set 0x17 (StandardFile)
+	.section .text.SFPPutFile,"ax"
 	.globl SFPPutFile
 SFPPutFile:
 	; --- stash arg0 (in A) ---
@@ -14824,12 +15557,12 @@ SFPPutFile:
 	lda 6, s
 	pha
 	; --- arg2 (Pointer, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
 	; --- arg3 (Pointer, 4B) ---
-	lda 18, s
+	lda 20, s
 	pha
 	lda 20, s
 	pha
@@ -14837,17 +15570,17 @@ SFPPutFile:
 	lda 26, s
 	pha
 	; --- arg5 (Pointer, 4B) ---
-	lda 30, s
+	lda 32, s
 	pha
 	lda 32, s
 	pha
 	; --- arg6 (VoidProcPtr, 4B) ---
-	lda 38, s
+	lda 40, s
 	pha
 	lda 40, s
 	pha
 	; --- arg7 (SFReplyRecPtr, 4B) ---
-	lda 46, s
+	lda 48, s
 	pha
 	lda 48, s
 	pha
@@ -14857,6 +15590,7 @@ SFPPutFile:
 
 ; SFPutFile(Integer, Integer, Pointer, Pointer, Word, SFReplyRecPtr) -> void
 ; tool 0x0A17, set 0x17 (StandardFile)
+	.section .text.SFPutFile,"ax"
 	.globl SFPutFile
 SFPutFile:
 	; --- stash arg0 (in A) ---
@@ -14868,12 +15602,12 @@ SFPutFile:
 	lda 6, s
 	pha
 	; --- arg2 (Pointer, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
 	; --- arg3 (Pointer, 4B) ---
-	lda 18, s
+	lda 20, s
 	pha
 	lda 20, s
 	pha
@@ -14881,7 +15615,7 @@ SFPutFile:
 	lda 26, s
 	pha
 	; --- arg5 (SFReplyRecPtr, 4B) ---
-	lda 30, s
+	lda 32, s
 	pha
 	lda 32, s
 	pha
@@ -14891,6 +15625,7 @@ SFPutFile:
 
 ; SFGetFile2(Integer, Integer, Word, Ref, WordProcPtr, SFTypeList2Ptr, SFReplyRec2Ptr) -> void
 ; tool 0x0E17, set 0x17 (StandardFile)
+	.section .text.SFGetFile2,"ax"
 	.globl SFGetFile2
 SFGetFile2:
 	; --- stash arg0 (in A) ---
@@ -14905,22 +15640,22 @@ SFGetFile2:
 	lda 10, s
 	pha
 	; --- arg3 (Ref, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
 	; --- arg4 (WordProcPtr, 4B) ---
-	lda 22, s
+	lda 24, s
 	pha
 	lda 24, s
 	pha
 	; --- arg5 (SFTypeList2Ptr, 4B) ---
-	lda 30, s
+	lda 32, s
 	pha
 	lda 32, s
 	pha
 	; --- arg6 (SFReplyRec2Ptr, 4B) ---
-	lda 38, s
+	lda 40, s
 	pha
 	lda 40, s
 	pha
@@ -14930,6 +15665,7 @@ SFGetFile2:
 
 ; SFMultiGet2(Integer, Integer, Word, Ref, WordProcPtr, SFTypeList2Ptr, MultiReplyPtr) -> void
 ; tool 0x1417, set 0x17 (StandardFile)
+	.section .text.SFMultiGet2,"ax"
 	.globl SFMultiGet2
 SFMultiGet2:
 	; --- stash arg0 (in A) ---
@@ -14944,22 +15680,22 @@ SFMultiGet2:
 	lda 10, s
 	pha
 	; --- arg3 (Ref, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
 	; --- arg4 (WordProcPtr, 4B) ---
-	lda 22, s
+	lda 24, s
 	pha
 	lda 24, s
 	pha
 	; --- arg5 (SFTypeList2Ptr, 4B) ---
-	lda 30, s
+	lda 32, s
 	pha
 	lda 32, s
 	pha
 	; --- arg6 (MultiReplyPtr, 4B) ---
-	lda 38, s
+	lda 40, s
 	pha
 	lda 40, s
 	pha
@@ -14969,6 +15705,7 @@ SFMultiGet2:
 
 ; SFPGetFile2(Integer, Integer, VoidProcPtr, Word, Ref, WordProcPtr, SFTypeList2Ptr, Pointer, VoidProcPtr, SFReplyRec2Ptr) -> void
 ; tool 0x1017, set 0x17 (StandardFile)
+	.section .text.SFPGetFile2,"ax"
 	.globl SFPGetFile2
 SFPGetFile2:
 	; --- stash arg0 (in A) ---
@@ -14980,7 +15717,7 @@ SFPGetFile2:
 	lda 6, s
 	pha
 	; --- arg2 (VoidProcPtr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -14988,32 +15725,32 @@ SFPGetFile2:
 	lda 18, s
 	pha
 	; --- arg4 (Ref, 4B) ---
-	lda 22, s
+	lda 24, s
 	pha
 	lda 24, s
 	pha
 	; --- arg5 (WordProcPtr, 4B) ---
-	lda 30, s
+	lda 32, s
 	pha
 	lda 32, s
 	pha
 	; --- arg6 (SFTypeList2Ptr, 4B) ---
-	lda 38, s
+	lda 40, s
 	pha
 	lda 40, s
 	pha
 	; --- arg7 (Pointer, 4B) ---
-	lda 46, s
+	lda 48, s
 	pha
 	lda 48, s
 	pha
 	; --- arg8 (VoidProcPtr, 4B) ---
-	lda 54, s
+	lda 56, s
 	pha
 	lda 56, s
 	pha
 	; --- arg9 (SFReplyRec2Ptr, 4B) ---
-	lda 62, s
+	lda 64, s
 	pha
 	lda 64, s
 	pha
@@ -15023,6 +15760,7 @@ SFPGetFile2:
 
 ; SFPMultiGet2(Integer, Integer, VoidProcPtr, Word, Ref, WordProcPtr, SFTypeList2Ptr, Pointer, VoidProcPtr, MultiReplyPtr) -> void
 ; tool 0x1517, set 0x17 (StandardFile)
+	.section .text.SFPMultiGet2,"ax"
 	.globl SFPMultiGet2
 SFPMultiGet2:
 	; --- stash arg0 (in A) ---
@@ -15034,7 +15772,7 @@ SFPMultiGet2:
 	lda 6, s
 	pha
 	; --- arg2 (VoidProcPtr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -15042,32 +15780,32 @@ SFPMultiGet2:
 	lda 18, s
 	pha
 	; --- arg4 (Ref, 4B) ---
-	lda 22, s
+	lda 24, s
 	pha
 	lda 24, s
 	pha
 	; --- arg5 (WordProcPtr, 4B) ---
-	lda 30, s
+	lda 32, s
 	pha
 	lda 32, s
 	pha
 	; --- arg6 (SFTypeList2Ptr, 4B) ---
-	lda 38, s
+	lda 40, s
 	pha
 	lda 40, s
 	pha
 	; --- arg7 (Pointer, 4B) ---
-	lda 46, s
+	lda 48, s
 	pha
 	lda 48, s
 	pha
 	; --- arg8 (VoidProcPtr, 4B) ---
-	lda 54, s
+	lda 56, s
 	pha
 	lda 56, s
 	pha
 	; --- arg9 (MultiReplyPtr, 4B) ---
-	lda 62, s
+	lda 64, s
 	pha
 	lda 64, s
 	pha
@@ -15077,6 +15815,7 @@ SFPMultiGet2:
 
 ; SFPPutFile2(Integer, Integer, VoidProcPtr, Word, Ref, Word, Ref, Pointer, VoidProcPtr, SFReplyRec2Ptr) -> void
 ; tool 0x1117, set 0x17 (StandardFile)
+	.section .text.SFPPutFile2,"ax"
 	.globl SFPPutFile2
 SFPPutFile2:
 	; --- stash arg0 (in A) ---
@@ -15088,7 +15827,7 @@ SFPPutFile2:
 	lda 6, s
 	pha
 	; --- arg2 (VoidProcPtr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -15096,7 +15835,7 @@ SFPPutFile2:
 	lda 18, s
 	pha
 	; --- arg4 (Ref, 4B) ---
-	lda 22, s
+	lda 24, s
 	pha
 	lda 24, s
 	pha
@@ -15104,22 +15843,22 @@ SFPPutFile2:
 	lda 30, s
 	pha
 	; --- arg6 (Ref, 4B) ---
-	lda 34, s
+	lda 36, s
 	pha
 	lda 36, s
 	pha
 	; --- arg7 (Pointer, 4B) ---
-	lda 42, s
+	lda 44, s
 	pha
 	lda 44, s
 	pha
 	; --- arg8 (VoidProcPtr, 4B) ---
-	lda 50, s
+	lda 52, s
 	pha
 	lda 52, s
 	pha
 	; --- arg9 (SFReplyRec2Ptr, 4B) ---
-	lda 58, s
+	lda 60, s
 	pha
 	lda 60, s
 	pha
@@ -15129,6 +15868,7 @@ SFPPutFile2:
 
 ; SFPutFile2(Integer, Integer, Word, Ref, Word, Ref, SFReplyRec2Ptr) -> void
 ; tool 0x0F17, set 0x17 (StandardFile)
+	.section .text.SFPutFile2,"ax"
 	.globl SFPutFile2
 SFPutFile2:
 	; --- stash arg0 (in A) ---
@@ -15143,7 +15883,7 @@ SFPutFile2:
 	lda 10, s
 	pha
 	; --- arg3 (Ref, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -15151,12 +15891,12 @@ SFPutFile2:
 	lda 22, s
 	pha
 	; --- arg5 (Ref, 4B) ---
-	lda 26, s
+	lda 28, s
 	pha
 	lda 28, s
 	pha
 	; --- arg6 (SFReplyRec2Ptr, 4B) ---
-	lda 34, s
+	lda 36, s
 	pha
 	lda 36, s
 	pha
@@ -15166,18 +15906,19 @@ SFPutFile2:
 
 ; SFReScan(WordProcPtr, SFTypeList2Ptr) -> void
 ; tool 0x1317, set 0x17 (StandardFile)
+	.section .text.SFReScan,"ax"
 	.globl SFReScan
 SFReScan:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (SFTypeList2Ptr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -15187,6 +15928,7 @@ SFReScan:
 
 ; TEStartUp(Word, Word) -> void
 ; tool 0x0222, set 0x22 (TextEdit)
+	.section .text.TEStartUp,"ax"
 	.globl TEStartUp
 TEStartUp:
 	; --- stash arg0 (in A) ---
@@ -15203,15 +15945,16 @@ TEStartUp:
 
 ; TEActivate(Handle) -> void
 ; tool 0x0F22, set 0x22 (TextEdit)
+	.section .text.TEActivate,"ax"
 	.globl TEActivate
 TEActivate:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0F22
 	jsl 0xe10000
@@ -15219,15 +15962,16 @@ TEActivate:
 
 ; TEClear(Handle) -> void
 ; tool 0x1922, set 0x22 (TextEdit)
+	.section .text.TEClear,"ax"
 	.globl TEClear
 TEClear:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1922
 	jsl 0xe10000
@@ -15235,18 +15979,19 @@ TEClear:
 
 ; TEClick(EventRecordPtr, Handle) -> void
 ; tool 0x1122, set 0x22 (TextEdit)
+	.section .text.TEClick,"ax"
 	.globl TEClick
 TEClick:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Handle, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -15256,15 +16001,16 @@ TEClick:
 
 ; TECompactRecord(Handle) -> void
 ; tool 0x2822, set 0x22 (TextEdit)
+	.section .text.TECompactRecord,"ax"
 	.globl TECompactRecord
 TECompactRecord:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2822
 	jsl 0xe10000
@@ -15272,15 +16018,16 @@ TECompactRecord:
 
 ; TECopy(Handle) -> void
 ; tool 0x1722, set 0x22 (TextEdit)
+	.section .text.TECopy,"ax"
 	.globl TECopy
 TECopy:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1722
 	jsl 0xe10000
@@ -15288,15 +16035,16 @@ TECopy:
 
 ; TECut(Handle) -> void
 ; tool 0x1622, set 0x22 (TextEdit)
+	.section .text.TECut,"ax"
 	.globl TECut
 TECut:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1622
 	jsl 0xe10000
@@ -15304,15 +16052,16 @@ TECut:
 
 ; TEDeactivate(Handle) -> void
 ; tool 0x1022, set 0x22 (TextEdit)
+	.section .text.TEDeactivate,"ax"
 	.globl TEDeactivate
 TEDeactivate:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1022
 	jsl 0xe10000
@@ -15320,6 +16069,7 @@ TEDeactivate:
 
 ; TEGetDefProc(void) -> ProcPtr
 ; tool 0x2222, set 0x22 (TextEdit)
+	.section .text.TEGetDefProc,"ax"
 	.globl TEGetDefProc
 TEGetDefProc:
 	; --- result space (4 bytes) ---
@@ -15333,6 +16083,7 @@ TEGetDefProc:
 
 ; TEGetInternalProc(void) -> ProcPtr
 ; tool 0x2622, set 0x22 (TextEdit)
+	.section .text.TEGetInternalProc,"ax"
 	.globl TEGetInternalProc
 TEGetInternalProc:
 	; --- result space (4 bytes) ---
@@ -15346,6 +16097,7 @@ TEGetInternalProc:
 
 ; TEGetLastError(Word, Handle) -> Word
 ; tool 0x2722, set 0x22 (TextEdit)
+	.section .text.TEGetLastError,"ax"
 	.globl TEGetLastError
 TEGetLastError:
 	; --- stash arg0 (in A) ---
@@ -15356,7 +16108,7 @@ TEGetLastError:
 	lda 0xE0
 	pha
 	; --- arg1 (Handle, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -15367,6 +16119,7 @@ TEGetLastError:
 
 ; TEGetRuler(Word, Ref, Handle) -> void
 ; tool 0x2322, set 0x22 (TextEdit)
+	.section .text.TEGetRuler,"ax"
 	.globl TEGetRuler
 TEGetRuler:
 	; --- stash arg0 (in A) ---
@@ -15375,12 +16128,12 @@ TEGetRuler:
 	lda 0xE0
 	pha
 	; --- arg1 (Ref, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
 	; --- arg2 (Handle, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -15390,23 +16143,24 @@ TEGetRuler:
 
 ; TEGetSelection(Pointer, Pointer, Handle) -> void
 ; tool 0x1C22, set 0x22 (TextEdit)
+	.section .text.TEGetSelection,"ax"
 	.globl TEGetSelection
 TEGetSelection:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (Handle, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -15416,6 +16170,7 @@ TEGetSelection:
 
 ; TEGetSelectionStyle(TEStylePtr, Handle, Handle) -> Word
 ; tool 0x1E22, set 0x22 (TextEdit)
+	.section .text.TEGetSelectionStyle,"ax"
 	.globl TEGetSelectionStyle
 TEGetSelectionStyle:
 	; --- stash arg0 (in A/X) ---
@@ -15424,17 +16179,17 @@ TEGetSelectionStyle:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Handle, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
 	; --- arg2 (Handle, 4B) ---
-	lda 18, s
+	lda 20, s
 	pha
 	lda 20, s
 	pha
@@ -15445,6 +16200,7 @@ TEGetSelectionStyle:
 
 ; TEGetText(Word, Ref, Long, Word, Ref, Handle) -> LongWord
 ; tool 0x0C22, set 0x22 (TextEdit)
+	.section .text.TEGetText,"ax"
 	.globl TEGetText
 TEGetText:
 	; --- stash arg0 (in A) ---
@@ -15456,12 +16212,12 @@ TEGetText:
 	lda 0xE0
 	pha
 	; --- arg1 (Ref, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
 	; --- arg2 (Long, 4B) ---
-	lda 18, s
+	lda 20, s
 	pha
 	lda 20, s
 	pha
@@ -15469,12 +16225,12 @@ TEGetText:
 	lda 26, s
 	pha
 	; --- arg4 (Ref, 4B) ---
-	lda 30, s
+	lda 32, s
 	pha
 	lda 32, s
 	pha
 	; --- arg5 (Handle, 4B) ---
-	lda 38, s
+	lda 40, s
 	pha
 	lda 40, s
 	pha
@@ -15486,21 +16242,22 @@ TEGetText:
 
 ; TEGetTextInfo(Pointer, Word, Handle) -> void
 ; tool 0x0D22, set 0x22 (TextEdit)
+	.section .text.TEGetTextInfo,"ax"
 	.globl TEGetTextInfo
 TEGetTextInfo:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
 	pha
 	; --- arg2 (Handle, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -15510,15 +16267,16 @@ TEGetTextInfo:
 
 ; TEIdle(Handle) -> void
 ; tool 0x0E22, set 0x22 (TextEdit)
+	.section .text.TEIdle,"ax"
 	.globl TEIdle
 TEIdle:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0E22
 	jsl 0xe10000
@@ -15526,6 +16284,7 @@ TEIdle:
 
 ; TEInsert(Word, Ref, Long, Word, Ref, Handle) -> void
 ; tool 0x1A22, set 0x22 (TextEdit)
+	.section .text.TEInsert,"ax"
 	.globl TEInsert
 TEInsert:
 	; --- stash arg0 (in A) ---
@@ -15534,12 +16293,12 @@ TEInsert:
 	lda 0xE0
 	pha
 	; --- arg1 (Ref, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
 	; --- arg2 (Long, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -15547,12 +16306,12 @@ TEInsert:
 	lda 22, s
 	pha
 	; --- arg4 (Ref, 4B) ---
-	lda 26, s
+	lda 28, s
 	pha
 	lda 28, s
 	pha
 	; --- arg5 (Handle, 4B) ---
-	lda 34, s
+	lda 36, s
 	pha
 	lda 36, s
 	pha
@@ -15562,18 +16321,19 @@ TEInsert:
 
 ; TEKey(EventRecordPtr, Handle) -> void
 ; tool 0x1422, set 0x22 (TextEdit)
+	.section .text.TEKey,"ax"
 	.globl TEKey
 TEKey:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Handle, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -15583,15 +16343,16 @@ TEKey:
 
 ; TEKill(Handle) -> void
 ; tool 0x0A22, set 0x22 (TextEdit)
+	.section .text.TEKill,"ax"
 	.globl TEKill
 TEKill:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0A22
 	jsl 0xe10000
@@ -15599,6 +16360,7 @@ TEKill:
 
 ; TENew(TEParamBlockPtr) -> TERecordHndl
 ; tool 0x0922, set 0x22 (TextEdit)
+	.section .text.TENew,"ax"
 	.globl TENew
 TENew:
 	; --- stash arg0 (in A/X) ---
@@ -15608,9 +16370,9 @@ TENew:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0922
 	jsl 0xe10000
@@ -15620,28 +16382,29 @@ TENew:
 
 ; TEOffsetToPoint(Long, Long, Long, Handle) -> void
 ; tool 0x2022, set 0x22 (TextEdit)
+	.section .text.TEOffsetToPoint,"ax"
 	.globl TEOffsetToPoint
 TEOffsetToPoint:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Long, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (Long, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
 	; --- arg3 (Handle, 4B) ---
-	lda 24, s
+	lda 26, s
 	pha
 	lda 26, s
 	pha
@@ -15651,6 +16414,7 @@ TEOffsetToPoint:
 
 ; TEPaintText(GrafPortPtr, Long, Rect, Word, Handle) -> LongWord
 ; tool 0x1322, set 0x22 (TextEdit)
+	.section .text.TEPaintText,"ax"
 	.globl TEPaintText
 TEPaintText:
 	; --- stash arg0 (in A/X) ---
@@ -15660,17 +16424,17 @@ TEPaintText:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Long, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
 	; --- arg2 (Rect, 4B) ---
-	lda 20, s
+	lda 22, s
 	pha
 	lda 22, s
 	pha
@@ -15678,7 +16442,7 @@ TEPaintText:
 	lda 28, s
 	pha
 	; --- arg4 (Handle, 4B) ---
-	lda 32, s
+	lda 34, s
 	pha
 	lda 34, s
 	pha
@@ -15690,15 +16454,16 @@ TEPaintText:
 
 ; TEPaste(Handle) -> void
 ; tool 0x1822, set 0x22 (TextEdit)
+	.section .text.TEPaste,"ax"
 	.globl TEPaste
 TEPaste:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1822
 	jsl 0xe10000
@@ -15706,6 +16471,7 @@ TEPaste:
 
 ; TEPointToOffset(Long, Long, Handle) -> LongWord
 ; tool 0x2122, set 0x22 (TextEdit)
+	.section .text.TEPointToOffset,"ax"
 	.globl TEPointToOffset
 TEPointToOffset:
 	; --- stash arg0 (in A/X) ---
@@ -15715,17 +16481,17 @@ TEPointToOffset:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Long, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
 	; --- arg2 (Handle, 4B) ---
-	lda 20, s
+	lda 22, s
 	pha
 	lda 22, s
 	pha
@@ -15737,6 +16503,7 @@ TEPointToOffset:
 
 ; TEReplace(Word, Ref, Long, Word, Ref, Handle) -> void
 ; tool 0x1B22, set 0x22 (TextEdit)
+	.section .text.TEReplace,"ax"
 	.globl TEReplace
 TEReplace:
 	; --- stash arg0 (in A) ---
@@ -15745,12 +16512,12 @@ TEReplace:
 	lda 0xE0
 	pha
 	; --- arg1 (Ref, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
 	; --- arg2 (Long, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -15758,12 +16525,12 @@ TEReplace:
 	lda 22, s
 	pha
 	; --- arg4 (Ref, 4B) ---
-	lda 26, s
+	lda 28, s
 	pha
 	lda 28, s
 	pha
 	; --- arg5 (Handle, 4B) ---
-	lda 34, s
+	lda 36, s
 	pha
 	lda 36, s
 	pha
@@ -15773,6 +16540,7 @@ TEReplace:
 
 ; TEScroll(Word, Long, Long, Handle) -> void
 ; tool 0x2522, set 0x22 (TextEdit)
+	.section .text.TEScroll,"ax"
 	.globl TEScroll
 TEScroll:
 	; --- stash arg0 (in A) ---
@@ -15781,17 +16549,17 @@ TEScroll:
 	lda 0xE0
 	pha
 	; --- arg1 (Long, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
 	; --- arg2 (Long, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
 	; --- arg3 (Handle, 4B) ---
-	lda 22, s
+	lda 24, s
 	pha
 	lda 24, s
 	pha
@@ -15801,6 +16569,7 @@ TEScroll:
 
 ; TESetRuler(Word, Ref, Handle) -> void
 ; tool 0x2422, set 0x22 (TextEdit)
+	.section .text.TESetRuler,"ax"
 	.globl TESetRuler
 TESetRuler:
 	; --- stash arg0 (in A) ---
@@ -15809,12 +16578,12 @@ TESetRuler:
 	lda 0xE0
 	pha
 	; --- arg1 (Ref, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
 	; --- arg2 (Handle, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -15824,23 +16593,24 @@ TESetRuler:
 
 ; TESetSelection(Pointer, Pointer, Handle) -> void
 ; tool 0x1D22, set 0x22 (TextEdit)
+	.section .text.TESetSelection,"ax"
 	.globl TESetSelection
 TESetSelection:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (Handle, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -15850,6 +16620,7 @@ TESetSelection:
 
 ; TESetText(Word, Ref, Long, Word, Ref, Handle) -> void
 ; tool 0x0B22, set 0x22 (TextEdit)
+	.section .text.TESetText,"ax"
 	.globl TESetText
 TESetText:
 	; --- stash arg0 (in A) ---
@@ -15858,12 +16629,12 @@ TESetText:
 	lda 0xE0
 	pha
 	; --- arg1 (Ref, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
 	; --- arg2 (Long, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -15871,12 +16642,12 @@ TESetText:
 	lda 22, s
 	pha
 	; --- arg4 (Ref, 4B) ---
-	lda 26, s
+	lda 28, s
 	pha
 	lda 28, s
 	pha
 	; --- arg5 (Handle, 4B) ---
-	lda 34, s
+	lda 36, s
 	pha
 	lda 36, s
 	pha
@@ -15886,6 +16657,7 @@ TESetText:
 
 ; TEStyleChange(Word, TEStylePtr, Handle) -> void
 ; tool 0x1F22, set 0x22 (TextEdit)
+	.section .text.TEStyleChange,"ax"
 	.globl TEStyleChange
 TEStyleChange:
 	; --- stash arg0 (in A) ---
@@ -15894,12 +16666,12 @@ TEStyleChange:
 	lda 0xE0
 	pha
 	; --- arg1 (TEStylePtr, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
 	; --- arg2 (Handle, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -15909,15 +16681,16 @@ TEStyleChange:
 
 ; TEUpdate(Handle) -> void
 ; tool 0x1222, set 0x22 (TextEdit)
+	.section .text.TEUpdate,"ax"
 	.globl TEUpdate
 TEUpdate:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1222
 	jsl 0xe10000
@@ -15925,6 +16698,7 @@ TEUpdate:
 
 ; CtlTextDev(Word, Word) -> void
 ; tool 0x160C, set 0x0C (TextTools)
+	.section .text.CtlTextDev,"ax"
 	.globl CtlTextDev
 CtlTextDev:
 	; --- stash arg0 (in A) ---
@@ -15941,15 +16715,16 @@ CtlTextDev:
 
 ; ErrWriteBlock(Pointer, Word, Word) -> void
 ; tool 0x1F0C, set 0x0C (TextTools)
+	.section .text.ErrWriteBlock,"ax"
 	.globl ErrWriteBlock
 ErrWriteBlock:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -15963,15 +16738,16 @@ ErrWriteBlock:
 
 ; ErrWriteCString(Pointer) -> void
 ; tool 0x210C, set 0x0C (TextTools)
+	.section .text.ErrWriteCString,"ax"
 	.globl ErrWriteCString
 ErrWriteCString:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x210C
 	jsl 0xe10000
@@ -15979,15 +16755,16 @@ ErrWriteCString:
 
 ; ErrWriteLine(Pointer) -> void
 ; tool 0x1B0C, set 0x0C (TextTools)
+	.section .text.ErrWriteLine,"ax"
 	.globl ErrWriteLine
 ErrWriteLine:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1B0C
 	jsl 0xe10000
@@ -15995,15 +16772,16 @@ ErrWriteLine:
 
 ; ErrWriteString(Pointer) -> void
 ; tool 0x1D0C, set 0x0C (TextTools)
+	.section .text.ErrWriteString,"ax"
 	.globl ErrWriteString
 ErrWriteString:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1D0C
 	jsl 0xe10000
@@ -16011,6 +16789,7 @@ ErrWriteString:
 
 ; GetErrGlobals(void) -> Long
 ; tool 0x0E0C, set 0x0C (TextTools)
+	.section .text.GetErrGlobals,"ax"
 	.globl GetErrGlobals
 GetErrGlobals:
 	; --- result space (4 bytes) ---
@@ -16024,6 +16803,7 @@ GetErrGlobals:
 
 ; GetInGlobals(void) -> Long
 ; tool 0x0C0C, set 0x0C (TextTools)
+	.section .text.GetInGlobals,"ax"
 	.globl GetInGlobals
 GetInGlobals:
 	; --- result space (4 bytes) ---
@@ -16037,6 +16817,7 @@ GetInGlobals:
 
 ; GetOutGlobals(void) -> Long
 ; tool 0x0D0C, set 0x0C (TextTools)
+	.section .text.GetOutGlobals,"ax"
 	.globl GetOutGlobals
 GetOutGlobals:
 	; --- result space (4 bytes) ---
@@ -16050,6 +16831,7 @@ GetOutGlobals:
 
 ; ReadLine(Pointer, Word, Word, Word) -> Word
 ; tool 0x240C, set 0x0C (TextTools)
+	.section .text.ReadLine,"ax"
 	.globl ReadLine
 ReadLine:
 	; --- stash arg0 (in A/X) ---
@@ -16058,9 +16840,9 @@ ReadLine:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 10, s
@@ -16078,6 +16860,7 @@ ReadLine:
 
 ; SetErrGlobals(Word, Word) -> void
 ; tool 0x0B0C, set 0x0C (TextTools)
+	.section .text.SetErrGlobals,"ax"
 	.globl SetErrGlobals
 SetErrGlobals:
 	; --- stash arg0 (in A) ---
@@ -16094,6 +16877,7 @@ SetErrGlobals:
 
 ; SetErrorDevice(Word, LongWord) -> void
 ; tool 0x110C, set 0x0C (TextTools)
+	.section .text.SetErrorDevice,"ax"
 	.globl SetErrorDevice
 SetErrorDevice:
 	; --- stash arg0 (in A) ---
@@ -16102,7 +16886,7 @@ SetErrorDevice:
 	lda 0xE0
 	pha
 	; --- arg1 (LongWord, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -16112,6 +16896,7 @@ SetErrorDevice:
 
 ; SetInGlobals(Word, Word) -> void
 ; tool 0x090C, set 0x0C (TextTools)
+	.section .text.SetInGlobals,"ax"
 	.globl SetInGlobals
 SetInGlobals:
 	; --- stash arg0 (in A) ---
@@ -16128,6 +16913,7 @@ SetInGlobals:
 
 ; SetInputDevice(Word, LongWord) -> void
 ; tool 0x0F0C, set 0x0C (TextTools)
+	.section .text.SetInputDevice,"ax"
 	.globl SetInputDevice
 SetInputDevice:
 	; --- stash arg0 (in A) ---
@@ -16136,7 +16922,7 @@ SetInputDevice:
 	lda 0xE0
 	pha
 	; --- arg1 (LongWord, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -16146,6 +16932,7 @@ SetInputDevice:
 
 ; SetOutGlobals(Word, Word) -> void
 ; tool 0x0A0C, set 0x0C (TextTools)
+	.section .text.SetOutGlobals,"ax"
 	.globl SetOutGlobals
 SetOutGlobals:
 	; --- stash arg0 (in A) ---
@@ -16162,6 +16949,7 @@ SetOutGlobals:
 
 ; SetOutputDevice(Word, LongWord) -> void
 ; tool 0x100C, set 0x0C (TextTools)
+	.section .text.SetOutputDevice,"ax"
 	.globl SetOutputDevice
 SetOutputDevice:
 	; --- stash arg0 (in A) ---
@@ -16170,7 +16958,7 @@ SetOutputDevice:
 	lda 0xE0
 	pha
 	; --- arg1 (LongWord, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -16180,6 +16968,7 @@ SetOutputDevice:
 
 ; StatusTextDev(Word, Word) -> void
 ; tool 0x170C, set 0x0C (TextTools)
+	.section .text.StatusTextDev,"ax"
 	.globl StatusTextDev
 StatusTextDev:
 	; --- stash arg0 (in A) ---
@@ -16196,15 +16985,16 @@ StatusTextDev:
 
 ; TextReadBlock(Pointer, Word, Word, Word) -> void
 ; tool 0x230C, set 0x0C (TextTools)
+	.section .text.TextReadBlock,"ax"
 	.globl TextReadBlock
 TextReadBlock:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -16221,15 +17011,16 @@ TextReadBlock:
 
 ; TextWriteBlock(Pointer, Word, Word) -> void
 ; tool 0x1E0C, set 0x0C (TextTools)
+	.section .text.TextWriteBlock,"ax"
 	.globl TextWriteBlock
 TextWriteBlock:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Word, 2B) ---
 	lda 8, s
@@ -16243,15 +17034,16 @@ TextWriteBlock:
 
 ; WriteCString(Pointer) -> void
 ; tool 0x200C, set 0x0C (TextTools)
+	.section .text.WriteCString,"ax"
 	.globl WriteCString
 WriteCString:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x200C
 	jsl 0xe10000
@@ -16259,15 +17051,16 @@ WriteCString:
 
 ; WriteLine(Pointer) -> void
 ; tool 0x1A0C, set 0x0C (TextTools)
+	.section .text.WriteLine,"ax"
 	.globl WriteLine
 WriteLine:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1A0C
 	jsl 0xe10000
@@ -16275,15 +17068,16 @@ WriteLine:
 
 ; WriteString(Pointer) -> void
 ; tool 0x1C0C, set 0x0C (TextTools)
+	.section .text.WriteString,"ax"
 	.globl WriteString
 WriteString:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1C0C
 	jsl 0xe10000
@@ -16291,6 +17085,7 @@ WriteString:
 
 ; VDGGControl(Word, Word) -> void
 ; tool 0x1D21, set 0x21 (Teletext)
+	.section .text.VDGGControl,"ax"
 	.globl VDGGControl
 VDGGControl:
 	; --- stash arg0 (in A) ---
@@ -16307,6 +17102,7 @@ VDGGControl:
 
 ; VDInControl(Word, Word) -> void
 ; tool 0x1C21, set 0x21 (Teletext)
+	.section .text.VDInControl,"ax"
 	.globl VDInControl
 VDInControl:
 	; --- stash arg0 (in A) ---
@@ -16323,6 +17119,7 @@ VDInControl:
 
 ; VDInConvAdj(Word, Word) -> void
 ; tool 0x0C21, set 0x21 (Teletext)
+	.section .text.VDInConvAdj,"ax"
 	.globl VDInConvAdj
 VDInConvAdj:
 	; --- stash arg0 (in A) ---
@@ -16339,6 +17136,7 @@ VDInConvAdj:
 
 ; VDKeyControl(Word, Word) -> void
 ; tool 0x0D21, set 0x21 (Teletext)
+	.section .text.VDKeyControl,"ax"
 	.globl VDKeyControl
 VDKeyControl:
 	; --- stash arg0 (in A) ---
@@ -16355,6 +17153,7 @@ VDKeyControl:
 
 ; VDKeySetKCol(Word, Word, Word) -> void
 ; tool 0x0F21, set 0x21 (Teletext)
+	.section .text.VDKeySetKCol,"ax"
 	.globl VDKeySetKCol
 VDKeySetKCol:
 	; --- stash arg0 (in A) ---
@@ -16374,6 +17173,7 @@ VDKeySetKCol:
 
 ; VDOutControl(Word, Word) -> void
 ; tool 0x1921, set 0x21 (Teletext)
+	.section .text.VDOutControl,"ax"
 	.globl VDOutControl
 VDOutControl:
 	; --- stash arg0 (in A) ---
@@ -16390,15 +17190,16 @@ VDOutControl:
 
 ; BeginUpdate(GrafPortPtr) -> void
 ; tool 0x1E0E, set 0x0E (WindowManager)
+	.section .text.BeginUpdate,"ax"
 	.globl BeginUpdate
 BeginUpdate:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1E0E
 	jsl 0xe10000
@@ -16406,15 +17207,16 @@ BeginUpdate:
 
 ; BringToFront(GrafPortPtr) -> void
 ; tool 0x240E, set 0x0E (WindowManager)
+	.section .text.BringToFront,"ax"
 	.globl BringToFront
 BringToFront:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x240E
 	jsl 0xe10000
@@ -16422,6 +17224,7 @@ BringToFront:
 
 ; CheckUpdate(EventRecordPtr) -> Boolean
 ; tool 0x0A0E, set 0x0E (WindowManager)
+	.section .text.CheckUpdate,"ax"
 	.globl CheckUpdate
 CheckUpdate:
 	; --- stash arg0 (in A/X) ---
@@ -16430,9 +17233,9 @@ CheckUpdate:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0A0E
 	jsl 0xe10000
@@ -16441,15 +17244,16 @@ CheckUpdate:
 
 ; CloseWindow(GrafPortPtr) -> void
 ; tool 0x0B0E, set 0x0E (WindowManager)
+	.section .text.CloseWindow,"ax"
 	.globl CloseWindow
 CloseWindow:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0B0E
 	jsl 0xe10000
@@ -16457,6 +17261,7 @@ CloseWindow:
 
 ; Desktop(Word, LongWord) -> Pointer
 ; tool 0x0C0E, set 0x0E (WindowManager)
+	.section .text.Desktop,"ax"
 	.globl Desktop
 Desktop:
 	; --- stash arg0 (in A) ---
@@ -16468,7 +17273,7 @@ Desktop:
 	lda 0xE0
 	pha
 	; --- arg1 (LongWord, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -16480,6 +17285,7 @@ Desktop:
 
 ; DragWindow(Word, Integer, Integer, Word, Rect, GrafPortPtr) -> void
 ; tool 0x1A0E, set 0x0E (WindowManager)
+	.section .text.DragWindow,"ax"
 	.globl DragWindow
 DragWindow:
 	; --- stash arg0 (in A) ---
@@ -16497,12 +17303,12 @@ DragWindow:
 	lda 14, s
 	pha
 	; --- arg4 (Rect, 4B) ---
-	lda 18, s
+	lda 20, s
 	pha
 	lda 20, s
 	pha
 	; --- arg5 (GrafPortPtr, 4B) ---
-	lda 26, s
+	lda 28, s
 	pha
 	lda 28, s
 	pha
@@ -16512,15 +17318,16 @@ DragWindow:
 
 ; EndUpdate(GrafPortPtr) -> void
 ; tool 0x1F0E, set 0x0E (WindowManager)
+	.section .text.EndUpdate,"ax"
 	.globl EndUpdate
 EndUpdate:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x1F0E
 	jsl 0xe10000
@@ -16528,6 +17335,7 @@ EndUpdate:
 
 ; FindWindow(GrafPortPtr, Integer, Integer) -> Word
 ; tool 0x170E, set 0x0E (WindowManager)
+	.section .text.FindWindow,"ax"
 	.globl FindWindow
 FindWindow:
 	; --- stash arg0 (in A/X) ---
@@ -16536,9 +17344,9 @@ FindWindow:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Integer, 2B) ---
 	lda 10, s
@@ -16553,6 +17361,7 @@ FindWindow:
 
 ; FrontWindow(void) -> WindowPtr
 ; tool 0x150E, set 0x0E (WindowManager)
+	.section .text.FrontWindow,"ax"
 	.globl FrontWindow
 FrontWindow:
 	; --- result space (4 bytes) ---
@@ -16566,6 +17375,7 @@ FrontWindow:
 
 ; GetContentDraw(GrafPortPtr) -> VoidProcPtr
 ; tool 0x480E, set 0x0E (WindowManager)
+	.section .text.GetContentDraw,"ax"
 	.globl GetContentDraw
 GetContentDraw:
 	; --- stash arg0 (in A/X) ---
@@ -16575,9 +17385,9 @@ GetContentDraw:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x480E
 	jsl 0xe10000
@@ -16587,6 +17397,7 @@ GetContentDraw:
 
 ; GetContentOrigin(GrafPortPtr) -> Long
 ; tool 0x3E0E, set 0x0E (WindowManager)
+	.section .text.GetContentOrigin,"ax"
 	.globl GetContentOrigin
 GetContentOrigin:
 	; --- stash arg0 (in A/X) ---
@@ -16596,9 +17407,9 @@ GetContentOrigin:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x3E0E
 	jsl 0xe10000
@@ -16608,6 +17419,7 @@ GetContentOrigin:
 
 ; GetContentRgn(GrafPortPtr) -> RegionHndl
 ; tool 0x2F0E, set 0x0E (WindowManager)
+	.section .text.GetContentRgn,"ax"
 	.globl GetContentRgn
 GetContentRgn:
 	; --- stash arg0 (in A/X) ---
@@ -16617,9 +17429,9 @@ GetContentRgn:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2F0E
 	jsl 0xe10000
@@ -16629,6 +17441,7 @@ GetContentRgn:
 
 ; GetDataSize(GrafPortPtr) -> LongWord
 ; tool 0x400E, set 0x0E (WindowManager)
+	.section .text.GetDataSize,"ax"
 	.globl GetDataSize
 GetDataSize:
 	; --- stash arg0 (in A/X) ---
@@ -16638,9 +17451,9 @@ GetDataSize:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x400E
 	jsl 0xe10000
@@ -16650,6 +17463,7 @@ GetDataSize:
 
 ; GetDefProc(GrafPortPtr) -> LongProcPtr
 ; tool 0x310E, set 0x0E (WindowManager)
+	.section .text.GetDefProc,"ax"
 	.globl GetDefProc
 GetDefProc:
 	; --- stash arg0 (in A/X) ---
@@ -16659,9 +17473,9 @@ GetDefProc:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x310E
 	jsl 0xe10000
@@ -16671,6 +17485,7 @@ GetDefProc:
 
 ; GetFirstWindow(void) -> WindowPtr
 ; tool 0x520E, set 0x0E (WindowManager)
+	.section .text.GetFirstWindow,"ax"
 	.globl GetFirstWindow
 GetFirstWindow:
 	; --- result space (4 bytes) ---
@@ -16684,18 +17499,19 @@ GetFirstWindow:
 
 ; GetFrameColor(WindColorPtr, GrafPortPtr) -> void
 ; tool 0x100E, set 0x0E (WindowManager)
+	.section .text.GetFrameColor,"ax"
 	.globl GetFrameColor
 GetFrameColor:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -16705,6 +17521,7 @@ GetFrameColor:
 
 ; GetInfoDraw(GrafPortPtr) -> VoidProcPtr
 ; tool 0x4A0E, set 0x0E (WindowManager)
+	.section .text.GetInfoDraw,"ax"
 	.globl GetInfoDraw
 GetInfoDraw:
 	; --- stash arg0 (in A/X) ---
@@ -16714,9 +17531,9 @@ GetInfoDraw:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x4A0E
 	jsl 0xe10000
@@ -16726,6 +17543,7 @@ GetInfoDraw:
 
 ; GetInfoRefCon(GrafPortPtr) -> LongWord
 ; tool 0x350E, set 0x0E (WindowManager)
+	.section .text.GetInfoRefCon,"ax"
 	.globl GetInfoRefCon
 GetInfoRefCon:
 	; --- stash arg0 (in A/X) ---
@@ -16735,9 +17553,9 @@ GetInfoRefCon:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x350E
 	jsl 0xe10000
@@ -16747,6 +17565,7 @@ GetInfoRefCon:
 
 ; GetMaxGrow(GrafPortPtr) -> LongWord
 ; tool 0x420E, set 0x0E (WindowManager)
+	.section .text.GetMaxGrow,"ax"
 	.globl GetMaxGrow
 GetMaxGrow:
 	; --- stash arg0 (in A/X) ---
@@ -16756,9 +17575,9 @@ GetMaxGrow:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x420E
 	jsl 0xe10000
@@ -16768,6 +17587,7 @@ GetMaxGrow:
 
 ; GetNextWindow(GrafPortPtr) -> WindowPtr
 ; tool 0x2A0E, set 0x0E (WindowManager)
+	.section .text.GetNextWindow,"ax"
 	.globl GetNextWindow
 GetNextWindow:
 	; --- stash arg0 (in A/X) ---
@@ -16777,9 +17597,9 @@ GetNextWindow:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2A0E
 	jsl 0xe10000
@@ -16789,6 +17609,7 @@ GetNextWindow:
 
 ; GetPage(GrafPortPtr) -> LongWord
 ; tool 0x460E, set 0x0E (WindowManager)
+	.section .text.GetPage,"ax"
 	.globl GetPage
 GetPage:
 	; --- stash arg0 (in A/X) ---
@@ -16798,9 +17619,9 @@ GetPage:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x460E
 	jsl 0xe10000
@@ -16810,18 +17631,19 @@ GetPage:
 
 ; GetRectInfo(Rect, GrafPortPtr) -> void
 ; tool 0x4F0E, set 0x0E (WindowManager)
+	.section .text.GetRectInfo,"ax"
 	.globl GetRectInfo
 GetRectInfo:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -16831,6 +17653,7 @@ GetRectInfo:
 
 ; GetScroll(GrafPortPtr) -> LongWord
 ; tool 0x440E, set 0x0E (WindowManager)
+	.section .text.GetScroll,"ax"
 	.globl GetScroll
 GetScroll:
 	; --- stash arg0 (in A/X) ---
@@ -16840,9 +17663,9 @@ GetScroll:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x440E
 	jsl 0xe10000
@@ -16852,6 +17675,7 @@ GetScroll:
 
 ; GetStructRgn(GrafPortPtr) -> RegionHndl
 ; tool 0x2E0E, set 0x0E (WindowManager)
+	.section .text.GetStructRgn,"ax"
 	.globl GetStructRgn
 GetStructRgn:
 	; --- stash arg0 (in A/X) ---
@@ -16861,9 +17685,9 @@ GetStructRgn:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2E0E
 	jsl 0xe10000
@@ -16873,6 +17697,7 @@ GetStructRgn:
 
 ; GetSysWFlag(GrafPortPtr) -> Boolean
 ; tool 0x4C0E, set 0x0E (WindowManager)
+	.section .text.GetSysWFlag,"ax"
 	.globl GetSysWFlag
 GetSysWFlag:
 	; --- stash arg0 (in A/X) ---
@@ -16881,9 +17706,9 @@ GetSysWFlag:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x4C0E
 	jsl 0xe10000
@@ -16892,6 +17717,7 @@ GetSysWFlag:
 
 ; GetUpdateRgn(GrafPortPtr) -> RegionHndl
 ; tool 0x300E, set 0x0E (WindowManager)
+	.section .text.GetUpdateRgn,"ax"
 	.globl GetUpdateRgn
 GetUpdateRgn:
 	; --- stash arg0 (in A/X) ---
@@ -16901,9 +17727,9 @@ GetUpdateRgn:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x300E
 	jsl 0xe10000
@@ -16913,6 +17739,7 @@ GetUpdateRgn:
 
 ; GetWControls(GrafPortPtr) -> CtlRecHndl
 ; tool 0x330E, set 0x0E (WindowManager)
+	.section .text.GetWControls,"ax"
 	.globl GetWControls
 GetWControls:
 	; --- stash arg0 (in A/X) ---
@@ -16922,9 +17749,9 @@ GetWControls:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x330E
 	jsl 0xe10000
@@ -16934,6 +17761,7 @@ GetWControls:
 
 ; GetWFrame(GrafPortPtr) -> Word
 ; tool 0x2C0E, set 0x0E (WindowManager)
+	.section .text.GetWFrame,"ax"
 	.globl GetWFrame
 GetWFrame:
 	; --- stash arg0 (in A/X) ---
@@ -16942,9 +17770,9 @@ GetWFrame:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2C0E
 	jsl 0xe10000
@@ -16953,6 +17781,7 @@ GetWFrame:
 
 ; GetWKind(GrafPortPtr) -> Word
 ; tool 0x2B0E, set 0x0E (WindowManager)
+	.section .text.GetWKind,"ax"
 	.globl GetWKind
 GetWKind:
 	; --- stash arg0 (in A/X) ---
@@ -16961,9 +17790,9 @@ GetWKind:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x2B0E
 	jsl 0xe10000
@@ -16972,6 +17801,7 @@ GetWKind:
 
 ; GetWMgrPort(void) -> WindowPtr
 ; tool 0x200E, set 0x0E (WindowManager)
+	.section .text.GetWMgrPort,"ax"
 	.globl GetWMgrPort
 GetWMgrPort:
 	; --- result space (4 bytes) ---
@@ -16985,6 +17815,7 @@ GetWMgrPort:
 
 ; GetWRefCon(GrafPortPtr) -> LongWord
 ; tool 0x290E, set 0x0E (WindowManager)
+	.section .text.GetWRefCon,"ax"
 	.globl GetWRefCon
 GetWRefCon:
 	; --- stash arg0 (in A/X) ---
@@ -16994,9 +17825,9 @@ GetWRefCon:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x290E
 	jsl 0xe10000
@@ -17006,6 +17837,7 @@ GetWRefCon:
 
 ; GetWTitle(GrafPortPtr) -> Pointer
 ; tool 0x0E0E, set 0x0E (WindowManager)
+	.section .text.GetWTitle,"ax"
 	.globl GetWTitle
 GetWTitle:
 	; --- stash arg0 (in A/X) ---
@@ -17015,9 +17847,9 @@ GetWTitle:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x0E0E
 	jsl 0xe10000
@@ -17027,6 +17859,7 @@ GetWTitle:
 
 ; GrowWindow(Word, Word, Integer, Integer, GrafPortPtr) -> LongWord
 ; tool 0x1B0E, set 0x0E (WindowManager)
+	.section .text.GrowWindow,"ax"
 	.globl GrowWindow
 GrowWindow:
 	; --- stash arg0 (in A) ---
@@ -17047,7 +17880,7 @@ GrowWindow:
 	lda 18, s
 	pha
 	; --- arg4 (GrafPortPtr, 4B) ---
-	lda 22, s
+	lda 24, s
 	pha
 	lda 24, s
 	pha
@@ -17059,15 +17892,16 @@ GrowWindow:
 
 ; HideWindow(GrafPortPtr) -> void
 ; tool 0x120E, set 0x0E (WindowManager)
+	.section .text.HideWindow,"ax"
 	.globl HideWindow
 HideWindow:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x120E
 	jsl 0xe10000
@@ -17075,6 +17909,7 @@ HideWindow:
 
 ; HiliteWindow(Boolean, GrafPortPtr) -> void
 ; tool 0x220E, set 0x0E (WindowManager)
+	.section .text.HiliteWindow,"ax"
 	.globl HiliteWindow
 HiliteWindow:
 	; --- stash arg0 (in A) ---
@@ -17083,7 +17918,7 @@ HiliteWindow:
 	lda 0xE0
 	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -17093,15 +17928,16 @@ HiliteWindow:
 
 ; InvalRect(Rect) -> void
 ; tool 0x3A0E, set 0x0E (WindowManager)
+	.section .text.InvalRect,"ax"
 	.globl InvalRect
 InvalRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x3A0E
 	jsl 0xe10000
@@ -17109,15 +17945,16 @@ InvalRect:
 
 ; InvalRgn(Handle) -> void
 ; tool 0x3B0E, set 0x0E (WindowManager)
+	.section .text.InvalRgn,"ax"
 	.globl InvalRgn
 InvalRgn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x3B0E
 	jsl 0xe10000
@@ -17125,6 +17962,7 @@ InvalRgn:
 
 ; MoveWindow(Integer, Integer, GrafPortPtr) -> void
 ; tool 0x190E, set 0x0E (WindowManager)
+	.section .text.MoveWindow,"ax"
 	.globl MoveWindow
 MoveWindow:
 	; --- stash arg0 (in A) ---
@@ -17136,7 +17974,7 @@ MoveWindow:
 	lda 6, s
 	pha
 	; --- arg2 (GrafPortPtr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -17146,6 +17984,7 @@ MoveWindow:
 
 ; NewWindow(ParamListPtr) -> WindowPtr
 ; tool 0x090E, set 0x0E (WindowManager)
+	.section .text.NewWindow,"ax"
 	.globl NewWindow
 NewWindow:
 	; --- stash arg0 (in A/X) ---
@@ -17155,9 +17994,9 @@ NewWindow:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x090E
 	jsl 0xe10000
@@ -17167,6 +18006,7 @@ NewWindow:
 
 ; PinRect(Integer, Integer, Rect) -> Point
 ; tool 0x210E, set 0x0E (WindowManager)
+	.section .text.PinRect,"ax"
 	.globl PinRect
 PinRect:
 	; --- stash arg0 (in A) ---
@@ -17181,7 +18021,7 @@ PinRect:
 	lda 10, s
 	pha
 	; --- arg2 (Rect, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -17193,15 +18033,16 @@ PinRect:
 
 ; RefreshDesktop(Rect) -> void
 ; tool 0x390E, set 0x0E (WindowManager)
+	.section .text.RefreshDesktop,"ax"
 	.globl RefreshDesktop
 RefreshDesktop:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x390E
 	jsl 0xe10000
@@ -17209,15 +18050,16 @@ RefreshDesktop:
 
 ; SelectWindow(GrafPortPtr) -> void
 ; tool 0x110E, set 0x0E (WindowManager)
+	.section .text.SelectWindow,"ax"
 	.globl SelectWindow
 SelectWindow:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x110E
 	jsl 0xe10000
@@ -17225,18 +18067,19 @@ SelectWindow:
 
 ; SendBehind(GrafPortPtr, GrafPortPtr) -> void
 ; tool 0x140E, set 0x0E (WindowManager)
+	.section .text.SendBehind,"ax"
 	.globl SendBehind
 SendBehind:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -17246,18 +18089,19 @@ SendBehind:
 
 ; SetContentDraw(VoidProcPtr, GrafPortPtr) -> void
 ; tool 0x490E, set 0x0E (WindowManager)
+	.section .text.SetContentDraw,"ax"
 	.globl SetContentDraw
 SetContentDraw:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -17267,6 +18111,7 @@ SetContentDraw:
 
 ; SetContentOrigin(Word, Word, GrafPortPtr) -> void
 ; tool 0x3F0E, set 0x0E (WindowManager)
+	.section .text.SetContentOrigin,"ax"
 	.globl SetContentOrigin
 SetContentOrigin:
 	; --- stash arg0 (in A) ---
@@ -17278,7 +18123,7 @@ SetContentOrigin:
 	lda 6, s
 	pha
 	; --- arg2 (GrafPortPtr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -17288,6 +18133,7 @@ SetContentOrigin:
 
 ; SetContentOrigin2(Word, Word, Word, GrafPortPtr) -> void
 ; tool 0x570E, set 0x0E (WindowManager)
+	.section .text.SetContentOrigin2,"ax"
 	.globl SetContentOrigin2
 SetContentOrigin2:
 	; --- stash arg0 (in A) ---
@@ -17302,7 +18148,7 @@ SetContentOrigin2:
 	lda 10, s
 	pha
 	; --- arg3 (GrafPortPtr, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -17312,6 +18158,7 @@ SetContentOrigin2:
 
 ; SetDataSize(Word, Word, GrafPortPtr) -> void
 ; tool 0x410E, set 0x0E (WindowManager)
+	.section .text.SetDataSize,"ax"
 	.globl SetDataSize
 SetDataSize:
 	; --- stash arg0 (in A) ---
@@ -17323,7 +18170,7 @@ SetDataSize:
 	lda 6, s
 	pha
 	; --- arg2 (GrafPortPtr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -17333,18 +18180,19 @@ SetDataSize:
 
 ; SetDefProc(LongProcPtr, GrafPortPtr) -> void
 ; tool 0x320E, set 0x0E (WindowManager)
+	.section .text.SetDefProc,"ax"
 	.globl SetDefProc
 SetDefProc:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -17354,18 +18202,19 @@ SetDefProc:
 
 ; SetFrameColor(WindColorPtr, GrafPortPtr) -> void
 ; tool 0x0F0E, set 0x0E (WindowManager)
+	.section .text.SetFrameColor,"ax"
 	.globl SetFrameColor
 SetFrameColor:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -17375,18 +18224,19 @@ SetFrameColor:
 
 ; SetInfoDraw(VoidProcPtr, GrafPortPtr) -> void
 ; tool 0x160E, set 0x0E (WindowManager)
+	.section .text.SetInfoDraw,"ax"
 	.globl SetInfoDraw
 SetInfoDraw:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -17396,18 +18246,19 @@ SetInfoDraw:
 
 ; SetInfoRefCon(LongWord, GrafPortPtr) -> void
 ; tool 0x360E, set 0x0E (WindowManager)
+	.section .text.SetInfoRefCon,"ax"
 	.globl SetInfoRefCon
 SetInfoRefCon:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -17417,6 +18268,7 @@ SetInfoRefCon:
 
 ; SetMaxGrow(Word, Word, GrafPortPtr) -> void
 ; tool 0x430E, set 0x0E (WindowManager)
+	.section .text.SetMaxGrow,"ax"
 	.globl SetMaxGrow
 SetMaxGrow:
 	; --- stash arg0 (in A) ---
@@ -17428,7 +18280,7 @@ SetMaxGrow:
 	lda 6, s
 	pha
 	; --- arg2 (GrafPortPtr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -17438,6 +18290,7 @@ SetMaxGrow:
 
 ; SetOriginMask(Word, GrafPortPtr) -> void
 ; tool 0x340E, set 0x0E (WindowManager)
+	.section .text.SetOriginMask,"ax"
 	.globl SetOriginMask
 SetOriginMask:
 	; --- stash arg0 (in A) ---
@@ -17446,7 +18299,7 @@ SetOriginMask:
 	lda 0xE0
 	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -17456,6 +18309,7 @@ SetOriginMask:
 
 ; SetPage(Word, Word, GrafPortPtr) -> void
 ; tool 0x470E, set 0x0E (WindowManager)
+	.section .text.SetPage,"ax"
 	.globl SetPage
 SetPage:
 	; --- stash arg0 (in A) ---
@@ -17467,7 +18321,7 @@ SetPage:
 	lda 6, s
 	pha
 	; --- arg2 (GrafPortPtr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -17477,6 +18331,7 @@ SetPage:
 
 ; SetScroll(Word, Word, GrafPortPtr) -> void
 ; tool 0x450E, set 0x0E (WindowManager)
+	.section .text.SetScroll,"ax"
 	.globl SetScroll
 SetScroll:
 	; --- stash arg0 (in A) ---
@@ -17488,7 +18343,7 @@ SetScroll:
 	lda 6, s
 	pha
 	; --- arg2 (GrafPortPtr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -17498,15 +18353,16 @@ SetScroll:
 
 ; SetSysWindow(GrafPortPtr) -> void
 ; tool 0x4B0E, set 0x0E (WindowManager)
+	.section .text.SetSysWindow,"ax"
 	.globl SetSysWindow
 SetSysWindow:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x4B0E
 	jsl 0xe10000
@@ -17514,6 +18370,7 @@ SetSysWindow:
 
 ; SetWFrame(Word, GrafPortPtr) -> void
 ; tool 0x2D0E, set 0x0E (WindowManager)
+	.section .text.SetWFrame,"ax"
 	.globl SetWFrame
 SetWFrame:
 	; --- stash arg0 (in A) ---
@@ -17522,7 +18379,7 @@ SetWFrame:
 	lda 0xE0
 	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -17532,6 +18389,7 @@ SetWFrame:
 
 ; SetWindowIcons(FontHndl) -> FontHndl
 ; tool 0x4E0E, set 0x0E (WindowManager)
+	.section .text.SetWindowIcons,"ax"
 	.globl SetWindowIcons
 SetWindowIcons:
 	; --- stash arg0 (in A/X) ---
@@ -17541,9 +18399,9 @@ SetWindowIcons:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x4E0E
 	jsl 0xe10000
@@ -17553,18 +18411,19 @@ SetWindowIcons:
 
 ; SetWRefCon(Longint, GrafPortPtr) -> void
 ; tool 0x280E, set 0x0E (WindowManager)
+	.section .text.SetWRefCon,"ax"
 	.globl SetWRefCon
 SetWRefCon:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -17574,18 +18433,19 @@ SetWRefCon:
 
 ; SetWTitle(Pointer, GrafPortPtr) -> void
 ; tool 0x0D0E, set 0x0E (WindowManager)
+	.section .text.SetWTitle,"ax"
 	.globl SetWTitle
 SetWTitle:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -17595,18 +18455,19 @@ SetWTitle:
 
 ; SetZoomRect(Rect, GrafPortPtr) -> void
 ; tool 0x380E, set 0x0E (WindowManager)
+	.section .text.SetZoomRect,"ax"
 	.globl SetZoomRect
 SetZoomRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -17616,6 +18477,7 @@ SetZoomRect:
 
 ; ShowHide(Boolean, GrafPortPtr) -> void
 ; tool 0x230E, set 0x0E (WindowManager)
+	.section .text.ShowHide,"ax"
 	.globl ShowHide
 ShowHide:
 	; --- stash arg0 (in A) ---
@@ -17624,7 +18486,7 @@ ShowHide:
 	lda 0xE0
 	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
@@ -17634,15 +18496,16 @@ ShowHide:
 
 ; ShowWindow(GrafPortPtr) -> void
 ; tool 0x130E, set 0x0E (WindowManager)
+	.section .text.ShowWindow,"ax"
 	.globl ShowWindow
 ShowWindow:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x130E
 	jsl 0xe10000
@@ -17650,6 +18513,7 @@ ShowWindow:
 
 ; SizeWindow(Word, Word, GrafPortPtr) -> void
 ; tool 0x1C0E, set 0x0E (WindowManager)
+	.section .text.SizeWindow,"ax"
 	.globl SizeWindow
 SizeWindow:
 	; --- stash arg0 (in A) ---
@@ -17661,7 +18525,7 @@ SizeWindow:
 	lda 6, s
 	pha
 	; --- arg2 (GrafPortPtr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -17671,15 +18535,16 @@ SizeWindow:
 
 ; StartDrawing(GrafPortPtr) -> void
 ; tool 0x4D0E, set 0x0E (WindowManager)
+	.section .text.StartDrawing,"ax"
 	.globl StartDrawing
 StartDrawing:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x4D0E
 	jsl 0xe10000
@@ -17687,18 +18552,19 @@ StartDrawing:
 
 ; StartInfoDrawing(Rect, GrafPortPtr) -> void
 ; tool 0x500E, set 0x0E (WindowManager)
+	.section .text.StartInfoDrawing,"ax"
 	.globl StartInfoDrawing
 StartInfoDrawing:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -17708,6 +18574,7 @@ StartInfoDrawing:
 
 ; TaskMaster(Word, WmTaskRecPtr) -> Word
 ; tool 0x1D0E, set 0x0E (WindowManager)
+	.section .text.TaskMaster,"ax"
 	.globl TaskMaster
 TaskMaster:
 	; --- stash arg0 (in A) ---
@@ -17718,7 +18585,7 @@ TaskMaster:
 	lda 0xE0
 	pha
 	; --- arg1 (WmTaskRecPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -17729,6 +18596,7 @@ TaskMaster:
 
 ; TrackGoAway(Integer, Integer, GrafPortPtr) -> Boolean
 ; tool 0x180E, set 0x0E (WindowManager)
+	.section .text.TrackGoAway,"ax"
 	.globl TrackGoAway
 TrackGoAway:
 	; --- stash arg0 (in A) ---
@@ -17742,7 +18610,7 @@ TrackGoAway:
 	lda 8, s
 	pha
 	; --- arg2 (GrafPortPtr, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -17753,6 +18621,7 @@ TrackGoAway:
 
 ; TrackZoom(Integer, Integer, GrafPortPtr) -> Boolean
 ; tool 0x260E, set 0x0E (WindowManager)
+	.section .text.TrackZoom,"ax"
 	.globl TrackZoom
 TrackZoom:
 	; --- stash arg0 (in A) ---
@@ -17766,7 +18635,7 @@ TrackZoom:
 	lda 8, s
 	pha
 	; --- arg2 (GrafPortPtr, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -17777,15 +18646,16 @@ TrackZoom:
 
 ; ValidRect(Rect) -> void
 ; tool 0x3C0E, set 0x0E (WindowManager)
+	.section .text.ValidRect,"ax"
 	.globl ValidRect
 ValidRect:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x3C0E
 	jsl 0xe10000
@@ -17793,15 +18663,16 @@ ValidRect:
 
 ; ValidRgn(Handle) -> void
 ; tool 0x3D0E, set 0x0E (WindowManager)
+	.section .text.ValidRgn,"ax"
 	.globl ValidRgn
 ValidRgn:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x3D0E
 	jsl 0xe10000
@@ -17809,6 +18680,7 @@ ValidRgn:
 
 ; WindDragRect(VoidProcPtr, Pattern, Integer, Integer, Rect, Rect, Rect, Word) -> LongWord
 ; tool 0x530E, set 0x0E (WindowManager)
+	.section .text.WindDragRect,"ax"
 	.globl WindDragRect
 WindDragRect:
 	; --- stash arg0 (in A/X) ---
@@ -17818,12 +18690,12 @@ WindDragRect:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Pattern, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
@@ -17834,17 +18706,17 @@ WindDragRect:
 	lda 24, s
 	pha
 	; --- arg4 (Rect, 4B) ---
-	lda 28, s
+	lda 30, s
 	pha
 	lda 30, s
 	pha
 	; --- arg5 (Rect, 4B) ---
-	lda 36, s
+	lda 38, s
 	pha
 	lda 38, s
 	pha
 	; --- arg6 (Rect, 4B) ---
-	lda 44, s
+	lda 46, s
 	pha
 	lda 46, s
 	pha
@@ -17859,15 +18731,16 @@ WindDragRect:
 
 ; ZoomWindow(GrafPortPtr) -> void
 ; tool 0x270E, set 0x0E (WindowManager)
+	.section .text.ZoomWindow,"ax"
 	.globl ZoomWindow
 ZoomWindow:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x270E
 	jsl 0xe10000
@@ -17875,6 +18748,7 @@ ZoomWindow:
 
 ; AlertWindow(Word, Pointer, Ref) -> Word
 ; tool 0x590E, set 0x0E (WindowManager)
+	.section .text.AlertWindow,"ax"
 	.globl AlertWindow
 AlertWindow:
 	; --- stash arg0 (in A) ---
@@ -17885,12 +18759,12 @@ AlertWindow:
 	lda 0xE0
 	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
 	; --- arg2 (Ref, 4B) ---
-	lda 16, s
+	lda 18, s
 	pha
 	lda 18, s
 	pha
@@ -17901,6 +18775,7 @@ AlertWindow:
 
 ; CompileText(Word, Pointer, Pointer, Word) -> Handle
 ; tool 0x600E, set 0x0E (WindowManager)
+	.section .text.CompileText,"ax"
 	.globl CompileText
 CompileText:
 	; --- stash arg0 (in A) ---
@@ -17912,12 +18787,12 @@ CompileText:
 	lda 0xE0
 	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
 	; --- arg2 (Pointer, 4B) ---
-	lda 18, s
+	lda 20, s
 	pha
 	lda 20, s
 	pha
@@ -17932,15 +18807,16 @@ CompileText:
 
 ; DrawInfoBar(GrafPortPtr) -> void
 ; tool 0x550E, set 0x0E (WindowManager)
+	.section .text.DrawInfoBar,"ax"
 	.globl DrawInfoBar
 DrawInfoBar:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x550E
 	jsl 0xe10000
@@ -17948,6 +18824,7 @@ DrawInfoBar:
 
 ; ErrorWindow(Word, Pointer, Word) -> Word
 ; tool 0x620E, set 0x0E (WindowManager)
+	.section .text.ErrorWindow,"ax"
 	.globl ErrorWindow
 ErrorWindow:
 	; --- stash arg0 (in A) ---
@@ -17958,7 +18835,7 @@ ErrorWindow:
 	lda 0xE0
 	pha
 	; --- arg1 (Pointer, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -17972,6 +18849,7 @@ ErrorWindow:
 
 ; GetWindowMgrGlobals(void) -> Ptr
 ; tool 0x580E, set 0x0E (WindowManager)
+	.section .text.GetWindowMgrGlobals,"ax"
 	.globl GetWindowMgrGlobals
 GetWindowMgrGlobals:
 	; --- result space (4 bytes) ---
@@ -17985,6 +18863,7 @@ GetWindowMgrGlobals:
 
 ; NewWindow2(Pointer, Long, VoidProcPtr, LongProcPtr, Word, Ref, Word) -> WindowPtr
 ; tool 0x610E, set 0x0E (WindowManager)
+	.section .text.NewWindow2,"ax"
 	.globl NewWindow2
 NewWindow2:
 	; --- stash arg0 (in A/X) ---
@@ -17994,22 +18873,22 @@ NewWindow2:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (Long, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
 	; --- arg2 (VoidProcPtr, 4B) ---
-	lda 20, s
+	lda 22, s
 	pha
 	lda 22, s
 	pha
 	; --- arg3 (LongProcPtr, 4B) ---
-	lda 28, s
+	lda 30, s
 	pha
 	lda 30, s
 	pha
@@ -18017,7 +18896,7 @@ NewWindow2:
 	lda 36, s
 	pha
 	; --- arg5 (Ref, 4B) ---
-	lda 40, s
+	lda 42, s
 	pha
 	lda 42, s
 	pha
@@ -18032,6 +18911,7 @@ NewWindow2:
 
 ; ResizeWindow(Boolean, Rect, GrafPortPtr) -> void
 ; tool 0x5C0E, set 0x0E (WindowManager)
+	.section .text.ResizeWindow,"ax"
 	.globl ResizeWindow
 ResizeWindow:
 	; --- stash arg0 (in A) ---
@@ -18040,12 +18920,12 @@ ResizeWindow:
 	lda 0xE0
 	pha
 	; --- arg1 (Rect, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha
 	; --- arg2 (GrafPortPtr, 4B) ---
-	lda 14, s
+	lda 16, s
 	pha
 	lda 16, s
 	pha
@@ -18055,15 +18935,16 @@ ResizeWindow:
 
 ; StartFrameDrawing(GrafPortPtr) -> void
 ; tool 0x5A0E, set 0x0E (WindowManager)
+	.section .text.StartFrameDrawing,"ax"
 	.globl StartFrameDrawing
 StartFrameDrawing:
 	; --- stash arg0 (in A/X) ---
 	sta 0xE0
 	stx 0xE2
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x5A0E
 	jsl 0xe10000
@@ -18071,6 +18952,7 @@ StartFrameDrawing:
 
 ; TaskMasterDA(Word, WmTaskRecPtr) -> Word
 ; tool 0x5F0E, set 0x0E (WindowManager)
+	.section .text.TaskMasterDA,"ax"
 	.globl TaskMasterDA
 TaskMasterDA:
 	; --- stash arg0 (in A) ---
@@ -18081,7 +18963,7 @@ TaskMasterDA:
 	lda 0xE0
 	pha
 	; --- arg1 (WmTaskRecPtr, 4B) ---
-	lda 8, s
+	lda 10, s
 	pha
 	lda 10, s
 	pha
@@ -18092,6 +18974,7 @@ TaskMasterDA:
 
 ; DoModalWindow(EventRecordPtr, VoidProcPtr, VoidProcPtr, VoidProcPtr, Word) -> LongWord
 ; tool 0x640E, set 0x0E (WindowManager)
+	.section .text.DoModalWindow,"ax"
 	.globl DoModalWindow
 DoModalWindow:
 	; --- stash arg0 (in A/X) ---
@@ -18101,22 +18984,22 @@ DoModalWindow:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
 	pha
+	lda 0xE0
+	pha
 	; --- arg1 (VoidProcPtr, 4B) ---
-	lda 12, s
+	lda 14, s
 	pha
 	lda 14, s
 	pha
 	; --- arg2 (VoidProcPtr, 4B) ---
-	lda 20, s
+	lda 22, s
 	pha
 	lda 22, s
 	pha
 	; --- arg3 (VoidProcPtr, 4B) ---
-	lda 28, s
+	lda 30, s
 	pha
 	lda 30, s
 	pha
@@ -18131,6 +19014,7 @@ DoModalWindow:
 
 ; FindCursorCtl(CtlRecHndlPtr, Integer, Integer, GrafPortPtr) -> Word
 ; tool 0x690E, set 0x0E (WindowManager)
+	.section .text.FindCursorCtl,"ax"
 	.globl FindCursorCtl
 FindCursorCtl:
 	; --- stash arg0 (in A/X) ---
@@ -18139,9 +19023,9 @@ FindCursorCtl:
 	; --- result space (2 bytes) ---
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	; --- arg1 (Integer, 2B) ---
 	lda 10, s
@@ -18150,7 +19034,7 @@ FindCursorCtl:
 	lda 14, s
 	pha
 	; --- arg3 (GrafPortPtr, 4B) ---
-	lda 18, s
+	lda 20, s
 	pha
 	lda 20, s
 	pha
@@ -18161,6 +19045,7 @@ FindCursorCtl:
 
 ; GetAuxWindInfo(GrafPortPtr) -> AuxWindInfoPtr
 ; tool 0x630E, set 0x0E (WindowManager)
+	.section .text.GetAuxWindInfo,"ax"
 	.globl GetAuxWindInfo
 GetAuxWindInfo:
 	; --- stash arg0 (in A/X) ---
@@ -18170,9 +19055,9 @@ GetAuxWindInfo:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x630E
 	jsl 0xe10000
@@ -18182,6 +19067,7 @@ GetAuxWindInfo:
 
 ; HandleDiskInsert(Word, Word) -> LongWord
 ; tool 0x6B0E, set 0x0E (WindowManager)
+	.section .text.HandleDiskInsert,"ax"
 	.globl HandleDiskInsert
 HandleDiskInsert:
 	; --- stash arg0 (in A) ---
@@ -18203,6 +19089,7 @@ HandleDiskInsert:
 
 ; MWSetMenuProc(VoidProcPtr) -> VoidProcPtr
 ; tool 0x660E, set 0x0E (WindowManager)
+	.section .text.MWSetMenuProc,"ax"
 	.globl MWSetMenuProc
 MWSetMenuProc:
 	; --- stash arg0 (in A/X) ---
@@ -18212,9 +19099,9 @@ MWSetMenuProc:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x660E
 	jsl 0xe10000
@@ -18224,6 +19111,7 @@ MWSetMenuProc:
 
 ; SetMenuProc(VoidProcPtr) -> VoidProcPtr
 ; tool 0x660E, set 0x0E (WindowManager)
+	.section .text.SetMenuProc,"ax"
 	.globl SetMenuProc
 SetMenuProc:
 	; --- stash arg0 (in A/X) ---
@@ -18233,9 +19121,9 @@ SetMenuProc:
 	pea 0
 	pea 0
 	; --- arg0 ---
-	lda 0xE0
-	pha
 	lda 0xE2
+	pha
+	lda 0xE0
 	pha
 	ldx #0x660E
 	jsl 0xe10000
@@ -18245,6 +19133,7 @@ SetMenuProc:
 
 ; ResizeInfoBar(Word, Word, GrafPortPtr) -> void
 ; tool 0x6A0E, set 0x0E (WindowManager)
+	.section .text.ResizeInfoBar,"ax"
 	.globl ResizeInfoBar
 ResizeInfoBar:
 	; --- stash arg0 (in A) ---
@@ -18256,7 +19145,7 @@ ResizeInfoBar:
 	lda 6, s
 	pha
 	; --- arg2 (GrafPortPtr, 4B) ---
-	lda 10, s
+	lda 12, s
 	pha
 	lda 12, s
 	pha
@@ -18266,6 +19155,7 @@ ResizeInfoBar:
 
 ; UpdateWindow(Word, GrafPortPtr) -> void
 ; tool 0x6C0E, set 0x0E (WindowManager)
+	.section .text.UpdateWindow,"ax"
 	.globl UpdateWindow
 UpdateWindow:
 	; --- stash arg0 (in A) ---
@@ -18274,7 +19164,7 @@ UpdateWindow:
 	lda 0xE0
 	pha
 	; --- arg1 (GrafPortPtr, 4B) ---
-	lda 6, s
+	lda 8, s
 	pha
 	lda 8, s
 	pha

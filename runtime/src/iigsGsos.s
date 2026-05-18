@@ -1,5 +1,12 @@
 ; iigsGsos.s — GS/OS class-1 dispatch wrappers.
 ;
+; PUSH ORDER MATTERS.  Earlier versions used PHA-then-PEA-0, which put
+; the bank byte at offset position in the stack layout - broken under
+; real GS/OS 6.0.2 (observed as a JSL $E100A8 hang).  The correct order
+; matches ORCA-C's PushLong macro: PEA high FIRST, then PHA low.  After
+; PEA 0 + PHA, the 4 bytes at (S+1..S+4) are (off_lo, off_hi, bank, pad)
+; in little-endian order, which is what the dispatcher reads as a LONG.
+;
 ; Each wrapper takes a 16-bit pointer to a class-1 parm block in A
 ; (the C ABI).  The GS/OS convention is:
 ;   PHA  / PEA 0                  ; push 32-bit parm-block pointer
@@ -36,8 +43,8 @@
 	.globl gsosGetMark
 
 gsosOpen:
-	pha
 	pea 0
+	pha
 	ldx #0x2010
 	jsl 0xe100a8
 	sta 0xe4         ; stash status (A) in DP scratch
@@ -49,8 +56,8 @@ gsosOpen:
 	rtl
 
 gsosRead:
-	pha
 	pea 0
+	pha
 	ldx #0x2012
 	jsl 0xe100a8
 	sta 0xe4
@@ -62,8 +69,8 @@ gsosRead:
 	rtl
 
 gsosWrite:
-	pha
 	pea 0
+	pha
 	ldx #0x2013
 	jsl 0xe100a8
 	sta 0xe4
@@ -75,8 +82,8 @@ gsosWrite:
 	rtl
 
 gsosClose:
-	pha
 	pea 0
+	pha
 	ldx #0x2014
 	jsl 0xe100a8
 	sta 0xe4
@@ -88,8 +95,8 @@ gsosClose:
 	rtl
 
 gsosGetEOF:
-	pha
 	pea 0
+	pha
 	ldx #0x2019
 	jsl 0xe100a8
 	sta 0xe4
@@ -101,8 +108,8 @@ gsosGetEOF:
 	rtl
 
 gsosSetEOF:
-	pha
 	pea 0
+	pha
 	ldx #0x2018
 	jsl 0xe100a8
 	sta 0xe4
@@ -114,8 +121,8 @@ gsosSetEOF:
 	rtl
 
 gsosSetMark:
-	pha
 	pea 0
+	pha
 	ldx #0x2016
 	jsl 0xe100a8
 	sta 0xe4
@@ -127,8 +134,8 @@ gsosSetMark:
 	rtl
 
 gsosGetMark:
-	pha
 	pea 0
+	pha
 	ldx #0x2017
 	jsl 0xe100a8
 	sta 0xe4

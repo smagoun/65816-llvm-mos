@@ -395,9 +395,10 @@ if [ -x "$CLANG" ]; then
 int mul(int a, int b) { return a * b; }
 EOF
     "$CLANG" --target=w65816 -O2 -S "$cFile4" -o "$sMulFile"
-    if ! grep -qF "jsl	__mulhi3" "$sMulFile"; then
+    # Accept either jsl or jml — tail-call peephole may convert.
+    if ! grep -qE "(jsl|jml)	__mulhi3" "$sMulFile"; then
         cat "$sMulFile" >&2
-        die "expected jsl __mulhi3"
+        die "expected jsl or jml __mulhi3"
     fi
     # Note: the original SPAdj-miscompile guard (which asserted specific
     # offsets like `lda 6,s` for arg b after one PHA) was tied to the
@@ -1203,12 +1204,14 @@ EOF
     expect_lo=$(printf '%02x' $((mulhi3_addr & 0xff)))
     expect_mid=$(printf '%02x' $(((mulhi3_addr >> 8) & 0xff)))
     expect_hi=$(printf '%02x' $(((mulhi3_addr >> 16) & 0xff)))
-    # Hexdump mul's first 32 bytes and look for the JSL pattern.
+    # Hexdump mul's first 32 bytes and look for the JSL (0x22) or JML
+    # (0x5C) pattern.  Tail-call peephole may convert JSL→JML when mul's
+    # body is just `return a * b`.
     if ! od -An -tx1 -N 32 -j "$mul_off" "$binLinkFile" \
          | tr -s ' \n' ' ' \
-         | grep -qE " 22 ${expect_lo} ${expect_mid} ${expect_hi}( |$)"; then
+         | grep -qE " (22|5c) ${expect_lo} ${expect_mid} ${expect_hi}( |$)"; then
         od -An -tx1 -N 32 -j "$mul_off" "$binLinkFile" >&2
-        die "link816: mul's JSL operand does not point at __mulhi3 (expected 22 ${expect_lo} ${expect_mid} ${expect_hi})"
+        die "link816: mul's JSL/JML operand does not point at __mulhi3 (expected 22/5c ${expect_lo} ${expect_mid} ${expect_hi})"
     fi
 
     # Soft-float runtime: compile runtime/src/softFloat.c, then link a
@@ -2197,6 +2200,41 @@ EOF
             die "MAME: u64add through noinline returned wrong middle halves (call-up Y-clobber)"
         fi
         rm -f "$cU64File" "$oU64File" "$binU64File"
+
+        log "check: MAME runs mul16to32(0xFFFF,0xFFFF) → 0xFFFE0001 (PEA peephole JSL-uses-A)"
+        cMulSF="$(mktemp --suffix=.c)"
+        oMulSF="$(mktemp --suffix=.o)"
+        binMulSF="$(mktemp --suffix=.bin)"
+        # Both args same constant — clang's SDAG CSEs them.  Before the
+        # PEA peephole fix, the second `lda #0xffff` got elided (the
+        # peephole treated JSL's implicit-def $a as "A dead" without
+        # checking implicit-use $a), leaving A uninitialized going
+        # into the callee → wrong product.
+        cat > "$cMulSF" <<'EOF'
+__attribute__((noinline)) void switchToBank2(void) {
+    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
+}
+__attribute__((noinline)) unsigned long mul16to32(unsigned short a, unsigned short b) {
+    return (unsigned long)a * (unsigned long)b;
+}
+int main(void) {
+    unsigned long r = mul16to32(0xFFFF, 0xFFFF);  // expect 0xFFFE0001
+    switchToBank2();
+    *(volatile unsigned long *)0x5000 = r;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cMulSF" -o "$oMulSF"
+        "$PROJECT_ROOT/tools/link816" -o "$binMulSF" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oMulSF" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binMulSF" --check \
+                  0x025000=0001 0x025002=fffe \
+                  >/dev/null 2>&1; then
+            die "MAME: mul16to32(0xFFFF, 0xFFFF) != 0xFFFE0001 (PEA peephole regression)"
+        fi
+        rm -f "$cMulSF" "$oMulSF" "$binMulSF"
 
         log "check: MAME runs addOff(p,1) p[0]+=p[1] → 12 (StackSlotCleanup killed-Y respect)"
         cAofFile="$(mktemp --suffix=.c)"
@@ -6180,7 +6218,7 @@ fi
 #
 # Manual repro after fix:
 #   GSOS_FILE_SMOKE=1 bash scripts/smokeTest.sh
-CADIUS=${CADIUS:-/tmp/cadius/cadius}
+CADIUS=${CADIUS:-$PROJECT_ROOT/tools/cadius/cadius}
 SYSDISK=${SYSDISK:-$PROJECT_ROOT/tools/gsos/sys602.po}
 if [ "${GSOS_FILE_SMOKE:-0}" = "1" ] \
     && [ -x "$CLANG" ] && [ -x "$CADIUS" ] && [ -f "$SYSDISK" ] \

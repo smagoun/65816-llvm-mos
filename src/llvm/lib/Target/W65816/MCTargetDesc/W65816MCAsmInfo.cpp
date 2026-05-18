@@ -27,6 +27,13 @@ W65816MCAsmInfo::W65816MCAsmInfo(const Triple &TT) {
   AlignmentIsInBytes = false;
   UsesELFSectionDirectiveForBSS = true;
 
+  // Recognize the 65xx-traditional `$XX` hex prefix and `%bbb` binary
+  // prefix.  Without this the lexer emits a bare `$` Dollar token
+  // (which parseExpression treats as the current PC) and silently
+  // assembles `lda $42` to `lda 0` (caught hand-testing 2026-05-14).
+  // C-style `0x42` continues to work.
+  UseMotorolaIntegers = true;
+
   SupportsDebugInformation = true;
 
   // C++ exceptions use the SJLJ model.  Selecting SJLJ here makes

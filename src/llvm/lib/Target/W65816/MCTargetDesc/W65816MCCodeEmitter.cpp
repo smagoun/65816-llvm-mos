@@ -66,6 +66,9 @@ class W65816MCCodeEmitter : public MCCodeEmitter {
   unsigned encodeImm16(const MCInst &MI, unsigned OpIdx,
                        SmallVectorImpl<MCFixup> &Fixups,
                        const MCSubtargetInfo &STI) const;
+  unsigned encodeImm16Bank(const MCInst &MI, unsigned OpIdx,
+                           SmallVectorImpl<MCFixup> &Fixups,
+                           const MCSubtargetInfo &STI) const;
   unsigned encodeAddr8(const MCInst &MI, unsigned OpIdx,
                        SmallVectorImpl<MCFixup> &Fixups,
                        const MCSubtargetInfo &STI) const;
@@ -158,6 +161,12 @@ unsigned W65816MCCodeEmitter::encodeImm16(const MCInst &MI, unsigned OpIdx,
                                           SmallVectorImpl<MCFixup> &Fixups,
                                           const MCSubtargetInfo &STI) const {
   return encodeOperand(MI, OpIdx, 2, W65816::fixup_16, Fixups);
+}
+
+unsigned W65816MCCodeEmitter::encodeImm16Bank(const MCInst &MI, unsigned OpIdx,
+                                              SmallVectorImpl<MCFixup> &Fixups,
+                                              const MCSubtargetInfo &STI) const {
+  return encodeOperand(MI, OpIdx, 2, W65816::fixup_bank16, Fixups);
 }
 
 unsigned W65816MCCodeEmitter::encodeAddr8(const MCInst &MI, unsigned OpIdx,

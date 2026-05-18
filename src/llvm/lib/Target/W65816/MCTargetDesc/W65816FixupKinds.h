@@ -29,6 +29,11 @@ enum Fixups {
   fixup_8_pcrel,
   // 16-bit PC-relative fixup (long branch / BRL).
   fixup_16_pcrel,
+  // 16-bit fixup that materialises (bankByte, 0) of a 24-bit target
+  // address into 2 little-endian bytes.  Used for the high half of a
+  // 32-bit pointer constant: `ldx #@bank(symbol)` so &symbol's bank
+  // byte tracks the OMF Loader's actual placement at runtime.
+  fixup_bank16,
 
   // Marker
   LastTargetFixupKind,

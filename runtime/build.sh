@@ -52,7 +52,9 @@ cc  "$SRC/math.c"
 cc  "$SRC/softFloat.c"
 cc  "$SRC/libcxxabi.c"
 cc  "$SRC/libcxxabiSjlj.c"
+cc  "$SRC/desktop.c"
 asm "$SRC/iigsGsos.s"
+asm "$SRC/iigsToolbox.s"
 # softDouble.c builds at -O2.  dpack stays noinline (basic regalloc
 # overflows when dpack inlines into __adddf3/__muldf3).  dclass MUST
 # stay inline (its pointer-arg writes from a noinline boundary would

@@ -5,11 +5,7 @@
 mul16to32:                              ; @mul16to32
 ; %bb.0:                                ; %entry
 	rep	#0x30
-	pha
-	lda	0x6, s
-	jsl	__umulhisi3
-	ply
-	rtl
+	jml	__umulhisi3
 .Lfunc_end0:
 	.size	mul16to32, .Lfunc_end0-mul16to32
                                         ; -- End function

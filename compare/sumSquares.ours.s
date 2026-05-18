@@ -31,8 +31,7 @@ sumSquares:                             ; @sumSquares
 	sta	0xd4
 	inc	0xd2
 	dec	0xd0
-	beq	.LBB0_5
-	bra	.LBB0_4
+	bne	.LBB0_4
 .LBB0_5:                                ; %for.cond.cleanup
 	lda	0xd4
 	tax

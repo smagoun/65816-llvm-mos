@@ -23,6 +23,13 @@ def SDT_W65816CallSeqStart : SDCallSeqStart<[SDTCisVT<0, i16>,
 def SDT_W65816CallSeqEnd   : SDCallSeqEnd<[SDTCisVT<0, i16>, SDTCisVT<1, i16>]>;
 def SDT_W65816Wrapper      : SDTypeProfile<1, 1, [SDTCisSameAs<0, 1>,
                                                   SDTCisPtrTy<0>]>;
+// Wrapper for the BANK byte of a 24-bit address (high half of a 32-bit
+// pointer constant).  Result is i16: low byte = bank, high byte = 0
+// pad.  The MC encoder emits a fixup_bank16 so the linker / OMF Loader
+// fills in the actual bank at load time, tracking whatever the GS/OS
+// Loader chose for our segment.
+def SDT_W65816WrapperBank  : SDTypeProfile<1, 1, [SDTCisVT<0, i16>,
+                                                  SDTCisVT<1, i16>]>;
 def SDT_W65816Cmp          : SDTypeProfile<0, 2, [SDTCisSameAs<0, 1>,
                                                   SDTCisInt<0>]>;
 // (CMP allows both i16 and i8 operands.)
@@ -47,6 +54,7 @@ def W65816callseq_end :
            [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
 
 def W65816Wrapper : SDNode<"W65816ISD::Wrapper", SDT_W65816Wrapper>;
+def W65816WrapperBank : SDNode<"W65816ISD::WrapperBank", SDT_W65816WrapperBank>;
 
 // Comparison: produces a Glue value (carrying processor flags).
 def W65816cmp  : SDNode<"W65816ISD::CMP",   SDT_W65816Cmp,  [SDNPOutGlue]>;
@@ -243,6 +251,20 @@ def : Pat<(i16 (W65816Wrapper tglobaladdr:$g)),
 def : Pat<(i16 (W65816Wrapper texternalsym:$s)),
           (LDAi16imm texternalsym:$s)>;
 
+// Materialise the BANK byte of a global / external symbol into A.
+// Same encoding as LDAi16imm (a plain `lda #imm`), but the AsmPrinter
+// expansion attaches a fixup_bank16 to the immediate so the linker
+// patches it with (bank, 0) of the resolved symbol — and OMF cRELOC
+// updates it at Loader time to the actual placed bank.
+let hasSideEffects = 0, mayLoad = 0, mayStore = 0, isReMaterializable = 1 in
+def LDAi16imm_bank : W65816Pseudo<(outs Acc16:$dst), (ins i16imm:$imm),
+                                  "# LDAi16imm_bank $dst, $imm", []>;
+
+def : Pat<(i16 (W65816WrapperBank tglobaladdr:$g)),
+          (LDAi16imm_bank tglobaladdr:$g)>;
+def : Pat<(i16 (W65816WrapperBank texternalsym:$s)),
+          (LDAi16imm_bank texternalsym:$s)>;
+
 // 8-bit add/sub of an immediate.
 let Constraints = "$src = $dst",
     hasSideEffects = 0, mayLoad = 0, mayStore = 0 in {
@@ -279,6 +301,16 @@ def LDA8abs : W65816Pseudo<(outs Acc8:$dst), (ins i32imm:$addr),
 // section (must appear after ANDi16imm is defined).
 def LDA8long : W65816Pseudo<(outs Acc8:$dst), (ins i32imm:$addr),
                             "# LDA8long $dst, $addr", []>;
+// LDA8absX: i8 indexed global load.  Sibling of LDA_AbsX for the
+// i16 case; produced by the PerformDAGCombine i8 path when a global
+// array's byte-element access has been recovered into (load (add
+// Wrapper, i16-idx)) form.  AsmPrinter expands to:
+//   SEP #0x20 ; LDA <addr>, X ; REP #0x20
+// idx is in $x at entry (set up by CopyToReg); the loaded value
+// arrives in $a implicitly (matches LDA_AbsX's shape).
+let Defs = [A], Uses = [X] in
+def LDA8absX : W65816Pseudo<(outs), (ins i32imm:$addr),
+                            "# LDA8absX $addr", []>;
 }
 let mayStore = 1, hasSideEffects = 0, mayLoad = 0 in {
 def STA8abs : W65816Pseudo<(outs), (ins Acc8:$src, i32imm:$addr),
@@ -290,6 +322,12 @@ def STA8abs : W65816Pseudo<(outs), (ins Acc8:$src, i32imm:$addr),
 // physical address.  See the (store Acc8, (iPTR imm)) pattern.
 def STA8long : W65816Pseudo<(outs), (ins Acc8:$src, i32imm:$addr),
                             "# STA8long $src, $addr", []>;
+// STA8absX: i8 indexed global store (sibling of STA_AbsX for i16).
+// AsmPrinter emits SEP/REP wrap around STA <addr>, X.
+// $a holds the byte, $x holds the index.
+let Uses = [A, X] in
+def STA8absX : W65816Pseudo<(outs), (ins i32imm:$addr),
+                            "# STA8absX $addr", []>;
 }
 def : Pat<(i8 (load (W65816Wrapper tglobaladdr:$g))),
           (LDA8abs tglobaladdr:$g)>;
@@ -346,21 +384,15 @@ def : Pat<(store Acc16:$src, (W65816Wrapper tglobaladdr:$g)),
           (STAabs Acc16:$src, tglobaladdr:$g)>;
 def : Pat<(store Acc16:$src, (W65816Wrapper texternalsym:$s)),
           (STAabs Acc16:$src, texternalsym:$s)>;
-// Store via a constant-int address (`*(volatile uint16 *)0x5000 = v`).
-// Lowers to STAabs (0x8D, DBR-relative) — DELIBERATELY asymmetric with the
-// i8 case (STA8long, bank-explicit).  Rationale: most 65816 MMIO is i8
-// (e.g. `*(uint8*)0xC035`) where users expect bank=0 always.  Const-int
-// i16 is mostly used as a DBR-relative idiom in test code that switches
-// DBR and verifies a write lands in the new bank.  Switching i16 to
-// bank-explicit broke 10+ existing tests with no real-world i16 MMIO
-// use case to justify it.  Users who need bank-explicit i16 should
-// declare a global or split into two i8 stores.
+// Const-int address stores route through STAabs; AsmPrinter detects
+// at emit time whether the constant has a non-zero bank byte and
+// emits STA_Long (4 bytes, bank-explicit) for those, STA_Abs (3
+// bytes, DBR-relative) for the bank-0 ones.  Splitting the pattern
+// in TableGen via ImmLeaf is brittle around `imm` vs `timm` (ptr32
+// codegen alternates between ConstantSDNode and TargetConstantSDNode);
+// the AsmPrinter dispatch is simpler and uniform.
 def : Pat<(store Acc16:$src, (iPTR imm:$addr)),
           (STAabs Acc16:$src, (i32 imm:$addr))>;
-// Under ptr32 the i16/i32 const-addr stores emerge with TargetConstant
-// pointers (the PerformDAGCombine on STORE rewrites the ConstantSDNode
-// into a TargetConstant to bypass LowerI32Constant's REG_SEQUENCE
-// expansion).  Match `timm` so STAabs fires.
 def : Pat<(store Acc16:$src, (iPTR timm:$addr)),
           (STAabs Acc16:$src, (i32 timm:$addr))>;
 
@@ -1309,6 +1341,15 @@ def XBA : InstImplied<0xEB, "xba"> { let mayLoad = 0; let mayStore = 0; }
 def WAI : InstImplied<0xCB, "wai">;
 def STP : InstImplied<0xDB, "stp">;
 
+// BRK / COP — software interrupts.  Both are 2-byte instructions
+// (opcode + signature byte).  The CPU pushes the return address +
+// status flags and vectors through the BRK/COP handler at
+// $00FFE6/$00FFE4 (native mode).  Signature byte is available to
+// the handler via the pushed PC.  We never select these from IR;
+// they exist purely so hand-written runtime/inline asm can use them.
+def BRK : InstImm8<0x00, "brk">;
+def COP : InstImm8<0x02, "cop">;
+
 // WDM (William D Mensch) — reserved 2-byte NOP-equivalent.  Useful as
 // a debugger / emulator hook: MAME's apple2gs CPU traps on WDM and a
 // Lua plugin can dispatch on the operand byte.  CPU-side, it acts as
@@ -1337,12 +1378,17 @@ def PEI_DP : InstDP<0xD4, "pei">;
 // explicitly once we have 8-bit patterns.
 def LDA_Imm8  : InstImm8<0xA9, "lda">  { let MHigh = 1; let DecoderNamespace = "W65816MHigh"; let isCodeGenOnly = 1; let Defs = [A]; }
 def LDA_Imm16 : InstImm16<0xA9, "lda"> { let MLow  = 1;                                                              let Defs = [A]; }
+// Same opcode/encoding as LDA_Imm16, but the operand emits a fixup_bank16
+// so the linker / OMF Loader fills in (bankByte, 0) of the symbol.
+// Used by the LDAi16imm_bank pseudo for materializing the high half of
+// a 32-bit `&symbol` pointer constant.
+def LDA_Imm16_Bank : InstImm16Bank<0xA9, "lda"> { let MLow = 1; let Defs = [A]; }
 def LDA_DP    : InstDP<0xA5, "lda">;
 def LDA_Abs   : InstAbs<0xAD, "lda">;
 def LDA_Long  : InstAbsLong<0xAF, "lda">;
-def LDA_DPX   : InstDPX<0xB5, "lda">;
-def LDA_AbsX  : InstAbsX<0xBD, "lda">;
-def LDA_AbsY  : InstAbsY<0xB9, "lda">;
+def LDA_DPX   : InstDPX<0xB5, "lda"> { let Defs = [A]; let Uses = [X]; }
+def LDA_AbsX  : InstAbsX<0xBD, "lda"> { let Defs = [A]; let Uses = [X]; }
+def LDA_AbsY  : InstAbsY<0xB9, "lda"> { let Defs = [A]; let Uses = [Y]; }
 def LDA_DPInd  : InstDPInd <0xB2, "lda">;
 def LDA_DPIndY : InstDPIndY<0xB1, "lda">;
 def LDA_DPIndX : InstDPIndX<0xA1, "lda">;
@@ -1358,9 +1404,9 @@ def LDA_LongX  : InstAbsLongX<0xBF, "lda">;
 def STA_DP   : InstDP<0x85, "sta">;
 def STA_Abs  : InstAbs<0x8D, "sta">;
 def STA_Long : InstAbsLong<0x8F, "sta">;
-def STA_DPX  : InstDPX<0x95, "sta">;
-def STA_AbsX : InstAbsX<0x9D, "sta">;
-def STA_AbsY : InstAbsY<0x99, "sta">;
+def STA_DPX  : InstDPX<0x95, "sta">  { let Uses = [A, X]; }
+def STA_AbsX : InstAbsX<0x9D, "sta"> { let Uses = [A, X]; }
+def STA_AbsY : InstAbsY<0x99, "sta"> { let Uses = [A, Y]; }
 def STA_DPInd  : InstDPInd <0x92, "sta">;
 def STA_DPIndY : InstDPIndY<0x91, "sta">;
 def STA_DPIndX : InstDPIndX<0x81, "sta">;
@@ -1412,6 +1458,13 @@ def ADC_Abs   : InstAbs<0x6D, "adc">;
 def ADC_DPX   : InstDPX<0x75, "adc">;
 def ADC_AbsX  : InstAbsX<0x7D, "adc">;
 def ADC_AbsY  : InstAbsY<0x79, "adc">;
+def ADC_Long  : InstAbsLong<0x6F, "adc">;
+def ADC_LongX : InstAbsLongX<0x7F, "adc">;
+def ADC_DPInd       : InstDPInd<0x72, "adc">;
+def ADC_DPIndY      : InstDPIndY<0x71, "adc">;
+def ADC_DPIndX      : InstDPIndX<0x61, "adc">;
+def ADC_DPIndLong   : InstDPIndLong<0x67, "adc">;
+def ADC_DPIndLongY  : InstDPIndLongY<0x77, "adc">;
 
 //------------------------------------------------------------------------- SBC
 def SBC_Imm8  : InstImm8<0xE9, "sbc">  { let MHigh = 1; let DecoderNamespace = "W65816MHigh"; let isCodeGenOnly = 1; }
@@ -1421,6 +1474,13 @@ def SBC_Abs   : InstAbs<0xED, "sbc">;
 def SBC_DPX   : InstDPX<0xF5, "sbc">;
 def SBC_AbsX  : InstAbsX<0xFD, "sbc">;
 def SBC_AbsY  : InstAbsY<0xF9, "sbc">;
+def SBC_Long  : InstAbsLong<0xEF, "sbc">;
+def SBC_LongX : InstAbsLongX<0xFF, "sbc">;
+def SBC_DPInd       : InstDPInd<0xF2, "sbc">;
+def SBC_DPIndY      : InstDPIndY<0xF1, "sbc">;
+def SBC_DPIndX      : InstDPIndX<0xE1, "sbc">;
+def SBC_DPIndLong   : InstDPIndLong<0xE7, "sbc">;
+def SBC_DPIndLongY  : InstDPIndLongY<0xF7, "sbc">;
 
 //------------------------------------------------------------------------- CMP
 def CMP_Imm8  : InstImm8<0xC9, "cmp">  { let MHigh = 1; let mayLoad=0; let mayStore=0; let DecoderNamespace = "W65816MHigh"; let isCodeGenOnly = 1; }
@@ -1430,6 +1490,13 @@ def CMP_Abs   : InstAbs<0xCD, "cmp">   { let mayStore = 0; }
 def CMP_DPX   : InstDPX<0xD5, "cmp">   { let mayStore = 0; }
 def CMP_AbsX  : InstAbsX<0xDD, "cmp">  { let mayStore = 0; }
 def CMP_AbsY  : InstAbsY<0xD9, "cmp">  { let mayStore = 0; }
+def CMP_Long  : InstAbsLong<0xCF, "cmp">   { let mayStore = 0; }
+def CMP_LongX : InstAbsLongX<0xDF, "cmp">  { let mayStore = 0; }
+def CMP_DPInd      : InstDPInd<0xD2, "cmp">      { let mayStore = 0; }
+def CMP_DPIndY     : InstDPIndY<0xD1, "cmp">     { let mayStore = 0; }
+def CMP_DPIndX     : InstDPIndX<0xC1, "cmp">     { let mayStore = 0; }
+def CMP_DPIndLong  : InstDPIndLong<0xC7, "cmp">  { let mayStore = 0; }
+def CMP_DPIndLongY : InstDPIndLongY<0xD7, "cmp"> { let mayStore = 0; }
 
 //---------------------------------------------------------------- CPX/CPY
 def CPX_Imm8  : InstImm8<0xE0, "cpx">  { let XHigh = 1; let mayLoad=0; let mayStore=0; let DecoderNamespace = "W65816XHigh"; let isCodeGenOnly = 1; }
@@ -1446,21 +1513,53 @@ def AND_Imm8  : InstImm8<0x29, "and">  { let MHigh = 1; let mayLoad=0; let maySt
 def AND_Imm16 : InstImm16<0x29, "and"> { let MLow  = 1; let mayLoad=0; let mayStore=0; }
 def AND_DP    : InstDP<0x25, "and">    { let mayStore = 0; }
 def AND_Abs   : InstAbs<0x2D, "and">   { let mayStore = 0; }
+def AND_DPX   : InstDPX<0x35, "and">   { let mayStore = 0; }
+def AND_AbsX  : InstAbsX<0x3D, "and">  { let mayStore = 0; }
+def AND_AbsY  : InstAbsY<0x39, "and">  { let mayStore = 0; }
+def AND_Long  : InstAbsLong<0x2F, "and">   { let mayStore = 0; }
+def AND_LongX : InstAbsLongX<0x3F, "and">  { let mayStore = 0; }
+def AND_DPInd      : InstDPInd<0x32, "and">      { let mayStore = 0; }
+def AND_DPIndY     : InstDPIndY<0x31, "and">     { let mayStore = 0; }
+def AND_DPIndX     : InstDPIndX<0x21, "and">     { let mayStore = 0; }
+def AND_DPIndLong  : InstDPIndLong<0x27, "and">  { let mayStore = 0; }
+def AND_DPIndLongY : InstDPIndLongY<0x37, "and"> { let mayStore = 0; }
 
 def ORA_Imm8  : InstImm8<0x09, "ora">  { let MHigh = 1; let mayLoad=0; let mayStore=0; let DecoderNamespace = "W65816MHigh"; let isCodeGenOnly = 1; }
 def ORA_Imm16 : InstImm16<0x09, "ora"> { let MLow  = 1; let mayLoad=0; let mayStore=0; }
 def ORA_DP    : InstDP<0x05, "ora">    { let mayStore = 0; }
 def ORA_Abs   : InstAbs<0x0D, "ora">   { let mayStore = 0; }
+def ORA_DPX   : InstDPX<0x15, "ora">   { let mayStore = 0; }
+def ORA_AbsX  : InstAbsX<0x1D, "ora">  { let mayStore = 0; }
+def ORA_AbsY  : InstAbsY<0x19, "ora">  { let mayStore = 0; }
+def ORA_Long  : InstAbsLong<0x0F, "ora">   { let mayStore = 0; }
+def ORA_LongX : InstAbsLongX<0x1F, "ora">  { let mayStore = 0; }
+def ORA_DPInd      : InstDPInd<0x12, "ora">      { let mayStore = 0; }
+def ORA_DPIndY     : InstDPIndY<0x11, "ora">     { let mayStore = 0; }
+def ORA_DPIndX     : InstDPIndX<0x01, "ora">     { let mayStore = 0; }
+def ORA_DPIndLong  : InstDPIndLong<0x07, "ora">  { let mayStore = 0; }
+def ORA_DPIndLongY : InstDPIndLongY<0x17, "ora"> { let mayStore = 0; }
 
 def EOR_Imm8  : InstImm8<0x49, "eor">  { let MHigh = 1; let mayLoad=0; let mayStore=0; let DecoderNamespace = "W65816MHigh"; let isCodeGenOnly = 1; }
 def EOR_Imm16 : InstImm16<0x49, "eor"> { let MLow  = 1; let mayLoad=0; let mayStore=0; }
 def EOR_DP    : InstDP<0x45, "eor">    { let mayStore = 0; }
 def EOR_Abs   : InstAbs<0x4D, "eor">   { let mayStore = 0; }
+def EOR_DPX   : InstDPX<0x55, "eor">   { let mayStore = 0; }
+def EOR_AbsX  : InstAbsX<0x5D, "eor">  { let mayStore = 0; }
+def EOR_AbsY  : InstAbsY<0x59, "eor">  { let mayStore = 0; }
+def EOR_Long  : InstAbsLong<0x4F, "eor">   { let mayStore = 0; }
+def EOR_LongX : InstAbsLongX<0x5F, "eor">  { let mayStore = 0; }
+def EOR_DPInd      : InstDPInd<0x52, "eor">      { let mayStore = 0; }
+def EOR_DPIndY     : InstDPIndY<0x51, "eor">     { let mayStore = 0; }
+def EOR_DPIndX     : InstDPIndX<0x41, "eor">     { let mayStore = 0; }
+def EOR_DPIndLong  : InstDPIndLong<0x47, "eor">  { let mayStore = 0; }
+def EOR_DPIndLongY : InstDPIndLongY<0x57, "eor"> { let mayStore = 0; }
 
 def BIT_Imm8  : InstImm8<0x89, "bit">  { let MHigh = 1; let mayLoad=0; let mayStore=0; let DecoderNamespace = "W65816MHigh"; let isCodeGenOnly = 1; }
 def BIT_Imm16 : InstImm16<0x89, "bit"> { let MLow  = 1; let mayLoad=0; let mayStore=0; }
 def BIT_DP    : InstDP<0x24, "bit">    { let mayStore = 0; }
 def BIT_Abs   : InstAbs<0x2C, "bit">   { let mayStore = 0; }
+def BIT_DPX   : InstDPX<0x34, "bit">   { let mayStore = 0; }
+def BIT_AbsX  : InstAbsX<0x3C, "bit">  { let mayStore = 0; }
 
 //---------------------------------------------------------------- INC/DEC
 def INA : InstImplied<0x1A, "inc a">  { let mayLoad = 0; let mayStore = 0; }
@@ -1485,14 +1584,22 @@ def ASL_A   : InstImplied<0x0A, "asl a">   { let mayLoad = 0; let mayStore = 0; 
 def LSR_A   : InstImplied<0x4A, "lsr a">   { let mayLoad = 0; let mayStore = 0; }
 def ROL_A   : InstImplied<0x2A, "rol a">   { let mayLoad = 0; let mayStore = 0; }
 def ROR_A   : InstImplied<0x6A, "ror a">   { let mayLoad = 0; let mayStore = 0; }
-def ASL_DP  : InstDP<0x06, "asl">;
-def ASL_Abs : InstAbs<0x0E, "asl">;
-def LSR_DP  : InstDP<0x46, "lsr">;
-def LSR_Abs : InstAbs<0x4E, "lsr">;
-def ROL_DP  : InstDP<0x26, "rol">;
-def ROL_Abs : InstAbs<0x2E, "rol">;
-def ROR_DP  : InstDP<0x66, "ror">;
-def ROR_Abs : InstAbs<0x6E, "ror">;
+def ASL_DP   : InstDP<0x06, "asl">;
+def ASL_Abs  : InstAbs<0x0E, "asl">;
+def ASL_DPX  : InstDPX<0x16, "asl">;
+def ASL_AbsX : InstAbsX<0x1E, "asl">;
+def LSR_DP   : InstDP<0x46, "lsr">;
+def LSR_Abs  : InstAbs<0x4E, "lsr">;
+def LSR_DPX  : InstDPX<0x56, "lsr">;
+def LSR_AbsX : InstAbsX<0x5E, "lsr">;
+def ROL_DP   : InstDP<0x26, "rol">;
+def ROL_Abs  : InstAbs<0x2E, "rol">;
+def ROL_DPX  : InstDPX<0x36, "rol">;
+def ROL_AbsX : InstAbsX<0x3E, "rol">;
+def ROR_DP   : InstDP<0x66, "ror">;
+def ROR_Abs  : InstAbs<0x6E, "ror">;
+def ROR_DPX  : InstDPX<0x76, "ror">;
+def ROR_AbsX : InstAbsX<0x7E, "ror">;
 
 //---------------------------------------------------------------- Transfers
 // Defs/Uses metadata is critical: without it, machine-cp doesn't see
@@ -1552,9 +1659,11 @@ def BVC : InstPCRel8<0x50, "bvc">;
 let isBranch = 1, isTerminator = 1, isBarrier = 1, mayLoad = 0, mayStore = 0 in {
 def BRA : InstPCRel8<0x80, "bra">;
 def BRL : InstPCRel16<0x82, "brl">;
-def JMP_Abs    : InstAbs<0x4C, "jmp">;
-def JMP_AbsInd : InstAbsInd<0x6C, "jmp">;
-def JML_Long   : InstAbsLong<0x5C, "jml">;
+def JMP_Abs        : InstAbs<0x4C, "jmp">;
+def JMP_AbsInd     : InstAbsInd<0x6C, "jmp">;
+def JMP_AbsIndX    : InstAbsIndX<0x7C, "jmp">;
+def JMP_AbsIndLong : InstAbsIndLong<0xDC, "jmp">;
+def JML_Long       : InstAbsLong<0x5C, "jml">;
 }
 
 //---------------------------------------------------------------- Calls
@@ -1609,6 +1718,12 @@ def EOR_StackRel : InstStackRel<0x43, "eor">;
 // Stack-relative indirect indexed-Y: deref a pointer spilled at S+off.
 def LDA_StackRelIndY : InstStackRelIndY<0xB3, "lda">;
 def STA_StackRelIndY : InstStackRelIndY<0x93, "sta">;
+def ADC_StackRelIndY : InstStackRelIndY<0x73, "adc">;
+def SBC_StackRelIndY : InstStackRelIndY<0xF3, "sbc">;
+def CMP_StackRelIndY : InstStackRelIndY<0xD3, "cmp">;
+def AND_StackRelIndY : InstStackRelIndY<0x33, "and">;
+def ORA_StackRelIndY : InstStackRelIndY<0x13, "ora">;
+def EOR_StackRelIndY : InstStackRelIndY<0x53, "eor">;
 
 // Pseudo: conditional-increment of the hi half of an i32 spilled to a
 // pair of stack-rel slots.  Emitted by W65816I32IncFold when the

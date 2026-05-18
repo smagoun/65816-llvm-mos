@@ -301,14 +301,15 @@ static bool tryEliminateLoadAfterStore(MachineBasicBlock &MBB,
         }
       };
       // Walk past further STAfi pseudos (spill stores) — they preserve
-      // A's flags.  Only walk past STAfi specifically; STA_DP and
-      // pointer-indirect stores have inserter-driven expansions that
-      // can introduce flag-touching ops, and walking past those broke
-      // a printf smoke test.
+      // A's flags.  Also walk past STA_DP (plain `sta $dp` doesn't touch
+      // P).  Don't walk past STA_DPIndLongY / STA8fi / etc., whose
+      // inserter expansions introduce SEP/REP and mutate the M flag
+      // (that's what broke printf historically).
       auto NextIt = std::next(MI.getIterator());
       while (NextIt != MBB.end()) {
         if (NextIt->isDebugInstr()) { ++NextIt; continue; }
         if (NextIt->getOpcode() == W65816::STAfi) { ++NextIt; continue; }
+        if (NextIt->getOpcode() == W65816::STA_DP) { ++NextIt; continue; }
         break;
       }
       if (NextIt == MBB.end() || NextIt->isBranch() || NextIt->isReturn())
@@ -316,6 +317,34 @@ static bool tryEliminateLoadAfterStore(MachineBasicBlock &MBB,
       if (!NextIt->definesRegister(W65816::P, TRI) &&
           !opSetsNZ(NextIt->getOpcode()))
         return false;
+      // Eliding the LDA leaves $a "dead per verifier" because STAfi's
+      // tablegen Defs = [A] is a stale over-approximation (the asm
+      // actually preserves A via PHA/lda/sta/PLA bracket for IMG/X/Y
+      // sources, and trivially for $a sources — see W65816InstrInfo.td
+      // and eliminateFrameIndex).  Strip the stale implicit-def $a from
+      // walked-past STAfis (any source) and clear any kill flag on the
+      // source operand when source is $a, so the verifier sees $a as
+      // still alive through the chain.  We're post-regalloc so this
+      // doesn't affect regalloc's decisions — only the verifier and any
+      // downstream passes that read the annotation.
+      auto stripStaleAdef = [](MachineInstr &MI2) {
+        if (MI2.getOpcode() != W65816::STAfi) return;
+        if (MI2.getNumOperands() < 1 || !MI2.getOperand(0).isReg()) return;
+        if (MI2.getOperand(0).getReg() == W65816::A) {
+          MI2.getOperand(0).setIsKill(false);
+        }
+        for (unsigned i = MI2.getNumOperands(); i-- > 0;) {
+          const MachineOperand &MO = MI2.getOperand(i);
+          if (MO.isReg() && MO.isImplicit() && MO.isDef() &&
+              MO.getReg() == W65816::A) {
+            MI2.removeOperand(i);
+            return;
+          }
+        }
+      };
+      for (auto FixIt = StaMI.getIterator(); FixIt != MI.getIterator(); ++FixIt) {
+        stripStaleAdef(*FixIt);
+      }
       MI.eraseFromParent();
       return true;
     }
@@ -1095,6 +1124,27 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
             break;
           }
         }
+        // LDAfi $a, slotB, 0 — final reload before a DPF0 stage.  The
+        // LDAptr32 inserter emits this shape per pointer half:
+        //   LDAfi $a, srcSlot ; STAfi $a, freshSlot ; [other STAfi]
+        //   LDAfi $a, freshSlot ; STA_DP $E0
+        // Pass -2c can elide the round-trip by retargeting the final LDAfi
+        // to read srcSlot (=SlotA) directly, dropping the LDA+STA pair.
+        // The final LDAfi is a pure A-write so dropping the earlier Lda1
+        // can't break any intervening A-reader.
+        if (Opc == W65816::LDAfi) {
+          if (MI.getNumOperands() >= 3 &&
+              MI.getOperand(0).isReg() &&
+              MI.getOperand(0).getReg() == W65816::A &&
+              MI.getOperand(1).isFI() &&
+              MI.getOperand(1).getIndex() == SlotB &&
+              MI.getOperand(2).isImm() &&
+              MI.getOperand(2).getImm() == 0) {
+            OpfiTarget = &MI;
+            RewriteIdx = 1;
+            break;
+          }
+        }
         ++It2;
       }
       if (!OpfiTarget) continue;
@@ -1754,6 +1804,186 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
       Php->eraseFromParent();
       Plp->eraseFromParent();
       Changed = true;
+    }
+  }
+
+  // Pass 1h: collapse dead TAX/TXA bridge around DPF0 staging.  When
+  // SpillToX bridges one of the LDAptr32 inserter's STAfi/LDAfi pairs
+  // (saving 6 cyc), then Pass -2c collapses the OTHER pair entirely,
+  // the TAX/TXA bridge becomes pure overhead.  Pattern:
+  //
+  //   LDAfi $a, slotA, 0      ; (1) load ptr_hi (originally for X-bridge)
+  //   TAX                      ; (2) X = ptr_hi
+  //   LDAfi $a, slotB, 0      ; (3) load ptr_lo (the Pass -2c rewrite target)
+  //   STA_DP imm1              ; (4) $E0 = ptr_lo
+  //   TXA                      ; (5) recover ptr_hi to A
+  //   STA_DP imm2              ; (6) $E2 = ptr_hi
+  //
+  // Reorder to drop the bridge:
+  //
+  //   LDAfi $a, slotB, 0      ; (3) load ptr_lo
+  //   STA_DP imm1              ; (4) $E0 = ptr_lo
+  //   LDAfi $a, slotA, 0      ; (1) load ptr_hi (moved down)
+  //   STA_DP imm2              ; (6) $E2 = ptr_hi
+  //
+  // Saves 2 instructions (~6 cyc) per LDAptr32 expansion.  Safe iff X
+  // is dead after TXA (no read before redef).  Common in tight loops
+  // that deref two pointers per iter (memcmp, strcpy, dotProduct).
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 8> Ldas;
+    for (MachineInstr &MI : MBB) {
+      if (MI.getOpcode() == W65816::LDAfi) {
+        Ldas.push_back(&MI);
+      }
+    }
+    SmallPtrSet<MachineInstr *, 8> ErasedH;
+    for (MachineInstr *Lda1 : Ldas) {
+      if (ErasedH.count(Lda1)) {
+        continue;
+      }
+      int SlotA = matchAccSlotOp(*Lda1, W65816::LDAfi);
+      if (SlotA == NO_SLOT_MATCH) {
+        continue;
+      }
+      auto It = std::next(Lda1->getIterator());
+      if (!advancePastDebug(MBB, It)) {
+        continue;
+      }
+      // Optional `ADCEfi $a (tied), slot, 0` between Lda1 and TAX.
+      // strcpy emits `LDAfi hi_part ; ADCEfi $a, $stack.9 ; TAX` to
+      // compute ptr_hi via carry-propagation from a prior ADCfi (lo).
+      // The ADCEfi's carry-in comes from an earlier ADCfi; intervening
+      // LDA/STA preserve C, so reordering this pair past STA_DP is safe.
+      MachineInstr *MaybeAdcE = nullptr;
+      if (It->getOpcode() == W65816::ADCEfi &&
+          It->getNumOperands() >= 4 &&
+          It->getOperand(0).isReg() &&
+          It->getOperand(0).getReg() == W65816::A) {
+        MaybeAdcE = &*It;
+        ++It;
+        if (!advancePastDebug(MBB, It)) {
+          continue;
+        }
+      }
+      if (It->getOpcode() != W65816::TAX) {
+        continue;
+      }
+      MachineInstr *Tax = &*It;
+      ++It;
+      if (!advancePastDebug(MBB, It)) {
+        continue;
+      }
+      int SlotB = matchAccSlotOp(*It, W65816::LDAfi);
+      if (SlotB == NO_SLOT_MATCH || SlotB == SlotA) {
+        continue;
+      }
+      MachineInstr *Lda2 = &*It;
+      ++It;
+      if (!advancePastDebug(MBB, It)) {
+        continue;
+      }
+      if (It->getOpcode() != W65816::STA_DP) {
+        continue;
+      }
+      MachineInstr *Sta1 = &*It;
+      ++It;
+      if (!advancePastDebug(MBB, It)) {
+        continue;
+      }
+      if (It->getOpcode() != W65816::TXA) {
+        continue;
+      }
+      MachineInstr *Txa = &*It;
+      ++It;
+      if (!advancePastDebug(MBB, It)) {
+        continue;
+      }
+      if (It->getOpcode() != W65816::STA_DP) {
+        continue;
+      }
+      MachineInstr *Sta2 = &*It;
+      // Verify X is dead after Txa within this MBB.  Tighter check
+      // than just "until branch/return": if we reach end of MBB or a
+      // branch without seeing an X-read or X-def, look at successor
+      // MBBs.  X is dead iff no successor's livein set includes X.
+      // Critical for tight loops (strLen, byte-walk loops) where the
+      // loop terminator is a branch back to the same MBB.
+      bool XDeadAfter = true;
+      bool MustCheckSuccessors = false;
+      auto checkIt = std::next(Sta2->getIterator());
+      while (checkIt != MBB.end()) {
+        if (checkIt->isDebugInstr()) {
+          ++checkIt;
+          continue;
+        }
+        if (checkIt->readsRegister(W65816::X, TRI)) {
+          XDeadAfter = false;
+          break;
+        }
+        if (checkIt->modifiesRegister(W65816::X, TRI)) {
+          // X redefined before any read — dead range ended.
+          break;
+        }
+        if (checkIt->isCall() || checkIt->isInlineAsm()) {
+          XDeadAfter = false;
+          break;
+        }
+        if (checkIt->isBranch() || checkIt->isReturn()) {
+          // Hit the terminator without redef — defer to successor
+          // liveins to determine if X is live-out.
+          MustCheckSuccessors = true;
+          break;
+        }
+        ++checkIt;
+      }
+      if (checkIt == MBB.end()) {
+        MustCheckSuccessors = true;
+      }
+      if (XDeadAfter && MustCheckSuccessors) {
+        // X is dead iff no successor lists it as a livein.
+        for (MachineBasicBlock *Succ : MBB.successors()) {
+          if (Succ->isLiveIn(W65816::X)) {
+            XDeadAfter = false;
+            break;
+          }
+        }
+      }
+      if (!XDeadAfter) {
+        continue;
+      }
+      // Apply: move Lda1 (and optional ADCEfi) to between Sta1 and
+      // Sta2, then erase Tax/Txa.  Splicing both to Sta2's iterator
+      // preserves their relative order — second splice ends up nearer
+      // Sta2, so Lda1 first then MaybeAdcE.
+      MBB.splice(Sta2->getIterator(), &MBB, Lda1->getIterator());
+      if (MaybeAdcE) {
+        MBB.splice(Sta2->getIterator(), &MBB, MaybeAdcE->getIterator());
+      }
+      Tax->eraseFromParent();
+      Txa->eraseFromParent();
+      ErasedH.insert(Lda1);
+      Changed = true;
+    }
+  }
+
+  // Pass 1z: re-run Pass 1's load-after-store elimination after Pass 1h.
+  // Pass 1h's splice may have created newly-adjacent STAfi+LDAfi pairs
+  // when the moved instructions exposed a producer (e.g., ADCfi) whose
+  // result was already in A at the LDAfi point.  Common in strcpy's
+  // pointer-arithmetic: `ADCfi $a, lo_off ; STAfi $a, slot ; LDAfi $a,
+  // slot ; STA_DP` collapses to `ADCfi ; STAfi ; STA_DP` after the LDA
+  // is recognised as redundant.
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 8> Stores;
+    for (MachineInstr &MI : MBB) {
+      if (MI.getOpcode() == W65816::STAfi) {
+        Stores.push_back(&MI);
+      }
+    }
+    for (MachineInstr *StaMI : Stores) {
+      if (tryEliminateLoadAfterStore(MBB, *StaMI, TRI)) {
+        Changed = true;
+      }
     }
   }
 

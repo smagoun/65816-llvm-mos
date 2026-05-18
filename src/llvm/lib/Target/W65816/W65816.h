@@ -124,6 +124,14 @@ FunctionPass *createW65816SjLjFinalize();
 // zext that a SDAG-level combine would key off.  See W65816NarrowI32Mul.cpp.
 FunctionPass *createW65816NarrowI32Mul();
 
+// Post-LSR IR pass: detect pointer-walking loops over GlobalAddress
+// bases and rewrite to forward-counter + indexed GEP form.  LSR's
+// transform is faster for pointer-arg loops (single ptr increment per
+// iter via [dp],Y), but for global-array access the W65816 has cheap
+// `lda <global>, X` indexed addressing that we'd rather use.  See
+// W65816UnLSR.cpp.
+FunctionPass *createW65816UnLSR();
+
 // Post-RA, pre-PEI pass: rewrite high-traffic i16 FrameIndex accesses
 // to use IMG8..15 DP slots ($C0..$CE) instead of stack-rel spills.
 // Picks K = (number of free IMG8..15) hottest FIs and rewrites their

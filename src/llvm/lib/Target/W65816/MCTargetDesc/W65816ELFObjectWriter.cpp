@@ -57,6 +57,7 @@ protected:
     case W65816::fixup_24:       return 3;  // R_W65816_IMM24
     case W65816::fixup_8_pcrel:  return 4;  // R_W65816_PCREL8
     case W65816::fixup_16_pcrel: return 5;  // R_W65816_PCREL16
+    case W65816::fixup_bank16:   return 6;  // R_W65816_BANK16
     case FK_Data_1:              return IsPCRel ? 4 : 1;
     case FK_Data_2:              return IsPCRel ? 5 : 2;
     case FK_Data_4:              return 3;  // truncated to IMM24 (we have

@@ -38,6 +38,12 @@ benchInputs() {
         dotProduct)   echo 'dotProduct(va, vb, 4)';;
         popcount)     echo 'popcount(0x12345678UL)';;
         crc32)        echo 'crc32((const unsigned char *)"hello", 5)';;
+        globalArrSum) echo 'globalArrSum(50)';;
+        globalArrFill) echo '(globalArrFill(50), 0)';;
+        globalArr8Sum) echo 'globalArr8Sum(50)';;
+        bubbleSort)   echo '(bubbleSort(bsBuf, 16), 0)';;
+        strLen)       echo 'strLen("The quick brown fox jumps over the lazy dog!")';;
+        djb2Hash)     echo 'djb2Hash("hello world")';;
         *)            echo "/* unknown */";;
     esac
 }
@@ -52,6 +58,12 @@ benchExtern() {
         dotProduct)   echo 'extern long dotProduct(const short *a, const short *b, unsigned int n); static const short va[] = {1,2,3,4}; static const short vb[] = {5,6,7,8};';;
         popcount)     echo 'extern int popcount(unsigned long x);';;
         crc32)        echo 'extern unsigned long crc32(const unsigned char *p, unsigned int n);';;
+        globalArrSum) echo 'extern unsigned short globalArrSum(unsigned short n); extern unsigned short globalArr[100];';;
+        globalArrFill) echo 'extern void globalArrFill(unsigned short n); extern unsigned short globalArrF[100];';;
+        globalArr8Sum) echo 'extern unsigned short globalArr8Sum(unsigned short n); extern unsigned char globalArr8[100];';;
+        bubbleSort)   echo 'extern void bubbleSort(short *a, unsigned short n); static short bsBuf[16] = {7,3,1,9,4,5,8,2,6,0,15,11,13,10,14,12};';;
+        strLen)       echo 'extern unsigned short strLen(const char *s);';;
+        djb2Hash)     echo 'extern unsigned long djb2Hash(const char *s);';;
         *)            echo '';;
     esac
 }
@@ -69,6 +81,12 @@ benchIters() {
         dotProduct)   echo 200;;
         popcount)     echo 500;;
         crc32)        echo 200;;
+        globalArrSum) echo 100;;
+        globalArrFill) echo 100;;
+        globalArr8Sum) echo 100;;
+        bubbleSort)   echo 50;;
+        strLen)       echo 200;;
+        djb2Hash)     echo 50;;
         *)            echo 100;;
     esac
 }

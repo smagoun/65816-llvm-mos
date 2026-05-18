@@ -1,0 +1,183 @@
+# section layout
+.text   : 0x001000 .. 0x002085  (  4229 bytes)
+.rodata : 0x002085 .. 0x002099  (    20 bytes)
+.bss    : 0x00a000 .. 0x00a00a  (    10 bytes)
+
+# per-input-file .text contributions
+   186  /home/scott/claude/llvm816/runtime/crt0Gsos.o
+   446  /home/scott/claude/llvm816/demos/orcaFrameLike.o
+ 43513  /home/scott/claude/llvm816/runtime/libc.o
+  5935  /home/scott/claude/llvm816/runtime/snprintf.o
+ 11953  /home/scott/claude/llvm816/runtime/extras.o
+  7077  /home/scott/claude/llvm816/runtime/softFloat.o
+ 15379  /home/scott/claude/llvm816/runtime/softDouble.o
+   176  /home/scott/claude/llvm816/runtime/iigsGsos.o
+ 20670  /home/scott/claude/llvm816/runtime/iigsToolbox.o
+  1050  /home/scott/claude/llvm816/runtime/desktop.o
+  2540  /home/scott/claude/llvm816/runtime/libgcc.o
+
+# global symbols (sorted by address)
+0x000000  __bss_bank
+0x000000  __bss_seg0_bank
+0x000000  __bss_seg1_bank
+0x000000  __bss_seg1_lo16
+0x000000  __bss_seg1_size
+0x000000  __bss_seg2_bank
+0x000000  __bss_seg2_lo16
+0x000000  __bss_seg2_size
+0x000000  __bss_seg3_bank
+0x000000  __bss_seg3_lo16
+0x000000  __bss_seg3_size
+0x00000a  __bss_seg0_size
+0x00000a  __bss_size
+0x001000  __start
+0x001000  __text_start
+0x0010ba  main
+0x001278  CtlStartUp
+0x001288  EMStartUp
+0x0012a7  FMStartUp
+0x0012b7  LEStartUp
+0x0012c7  LoadOneTool
+0x0012d7  NewHandle
+0x0012fd  QDStartUp
+0x001313  startdesk
+0x001699  __jsl_indir
+0x00169c  __mulhi3
+0x0016bb  __umulhisi3
+0x001712  __ashlhi3
+0x001721  __lshrhi3
+0x001731  __ashrhi3
+0x001744  __udivhi3
+0x001750  __umodhi3
+0x00175c  __divhi3
+0x001776  __modhi3
+0x001790  __divmod_setup
+0x0017c3  __udivmod_core
+0x0017e1  __mulsi3
+0x00189a  __ashlsi3
+0x0018af  __lshrsi3
+0x0018c4  __ashrsi3
+0x0018de  __udivmodsi_core
+0x001916  __udivsi3
+0x00192a  __umodsi3
+0x00193e  __divsi3
+0x001965  __modsi3
+0x00198c  __divmodsi_setup
+0x0019dd  __divmoddi4_stash
+0x0019fa  __retdi
+0x001a07  __ashldi3
+0x001a2a  __lshrdi3
+0x001a4d  __ashrdi3
+0x001a73  __muldi3
+0x001ace  __ucmpdi2
+0x001af7  __cmpdi2
+0x001b2e  __udivdi3
+0x001b37  __umoddi3
+0x001b50  __udivmoddi_core
+0x001b9d  __divdi3
+0x001bbc  __moddi3
+0x001be9  __absdi_a
+0x001bf1  __absdi_b
+0x001bf9  __negdi_a
+0x001c17  __negdi_b
+0x001c35  setjmp
+0x001c5d  longjmp
+0x001c87  __umulhisi3_qsq
+0x002085  __rodata_start
+0x002085  __text_end
+0x002085  gChainPath
+0x002099  __init_array_end
+0x002099  __init_array_start
+0x002099  __rodata_end
+0x00a000  __bss_lo16
+0x00a000  __bss_seg0_lo16
+0x00a000  __bss_start
+0x00a000  gDone
+0x00a002  gUserId
+0x00a004  gDpHandle
+0x00a008  __indirTarget
+0x00a00a  __bss_end
+0x00a00a  __heap_start
+0x00bf00  __heap_end
+CtlStartUp = 0x001278
+EMStartUp = 0x001288
+FMStartUp = 0x0012a7
+LEStartUp = 0x0012b7
+LoadOneTool = 0x0012c7
+NewHandle = 0x0012d7
+QDStartUp = 0x0012fd
+__absdi_a = 0x001be9
+__absdi_b = 0x001bf1
+__ashldi3 = 0x001a07
+__ashlhi3 = 0x001712
+__ashlsi3 = 0x00189a
+__ashrdi3 = 0x001a4d
+__ashrhi3 = 0x001731
+__ashrsi3 = 0x0018c4
+__bss_bank = 0x000000
+__bss_end = 0x00a00a
+__bss_lo16 = 0x00a000
+__bss_seg0_bank = 0x000000
+__bss_seg0_lo16 = 0x00a000
+__bss_seg0_size = 0x00000a
+__bss_seg1_bank = 0x000000
+__bss_seg1_lo16 = 0x000000
+__bss_seg1_size = 0x000000
+__bss_seg2_bank = 0x000000
+__bss_seg2_lo16 = 0x000000
+__bss_seg2_size = 0x000000
+__bss_seg3_bank = 0x000000
+__bss_seg3_lo16 = 0x000000
+__bss_seg3_size = 0x000000
+__bss_size = 0x00000a
+__bss_start = 0x00a000
+__cmpdi2 = 0x001af7
+__divdi3 = 0x001b9d
+__divhi3 = 0x00175c
+__divmod_setup = 0x001790
+__divmoddi4_stash = 0x0019dd
+__divmodsi_setup = 0x00198c
+__divsi3 = 0x00193e
+__heap_end = 0x00bf00
+__heap_start = 0x00a00a
+__indirTarget = 0x00a008
+__init_array_end = 0x002099
+__init_array_start = 0x002099
+__jsl_indir = 0x001699
+__lshrdi3 = 0x001a2a
+__lshrhi3 = 0x001721
+__lshrsi3 = 0x0018af
+__moddi3 = 0x001bbc
+__modhi3 = 0x001776
+__modsi3 = 0x001965
+__muldi3 = 0x001a73
+__mulhi3 = 0x00169c
+__mulsi3 = 0x0017e1
+__negdi_a = 0x001bf9
+__negdi_b = 0x001c17
+__retdi = 0x0019fa
+__rodata_end = 0x002099
+__rodata_start = 0x002085
+__start = 0x001000
+__text_end = 0x002085
+__text_start = 0x001000
+__ucmpdi2 = 0x001ace
+__udivdi3 = 0x001b2e
+__udivhi3 = 0x001744
+__udivmod_core = 0x0017c3
+__udivmoddi_core = 0x001b50
+__udivmodsi_core = 0x0018de
+__udivsi3 = 0x001916
+__umoddi3 = 0x001b37
+__umodhi3 = 0x001750
+__umodsi3 = 0x00192a
+__umulhisi3 = 0x0016bb
+__umulhisi3_qsq = 0x001c87
+gChainPath = 0x002085
+gDone = 0x00a000
+gDpHandle = 0x00a004
+gUserId = 0x00a002
+longjmp = 0x001c5d
+main = 0x0010ba
+setjmp = 0x001c35
+startdesk = 0x001313

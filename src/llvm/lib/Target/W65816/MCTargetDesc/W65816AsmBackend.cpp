@@ -65,6 +65,14 @@ public:
     case W65816::fixup_24:
       Width = 3;
       break;
+    case W65816::fixup_bank16:
+      // Patch 2 bytes with (bank, 0) where bank = (Value >> 16) & 0xFF.
+      // The OMF cRELOC at load time supersedes this static patch with
+      // the actual placed bank; this branch is the in-static-link
+      // value when target and patch are in the same segment.
+      Data[Offset]     = static_cast<uint8_t>((Value >> 16) & 0xff);
+      Data[Offset + 1] = 0;
+      return;
     default:
       // Generic FK_Data_* kinds are already handled by the generic code
       // in the object writer; nothing to patch here.
@@ -107,6 +115,7 @@ public:
       {"fixup_24",            0, 24, 0},
       {"fixup_8_pcrel",       0,  8, 0},
       {"fixup_16_pcrel",      0, 16, 0},
+      {"fixup_bank16",        0, 16, 0},
     };
     // clang-format on
     static_assert(std::size(Infos) == W65816::NumTargetFixupKinds,

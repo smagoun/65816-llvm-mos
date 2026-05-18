@@ -42,6 +42,7 @@ add_llvm_target(W65816CodeGen
   W65816StackRelToImg.cpp
   W65816StackSlotMerge.cpp
   W65816TargetMachine.cpp
+  W65816UnLSR.cpp
   W65816AsmPrinter.cpp
   W65816MCInstLower.cpp
 

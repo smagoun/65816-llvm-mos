@@ -26,7 +26,11 @@ SECS=3
 
 # 23-byte stub bytes (see runtime/src/iigsGsosStub.s for source).
 # Hand-assembled to avoid relying on llvm-mc tracking M-flag state.
-STUB_HEX="0848 a309 85e4 a000 00e2 20a9 4291 e4c2 2068 28a9 0000 6b"
+# `lda 7,s` (a3 07) reads the parm-block offset from its position in
+# the new wrapper layout: PEA 0 + PHA leaves bytes at (S+1..S+4) as
+# (off_lo, off_hi, bank, pad).  After JSL (3 bytes) + stub PHP (1) +
+# stub PHA (2), offset sits at (S+7, S+8).
+STUB_HEX="0848 a307 85e4 a000 00e2 20a9 4291 e4c2 2068 28a9 0000 6b"
 
 LUA_CHECKS=""
 EXPECT_LIST=()

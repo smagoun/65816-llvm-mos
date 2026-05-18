@@ -71,6 +71,8 @@ __start:
 	phk
 	pla                       ; A's low byte = current PBR
 	sta 0xbe                  ; persistent data bank
+	stz 0xbf                  ; pad: `lda 0xbe` in 16-bit M loads $00PBR
+	                          ; — used by codegen for &symbol bank halves
 	rep #0x20
 
 	; Zero BSS.  Up to 4 segments — linker emits __bss_seg{0..3}_lo16
@@ -201,6 +203,23 @@ __start:
 	; runtime (declared in iigs/toolbox.h), which performs the
 	; sequence in a controlled context.  time()/clock() check an
 	; in-process flag and return 0 if init hasn't been done.
+
+	; Set DBR to the BSS bank before calling main.  Without this, the
+	; user has to manually switch the data bank register (with a
+	; `pha;plb` inline-asm idiom) before doing absolute data
+	; accesses.  Calypsi's "small data model" assumes DBR is
+	; pre-set; we now follow the same convention.
+	;
+	; Linker emits __bss_seg0_bank as the bank byte of the first
+	; BSS segment (typically 2 with the default --bss-base 0x020000).
+	; Programs that need bank-0 access (e.g., for $C0xx soft
+	; switches) can use STA_Long or temporarily switch DBR back.
+	sep #0x20
+	.byte 0xA9               ; lda #imm8 (1 byte) — llvm-mc can't
+	.byte __bss_seg0_bank    ;   reliably encode this with a symbol;
+	pha                      ;   spell it out to keep the bytes right.
+	plb
+	rep #0x20
 
 	; Call main.  Standard W65816 ABI: i16 first arg in A; we pass
 	; nothing.  After return, A holds the exit code.

@@ -99,6 +99,18 @@ def imm16 : Operand<i16> {
   let DecoderMethod    = "decodeImm16";
 }
 
+// Like imm16, but the encoder emits a fixup_bank16 instead of fixup_16
+// so the linker / OMF Loader patches the operand with (bankByte, 0) of
+// the resolved symbol.  Used for the high half of `&symbol` 32-bit
+// pointer constants — see LDA_Imm16_Bank below.
+def imm16_bank : Operand<i16> {
+  let ParserMatchClass = W65816ImmOp<"Imm16">;
+  let OperandType      = "OPERAND_IMMEDIATE";
+  let Type             = i16;
+  let EncoderMethod    = "encodeImm16Bank";
+  let DecoderMethod    = "decodeImm16";
+}
+
 def addrDP : Operand<i16> {
   let ParserMatchClass = W65816AddrOp<"AddrDP">;
   let OperandType      = "OPERAND_MEMORY";
@@ -177,6 +189,21 @@ class InstImm8<bits<8> op, string mnem>
 class InstImm16<bits<8> op, string mnem>
     : W65816Inst<(outs), (ins imm16:$imm), !strconcat(mnem, "\t#$imm")> {
   let Size = 3;
+  bits<16> imm;
+  bits<24> Inst;
+  let Inst{7-0}   = op;
+  let Inst{23-8}  = imm;
+}
+
+// Parallel to InstImm16 but the operand uses the imm16_bank class so
+// the encoder attaches a fixup_bank16.  Marked isCodeGenOnly so the
+// asm matcher never picks it (hand-written .s can't currently express
+// a "bank-of-symbol" reference; bring that in via syntax like
+// `lda #^foo` later if needed).
+class InstImm16Bank<bits<8> op, string mnem>
+    : W65816Inst<(outs), (ins imm16_bank:$imm), !strconcat(mnem, "\t#$imm")> {
+  let Size = 3;
+  let isCodeGenOnly = 1;
   bits<16> imm;
   bits<24> Inst;
   let Inst{7-0}   = op;
@@ -267,9 +294,15 @@ class InstDPY<bits<8> op, string mnem>
 // `(dp)`     reads/writes through the pointer at DP+offset.       0x92/0xb2
 // `(dp), y`  same, then adds Y to form the data address.          0x91/0xb1
 // `(dp, x)`  adds X to dp first, then dereferences.               0x81/0xa1
+//
+// `${addr}` (with curly braces) is the tablegen-recognized form of
+// an operand placeholder; with bare `$addr ` you need a trailing
+// space to delimit the placeholder from `)` / `]`, which then leaks
+// into the printed output as `(0x42 )`.  The curly form delimits
+// cleanly and round-trips without the cosmetic space.
 class InstDPInd<bits<8> op, string mnem>
     : W65816Inst<(outs), (ins addrDP:$addr),
-                 !strconcat(mnem, "\t($addr )")> {
+                 !strconcat(mnem, "\t(${addr})")> {
   let Size = 2;
   bits<8>  addr;
   bits<16> Inst;
@@ -279,7 +312,7 @@ class InstDPInd<bits<8> op, string mnem>
 
 class InstDPIndY<bits<8> op, string mnem>
     : W65816Inst<(outs), (ins addrDP:$addr),
-                 !strconcat(mnem, "\t($addr ), y")> {
+                 !strconcat(mnem, "\t(${addr}), y")> {
   let Size = 2;
   bits<8>  addr;
   bits<16> Inst;
@@ -289,7 +322,7 @@ class InstDPIndY<bits<8> op, string mnem>
 
 class InstDPIndX<bits<8> op, string mnem>
     : W65816Inst<(outs), (ins addrDP:$addr),
-                 !strconcat(mnem, "\t($addr , x)")> {
+                 !strconcat(mnem, "\t(${addr}, x)")> {
   let Size = 2;
   bits<8>  addr;
   bits<16> Inst;
@@ -303,7 +336,35 @@ class InstDPIndX<bits<8> op, string mnem>
 // through a function-pointer slot.
 class InstAbsInd<bits<8> op, string mnem>
     : W65816Inst<(outs), (ins addrAbs:$addr),
-                 !strconcat(mnem, "\t($addr )")> {
+                 !strconcat(mnem, "\t(${addr})")> {
+  let Size = 3;
+  bits<16> addr;
+  bits<24> Inst;
+  let Inst{7-0}   = op;
+  let Inst{23-8}  = addr;
+}
+
+// Absolute indexed-indirect-X: `JMP (addr, X)` (opcode 0x7C).  Adds X
+// to addr first, then reads the 16-bit pointer at that location and
+// jumps there.  Useful for jump tables when the base address is known
+// at assembly time.
+class InstAbsIndX<bits<8> op, string mnem>
+    : W65816Inst<(outs), (ins addrAbs:$addr),
+                 !strconcat(mnem, "\t(${addr}, x)")> {
+  let Size = 3;
+  bits<16> addr;
+  bits<24> Inst;
+  let Inst{7-0}   = op;
+  let Inst{23-8}  = addr;
+}
+
+// Absolute long-indirect: `JMP [addr]` (opcode 0xDC).  Reads a 24-bit
+// pointer from absolute address `addr` and jumps to that full bank+
+// offset address.  Square brackets distinguish from the 16-bit
+// indirect form.
+class InstAbsIndLong<bits<8> op, string mnem>
+    : W65816Inst<(outs), (ins addrAbs:$addr),
+                 !strconcat(mnem, "\t[${addr}]")> {
   let Size = 3;
   bits<16> addr;
   bits<24> Inst;
@@ -317,7 +378,7 @@ class InstAbsInd<bits<8> op, string mnem>
 // syntax — round parens are reserved for 16-bit indirection.
 class InstDPIndLong<bits<8> op, string mnem>
     : W65816Inst<(outs), (ins addrDP:$addr),
-                 !strconcat(mnem, "\t[$addr ]")> {
+                 !strconcat(mnem, "\t[${addr}]")> {
   let Size = 2;
   bits<8>  addr;
   bits<16> Inst;
@@ -327,7 +388,7 @@ class InstDPIndLong<bits<8> op, string mnem>
 
 class InstDPIndLongY<bits<8> op, string mnem>
     : W65816Inst<(outs), (ins addrDP:$addr),
-                 !strconcat(mnem, "\t[$addr ], y")> {
+                 !strconcat(mnem, "\t[${addr}], y")> {
   let Size = 2;
   bits<8>  addr;
   bits<16> Inst;
