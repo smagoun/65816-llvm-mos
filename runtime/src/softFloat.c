@@ -38,7 +38,6 @@ typedef int           s16;
 #define MANT_MASK  0x007FFFFFUL
 #define MANT_LEAD  0x00800000UL  // implicit leading 1
 
-__attribute__((noinline))
 static u16 fpClass(u32 x, u32 *out_sign, s16 *out_exp, u32 *out_mant) {
     *out_sign = x & SIGN_BIT;
     s16 e = (s16)((x >> EXP_SHIFT) & 0xFF);
@@ -61,7 +60,6 @@ static u16 fpClass(u32 x, u32 *out_sign, s16 *out_exp, u32 *out_mant) {
     return 1;  // normal
 }
 
-__attribute__((noinline))
 static u32 fpPack(u32 sign, s16 exp, u32 mant) {
     if (mant == 0) return sign;  // zero
     // Normalize: shift mantissa until bit 23 is the leading 1.

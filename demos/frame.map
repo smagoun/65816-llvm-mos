@@ -1,19 +1,19 @@
 # section layout
-.text   : 0x001000 .. 0x0024b3  (  5299 bytes)
-.rodata : 0x0024b3 .. 0x0025b2  (   255 bytes)
-.bss    : 0x00a000 .. 0x00a00a  (    10 bytes)
+.text   : 0x001000 .. 0x002286  (  4742 bytes)
+.rodata : 0x002286 .. 0x0023f2  (   364 bytes)
+.bss    : 0x00a000 .. 0x00a038  (    56 bytes)
 
 # per-input-file .text contributions
    186  /home/scott/claude/llvm816/runtime/crt0Gsos.o
-  1287  /home/scott/claude/llvm816/demos/frame.o
- 43513  /home/scott/claude/llvm816/runtime/libc.o
-  5935  /home/scott/claude/llvm816/runtime/snprintf.o
- 11953  /home/scott/claude/llvm816/runtime/extras.o
-  7077  /home/scott/claude/llvm816/runtime/softFloat.o
- 15379  /home/scott/claude/llvm816/runtime/softDouble.o
+   615  /home/scott/claude/llvm816/demos/frame.o
+ 45465  /home/scott/claude/llvm816/runtime/libc.o
+ 15382  /home/scott/claude/llvm816/runtime/snprintf.o
+ 13322  /home/scott/claude/llvm816/runtime/extras.o
+  8398  /home/scott/claude/llvm816/runtime/softFloat.o
+ 16151  /home/scott/claude/llvm816/runtime/softDouble.o
    176  /home/scott/claude/llvm816/runtime/iigsGsos.o
  20670  /home/scott/claude/llvm816/runtime/iigsToolbox.o
-  1349  /home/scott/claude/llvm816/runtime/desktop.o
+  1565  /home/scott/claude/llvm816/runtime/desktop.o
   2540  /home/scott/claude/llvm816/runtime/libgcc.o
 
 # global symbols (sorted by address)
@@ -28,120 +28,121 @@
 0x000000  __bss_seg3_bank
 0x000000  __bss_seg3_lo16
 0x000000  __bss_seg3_size
-0x00000a  __bss_seg0_size
-0x00000a  __bss_size
+0x000038  __bss_seg0_size
+0x000038  __bss_size
 0x001000  __start
 0x001000  __text_start
 0x0010ba  main
-0x0015c1  CtlStartUp
-0x0015d1  EMStartUp
-0x0015f0  FMStartUp
-0x001600  LEStartUp
-0x001610  LoadOneTool
-0x001620  NewHandle
-0x001646  MenuStartUp
-0x001656  InsertMenu
-0x00166b  NewMenu
-0x001685  QDStartUp
-0x00169b  DrawString
-0x0016ad  FrameRect
-0x0016bf  MoveTo
-0x0016cf  PaintRect
-0x0016e1  startdesk
-0x001ac7  __jsl_indir
-0x001aca  __mulhi3
-0x001ae9  __umulhisi3
-0x001b40  __ashlhi3
-0x001b4f  __lshrhi3
-0x001b5f  __ashrhi3
-0x001b72  __udivhi3
-0x001b7e  __umodhi3
-0x001b8a  __divhi3
-0x001ba4  __modhi3
-0x001bbe  __divmod_setup
-0x001bf1  __udivmod_core
-0x001c0f  __mulsi3
-0x001cc8  __ashlsi3
-0x001cdd  __lshrsi3
-0x001cf2  __ashrsi3
-0x001d0c  __udivmodsi_core
-0x001d44  __udivsi3
-0x001d58  __umodsi3
-0x001d6c  __divsi3
-0x001d93  __modsi3
-0x001dba  __divmodsi_setup
-0x001e0b  __divmoddi4_stash
-0x001e28  __retdi
-0x001e35  __ashldi3
-0x001e58  __lshrdi3
-0x001e7b  __ashrdi3
-0x001ea1  __muldi3
-0x001efc  __ucmpdi2
-0x001f25  __cmpdi2
-0x001f5c  __udivdi3
-0x001f65  __umoddi3
-0x001f7e  __udivmoddi_core
-0x001fcb  __divdi3
-0x001fea  __moddi3
-0x002017  __absdi_a
-0x00201f  __absdi_b
-0x002027  __negdi_a
-0x002045  __negdi_b
-0x002063  setjmp
-0x00208b  longjmp
-0x0020b5  __umulhisi3_qsq
-0x0024b3  __rodata_start
-0x0024b3  __text_end
-0x0024b3  gChainPath
-0x0024c7  editMenuStr
-0x002520  fileMenuStr
-0x00254d  appleMenuStr
-0x00256c  line1
-0x002577  line2
-0x002587  line3
-0x002599  line4
-0x0025ae  btnOk
-0x0025b2  __init_array_end
-0x0025b2  __init_array_start
-0x0025b2  __rodata_end
+0x001321  CtlStartUp
+0x001331  NoteAlert
+0x00134d  EMStartUp
+0x00136c  FMStartUp
+0x00137c  LEStartUp
+0x00138c  LoadOneTool
+0x00139c  NewHandle
+0x0013c2  MenuStartUp
+0x0013d2  HiliteMenu
+0x0013e2  InsertMenu
+0x0013f7  NewMenu
+0x001411  QDStartUp
+0x001427  TaskMaster
+0x00143e  startdesk
+0x001868  paintDesktopBackdrop
+0x00189a  __jsl_indir
+0x00189d  __mulhi3
+0x0018bc  __umulhisi3
+0x001913  __ashlhi3
+0x001922  __lshrhi3
+0x001932  __ashrhi3
+0x001945  __udivhi3
+0x001951  __umodhi3
+0x00195d  __divhi3
+0x001977  __modhi3
+0x001991  __divmod_setup
+0x0019c4  __udivmod_core
+0x0019e2  __mulsi3
+0x001a9b  __ashlsi3
+0x001ab0  __lshrsi3
+0x001ac5  __ashrsi3
+0x001adf  __udivmodsi_core
+0x001b17  __udivsi3
+0x001b2b  __umodsi3
+0x001b3f  __divsi3
+0x001b66  __modsi3
+0x001b8d  __divmodsi_setup
+0x001bde  __divmoddi4_stash
+0x001bfb  __retdi
+0x001c08  __ashldi3
+0x001c2b  __lshrdi3
+0x001c4e  __ashrdi3
+0x001c74  __muldi3
+0x001ccf  __ucmpdi2
+0x001cf8  __cmpdi2
+0x001d2f  __udivdi3
+0x001d38  __umoddi3
+0x001d51  __udivmoddi_core
+0x001d9e  __divdi3
+0x001dbd  __moddi3
+0x001dea  __absdi_a
+0x001df2  __absdi_b
+0x001dfa  __negdi_a
+0x001e18  __negdi_b
+0x001e36  setjmp
+0x001e5e  longjmp
+0x001e88  __umulhisi3_qsq
+0x002286  __rodata_start
+0x002286  __text_end
+0x002286  gChainPath
+0x00229a  editMenuStr
+0x0022f3  fileMenuStr
+0x002320  appleMenuStr
+0x00233f  gAboutMsg
+0x00237f  doAlert.okStr
+0x002384  doAlert.button
+0x00239c  doAlert.message
+0x0023b4  doAlert.alertRec
+0x0023f2  __init_array_end
+0x0023f2  __init_array_start
+0x0023f2  __rodata_end
 0x00a000  __bss_lo16
 0x00a000  __bss_seg0_lo16
 0x00a000  __bss_start
-0x00a000  gUserId
-0x00a002  gDpHandle
-0x00a006  gDpBase
-0x00a008  __indirTarget
-0x00a00a  __bss_end
-0x00a00a  __heap_start
+0x00a000  gEvent
+0x00a02c  gDone
+0x00a02e  gUserId
+0x00a030  gDpHandle
+0x00a034  gDpBase
+0x00a036  __indirTarget
+0x00a038  __bss_end
+0x00a038  __heap_start
 0x00bf00  __heap_end
-CtlStartUp = 0x0015c1
-DrawString = 0x00169b
-EMStartUp = 0x0015d1
-FMStartUp = 0x0015f0
-FrameRect = 0x0016ad
-InsertMenu = 0x001656
-LEStartUp = 0x001600
-LoadOneTool = 0x001610
-MenuStartUp = 0x001646
-MoveTo = 0x0016bf
-NewHandle = 0x001620
-NewMenu = 0x00166b
-PaintRect = 0x0016cf
-QDStartUp = 0x001685
-__absdi_a = 0x002017
-__absdi_b = 0x00201f
-__ashldi3 = 0x001e35
-__ashlhi3 = 0x001b40
-__ashlsi3 = 0x001cc8
-__ashrdi3 = 0x001e7b
-__ashrhi3 = 0x001b5f
-__ashrsi3 = 0x001cf2
+CtlStartUp = 0x001321
+EMStartUp = 0x00134d
+FMStartUp = 0x00136c
+HiliteMenu = 0x0013d2
+InsertMenu = 0x0013e2
+LEStartUp = 0x00137c
+LoadOneTool = 0x00138c
+MenuStartUp = 0x0013c2
+NewHandle = 0x00139c
+NewMenu = 0x0013f7
+NoteAlert = 0x001331
+QDStartUp = 0x001411
+TaskMaster = 0x001427
+__absdi_a = 0x001dea
+__absdi_b = 0x001df2
+__ashldi3 = 0x001c08
+__ashlhi3 = 0x001913
+__ashlsi3 = 0x001a9b
+__ashrdi3 = 0x001c4e
+__ashrhi3 = 0x001932
+__ashrsi3 = 0x001ac5
 __bss_bank = 0x000000
-__bss_end = 0x00a00a
+__bss_end = 0x00a038
 __bss_lo16 = 0x00a000
 __bss_seg0_bank = 0x000000
 __bss_seg0_lo16 = 0x00a000
-__bss_seg0_size = 0x00000a
+__bss_seg0_size = 0x000038
 __bss_seg1_bank = 0x000000
 __bss_seg1_lo16 = 0x000000
 __bss_seg1_size = 0x000000
@@ -151,63 +152,66 @@ __bss_seg2_size = 0x000000
 __bss_seg3_bank = 0x000000
 __bss_seg3_lo16 = 0x000000
 __bss_seg3_size = 0x000000
-__bss_size = 0x00000a
+__bss_size = 0x000038
 __bss_start = 0x00a000
-__cmpdi2 = 0x001f25
-__divdi3 = 0x001fcb
-__divhi3 = 0x001b8a
-__divmod_setup = 0x001bbe
-__divmoddi4_stash = 0x001e0b
-__divmodsi_setup = 0x001dba
-__divsi3 = 0x001d6c
+__cmpdi2 = 0x001cf8
+__divdi3 = 0x001d9e
+__divhi3 = 0x00195d
+__divmod_setup = 0x001991
+__divmoddi4_stash = 0x001bde
+__divmodsi_setup = 0x001b8d
+__divsi3 = 0x001b3f
 __heap_end = 0x00bf00
-__heap_start = 0x00a00a
-__indirTarget = 0x00a008
-__init_array_end = 0x0025b2
-__init_array_start = 0x0025b2
-__jsl_indir = 0x001ac7
-__lshrdi3 = 0x001e58
-__lshrhi3 = 0x001b4f
-__lshrsi3 = 0x001cdd
-__moddi3 = 0x001fea
-__modhi3 = 0x001ba4
-__modsi3 = 0x001d93
-__muldi3 = 0x001ea1
-__mulhi3 = 0x001aca
-__mulsi3 = 0x001c0f
-__negdi_a = 0x002027
-__negdi_b = 0x002045
-__retdi = 0x001e28
-__rodata_end = 0x0025b2
-__rodata_start = 0x0024b3
+__heap_start = 0x00a038
+__indirTarget = 0x00a036
+__init_array_end = 0x0023f2
+__init_array_start = 0x0023f2
+__jsl_indir = 0x00189a
+__lshrdi3 = 0x001c2b
+__lshrhi3 = 0x001922
+__lshrsi3 = 0x001ab0
+__moddi3 = 0x001dbd
+__modhi3 = 0x001977
+__modsi3 = 0x001b66
+__muldi3 = 0x001c74
+__mulhi3 = 0x00189d
+__mulsi3 = 0x0019e2
+__negdi_a = 0x001dfa
+__negdi_b = 0x001e18
+__retdi = 0x001bfb
+__rodata_end = 0x0023f2
+__rodata_start = 0x002286
 __start = 0x001000
-__text_end = 0x0024b3
+__text_end = 0x002286
 __text_start = 0x001000
-__ucmpdi2 = 0x001efc
-__udivdi3 = 0x001f5c
-__udivhi3 = 0x001b72
-__udivmod_core = 0x001bf1
-__udivmoddi_core = 0x001f7e
-__udivmodsi_core = 0x001d0c
-__udivsi3 = 0x001d44
-__umoddi3 = 0x001f65
-__umodhi3 = 0x001b7e
-__umodsi3 = 0x001d58
-__umulhisi3 = 0x001ae9
-__umulhisi3_qsq = 0x0020b5
-appleMenuStr = 0x00254d
-btnOk = 0x0025ae
-editMenuStr = 0x0024c7
-fileMenuStr = 0x002520
-gChainPath = 0x0024b3
-gDpBase = 0x00a006
-gDpHandle = 0x00a002
-gUserId = 0x00a000
-line1 = 0x00256c
-line2 = 0x002577
-line3 = 0x002587
-line4 = 0x002599
-longjmp = 0x00208b
+__ucmpdi2 = 0x001ccf
+__udivdi3 = 0x001d2f
+__udivhi3 = 0x001945
+__udivmod_core = 0x0019c4
+__udivmoddi_core = 0x001d51
+__udivmodsi_core = 0x001adf
+__udivsi3 = 0x001b17
+__umoddi3 = 0x001d38
+__umodhi3 = 0x001951
+__umodsi3 = 0x001b2b
+__umulhisi3 = 0x0018bc
+__umulhisi3_qsq = 0x001e88
+appleMenuStr = 0x002320
+doAlert.alertRec = 0x0023b4
+doAlert.button = 0x002384
+doAlert.message = 0x00239c
+doAlert.okStr = 0x00237f
+editMenuStr = 0x00229a
+fileMenuStr = 0x0022f3
+gAboutMsg = 0x00233f
+gChainPath = 0x002286
+gDone = 0x00a02c
+gDpBase = 0x00a034
+gDpHandle = 0x00a030
+gEvent = 0x00a000
+gUserId = 0x00a02e
+longjmp = 0x001e5e
 main = 0x0010ba
-setjmp = 0x002063
-startdesk = 0x0016e1
+paintDesktopBackdrop = 0x001868
+setjmp = 0x001e36
+startdesk = 0x00143e

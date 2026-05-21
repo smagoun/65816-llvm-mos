@@ -9,7 +9,6 @@ static char *gStrtokSave;
 // strtok_r, growing the .o by ~70%.  The runtime's bank-0 budget
 // is tight enough that the duplicated code pushes rodata past
 // 0xC000 (IIgs IO window), corrupting string literals at runtime.
-__attribute__((noinline))
 char *strtok_r(char *str, const char *delim, char **saveptr) {
     unsigned char *s;
     if (str != (char *)0) {

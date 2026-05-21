@@ -114,6 +114,17 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
   for (MVT VT : MVT::integer_valuetypes())
     setLoadExtAction(ISD::SEXTLOAD, VT, MVT::i8, Expand);
 
+  // GlobalOpt sometimes narrows a `short` global to `i1` when it sees
+  // every assignment is 0 or 1.  Custom-lower so LowerLoad rewrites
+  // `zext/sext/anyext from i1` into a plain byte load + appropriate
+  // mask.  Both i16 and i8 result widths can appear, depending on
+  // whether the consumer wants the value as `short` or `bool`.
+  for (MVT ResVT : {MVT::i8, MVT::i16}) {
+    setLoadExtAction(ISD::ZEXTLOAD, ResVT, MVT::i1, Custom);
+    setLoadExtAction(ISD::SEXTLOAD, ResVT, MVT::i1, Custom);
+    setLoadExtAction(ISD::EXTLOAD,  ResVT, MVT::i1, Custom);
+  }
+
   // Only register i32 ext-load / trunc-store and Custom actions when
   // i32 is actually a legal type (ptr32 mode active).  Otherwise the
   // Custom-action calls intercept i16/i8 ops, and LowerTruncate's
@@ -191,6 +202,20 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::SMUL_LOHI, MVT::i16, Expand);
   setOperationAction(ISD::UMUL_LOHI, MVT::i16, Expand);
   setOperationAction(ISD::MUL,    MVT::i16, LibCall);
+
+  // i8 multiply / mulh / div / rem: SDAG narrows e.g. `x / 10` to
+  // `mulhu i8 x, -51` + shift when it proves operands fit in i8.
+  // The 65816 has no native 8-bit multiplier; route everything
+  // through the 16-bit libcalls by Promoting i8 ops to i16.
+  setOperationAction(ISD::MUL,   MVT::i8, Promote);
+  setOperationAction(ISD::MULHU, MVT::i8, Promote);
+  setOperationAction(ISD::MULHS, MVT::i8, Promote);
+  setOperationAction(ISD::SDIV,  MVT::i8, Promote);
+  setOperationAction(ISD::UDIV,  MVT::i8, Promote);
+  setOperationAction(ISD::SREM,  MVT::i8, Promote);
+  setOperationAction(ISD::UREM,  MVT::i8, Promote);
+  setOperationAction(ISD::SMUL_LOHI, MVT::i8, Expand);
+  setOperationAction(ISD::UMUL_LOHI, MVT::i8, Expand);
   // CTPOP/CTLZ/CTTZ/ROTL/ROTR — no hardware support.  Expand lets the
   // type legalizer rewrite into a sequence of basic ops.  Without
   // this, e.g. `x && !(x & (x-1))` (LLVM canonicalises to popcount==1)
@@ -904,6 +929,28 @@ SDValue W65816TargetLowering::LowerLoad(SDValue Op,
                          Ld->getAlign(),
                          Ld->getMemOperand()->getFlags());
     }
+    // i1 memory type comes from GlobalOpt narrowing `short` globals
+    // whose only assignments are 0/1.  Treat as i8 load + appropriate
+    // mask — the underlying memory is still byte-sized.
+    if (MemVT == MVT::i1) {
+      SDValue ByteLd = DAG.getExtLoad(ISD::ZEXTLOAD, DL, MVT::i16, Chain,
+                                       FoldedLo, MVT::i8,
+                                       Ld->getMemOperand());
+      SDValue Val = ByteLd;
+      if (ExtType == ISD::ZEXTLOAD || ExtType == ISD::EXTLOAD) {
+        Val = DAG.getNode(ISD::AND, DL, MVT::i16, ByteLd,
+                          DAG.getConstant(1, DL, MVT::i16));
+      } else if (ExtType == ISD::SEXTLOAD) {
+        // i1 sign-extend: bit 0 -> all bits.  AND #1 then NEG.
+        SDValue Bit = DAG.getNode(ISD::AND, DL, MVT::i16, ByteLd,
+                                  DAG.getConstant(1, DL, MVT::i16));
+        Val = DAG.getNode(ISD::SUB, DL, MVT::i16,
+                          DAG.getConstant(0, DL, MVT::i16), Bit);
+      }
+      if (Op.getValueType() == MVT::i8)
+        Val = DAG.getNode(ISD::TRUNCATE, DL, MVT::i8, Val);
+      return DAG.getMergeValues({Val, ByteLd.getValue(1)}, DL);
+    }
     return DAG.getExtLoad(ExtType, DL, Op.getValueType(), Chain, FoldedLo,
                           MemVT, Ld->getMemOperand());
   }
@@ -913,6 +960,9 @@ SDValue W65816TargetLowering::LowerLoad(SDValue Op,
     return SDValue();
 
   EVT MemVT = Ld->getMemoryVT();
+  // Widen i1 memVT to i8 (single-byte storage).  getMemIntrinsicNode
+  // asserts memvt must be supported; i1 isn't.
+  if (MemVT == MVT::i1) MemVT = MVT::i8;
   SDVTList VTs = DAG.getVTList(MVT::i16, MVT::Other);
   SDValue Ops[] = { Chain, Ptr };
   // memVT for the LD_PTR memintrinsic must match MMO's size (i8 vs
@@ -925,10 +975,14 @@ SDValue W65816TargetLowering::LowerLoad(SDValue Op,
                                            MemVT, Ld->getMemOperand());
   SDValue Val = LdNode;
   // Byte memory access: mask the high byte for zextload, leave anyext.
+  // i1 memVT was widened to i8 above; the mask path is the same.
   if (MemVT == MVT::i8) {
-    if (Ld->getExtensionType() == ISD::ZEXTLOAD)
-      Val = DAG.getNode(ISD::AND, DL, MVT::i16, Val,
-                        DAG.getConstant(0xFF, DL, MVT::i16));
+    EVT OrigMemVT = Ld->getMemoryVT();
+    SDValue MaskC = DAG.getConstant(OrigMemVT == MVT::i1 ? 1 : 0xFF,
+                                    DL, MVT::i16);
+    if (Ld->getExtensionType() == ISD::ZEXTLOAD ||
+        (OrigMemVT == MVT::i1 && Ld->getExtensionType() == ISD::EXTLOAD))
+      Val = DAG.getNode(ISD::AND, DL, MVT::i16, Val, MaskC);
     else if (Ld->getExtensionType() == ISD::SEXTLOAD)
       Val = DAG.getNode(ISD::SIGN_EXTEND_INREG, DL, MVT::i16, Val,
                         DAG.getValueType(MVT::i8));

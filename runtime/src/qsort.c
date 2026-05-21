@@ -57,7 +57,6 @@ void *bsearch(const void *key, const void *base, size_t nmemb,
 // the split, qsort's i32-pointer pressure under ptr32 produces
 // ADCEfi tied-def chains the inline-spiller can't allocate ("ran
 // out of registers" failure).
-__attribute__((noinline))
 static void qsortInner(unsigned char *base, unsigned char *cur,
                        size_t size, CmpFnT cmp) {
     while (cur > base) {

@@ -979,7 +979,18 @@ __muldi3:
 	stz	0xf4
 	stz	0xf6
 	stz	0xf8
-	; Loop 64 times on a's bits.
+	; Short-circuit when a's high half ($E4/$E6) is zero: bits 32..63
+	; of a are 0, so the 32 high iterations would add nothing.  Saves
+	; ~50% of __muldi3 cost in mulhi64Aligned (softDouble.c), which
+	; passes only u32-wide operands.  b's high half is irrelevant for
+	; this short-circuit — even if b is full-width, iters 32..63 only
+	; shift b and add zero.
+	lda	0xe4
+	ora	0xe6
+	bne	.Lmuldi_long
+	ldy	#0x20
+	bra	.Lmuldi_loop
+.Lmuldi_long:
 	ldy	#0x40
 .Lmuldi_loop:
 	; Right-shift the 64-bit `a` by 1.  $E0=lo..$E6=hi (matches the

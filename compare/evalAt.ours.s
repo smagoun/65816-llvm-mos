@@ -8,7 +8,7 @@ evalAt:                                 ; @evalAt
 	tay
 	tsc
 	sec
-	sbc	#0x2e
+	sbc	#0x32
 	tcs
 	tya
 	pha
@@ -24,12 +24,11 @@ evalAt:                                 ; @evalAt
 	sta	0x3, s
 	pla
 	stx	0xc0
-	sta	0x1b, s
+	sta	0x19, s
 	clc
 	adc	#0x2
 	sta	0x1f, s
 	lda	0xc0
-	sta	0x21, s
 	adc	#0x0
 	sta	0x21, s
 	lda	0x1f, s
@@ -38,43 +37,36 @@ evalAt:                                 ; @evalAt
 	sta	0xe2
 	ldy	#0x0
 	lda	[0xe0], y
-	sta	0x1f, s
-	pha
+	sta	0x1d, s
 	lda	0xc0
-	sta	0x2f, s
-	pla
-	lda	0x1b, s
+	sta	0x31, s
+	lda	0x19, s
 	sta	0xe0
-	lda	0x2d, s
+	lda	0x31, s
 	sta	0xe2
 	lda	[0xe0], y
 	sta	0x21, s
-	lda	0x32, s
+	lda	0x36, s
 	sta	0xb, s
 	lda	#0x0
 	sta	0xc4
 	sta	0xc6
 	lda	0x21, s
 	sta	0xe0
-	lda	0x1f, s
+	lda	0x1d, s
 	sta	0xe2
 	lda	[0xe0], y
-	and	#0xff
-	sta	0x1d, s
+	sta	0x1b, s
 	sep	#0x20
 	clc
 	adc	#0xd0
 	rep	#0x20
 	and	#0xff
 	cmp	#0xa
-	pha
 	lda	0xc4
 	sta	0xc8
-	pla
-	pha
 	lda	0xc6
 	sta	0xca
-	pla
 	bcc	.LBB0_1
 ; %bb.15:                               ; %entry
 	brl	.LBB0_4
@@ -83,46 +75,43 @@ evalAt:                                 ; @evalAt
 	inc a
 	sta	0x21, s
 	bne	.Ltmp0
-	lda	0x1f, s
+	lda	0x1d, s
 	inc a
-	sta	0x1f, s
+	sta	0x1d, s
 .Ltmp0:
 	lda	#0x0
 	sta	0x15, s
 	sta	0x13, s
 	sta	0x11, s
 	sta	0xf, s
-	lda	0x1f, s
+	lda	0x1d, s
 	sta	0x17, s
 .LBB0_2:                                ; %while.body
                                         ; =>This Inner Loop Header: Depth=1
-	sta	0x1f, s
-	lda	0x1b, s
+	sta	0x1d, s
+	lda	0x19, s
 	tax
-	pha
 	lda	0xc0
-	sta	0x2d, s
-	pla
+	sta	0x2f, s
 	txa
 	sta	0xe0
-	lda	0x2b, s
+	lda	0x2f, s
 	sta	0xe2
 	lda	0x21, s
 	ldy	#0x0
 	sta	[0xe0], y
-	lda	0x1b, s
+	lda	0x19, s
 	clc
 	adc	#0x2
 	sta	0xd, s
 	lda	0xc0
-	sta	0x19, s
 	adc	#0x0
-	sta	0x19, s
+	sta	0x1f, s
 	lda	0xd, s
 	sta	0xe0
-	lda	0x19, s
-	sta	0xe2
 	lda	0x1f, s
+	sta	0xe2
+	lda	0x1d, s
 	sta	[0xe0], y
 	pea	0x4024
 	lda	#0x0
@@ -137,30 +126,27 @@ evalAt:                                 ; @evalAt
 	tax
 	lda	0x21, s
 	jsl	__muldf3
-	sta	0xe0
+	sta	0x2b, s
 	tsc
 	clc
 	adc	#0xc
 	tcs
-	lda	0xe0
-	sta	0x19, s
 	txa
 	sta	0x15, s
 	tya
 	sta	0x13, s
 	lda	0xf0
 	sta	0x11, s
-	lda	0x1d, s
+	lda	0x1b, s
 	sep	#0x20
 	clc
 	adc	#0xd0
 	rep	#0x20
 	and	#0xff
-	sta	0x1d, s
+	sta	0x1b, s
 	ldx	#0x0
-	lda	0x1d, s
 	jsl	__floatunsidf
-	sta	0x1d, s
+	sta	0x1b, s
 	txa
 	sta	0xf, s
 	tya
@@ -171,7 +157,7 @@ evalAt:                                 ; @evalAt
 	lda	0x13, s
 	tax
 	phx
-	lda	0x23, s
+	lda	0x21, s
 	pha
 	lda	0x19, s
 	pha
@@ -179,15 +165,13 @@ evalAt:                                 ; @evalAt
 	pha
 	lda	0x21, s
 	tax
-	lda	0x25, s
+	lda	0x2b, s
 	jsl	__adddf3
-	sta	0xe0
+	sta	0x21, s
 	tsc
 	clc
 	adc	#0xc
 	tcs
-	lda	0xe0
-	sta	0x15, s
 	txa
 	sta	0x13, s
 	tya
@@ -203,7 +187,7 @@ evalAt:                                 ; @evalAt
 	sta	0x21, s
 	txa
 	lda	0xd0
-	sta	0x1d, s
+	sta	0x1f, s
 	lda	0x17, s
 	adc	#0x0
 	sta	0x17, s
@@ -215,14 +199,13 @@ evalAt:                                 ; @evalAt
 	sta	0xc4
 	lda	0x13, s
 	sta	0xc6
-	lda	0x1d, s
-	sta	0xe0
 	lda	0x1f, s
+	sta	0xe0
+	lda	0x1d, s
 	sta	0xe2
 	ldy	#0x0
 	lda	[0xe0], y
-	and	#0xff
-	sta	0x1d, s
+	sta	0x1b, s
 	sep	#0x20
 	clc
 	adc	#0xd0
@@ -241,17 +224,17 @@ evalAt:                                 ; @evalAt
 	sta	0x21, s
 	lda	0x17, s
 	adc	#0xffff
-	sta	0x1f, s
+	sta	0x1d, s
 .LBB0_4:                                ; %while.cond7.preheader
 	lda	0xb, s
 	eor	#0x8000
 	sta	0xb, s
-	lda	0x1d, s
+	lda	0x1b, s
 	brl	.LBB0_5
 .LBB0_11:                               ; %if.then33
                                         ;   in Loop: Header=BB0_5 Depth=1
 	lda	0xc6
-	sta	0x1d, s
+	sta	0x1b, s
 	lda	0xc4
 	sta	0x15, s
 	lda	0xca
@@ -260,7 +243,7 @@ evalAt:                                 ; @evalAt
 	sta	0x11, s
 	lda	0x17, s
 	pha
-	lda	0x1b, s
+	lda	0x1f, s
 	pha
 	lda	0x23, s
 	pha
@@ -270,28 +253,26 @@ evalAt:                                 ; @evalAt
 	pha
 	lda	0x1b, s
 	pha
-	lda	0x29, s
+	lda	0x27, s
 	tax
 	lda	0x21, s
 	jsl	__muldf3
 .LBB0_12:                               ; %cleanup
                                         ;   in Loop: Header=BB0_5 Depth=1
-	sta	0xe0
+	sta	0x2d, s
 	tsc
 	clc
 	adc	#0xc
 	tcs
-	lda	0xe0
-	sta	0x21, s
 	txa
 	sta	0x1f, s
 	tya
 	sta	0x1d, s
 	lda	0xf0
-	sta	0x19, s
+	sta	0x1b, s
 	lda	0x1d, s
 	sta	0xc8
-	lda	0x19, s
+	lda	0x1b, s
 	sta	0xca
 	lda	0x21, s
 	sta	0xc4
@@ -299,12 +280,11 @@ evalAt:                                 ; @evalAt
 	sta	0xc6
 .LBB0_13:                               ; %cleanup
                                         ;   in Loop: Header=BB0_5 Depth=1
-	lda	0x1b, s
+	lda	0x19, s
 	clc
 	adc	#0x2
 	sta	0x1f, s
 	lda	0xc0
-	sta	0x21, s
 	adc	#0x0
 	sta	0x21, s
 	lda	0x1f, s
@@ -313,13 +293,11 @@ evalAt:                                 ; @evalAt
 	sta	0xe2
 	ldy	#0x0
 	lda	[0xe0], y
-	sta	0x1f, s
-	lda	0x1b, s
+	sta	0x1d, s
+	lda	0x19, s
 	tax
-	pha
 	lda	0xc0
-	sta	0x25, s
-	pla
+	sta	0x23, s
 	txa
 	sta	0xe0
 	lda	0x23, s
@@ -327,26 +305,24 @@ evalAt:                                 ; @evalAt
 	lda	[0xe0], y
 	sta	0x21, s
 	sta	0xe0
-	lda	0x1f, s
+	lda	0x1d, s
 	sta	0xe2
 	lda	[0xe0], y
-	and	#0xff
 .LBB0_5:                                ; %while.cond7
                                         ; =>This Inner Loop Header: Depth=1
-	sta	0x1d, s
+	sta	0x1b, s
 	sep	#0x20
 	clc
 	adc	#0xd6
 	rep	#0x20
 	and	#0xff
-	sta	0x19, s
-	lda	0x19, s
+	sta	0x1f, s
 	pha
 	lda	#0x2b
 	jsl	__lshrhi3
 	ply
 	sta	0x17, s
-	lda	0x19, s
+	lda	0x1f, s
 	cmp	#0x6
 	bcc	.LBB0_6
 ; %bb.17:                               ; %while.cond7
@@ -357,23 +333,53 @@ evalAt:                                 ; @evalAt
 	and	#0x1
 	sta	0x17, s
 	lda	#0x0
-	sta	0x29, s
+	sta	0x2d, s
 	lda	0x17, s
-	ora	0x29, s
+	ora	0x2d, s
 	bne	.LBB0_7
 ; %bb.18:                               ; %while.cond7
 	brl	.LBB0_14
 .LBB0_7:                                ; %switch.lookup
                                         ;   in Loop: Header=BB0_5 Depth=1
-	lda	0x19, s
+	lda	#0x0
 	asl a
-	tax
-	lda	.Lswitch.table.evalAt, x
-	sta	0x19, s
-	eor	#0x8000
+	sta	0x17, s
+	lda	0x1f, s
+	asl a
+	lda	#0x0
+	rol a
+	sta	0x2b, s
+	lda	0x17, s
+	ora	0x2b, s
+	sta	0x17, s
+	lda	0x1f, s
+	asl a
+	sta	0x1f, s
+	lda	#.Lswitch.table.evalAt
+	sta	0x29, s
+	lda	0x1f, s
+	clc
+	adc	0x29, s
+	sta	0x1f, s
+	lda	0xbe
 	sta	0x27, s
+	lda	0x17, s
+	adc	0x27, s
+	sta	0x17, s
+	lda	0x1f, s
+	sta	0xe0
+	lda	0x17, s
+	sta	0xe2
+	ldy	#0x0
+	lda	[0xe0], y
+	sta	0x1f, s
+	tax
+	eor	#0x8000
+	sta	0x1f, s
+	txa
+	sta	0x17, s
 	lda	0xb, s
-	cmp	0x27, s
+	cmp	0x1f, s
 	bcc	.LBB0_8
 ; %bb.19:                               ; %switch.lookup
 	brl	.LBB0_14
@@ -383,16 +389,14 @@ evalAt:                                 ; @evalAt
 	inc a
 	sta	0x21, s
 	bne	.Ltmp1
-	lda	0x1f, s
+	lda	0x1d, s
 	inc a
-	sta	0x1f, s
+	sta	0x1d, s
 .Ltmp1:
-	lda	0x1b, s
+	lda	0x19, s
 	tax
-	pha
 	lda	0xc0
-	sta	0x27, s
-	pla
+	sta	0x25, s
 	txa
 	sta	0xe0
 	lda	0x25, s
@@ -400,41 +404,39 @@ evalAt:                                 ; @evalAt
 	lda	0x21, s
 	ldy	#0x0
 	sta	[0xe0], y
-	lda	0x1b, s
+	lda	0x19, s
 	sta	0xd0
 	clc
 	adc	#0x2
-	sta	0x17, s
+	sta	0x1f, s
 	lda	0xd0
 	sta	0x21, s
 	lda	0xc0
 	adc	#0x0
 	sta	0x15, s
-	lda	0x17, s
+	lda	0x1f, s
 	sta	0xe0
 	lda	0x15, s
 	sta	0xe2
-	lda	0x1f, s
+	lda	0x1d, s
 	sta	[0xe0], y
-	lda	0x19, s
+	lda	0x17, s
 	pha
 	ldx	0xc0
 	lda	0x23, s
 	jsl	evalAt
-	sta	0xe0
+	sta	0x23, s
 	tsc
 	clc
 	adc	#0x2
 	tcs
-	lda	0xe0
-	sta	0x21, s
 	txa
 	sta	0x1f, s
 	tya
-	sta	0x19, s
+	sta	0x1d, s
 	lda	0xf0
 	sta	0x17, s
-	lda	0x1d, s
+	lda	0x1b, s
 	and	#0xff
 	cmp	#0x2a
 	bne	.LBB0_9
@@ -451,7 +453,7 @@ evalAt:                                 ; @evalAt
 .LBB0_10:                               ; %if.then29
                                         ;   in Loop: Header=BB0_5 Depth=1
 	lda	0xc6
-	sta	0x1d, s
+	sta	0x1b, s
 	lda	0xc4
 	sta	0x15, s
 	lda	0xca
@@ -460,7 +462,7 @@ evalAt:                                 ; @evalAt
 	sta	0x11, s
 	lda	0x17, s
 	pha
-	lda	0x1b, s
+	lda	0x1f, s
 	pha
 	lda	0x23, s
 	pha
@@ -470,7 +472,7 @@ evalAt:                                 ; @evalAt
 	pha
 	lda	0x1b, s
 	pha
-	lda	0x29, s
+	lda	0x27, s
 	tax
 	lda	0x21, s
 	jsl	__adddf3
@@ -506,7 +508,7 @@ evalAt:                                 ; @evalAt
 	sta	0xe0
 	tsc
 	clc
-	adc	#0x2e
+	adc	#0x32
 	tcs
 	lda	0xe0
 	rtl

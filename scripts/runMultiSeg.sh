@@ -11,7 +11,8 @@ source "$(dirname "$0")/common.sh"
 
 MANIFEST="$1"
 shift
-SECS=3
+CHECK_FRAME=${MAME_CHECK_FRAME:-300}
+SECS=${MAME_SECS:-6}
 
 # Build address list as Lua table entries, mirroring runInMame.sh.
 LUA_CHECKS=""
@@ -97,7 +98,7 @@ $LOAD_LUA
         cpu.state["S"].value  = 0x01FF
         print('MAME-READY pc=0x' .. string.format('%06x', $ENTRY_BASE + $ENTRY_OFF))
     end
-    if frame == 60 then
+    if frame == $CHECK_FRAME then
         local cpu = manager.machine.devices[":maincpu"]
         local mem = cpu.spaces["program"]
 $LUA_CHECKS

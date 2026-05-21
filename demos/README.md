@@ -67,28 +67,27 @@ event loop until the close box / Q key / 1000-iteration watchdog
 fires.  Both 6.0.2 (`sys602.po`) and 6.0.4 (`6.0.4 - System.Disk.po`)
 launch it cleanly; fTitle works on both.
 
-### `orcaFrameLike.c`
+### `frame.c`
 
-Port of ORCA-C's `Frame.cc` sample (`tools/orca-c/C.Samples/
-Desktop.Samples/Frame.cc`).  Builds a standard Apple+File+Edit
-menu bar (`NewMenu` + `InsertMenu` + `FixAppleMenu` + `DrawMenuBar`)
-and dispatches `wInMenuBar` / `wInSpecial` events from `TaskMaster`.
-File→Quit exits.  Skips the original's Dialog Manager About box.
+Full port of ORCA-C's `Frame.cc` sample.  Builds the
+Apple+File+Edit menu bar via the real ROM Menu Manager
+(`NewMenu` / `InsertMenu` / `FixAppleMenu` / `FixMenuBar` /
+`DrawMenuBar`) and renders the original "About Frame" dialog
+(white-filled framed rect with the 1989 Byte Works copyright
+text and an OK button).
 
-### `orcaMiniCadLike.c`
+### `minicad.c`
 
-Port of ORCA-C's `MiniCAD.cc` (`Desktop.Samples/MiniCAD.cc`).  Slim
-port — opens a Window Manager content window but omits the line-
-drawing primitives because adding them pushes past the Loader's
-cRELOC threshold.  Demonstrates the NewWindow path under
-`startdesk`.
+Full port of ORCA-C's `MiniCAD.cc` sample.  Apple+File+Edit+
+Options menu bar + a windowed canvas with three seeded line-art
+patterns (curve-stitching, sunburst, Star of David).
 
-### `orcaReversiLike.c`
+### `reversi.c`
 
-Port of ORCA-C's `Reversi.cc` (`Desktop.Samples/Reversi.cc`).
-Menu-bar app — the ~1600 line game logic is omitted; the demo
-shows the desktop scaffolding (menu + TaskMaster) the original
-sits on top of.
+Full Othello game ported from ORCA-C's `Reversi.cc`.  100-byte
+sentinel-bordered board, 8-direction capture detection, 1-ply
+AI with corner/edge weighting, QD-rendered board with black/white
+pieces.
 
 ### `qdProbe.c`
 

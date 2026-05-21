@@ -281,7 +281,11 @@ bool W65816PromoteFiToImg::runOnMachineFunction(MachineFunction &MF) {
           Name == "__modsi3" || Name == "__ashlhi3" ||
           Name == "__lshrhi3" || Name == "__ashrhi3" ||
           Name == "__ashlsi3" || Name == "__lshrsi3" ||
-          Name == "__ashrsi3")
+          Name == "__ashrsi3" ||
+          // 64-bit helpers: use $E0..$EE only, no IMG0..7 touch.
+          Name == "__ashldi3" || Name == "__lshrdi3" ||
+          Name == "__ashrdi3" || Name == "__cmpdi2" ||
+          Name == "__ucmpdi2")
         return true;
       return false;
     }

@@ -942,6 +942,17 @@ def : Pat<(i16 (zextloadi8 (W65816Wrapper tglobaladdr:$g))),
 def : Pat<(i16 (zextloadi8 (W65816Wrapper texternalsym:$s))),
           (ANDi16imm (LDAabs texternalsym:$s), 0xFF)>;
 
+// i1-result loads from globals: GlobalOpt narrows `static short` to
+// i1 when it sees every assignment is 0 or 1.  zextloadi1 and
+// extloadi1 land on us as i16-result loads with `s8`/i1 memory type;
+// emit them as a normal byte load + mask (zext) or bare load (ext).
+def : Pat<(i16 (zextloadi1 (W65816Wrapper tglobaladdr:$g))),
+          (ANDi16imm (LDAabs tglobaladdr:$g), 0xFF)>;
+def : Pat<(i16 (extloadi1 (W65816Wrapper tglobaladdr:$g))),
+          (LDAabs tglobaladdr:$g)>;
+def : Pat<(i16 (sextloadi1 (W65816Wrapper tglobaladdr:$g))),
+          (ANDi16imm (LDAabs tglobaladdr:$g), 1)>;
+
 // CMP / branches.  CMP sets the flags via the W65816cmp SDNode (glue
 // out); the W65816brcc node consumes the glue and dispatches to the
 // right Bxx instruction by condition code.

@@ -798,7 +798,10 @@ typedef unsigned long clock_t;
 // DP scratch ($E0..$E7), then memcpy out.  We can't use "=g"
 // constraints (W65816 backend rejects memory operands in inline
 // asm), so the data path runs through known DP addresses.
-__attribute__((noinline))
+//
+// "memory" clobber on the asm tells the scheduler we touch arbitrary
+// memory, so it can't reorder the asm against the volatile DP reads
+// below.  That permits inlining without losing the read ordering.
 static void readTimeHex(unsigned char buf[8]) {
     __asm__ volatile (
         "pea 0\n"
@@ -1070,25 +1073,6 @@ extern int vsnprintf(char *buf, size_t n, const char *fmt, va_list ap);
 int vfprintf(FILE *stream, const char *fmt, va_list ap);
 size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream);
 
-// Opaque pos-update helper.  The vfprintf body's `stream->pos +=
-// written` got DSE'd under p:32:16 + size_t=unsigned long when called
-// after a format-spec vsnprintf call.  Routing through an explicit
-// noinline helper forces the compiler to emit the memory store.
-volatile unsigned long g_advProbeStream;
-volatile unsigned long g_advProbeWritten;
-volatile unsigned int  g_advProbeCalls;
-volatile unsigned long g_advProbePostPos;
-__attribute__((noinline))
-void __mfsAdvancePos(FILE *stream, size_t written) {
-    g_advProbeCalls++;
-    g_advProbeStream = (unsigned long)stream;
-    g_advProbeWritten = written;
-    stream->pos = stream->pos + written;
-    if (stream->pos > stream->size) stream->size = stream->pos;
-    g_advProbePostPos = stream->pos;
-}
-
-__attribute__((noinline))
 int fprintf(FILE *stream, const char *fmt, ...) {
     va_list ap;
     __builtin_va_start(ap, fmt);
@@ -1097,7 +1081,6 @@ int fprintf(FILE *stream, const char *fmt, ...) {
     return r;
 }
 
-__attribute__((noinline))
 int vfprintf(FILE *stream, const char *fmt, va_list ap) {
     if (!stream) return -1;
     if (stream->kind == FILE_KIND_STDOUT || stream->kind == FILE_KIND_STDERR)
@@ -1124,19 +1107,11 @@ int vfprintf(FILE *stream, const char *fmt, va_list ap) {
         size_t remain = (stream->cap > stream->pos)
                             ? stream->cap - stream->pos : 0;
         if (remain == 0) { stream->err = 1; return -1; }
-        // Stash the FILE* low+high halves in volatile stack locals so
-        // the compiler is forced to reload after vsnprintf.  Without
-        // this, the compiler keeps stream's hi half in IMG0 ($D0) for
-        // the entire function; vsnprintf uses $D0 as scratch, so when
-        // we read stream->* after vsnprintf returns the hi is garbage
-        // and writes go to the wrong bank.  Caught by hex dumper test.
-        volatile unsigned int streamLo = (unsigned int)(unsigned long)stream;
-        volatile unsigned int streamHi = (unsigned int)((unsigned long)stream >> 16);
         int n = vsnprintf(stream->buf + stream->pos, remain, fmt, ap);
-        FILE *vs = (FILE *)((unsigned long)streamLo | ((unsigned long)streamHi << 16));
-        if (n < 0) { vs->err = 1; return -1; }
+        if (n < 0) { stream->err = 1; return -1; }
         size_t written = ((size_t)n < remain) ? (size_t)n : remain - 1;
-        __mfsAdvancePos(vs, written);
+        stream->pos += written;
+        if (stream->pos > stream->size) stream->size = stream->pos;
         return n;
     }
     return -1;
@@ -1219,7 +1194,6 @@ int   system(const char *cmd)  { (void)cmd;  return 0;          }
 // Returns NULL if no registration matches `path` (or the requested
 // mode isn't compatible with the registration's writable flag).
 
-__attribute__((noinline))
 static void initFileMem(FILE *f, const MfsEntry *reg, int wantWrite) {
     f->kind = FILE_KIND_MEM;
     f->writable = (u8)(wantWrite ? 1 : 0);
@@ -1230,15 +1204,7 @@ static void initFileMem(FILE *f, const MfsEntry *reg, int wantWrite) {
     f->cap = reg->cap;
     f->pos = 0;
     f->unget = -1;
-    // Workaround: write path via byte-by-byte memcpy to dodge a ptr32
-    // SDAG combiner bug where the i32 ptr-store of `f->path = reg->path`
-    // (struct offset 22) ends up writing to the previously-computed
-    // `f->pos` address (offset 16), corrupting pos.
-    {
-        const unsigned char *src = (const unsigned char *)&reg->path;
-        unsigned char *dst = (unsigned char *)&f->path;
-        dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
-    }
+    f->path = reg->path;
 }
 
 // Scratch GSString for fopen's gsosOpen call.  Single static buffer is

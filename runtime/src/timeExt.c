@@ -164,7 +164,6 @@ static const char *const __monLong[12] = {
 // (__udivhi3 + __umodhi3) is slower than one __udivhi3 + multiply but
 // is the only spelling that avoids the negation bug at this width.
 // Calendar values stay under 65535 so u16 suffices.
-__attribute__((noinline))
 static char *fmtN(char *p, unsigned long v, int n) {
     unsigned int v16 = (unsigned int)v;
     p += n;
@@ -220,7 +219,6 @@ char *ctime(const time_t *t) {
 //   %Y %m %d %H %M %S %j %w %a %A %b %h %B %p %%
 // Composite specs (expanded by main loop via strftimeComposite):
 //   %D %F %R %T %r %x %X %c
-__attribute__((noinline))
 static int strftimeOne(char dst[8], char spec, const struct tm *tm,
                        const char **strOut) {
     *strOut = 0;

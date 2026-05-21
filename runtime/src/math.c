@@ -708,12 +708,6 @@ float  expm1f(float x) { return (float)expm1((double)x); }
 // to avoid overflow — for |x|, |y| < ~1e150 the naive form is fine,
 // past that you'd want the standard scale-by-max trick.
 
-// hypot — naive sqrt(x*x + y*y). NO `volatile` on the temps —
-// clang's codegen for volatile-double locals on this target generates
-// stack-relative loads/stores that crash under the GS/OS Loader (the
-// chain executes correctly under runInMame but not via Finder). The
-// volatile-free version works in both contexts.
-__attribute__((noinline))
 double hypot(double x, double y) {
     double xx = x * x;
     double yy = y * y;
@@ -734,8 +728,6 @@ float hypotf(float x, float y) {
 // Implemented WITHOUT calling pow because clang treats pow as a
 // known builtin and either inlines it (with bad fold of pow(x,1/3))
 // or DCEs the call entirely (cbrt body collapses to "return 0").
-// This implementation has no pow dependency and is immune.
-__attribute__((noinline))
 double cbrt(double x) {
     if (x == 0.0) return x;
     int neg = (int)(dToBits(x) >> 63) & 1;

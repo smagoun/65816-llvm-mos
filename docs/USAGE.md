@@ -469,15 +469,37 @@ clang --target=w65816 -O2 -mllvm -print-after=w65816-isel \
 
 ## Cycle-count benchmarks
 
-Eight microbenchmarks live under [`benchmarks/`](../benchmarks/).
-Each runs N iterations of the bench function and reports a
-per-call cycle count via MAME's `emu.time()`:
+Eleven microbenchmarks live under [`benchmarks/`](../benchmarks/) —
+eight integer/string benches plus three soft-double FP benches
+(`dadd`, `dmul`, `ddiv`).  Each runs N iterations of the bench
+function and reports per-iter cycles via MAME's HBL counter:
 
 ```bash
-bash scripts/benchCyclesPrecise.sh
+bash scripts/benchCycles.sh
 ```
 
-Output:
+Output (2026-05-20):
+
+```
+| Benchmark | Per-iteration cycles |
+|-----------|---------------------:|
+| bsearch | 127 cyc/iter (100 iters) |
+| crc32 | <65 (under timer resolution) |
+| dadd | 1157 cyc/iter (10 iters) |
+| ddiv | 1261 cyc/iter (10 iters) |
+| dmul | 1033 cyc/iter (10 iters) |
+| dotProduct | 144 cyc/iter (100 iters) |
+| fib | 97 cyc/iter (100 iters) |
+| memcmp | 113 cyc/iter (100 iters) |
+| popcount | 93 cyc/iter (100 iters) |
+| strcpy | 91 cyc/iter (100 iters) |
+| sumOfSquares | 126 cyc/iter (100 iters) |
+```
+
+The legacy `scripts/benchCyclesPrecise.sh` (per-call cycle count
+via `emu.time()`) is still available but slower to run.
+
+Output (legacy `benchCyclesPrecise.sh`):
 
 ```
 | Benchmark | Per-call cycles (clang) |

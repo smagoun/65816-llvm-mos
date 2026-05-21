@@ -45,19 +45,32 @@ int main(void) {
     *(volatile unsigned char *)0x80 = 0xA1;
     unsigned short userId = MMStartUp();
 
+    // QD needs $200 bytes (own DP + cursor mgr at +$100), EM at +$200.
+    // masterSCB = $90 (640 mode, color burst OFF) avoids the NTSC chroma
+    // simulator turning the WM's dithered desktop pattern into red/green
+    // noise.  See runtime/src/desktop.c for the full layout.
     void *dpH = NewHandle(0x400UL, userId, 0xC015, (void *)0);
     unsigned short dp = blockAddrLo(dpH);
     *(volatile unsigned char *)0x81 = 0xA2;
 
-    QDStartUp(dp, 0x80, 640, userId);
+    QDStartUp(dp, 0x90, 640, userId);
     *(volatile unsigned char *)0x82 = 0xA3;
+    // Match runtime/src/desktop.c's palette setup so the WM's dithered
+    // desktop fill renders as a clean B/W stipple instead of chroma.
+    for (unsigned short p = 0; p < 16; p++) {
+        volatile unsigned short *pal =
+            (volatile unsigned short *)(0xE19E00UL + (unsigned long)p * 32UL);
+        for (unsigned short k = 0; k < 16; k++) {
+            pal[k] = (k & 1) ? 0x0FFF : 0x0000;
+        }
+    }
     // SHR row 1 marker: 'After QDStartUp'
     {
         volatile unsigned char *shr = (volatile unsigned char *)(0xE12000UL + 160);
         for (unsigned short i = 0; i < 160; i++) shr[i] = 0x55;
     }
 
-    EMStartUp((unsigned short)(dp + 0x100), 20, 0, 0, 639, 199, userId);
+    EMStartUp((unsigned short)(dp + 0x200), 20, 0, 0, 639, 199, userId);
     *(volatile unsigned char *)0x83 = 0xA4;
 
     SchStartUp();
@@ -75,10 +88,9 @@ int main(void) {
     RefreshDesktop((void *)0);
     *(volatile unsigned char *)0x87 = 0xA8;
 
-    // Spin to let the WM emit any deferred paint.
-    for (unsigned long i = 0; i < 200000UL; i++) {
-        __asm__ volatile ("nop");
-    }
+    // Spin to let the WM emit any deferred paint AND give snapshot
+    // tools time to capture the post-paint state.
+    for (volatile unsigned long s = 0; s < 300000UL; s++) { }
 
     *(volatile unsigned char *)0x86 = 0xA7;
     *(volatile unsigned char *)0x70 = 0x99;

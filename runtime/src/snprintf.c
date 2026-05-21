@@ -18,25 +18,9 @@
 // the buffer been unbounded (C99 vsnprintf semantics), not just the
 // number actually written.  This lets callers detect truncation.
 //
-// **Sink state lives in file-static globals** instead of an explicit
-// struct passed by pointer.  This was originally a workaround for two
-// W65816 backend bugs (since fixed):
-//   (1) The address of a stack-resident struct used to be computed
-//       wrong (&s came out as SP+5 = address of s.end instead of SP+3).
-//   (2) Functions taking fmt as arg1 (stack) didn't initialize the
-//       fmt local before the loop body — first char came from the
-//       arg slot but the loop's fmt++ ran on uninitialized memory.
-// The struct-sink form now compiles correctly, but switching back to it
-// would shift every TU's branch distances; left as-is for stability.
-// Single-threaded use only, but that matches the rest of this runtime.
-//
-// Reverse-emit pattern (used by emitUDec / emitULong / emitHex): the
-// natural countdown forms (`while (i > 0) emit(buf[--i])`,
-// `while (i > 0) { i--; emit(buf[i]); }`,
-// `for (j = i - 1; j >= 0; j--) emit(buf[j])`) all lower to a
-// do-while whose `dec a; bpl` exit condition runs the loop one
-// extra time on this backend, leaking a `buf[-1]` read.  Use the
-// forward count + index-arithmetic form instead.
+// Sink state lives in file-static globals (gCur/gEnd/gTotal) rather
+// than a per-call context.  Single-threaded use only, but that matches
+// the rest of this runtime.
 
 typedef unsigned long size_t;
 typedef __builtin_va_list  va_list;
@@ -50,7 +34,6 @@ static char   *gEnd;
 static size_t  gTotal;
 
 
-__attribute__((noinline))
 static void emit(char c) {
     if (gCur < gEnd) {
         *gCur++ = c;
@@ -59,7 +42,6 @@ static void emit(char c) {
 }
 
 
-__attribute__((noinline))
 static void emitStr(const char *p) {
     if (!p) {
         p = "(null)";
@@ -70,7 +52,6 @@ static void emitStr(const char *p) {
 }
 
 
-__attribute__((noinline))
 static void emitUDec(unsigned int n) {
     char buf[6];
     int  i = 0;
@@ -82,15 +63,10 @@ static void emitUDec(unsigned int n) {
         buf[i++] = '0' + (n % 10);
         n /= 10;
     }
-    // Reverse-emit; see file header for the forward-index rationale.
-    int top = i;
-    for (int j = 0; j < top; j++) {
-        emit(buf[top - 1 - j]);
-    }
+    while (i > 0) emit(buf[--i]);
 }
 
 
-__attribute__((noinline))
 static void emitDec(int n) {
     // -n on INT_MIN is signed-overflow UB; negate as unsigned.
     if (n < 0) {
@@ -102,7 +78,6 @@ static void emitDec(int n) {
 }
 
 
-__attribute__((noinline))
 static void emitULong(unsigned long n) {
     char buf[11];
     int  i = 0;
@@ -114,15 +89,10 @@ static void emitULong(unsigned long n) {
         buf[i++] = '0' + (n % 10);
         n /= 10;
     }
-    // Reverse-emit; see file header for the forward-index rationale.
-    int top = i;
-    for (int j = 0; j < top; j++) {
-        emit(buf[top - 1 - j]);
-    }
+    while (i > 0) emit(buf[--i]);
 }
 
 
-__attribute__((noinline))
 static void emitSignedLong(long n) {
     // See emitDec: avoid the signed-overflow UB on LONG_MIN.
     if (n < 0) {
@@ -134,7 +104,6 @@ static void emitSignedLong(long n) {
 }
 
 
-__attribute__((noinline))
 static void emitHex(unsigned int n, int width) {
     static const char digits[] = "0123456789abcdef";
     // unsigned int is 16-bit on this target -> at most 4 hex digits.
@@ -153,15 +122,10 @@ static void emitHex(unsigned int n, int width) {
     while (i < width) {
         buf[i++] = '0';
     }
-    // Reverse-emit; see file header for the forward-index rationale.
-    int top = i;
-    for (int j = 0; j < top; j++) {
-        emit(buf[top - 1 - j]);
-    }
+    while (i > 0) emit(buf[--i]);
 }
 
 
-__attribute__((noinline))
 static void emitDouble(double v, int prec, char spec) {
     // For %g / %G, "precision" is total significant digits.  Real glibc
     // would compute exponent and choose between %e and %f styles, but

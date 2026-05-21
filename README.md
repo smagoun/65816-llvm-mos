@@ -71,18 +71,20 @@ docs/            this directory — INSTALL.md, USAGE.md, design notes
 
 ## Status
 
-Stable enough to build real programs. Current quality vs commercial
-Calypsi 5.16 (lower is better):
+Stable enough to build real programs.  Static instruction-count
+ratio against commercial Calypsi 5.16 (lower is better):
 
-| Benchmark | Our cyc/call | Calypsi cyc/call (approx) |
-|---|---|---|
-| sumOfSquares(50) | 16709 | ~16000 |
-| popcount(0x12345678) | 2864 | ~2500 |
-| memcmp(eq, 5) | 989 | ~700 |
-| bsearch(arr, 8, 5) | 767 | ~600 |
+| Benchmark | Ours (inst) | Calypsi (inst) | Ratio |
+|---|---:|---:|---:|
+| sumSquares | 26 | 31 | **0.84×** ✓ |
+| evalAt    | 472 | 254 | 1.86× |
+| mul16to32 | 1   | 4   | **0.25×** ✓ |
 
-Static-size for the canonical `sumSquares` benchmark: 37 inst (ours)
-vs 31 inst (Calypsi) — **1.19×**.
+Per-iteration cycle measurements (via MAME's HBL counter, 2026-05-20):
+bsearch 127, dotProduct 144, fib 97, memcmp 113, popcount 93,
+strcpy 91, sumOfSquares 126 (cyc/iter at 100 iters);
+dadd 1157, ddiv 1261, dmul 1033 (cyc/iter at 10 iters — FP calls
+are ~1000+ cyc each).
 
 See [STATUS.md](STATUS.md) for full language and runtime feature
 coverage, and [LLVM_65816_DESIGN.md](LLVM_65816_DESIGN.md) for

@@ -22,7 +22,8 @@ source "$(dirname "$0")/common.sh"
 
 BIN="$1"
 shift
-SECS=3
+CHECK_FRAME=${MAME_CHECK_FRAME:-300}
+SECS=${MAME_SECS:-6}
 
 # 23-byte stub bytes (see runtime/src/iigsGsosStub.s for source).
 # Hand-assembled to avoid relying on llvm-mc tracking M-flag state.
@@ -96,7 +97,7 @@ $STUB_LUA
         cpu.state["S"].value  = 0x01FF
         print("MAME-LOADED bytes=" .. #data .. " stub=$((${#STUB_BYTES}/2))")
     end
-    if frame == 60 then
+    if frame == $CHECK_FRAME then
         local cpu = manager.machine.devices[":maincpu"]
         local mem = cpu.spaces["program"]
 $LUA_CHECKS

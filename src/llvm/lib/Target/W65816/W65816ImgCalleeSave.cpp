@@ -110,21 +110,32 @@ static int classifyImgReg(unsigned Reg) {
   return -1;
 }
 
+// Classification of a DP-addressed instruction's relation to a DP slot.
+enum class DpAccess {
+  None,        // not a DP-imm instruction we care about
+  Read,        // only reads the DP slot (e.g., LDA $C0)
+  Write,       // only writes the DP slot (e.g., STA $C0)
+  ReadWrite,   // both (e.g., INC $C0)
+};
+
 // Map a DP-addressed instruction's first immediate operand to an IMG
-// slot index if it falls in $C0..$CE.  Returns -1 otherwise.
-static int classifyDpImmAsImg(const MachineInstr &MI) {
-  // Most DP-addressed opcodes take the dp address as immediate op 0.
-  // (Some, like ADC_DP-form-with-explicit-A, may put the imm at op 1.)
-  // For our scan, check the first IMM operand we find.
+// slot index and access mode.  Returns (-1, None) if it doesn't access
+// an IMG slot.
+static std::pair<int, DpAccess> classifyDpImmAsImg(const MachineInstr &MI) {
   unsigned Opc = MI.getOpcode();
+  DpAccess Mode;
   switch (Opc) {
-  case W65816::LDA_DP:
+  // Pure stores: write only.
   case W65816::STA_DP:
   case W65816::STZ_DP:
-  case W65816::LDX_DP:
   case W65816::STX_DP:
-  case W65816::LDY_DP:
   case W65816::STY_DP:
+    Mode = DpAccess::Write;
+    break;
+  // Pure loads / compares / bit-tests: read only (writes to A/X/Y/P, not DP).
+  case W65816::LDA_DP:
+  case W65816::LDX_DP:
+  case W65816::LDY_DP:
   case W65816::ADC_DP:
   case W65816::SBC_DP:
   case W65816::AND_DP:
@@ -134,53 +145,68 @@ static int classifyDpImmAsImg(const MachineInstr &MI) {
   case W65816::CPX_DP:
   case W65816::CPY_DP:
   case W65816::BIT_DP:
+    Mode = DpAccess::Read;
+    break;
+  // Read-modify-write.
   case W65816::INC_DP:
   case W65816::DEC_DP:
   case W65816::ASL_DP:
   case W65816::LSR_DP:
   case W65816::ROL_DP:
   case W65816::ROR_DP:
+    Mode = DpAccess::ReadWrite;
     break;
   default:
-    return -1;
+    return {-1, DpAccess::None};
   }
   for (const auto &MO : MI.operands()) {
     if (!MO.isImm()) continue;
     int64_t V = MO.getImm();
     for (int i = 0; i < 8; ++i)
       if ((int64_t)IMG_DP[i] == V)
-        return i;
-    return -1;  // First imm is the dp addr; not in IMG range.
+        return {i, Mode};
+    return {-1, DpAccess::None};  // First imm is the dp addr; not in IMG range.
   }
-  return -1;
+  return {-1, DpAccess::None};
 }
 
 bool W65816ImgCalleeSave::runOnMachineFunction(MachineFunction &MF) {
-  // Step 1: scan for IMG8..IMG15 usage.  copyPhysReg already lowered
-  // some COPY $imgN = $a forms to STA_DP imm:0xC0 (etc.), so we have
-  // to check both the physreg form AND the DP-immediate form.
-  bool UsedSlot[8] = {false};
-  bool AnyUsed = false;
+  // Step 1: scan for IMG8..IMG15 WRITES.  Reads alone don't need saving
+  // — if we never write IMGn, the caller's value survives untouched
+  // (other functions we call also preserve IMG8..IMG15 by the same
+  // convention, so no chain breaks the invariant).  Saving on read-only
+  // use costs ~6 bytes per slot of needlessly-saved prologue/epilogue
+  // (caught by evalAt at 1.96× Calypsi — 5 IMG slots saved when fewer
+  // were actually written).
+  //
+  // copyPhysReg lowers `COPY $imgN = $a` to `STA_DP imm:0xCx`, so we
+  // check both the physreg-DEF form AND the DP-imm-store form.
+  bool WrittenSlot[8] = {false};
+  bool AnyWritten = false;
   for (auto &MBB : MF) {
     for (auto &MI : MBB) {
-      // physreg form: $imgN = ... or ... = $imgN
+      // physreg-DEF form: $imgN appearing as a Def operand.
       for (const auto &MO : MI.operands()) {
-        if (!MO.isReg() || MO.getReg() == 0) continue;
+        if (!MO.isReg() || MO.getReg() == 0 || !MO.isDef()) continue;
         int idx = classifyImgReg(MO.getReg());
         if (idx >= 0) {
-          UsedSlot[idx] = true;
-          AnyUsed = true;
+          WrittenSlot[idx] = true;
+          AnyWritten = true;
         }
       }
-      // DP-imm form: lda dp imm:0xC0 etc.
-      int idx = classifyDpImmAsImg(MI);
-      if (idx >= 0) {
-        UsedSlot[idx] = true;
-        AnyUsed = true;
+      // DP-imm form: STA_DP / INC_DP / etc. write the slot at $Cx.
+      auto [idx, mode] = classifyDpImmAsImg(MI);
+      if (idx >= 0 &&
+          (mode == DpAccess::Write || mode == DpAccess::ReadWrite)) {
+        WrittenSlot[idx] = true;
+        AnyWritten = true;
       }
     }
   }
-  if (!AnyUsed) return false;
+  if (!AnyWritten) return false;
+  // Rename for downstream Step 2/3/4 readability — they use UsedSlot.
+  bool (&UsedSlot)[8] = WrittenSlot;
+  (void)AnyWritten;
 
   // Step 2: allocate one frame slot per used IMG.  Size = 2 bytes (each
   // Img16 holds a 16-bit value).  Mark as a spill slot so PEI accounts

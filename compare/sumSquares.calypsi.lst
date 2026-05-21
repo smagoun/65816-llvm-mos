@@ -1,7 +1,7 @@
 ###############################################################################
 #                                                                             #
 # Calypsi ISO C compiler for 65816                               version 5.16 #
-#                                                       15/May/2026  00:38:15 #
+#                                                       20/May/2026  17:33:54 #
 # Command line: --speed -O 2 --64bit-doubles sumSquares.c -o                  #
 #               /tmp/sumSquares.calypsi.elf --list-file                       #
 #               sumSquares.calypsi.lst                                        #

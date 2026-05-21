@@ -217,7 +217,7 @@ which runs correctly under MAME (apple2gs).
   image addresses.
 - `runtime/build.sh` builds crt0, libc, soft-float, soft-double,
   libgcc into linkable objects.
-- `scripts/smokeTest.sh` runs 132 end-to-end checks at -O2:
+- `scripts/smokeTest.sh` runs 148 end-to-end checks at -O2:
   scalar ops, control flow, calling conventions, MAME execution
   regressions, link816 bss-base safety + weak-symbol resolution +
   heap_end-vs-heap_start sanity, iigs/toolbox.h compile + link,
@@ -244,23 +244,25 @@ which runs correctly under MAME (apple2gs).
   + dispatch + chained collisions over fprintf-to-mfs),
   scripts/bench.sh size-vs-Calypsi harness.  100% pass.
 
-- `scripts/benchCyclesPrecise.sh` measures per-call cycle counts
-  via MAME's emulated time counter.  Eight benchmarks under
-  `benchmarks/`.  Current numbers (after W65816StackSlotMerge):
-  popcount 2864, bsearch 767, memcmp 989, strcpy 2216,
-  dotProduct 2131, fib(10) 12617, sumOfSquares 16709.  Speed is
-  the optimization priority, not size.
+- `scripts/benchCycles.sh` measures per-iteration cycle counts via
+  MAME's emulated HBL counter.  Eleven benchmarks under
+  `benchmarks/` (eight int + three FP).  Current numbers
+  (2026-05-20):
+  bsearch 127, crc32 <65, dotProduct 144, fib 97, memcmp 113,
+  popcount 93, strcpy 91, sumOfSquares 126 cyc/iter (100 iters);
+  dadd 1157, ddiv 1261, dmul 1033 cyc/iter (10 iters; FP benches
+  use fewer iters since each call is ~1000+ cyc).  Speed is the
+  optimization priority, not size.
 
 - `compare/` holds three side-by-side C tests with our asm and
   Calypsi's listing for static-size comparison:
   `sumSquares`/`evalAt`/`mul16to32`.  `bash compare/regen.sh`
   recompiles each under both `clang --target=w65816 -O2 -S` and
   `cc65816 --speed -O 2 --64bit-doubles` and prints an
-  ours/Calypsi instruction-count ratio.  Current ratios (post
-  StackRelToImg 9-phase pipeline including saturating-max preheader
-  elimination): sumSquares **0.87×** (27 inst — we beat Calypsi's
-  31), evalAt 2.10× (534 inst), mul16to32 **1.50×** (6 inst).
-  See `compare/README.md`.
+  ours/Calypsi instruction-count ratio.  Current ratios (2026-05-20):
+  sumSquares **0.84×** (26 inst — we beat Calypsi's 31),
+  evalAt 1.86× (472 inst), mul16to32 **0.25×** (1 inst — we beat
+  Calypsi's 4).  See `compare/README.md`.
 
 **Backend register allocation:**
 
@@ -435,6 +437,36 @@ for the common-case C / minimal-C++ workload.  Priority is speed
   the hi-half carry chain when one operand has known-zero high
   16 bits.
 
+- **W65816StackRelToImg peephole pipeline** (2026-05-20).  Eight
+  always-on peepholes plus an extended phase 4 in the pre-emit
+  StackRelToImg pass: (1) `elidePhaBracket` with case-a single-store
+  bracket + case-b ImgCalleeSave multi-store with STA-hoist +
+  case-c STA_DP-only multi-pair + forward-walk liveness through
+  conditional branches; (2) `elideCallResultSaveSPReload` drops
+  STA/LDA $E0 round-trip in ADJCALLSTACKUP's Y-live i64-return
+  path; (3) `elideDeadStaCarry` drops first STA in i32-carry
+  STA/ADCE/STA pattern; (4) `elideRedundantLdaAfterPha`; (4b)
+  `elidePlaPhaPair` collapses consecutive PLA;PHA; (5)
+  `elideStoreForwarding` (gated to bail path + end-of-pass to
+  avoid IMG-slot reallocation cascade).  Phase 4 extended to walk
+  past STX_DP/STY_DP between TYA and STA_DP with safety check
+  (post-STA op must redefine A) and to handle STA_StackRel
+  destination with offset compensation.  Result: evalAt 498→472
+  inst (1.96×→1.86× vs Calypsi), fib -35% cyc/iter (149→97),
+  popcount -11% (104→93), 35 libc functions get TAY/TYA bracket
+  elided.  Case (b) hoists the body's first STA before the
+  ImgCalleeSave bracket, enabling the existing phase 4 to remove
+  PEI's TAY/TYA round-trip in a synergistic chain.
+
+- **__muldi3 32-bit short-circuit** (2026-05-20).  When `a`'s high
+  32 bits ($E4/$E6) are zero, use a 32-iter shift-and-add loop
+  instead of 64 iters.  Fires on every `mulhi64Aligned` call from
+  softDouble.c (4× per `__muldf3`), which always passes zero-
+  extended u32 operands.  Result: **dmul 1605→1033 cyc/iter
+  (-36%)**.  Single-side check (just `a`) is correct since `b`'s
+  high half being non-zero doesn't affect correctness — iters 32-63
+  would just shift b without adding.
+
 **Open limitations:**
 
 - **Multi-bank BSS** — full support up to 4 banks (256KB).  link816
@@ -445,7 +477,7 @@ for the common-case C / minimal-C++ workload.  Priority is speed
   0xFF00 so the 16-bit `cpx #__bss_segN_size` loop comparison
   doesn't wrap to 0 on a full-bank segment (a single full bank is
   split into a 0xFF00-byte primary + 0x100-byte tail in the same
-  bank).  Smoke 137/137 validates BSS spanning bank 3 + bank 4
+  bank).  Smoke validates BSS spanning bank 3 + bank 4
   (100KB) is zeroed end-to-end.  Note: program access to non-DBR
   bank globals still requires DBR management — the compiler emits
   DBR-relative absolute for global accesses, so accessing BSS in
@@ -495,5 +527,5 @@ for the common-case C / minimal-C++ workload.  Priority is speed
   actually use those slots (most don't).  Fixed picol `expr 1+2 == 4`
   (now `3`) and a class of recursive double-fn miscompiles with
   compound `||` conditions — see `feedback_picol_expr_compound_or.md`.
-  Smoke 149/149 green including a new orBug regression test guarding
+  Smoke green including a new orBug regression test guarding
   the fix.

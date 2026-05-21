@@ -21,7 +21,15 @@ source "$(dirname "$0")/common.sh"
 
 BIN="$1"
 shift
-SECS=3
+# Frame budget: load at frame 30, check at CHECK_FRAME (default 300 = 4.5
+# simulated seconds after load).  Override via env for heavy-compute tests.
+# Earlier default was 60 frames (0.5 sec), which falsely flagged slow but
+# correct math (e.g. 6-iter sqrt with chained soft-double libcalls) as
+# runtime hangs — see feedback_sqrt_runtime_broken.md.
+CHECK_FRAME=${MAME_CHECK_FRAME:-300}
+# seconds_to_run is simulated time; MAME terminates at this point.  Sized
+# to comfortably exceed CHECK_FRAME (300 frames = 5 sec at 60Hz).
+SECS=${MAME_SECS:-6}
 
 # Build address list as Lua table entries.
 LUA_CHECKS=""
@@ -84,7 +92,7 @@ emu.register_frame_done(function()
         cpu.state["S"].value  = 0x01FF
         print("MAME-LOADED bytes=" .. #data)
     end
-    if frame == 60 then
+    if frame == $CHECK_FRAME then
         local cpu = manager.machine.devices[":maincpu"]
         local mem = cpu.spaces["program"]
 $LUA_CHECKS

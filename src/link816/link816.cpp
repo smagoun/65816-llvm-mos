@@ -833,6 +833,15 @@ struct Linker {
                     L.bssBase = 0xD000;
                 }
             }
+            // Also bump past the IO window if BSS would SPAN it
+            // (starts below 0xC000, extends into or past 0xC000).
+            // BSS writes to 0xC000-0xCFFF hit soft switches — caught
+            // by smoke #128 hex dumper, where ~954-byte BSS pushed
+            // past 0xC000 and BSS-clear writes crashed MAME.
+            if (L.bssBase < 0xC000 &&
+                L.bssBase + L.bssSize > 0xC000) {
+                L.bssBase = 0xD000;
+            }
             if (L.bssBase + L.bssSize > 0x10000u) {
                 char msg[256];
                 std::snprintf(msg, sizeof(msg),

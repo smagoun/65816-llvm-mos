@@ -24,45 +24,20 @@ typedef unsigned char      u8;
 
 // Pack sign / unbiased-exp / mantissa-with-leading-bit into IEEE-754
 // double.  Returns sign for zero or underflow; sign|inf for overflow.
-//
-// Body uses per-word writes through a `union { u64; u16[4]; }` and
-// stores each word through a volatile-qualified accessor to defeat
-// the backend's stack-slot coalescing.  Without the volatile wrap,
-// inlining dpack into __adddf3 hit a stack-slot-aliasing miscompile
-// where result word 2 got OR'd with result word 3 (dadd(1.5, 2.5) →
-// 0x4010_4010_0000_0000 instead of 0x4010_0000_0000_0000).  Real fix
-// needs backend stack-slot lifetime analysis at the coalescer stage.
 static u64 dpack(u64 sign, s16 exp, u64 mant) {
     if (mant == 0) return sign;
     s16 eS = exp + DEXP_BIAS;
     if (eS <= 0) return sign;
     if (eS >= 2047) return sign | DEXP_MASK;
-    union { u64 u; u16 w[4]; } mantU, signU;
-    mantU.u = mant;
-    signU.u = sign;
-    // Volatile output array forces distinct stack slots per word —
-    // the compiler can't fold these into shared slots.
-    volatile u16 outW[4];
-    outW[0] = (u16)(mantU.w[0] | signU.w[0]);
-    outW[1] = (u16)(mantU.w[1] | signU.w[1]);
-    outW[2] = (u16)(mantU.w[2] | signU.w[2]);
-    outW[3] = (u16)((mantU.w[3] & 0x000F) | signU.w[3] | ((u16)eS << 4));
-    union { u64 u; u16 w[4]; } r;
-    r.w[0] = outW[0];
-    r.w[1] = outW[1];
-    r.w[2] = outW[2];
-    r.w[3] = outW[3];
-    return r.u;
+    return sign | (mant & DMANT_MASK) | ((u64)(u16)eS << DEXP_SHIFT);
 }
 
 // Decompose `x` into sign / unbiased-exp / mantissa-with-leading-bit.
 // Returns the class: 0=zero, 1=normal, 2=infinity, 3=NaN.
-// noinline reduces register pressure in __muldf3/__divdf3/__adddf3
-// — without it, greedy regalloc runs out of registers in __muldf3
-// at -O2.  Now safe because pointer-arg writes lower to STBptr/STAptr
-// which use [$E0],Y indirect-long with the bank byte forced to 0
-// (DBR-independent).  See `feedback_dbr_ptr_deref_spill.md`.
-// noinline removed — pointer-arg stores now lower to STBptr/STAptr (indirect-long, DBR-independent)
+//
+// Kept inline: passing pointer args from a noinline boundary lowers to
+// `sta (d,s),y` (DBR-relative) — broken under DBR != 0.  Inlining keeps
+// the stores within the caller's frame.  See feedback_dbr_ptr_deref_spill.md.
 static u16 dclass(u64 x, u64 *out_sign, s16 *out_exp, u64 *out_mant) {
     *out_sign = x & DSIGN_BIT;
     s16 e = (s16)((x >> DEXP_SHIFT) & 0x7FF);
@@ -142,10 +117,9 @@ u64 __adddf3(u64 a, u64 b) {
     // left-shift if subtraction left the lead below 55.  Reverse order
     // would shift an over-wide value out of u64 range entirely.
     // Use if + do-while because pure `while (cond) body` triggers a
-    // ptr32 backend bug: PHP/PLP wrap pass mis-identifies the loop's
-    // pre-test LDA reload as flag corruption and wraps the wrong
-    // range, so the BEQ tests stale flags and the loop body never
-    // fires.  `do { } while (cond)` is unaffected (test-after-body).
+    // backend bug in the left-shift renormalize path: subtraction
+    // cases (different signs) lose their result (7+(-8) → -0 instead
+    // of -1).  do-while is unaffected (test-after-body).
     if (mr & ~((1ULL << 56) - 1)) {
         do {
             u64 sticky_bit = mr & 1;
@@ -282,26 +256,14 @@ u64 __divdf3(u64 a, u64 b) {
     // Handle the leading quotient bit explicitly.
     u64 q = DMANT_LEAD;
     u64 r = ma - mb;
-    // `volatile vmb`: forces mb to be re-read from memory inside the
-    // loop.  Without this, the W65816 codegen miscompiles `r >= mb` and
-    // `r -= mb` when called as the 3rd+ chained `__divdf3` after prior
-    // softDouble libcalls (sqrt3 Newton iter — 3rd iter returned 0.0
-    // instead of 1.41421).  Adding `volatile` to either `r` or `mb`
-    // alone fixes it, suggesting the compiler is keeping one of them
-    // in registers across loop iterations and a JSL inside the loop
-    // (__ashlsi3 for `r <<= 1`) clobbers the held value.  The real
-    // fix lives in the W65816 backend's u64-shift lowering; volatile
-    // here is the conservative workaround.
-    volatile u64 vmb = mb;
     // Compute 52 more fractional bits via standard shift-test-subtract.
     for (int i = 51; i >= 0; i--) {
         r <<= 1;
-        if (r >= vmb) {
-            r -= vmb;
+        if (r >= mb) {
+            r -= mb;
             q |= (1ULL << i);
         }
     }
-    mb = vmb;  // resync in case below reads mb
     // Round to nearest, ties to even.  Generate one extra bit (the
     // "guard"), examine the remainder for any non-zero "sticky" tail,
     // and round q up when guard=1 and (sticky || (q & 1)).  Without

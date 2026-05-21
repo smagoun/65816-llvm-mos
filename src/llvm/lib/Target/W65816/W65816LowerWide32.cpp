@@ -117,17 +117,33 @@ bool W65816LowerWide32::runOnMachineFunction(MachineFunction &MF) {
       MachineInstr *DefMI = MRI.getUniqueVRegDef(W);
       if (DefMI && DefMI->getOpcode() == TargetOpcode::REG_SEQUENCE) {
         Register Lo, Hi;
+        bool Bail = false;
         for (unsigned op = 1; op + 1 < DefMI->getNumOperands(); op += 2) {
           if (!DefMI->getOperand(op).isReg() ||
               !DefMI->getOperand(op + 1).isImm())
             continue;
           unsigned idx = DefMI->getOperand(op + 1).getImm();
           Register Src = DefMI->getOperand(op).getReg();
+          unsigned SrcSub = DefMI->getOperand(op).getSubReg();
+          // If the source has a sub-register specifier (e.g.
+          // `%W.sub_lo:wide32` is a slice of a wide32 vreg), the
+          // effective "half" is the corresponding half of that source.
+          // Resolve via wideMap when the parent is already mapped;
+          // otherwise defer until a later iteration picks it up.
+          if (SrcSub != 0) {
+            if (!Src.isVirtual() || !wideMap.count(Src)) {
+              Bail = true;
+              break;
+            }
+            auto [SrcLo, SrcHi] = wideMap[Src];
+            Src = (SrcSub == llvm::sub_lo) ? SrcLo : SrcHi;
+          }
           if (idx == llvm::sub_lo)
             Lo = Src;
           else if (idx == llvm::sub_hi)
             Hi = Src;
         }
+        if (Bail) continue;
         if (Lo && Hi) {
           wideMap[W] = {Lo, Hi};
           toErase.push_back(DefMI);
@@ -156,25 +172,38 @@ bool W65816LowerWide32::runOnMachineFunction(MachineFunction &MF) {
       MachineInstr *LoDefMI = nullptr;
       MachineInstr *HiDefMI = nullptr;
       bool ok = true;
+      bool Bail = false;
       for (MachineInstr &MI : MRI.def_instructions(W)) {
         if (!MI.isCopy()) { ok = false; break; }
         const MachineOperand &Dst = MI.getOperand(0);
         const MachineOperand &Src = MI.getOperand(1);
         if (!Dst.isReg() || Dst.getReg() != W) { ok = false; break; }
         unsigned SubIdx = Dst.getSubReg();
+        Register S = Src.getReg();
+        unsigned SrcSub = Src.getSubReg();
+        // If the source has a sub-register specifier, resolve through
+        // wideMap[parent].  Symmetric with the REG_SEQUENCE handler
+        // above — without this, `%W.sub_lo = COPY %V.sub_lo:wide32`
+        // records the wide32 parent %V instead of %V's i16 sub_lo.
+        if (SrcSub != 0) {
+          if (!S.isVirtual() || !wideMap.count(S)) { Bail = true; break; }
+          auto [SL, SH] = wideMap[S];
+          S = (SrcSub == llvm::sub_lo) ? SL : SH;
+        }
         if (SubIdx == llvm::sub_lo) {
           if (LoDefMI) { ok = false; break; }
           LoDefMI = &MI;
-          LoSrc = Src.getReg();
+          LoSrc = S;
         } else if (SubIdx == llvm::sub_hi) {
           if (HiDefMI) { ok = false; break; }
           HiDefMI = &MI;
-          HiSrc = Src.getReg();
+          HiSrc = S;
         } else {
           ok = false;
           break;
         }
       }
+      if (Bail) continue;
       if (ok && LoSrc && HiSrc) {
         wideMap[W] = {LoSrc, HiSrc};
         if (LoDefMI) toErase.push_back(LoDefMI);

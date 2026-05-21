@@ -24,6 +24,8 @@ oCrt0=$(mktemp --suffix=.o)
 oLibgcc=$(mktemp --suffix=.o)
 "$LLVM_MC" -arch=w65816 -filetype=obj "$PROJECT_ROOT/runtime/src/crt0.s" -o "$oCrt0"
 "$LLVM_MC" -arch=w65816 -filetype=obj "$PROJECT_ROOT/runtime/src/libgcc.s" -o "$oLibgcc"
+# softDouble.o is needed for FP benches (dmul/dadd/ddiv → __muldf3/etc.)
+oSoftDouble="$PROJECT_ROOT/runtime/softDouble.o"
 
 # Per-benchmark wrapper template.  The C wrapper calls each benchmark
 # with appropriate inputs, then writes the iteration count and cycle
@@ -39,6 +41,9 @@ benchInputs() {
         dotProduct)   echo 'dotProduct(va, vb, 4)';;
         popcount)     echo 'popcount(0x12345678UL)';;
         crc32)        echo 'crc32((const unsigned char *)"hello", 5)';;
+        dmul)         echo 'dmul(da, db)';;
+        dadd)         echo 'dadd(da, db)';;
+        ddiv)         echo 'ddiv(da, db)';;
         *)            echo "/* unknown */";;
     esac
 }
@@ -53,6 +58,9 @@ benchExtern() {
         dotProduct)   echo 'extern long dotProduct(const short *a, const short *b, unsigned int n); static const short va[] = {1,2,3,4}; static const short vb[] = {5,6,7,8};';;
         popcount)     echo 'extern int popcount(unsigned long x);';;
         crc32)        echo 'extern unsigned long crc32(const unsigned char *p, unsigned int n);';;
+        dmul)         echo 'extern double dmul(double a, double b); static volatile double da = 3.14, db = 2.71;';;
+        dadd)         echo 'extern double dadd(double a, double b); static volatile double da = 3.14, db = 2.71;';;
+        ddiv)         echo 'extern double ddiv(double a, double b); static volatile double da = 3.14, db = 2.71;';;
         *)            echo '';;
     esac
 }
@@ -68,6 +76,14 @@ runOneBench() {
         echo "(no input config)"
         return
     fi
+    # FP benches assign result to sinkD (double); rest assign to sink as ulong
+    # FP benches also use fewer iters (each call is ~1000+ cycles, so 100
+    # iters wraps the 8-bit HBL counter many times).
+    local sink_lhs sink_cast iters
+    case "$name" in
+        dmul|dadd|ddiv) sink_lhs='sinkD'; sink_cast=''; iters=10 ;;
+        *)              sink_lhs='sink';  sink_cast='(unsigned long)'; iters=100 ;;
+    esac
 
     local cwrap=$(mktemp --suffix=.c)
     local owrap=$(mktemp --suffix=.o)
@@ -90,7 +106,8 @@ __attribute__((noinline)) static unsigned char readVbl(void) {
     return r;
 }
 volatile unsigned long sink;
-#define ITERS 100
+volatile double sinkD;
+#define ITERS $iters
 int main(void) {
     // Re-enable IRQs so the IIgs ROM's VBL handler runs and the
     // VBL counter at \$E1006B actually ticks.  crt0 disables IRQs
@@ -98,7 +115,7 @@ int main(void) {
     __asm__ volatile ("cli\n" ::: "memory");
     unsigned char t0 = readVbl();
     for (int i = 0; i < ITERS; i++) {
-        sink = (unsigned long)($call_expr);
+        $sink_lhs = $sink_cast($call_expr);
     }
     unsigned char t1 = readVbl();
     __asm__ volatile ("sei\n" ::: "memory");
@@ -114,7 +131,7 @@ EOF
         || { echo "compile-fail"; rm -f "$cwrap" "$owrap"; return; }
     "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$BENCH_DIR/$name.c" -o "$obench" 2>/dev/null \
         || { echo "compile-fail"; rm -f "$cwrap" "$owrap" "$obench"; return; }
-    "$LINK" -o "$bin" --text-base 0x1000 "$oCrt0" "$oLibgcc" "$owrap" "$obench" 2>/dev/null \
+    "$LINK" -o "$bin" --text-base 0x1000 "$oCrt0" "$oLibgcc" "$oSoftDouble" "$owrap" "$obench" 2>/dev/null \
         || { echo "link-fail"; rm -f "$cwrap" "$owrap" "$obench" "$bin"; return; }
 
     # Read VBL delta at $025000.
@@ -135,8 +152,8 @@ EOF
         if [ "$ticks" -eq 0 ]; then
             echo "<65 cyc/iter (under timer resolution)"
         else
-            local cycles=$((ticks * 65 / 100))
-            printf "%d hbl-ticks (~%d cyc/iter)" "$ticks" "$cycles"
+            local cycles=$((ticks * 65 / iters))
+            printf "%d hbl-ticks (~%d cyc/iter, %d iters)" "$ticks" "$cycles" "$iters"
         fi
     fi
 }

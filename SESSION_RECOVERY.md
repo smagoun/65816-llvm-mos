@@ -1,4 +1,4 @@
-# Session Recovery — last updated 2026-05-08
+# Session Recovery — last updated 2026-05-20
 
 Living recovery doc. Update on every meaningful change. If session is lost,
 read this top-to-bottom + the memory notes referenced inside, then reread
@@ -6,11 +6,27 @@ the actual diffs in tree to ground assumptions.
 
 ## Headline state
 
-- **Smoke**: 132/132 green (omfEmit `--stack-size` check is the new one).
-- **Active config**: ptr32 (`p:32:16`), full IMG0..IMG15 caller-clobber on JSL, basic regalloc at -O1+.
-- **Working tree**: 5 modified files (see below); all real fixes pending checkpoint.
-- **Branch**: `main`, ahead of `origin/main` by recent checkpoint commits.
-- **Bench wins this session**: popcount **8320 → 6888 cyc/call (17%)** from i32 shift inline. DP/Stack `~Direct` segment Loader-validated end-to-end.
+- **Smoke**: 148/148 green.  Demos 9/9 (helloBeep/helloText/helloWindow/
+  orcaFrame/qdProbe/heavyRelocs/frame/reversi/minicad).
+- **Active config**: ptr32 (`p:32:16`), full IMG0..IMG15 caller-clobber
+  on JSL, greedy regalloc at -O1+.
+- **Branch**: `main`.
+- **vs Calypsi static-inst ratio (2026-05-20)**:
+  sumSquares **0.84×** (26 vs 31 — we beat),
+  mul16to32 **0.25×** (1 vs 4 — we beat),
+  evalAt 1.86× (472 vs 254 — structural floor; ABI overhaul rejected).
+- **Cycle benches (2026-05-20)**:
+  popcount 93, strcpy 91, bsearch 127, memcmp 113, fib 97,
+  dotProduct 144, sumOfSquares 126 cyc/iter (100 iters);
+  dadd 1157, ddiv 1261, dmul 1033 cyc/iter (10 iters).
+- **Recent session wins (2026-05-20)**:
+  - 8 always-on peepholes + extended phase 4 in W65816StackRelToImg
+    (evalAt 498→472, fib -35%, 35 libc fns shrunk)
+  - __muldi3 32-bit short-circuit (dmul 1605→1033, -36%)
+  - case-(b) ImgCalleeSave bracket hoist enables phase 4 to elide
+    TAY/TYA round-trip in synergy
+  - FP cycle benches added (dadd/dmul/ddiv) with per-bench iter count
+  - Documented LSR-dp cycle mystery as HBL-counter wrap artifact
 
 ## Uncommitted, must keep
 
@@ -337,15 +353,22 @@ in 30 minutes. Recommended.
 
 ## Next session candidates (ranked)
 
-1. **Commit the uncommitted fixes.** They've earned it.
-2. **u16*u16→u32 multiply path.** sumOfSquares is 982 cyc/iter,
-   bottlenecked by `__mulsi3` for what's really a 16x16 multiply.
-   If we add a `__umulhi3` libcall (i16,i16 → i32) and route
-   `MUL(zext(a), zext(b))` to it, sumOfSquares could ~halve.
-3. **`while (x != 0)` for i32 should fold to `lda lo; ora hi; bne`.**
-   Currently materializes a boolean via SETCC and branches on it.
-   Combiner hook: `(brcond (setcc i32 x, 0, ne))` →
-   `(br_cc ne, lo|hi, 0)`.  Big win in any i32-iteration loop.
-4. **Greedy regalloc retry.** Cheap experiment, potentially big win.
-5. **gmtime_r IR investigation.** Find which combine miscompiles
-   `days >= 365L + (leap?1:0)`. IR-level, not backend.
+evalAt at 1.86× vs Calypsi is the structural floor for peephole work
+(see `feedback_evalat_structural_gap.md`).  Further gains need:
+
+1. **i64-by-pointer ABI** (rejected this session — diminishing returns).
+   Pass doubles by ptr instead of value: saves ~120 cyc per evalAt call.
+   Requires runtime rewrite, OMF compat checks, every double caller
+   updated.  Risk:reward too high for the size of the gain.
+2. **__divdf3 / __adddf3 algorithmic improvements**.  ddiv 1261 cyc
+   could drop via Newton-Raphson reciprocal multiplication (a*1/b
+   instead of bit-by-bit long division).  Major rewrite, but our
+   __muldi3 short-circuit makes the multiplications cheap now.
+3. **Higher-resolution cycle timer**.  HBL counter is 8-bit and wraps
+   at ~256 ticks; combining scan-line position + frame counter would
+   give per-bench resolution better than ±65 cyc.  Would unblock
+   benchmarking sub-loop changes (e.g., the LSR-dp shift form).
+4. **More peepholes from the audit**.  Phase 4 STA_StackRel extension
+   landed but doesn't fire in current libc (frame sizes too large).
+   If callers shrink frames via better SSM, more functions become
+   eligible.

@@ -54,6 +54,7 @@
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/Format.h"
+#include <functional>
 
 using namespace llvm;
 
@@ -131,6 +132,501 @@ static bool isImgSafeCall(const MachineInstr &MI) {
 }
 
 
+// Phase 12 peephole — A-dead PHA/PLA bracket elision.  Two shapes:
+//
+// (a) PEI single-store IMG-source-STAfi bracket.  When the next op
+// after PLA redefines A, the bracket is dead weight:
+//
+//     PHA ; (LDA_DP $cx | TXA | TYA) ; STA_StackRel (off+2) ; PLA
+//     [next redefines A]
+//   →
+//     (LDA_DP $cx | TXA | TYA) ; STA_StackRel off
+//
+// (b) ImgCalleeSave multi-store bracket at function entry.  When the
+// post-PLA pattern is "STX_DP ... ; STA_StackRel destOff ; [redefines
+// A]", the post-PLA STA is storing entry-A to its final slot — we
+// reorder by hoisting that STA to BEFORE the bracket, then dropping
+// PHA/PLA and reverting inner offsets:
+//
+//     PHA ; (LDA_DP $cx ; STA_StackRel off+2)×N ; PLA
+//     STX_DP $cM ; STA_StackRel destOff
+//     [next redefines A]
+//   →
+//     STA_StackRel destOff           ; hoisted, entry-A → slot first
+//     (LDA_DP $cx ; STA_StackRel off)×N
+//     STX_DP $cM                     ; STX stays after saves
+//     [next op]
+//
+// Restricted to the entry MBB starting at MBB.begin() to ensure the
+// match is an ImgCalleeSave-emitted prologue bracket (and not a mid-
+// function bracket where the post-PLA STA is consuming a *different*
+// A value than what was preserved).
+static bool elidePhaBracket(MachineFunction &MF,
+                            const W65816InstrInfo *TII) {
+  bool Changed = false;
+  auto opNoTouchA = [](unsigned Op) {
+    switch (Op) {
+    case W65816::STX_DP: case W65816::STX_Abs:
+    case W65816::STY_DP: case W65816::STY_Abs:
+      return true;
+    default:
+      return false;
+    }
+  };
+  auto opRedefinesA = [](unsigned Op) {
+    switch (Op) {
+    case W65816::LDA_DP: case W65816::LDA_StackRel:
+    case W65816::LDA_Abs: case W65816::LDA_Imm16:
+    case W65816::LDAabs: case W65816::LDAi16imm:
+    case W65816::TXA: case W65816::TYA:
+    case W65816::PLA:
+      return true;
+    default:
+      return false;
+    }
+  };
+
+  // --- Case (a): single-store brackets anywhere in any MBB. ---
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 4> ToErase;
+    for (auto It = MBB.begin(); It != MBB.end(); ++It) {
+      if (It->getOpcode() != W65816::PHA) continue;
+      auto Lda = std::next(It);
+      if (Lda == MBB.end()) continue;
+      unsigned LdaOp = Lda->getOpcode();
+      bool LdaIsLoadDp = (LdaOp == W65816::LDA_DP);
+      bool LdaIsXfer   = (LdaOp == W65816::TXA || LdaOp == W65816::TYA);
+      if (!LdaIsLoadDp && !LdaIsXfer) continue;
+      auto Sta = std::next(Lda);
+      if (Sta == MBB.end()) continue;
+      if (Sta->getOpcode() != W65816::STA_StackRel) continue;
+      auto Pla = std::next(Sta);
+      if (Pla == MBB.end()) continue;
+      if (Pla->getOpcode() != W65816::PLA) continue;
+      auto AfterPla = std::next(Pla);
+      if (AfterPla == MBB.end()) continue;
+      unsigned AfterPlaOp = AfterPla->getOpcode();
+      bool AfterDeadA = opRedefinesA(AfterPlaOp);
+      // Forward-walk liveness: if AfterPla is a branch and ALL its
+      // successors' first ops redefine A (recursing through
+      // unconditional-branch trampolines), A is dead.
+      if (!AfterDeadA && AfterPla->isBranch()) {
+        bool AllDead = true;
+        std::function<bool(MachineBasicBlock *, int)> firstRedef =
+            [&](MachineBasicBlock *B, int Depth) -> bool {
+          if (Depth > 3 || !B || B->empty()) return false;
+          MachineInstr &MI = B->front();
+          unsigned MOp = MI.getOpcode();
+          if (opRedefinesA(MOp)) return true;
+          if (MOp == W65816::BRA || MOp == W65816::BRL ||
+              MOp == W65816::JMP_Abs) {
+            for (auto &MO : MI.operands()) {
+              if (MO.isMBB()) {
+                return firstRedef(MO.getMBB(), Depth + 1);
+              }
+            }
+          }
+          return false;
+        };
+        for (MachineBasicBlock *Succ : MBB.successors()) {
+          if (!firstRedef(Succ, 0)) { AllDead = false; break; }
+        }
+        if (AllDead && !MBB.succ_empty()) AfterDeadA = true;
+      }
+      if (!AfterDeadA) continue;
+      MachineOperand &OffMO = Sta->getOperand(0);
+      if (!OffMO.isImm()) continue;
+      int64_t Off = OffMO.getImm();
+      if (Off < 2) continue;
+      OffMO.setImm(Off - 2);
+      ToErase.push_back(&*It);
+      ToErase.push_back(&*Pla);
+    }
+    for (MachineInstr *MI : ToErase) {
+      MI->eraseFromParent();
+      Changed = true;
+    }
+  }
+
+  // --- Case (c): multi-pair STA_DP-only bracket anywhere.  ---
+  // IMG-to-IMG copies bracketed for A-preservation.  No StackRel
+  // offsets to adjust (DP is absolute, immune to PHA shifts), so just
+  // drop PHA/PLA when A is dead at PLA's exit.
+  std::function<bool(MachineBasicBlock *, int)> firstRedef =
+      [&](MachineBasicBlock *B, int Depth) -> bool {
+    if (Depth > 3 || !B || B->empty()) return false;
+    MachineInstr &MI = B->front();
+    unsigned MOp = MI.getOpcode();
+    if (opRedefinesA(MOp)) return true;
+    if (MOp == W65816::BRA || MOp == W65816::BRL ||
+        MOp == W65816::JMP_Abs) {
+      for (auto &MO : MI.operands()) {
+        if (MO.isMBB()) return firstRedef(MO.getMBB(), Depth + 1);
+      }
+    }
+    return false;
+  };
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 4> ToErase;
+    for (auto It = MBB.begin(); It != MBB.end(); ++It) {
+      if (It->getOpcode() != W65816::PHA) continue;
+      // Walk inner LDA_DP + STA_DP pairs.
+      auto Inner = std::next(It);
+      int InnerPairs = 0;
+      bool BailInner = false;
+      while (Inner != MBB.end()) {
+        if (Inner->getOpcode() == W65816::PLA) break;
+        if (Inner->getOpcode() != W65816::LDA_DP) { BailInner = true; break; }
+        auto St = std::next(Inner);
+        if (St == MBB.end() || St->getOpcode() != W65816::STA_DP) {
+          BailInner = true; break;
+        }
+        ++InnerPairs;
+        Inner = std::next(St);
+      }
+      if (BailInner || Inner == MBB.end() || InnerPairs < 1) continue;
+      // Inner == PLA.  Check liveness after PLA.
+      auto Post = std::next(Inner);
+      if (Post == MBB.end()) continue;
+      unsigned PostOp = Post->getOpcode();
+      bool ADead = opRedefinesA(PostOp);
+      if (!ADead && Post->isBranch()) {
+        bool AllDead = true;
+        for (MachineBasicBlock *Succ : MBB.successors()) {
+          if (!firstRedef(Succ, 0)) { AllDead = false; break; }
+        }
+        if (AllDead && !MBB.succ_empty()) ADead = true;
+      }
+      if (!ADead) continue;
+      // Eligible: drop PHA + PLA (no offset adjustment for DP).
+      ToErase.push_back(&*It);
+      ToErase.push_back(&*Inner);
+    }
+    for (MachineInstr *MI : ToErase) {
+      MI->eraseFromParent();
+      Changed = true;
+    }
+  }
+
+  // --- Case (b): ImgCalleeSave prologue bracket in entry MBB. ---
+  // PHA must be the FIRST instruction (or first after PEI prologue ops
+  // like REP/TAY/TSC/SEC/SBC/TCS/TYA) in the entry MBB.  This ensures
+  // we're looking at the prologue's IMG save block.
+  MachineBasicBlock &EntryMBB = MF.front();
+  auto BB = EntryMBB.begin();
+  // Skip PEI prologue ops to reach the first ImgCalleeSave PHA.
+  while (BB != EntryMBB.end()) {
+    unsigned Op = BB->getOpcode();
+    if (Op == W65816::PHA) break;
+    // PEI prologue ops we expect to see before ImgCalleeSave's PHA.
+    if (Op == W65816::REP || Op == W65816::TAY ||
+        Op == W65816::TSC || Op == W65816::SEC ||
+        Op == W65816::SBC_Imm16 || Op == W65816::TCS ||
+        Op == W65816::TYA) {
+      ++BB;
+      continue;
+    }
+    BB = EntryMBB.end();  // not a recognized prologue shape — bail
+    break;
+  }
+  if (BB != EntryMBB.end() && BB->getOpcode() == W65816::PHA) {
+    SmallVector<MachineInstr *, 8> InnerStas;
+    auto Inner = std::next(BB);
+    bool BailInner = false;
+    while (Inner != EntryMBB.end()) {
+      unsigned IOp = Inner->getOpcode();
+      if (IOp == W65816::PLA) break;
+      // Inner must be alternating LDA_DP + STA_StackRel pairs.
+      if (IOp != W65816::LDA_DP) { BailInner = true; break; }
+      auto St = std::next(Inner);
+      if (St == EntryMBB.end() || St->getOpcode() != W65816::STA_StackRel) {
+        BailInner = true; break;
+      }
+      MachineOperand &OffMO = St->getOperand(0);
+      if (!OffMO.isImm() || OffMO.getImm() < 2) {
+        BailInner = true; break;
+      }
+      InnerStas.push_back(&*St);
+      Inner = std::next(St);
+    }
+    if (!BailInner && Inner != EntryMBB.end() && !InnerStas.empty()) {
+      // Inner == PLA.  Walk forward through STX_DP / STY_DP (A-
+      // transparent) ops looking for STA_StackRel that consumes
+      // entry-A, then verify next op redefines A.
+      auto Post = std::next(Inner);
+      while (Post != EntryMBB.end() && opNoTouchA(Post->getOpcode())) {
+        ++Post;
+      }
+      if (Post != EntryMBB.end() &&
+          Post->getOpcode() == W65816::STA_StackRel) {
+        auto AfterSta = std::next(Post);
+        if (AfterSta != EntryMBB.end() &&
+            opRedefinesA(AfterSta->getOpcode())) {
+          // Eligible.  Move STA destOff to right BEFORE PHA, drop
+          // PHA + PLA, shift inner STA offsets by -2.
+          MachineInstr *StaToMove = &*Post;
+          MachineInstr *PhaMI = &*BB;
+          MachineInstr *PlaMI = &*Inner;
+          // splice: move StaToMove to position just before PhaMI.
+          EntryMBB.splice(PhaMI->getIterator(), &EntryMBB,
+                          StaToMove->getIterator());
+          for (MachineInstr *Sta : InnerStas) {
+            Sta->getOperand(0).setImm(Sta->getOperand(0).getImm() - 2);
+          }
+          PhaMI->eraseFromParent();
+          PlaMI->eraseFromParent();
+          Changed = true;
+        }
+      }
+    }
+  }
+  return Changed;
+}
+
+
+// Always-on: elide the STA $E0 / LDA $E0 round-trip in
+// ADJCALLSTACKUP's Y-live i64-return path when the next instruction
+// after the LDA is `STA_StackRel off,s` storing A to a slot.  The
+// emitted PEI sequence (see W65816FrameLowering ADJCALLSTACKUP):
+//
+//     STA_DP $E0                ; save A across TSC
+//     TSC                       ; A = S
+//     CLC ; ADC_Imm16 #N ; TCS  ; pop N bytes
+//     LDA_DP $E0                ; restore A
+//     STA_StackRel off, s       ; store A to slot
+//
+// If the destination's pre-adjust offset (off + N) fits in a 1-byte
+// stack-rel encoding, we can move the STA up to BEFORE the SP-adjust
+// (using the pre-adjust offset) and drop both the save and reload.
+//
+// Saves 6 bytes + 8 cyc per match.  evalAt has 4 of these.
+static bool elideCallResultSaveSPReload(MachineFunction &MF,
+                                        const W65816InstrInfo *TII) {
+  bool Changed = false;
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 4> ToErase;
+    for (auto It = MBB.begin(); It != MBB.end(); ++It) {
+      if (It->getOpcode() != W65816::STA_DP) continue;
+      MachineOperand &SaveImm = It->getOperand(0);
+      if (!SaveImm.isImm() || SaveImm.getImm() != 0xE0) continue;
+      auto I1 = std::next(It);
+      if (I1 == MBB.end() || I1->getOpcode() != W65816::TSC) continue;
+      auto I2 = std::next(I1);
+      if (I2 == MBB.end() || I2->getOpcode() != W65816::CLC) continue;
+      auto I3 = std::next(I2);
+      if (I3 == MBB.end() || I3->getOpcode() != W65816::ADC_Imm16) continue;
+      MachineOperand &AdcImm = I3->getOperand(0);
+      if (!AdcImm.isImm()) continue;
+      int64_t N = AdcImm.getImm();
+      auto I4 = std::next(I3);
+      if (I4 == MBB.end() || I4->getOpcode() != W65816::TCS) continue;
+      auto I5 = std::next(I4);
+      if (I5 == MBB.end() || I5->getOpcode() != W65816::LDA_DP) continue;
+      MachineOperand &LoadImm = I5->getOperand(0);
+      if (!LoadImm.isImm() || LoadImm.getImm() != 0xE0) continue;
+      auto I6 = std::next(I5);
+      if (I6 == MBB.end() || I6->getOpcode() != W65816::STA_StackRel) continue;
+      MachineOperand &StaImm = I6->getOperand(0);
+      if (!StaImm.isImm()) continue;
+      int64_t Off = StaImm.getImm();
+      int64_t NewOff = Off + N;
+      if (NewOff < 0 || NewOff > 255) continue;
+      // Insert a new STA_StackRel at NewOff before the STA_DP $E0.
+      BuildMI(MBB, It, It->getDebugLoc(), TII->get(W65816::STA_StackRel))
+          .addImm(NewOff);
+      ToErase.push_back(&*It);   // STA_DP $E0
+      ToErase.push_back(&*I5);   // LDA_DP $E0
+      ToErase.push_back(&*I6);   // original STA_StackRel
+    }
+    for (MachineInstr *MI : ToErase) {
+      MI->eraseFromParent();
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+
+
+// Returns true if the opcode is "transparent" to a STA→LDA forward —
+// does not write A, does not change S, does not write to any stack
+// memory.  Used to widen the elideStoreForwarding peephole's window.
+static bool isStaLdaTransparent(unsigned Opc) {
+  switch (Opc) {
+  // X/Y register ops (don't touch A or S)
+  case W65816::LDX_Imm16: case W65816::LDX_DP: case W65816::LDX_Abs:
+  case W65816::LDXi16imm:
+  case W65816::LDY_Imm16: case W65816::LDY_DP: case W65816::LDY_Abs:
+  case W65816::TAX: case W65816::TAY:
+  case W65816::INX: case W65816::INY:
+  case W65816::DEX: case W65816::DEY:
+  case W65816::STX_DP: case W65816::STX_Abs:
+  case W65816::STY_DP: case W65816::STY_Abs:
+  // Flag ops
+  case W65816::CLC: case W65816::SEC:
+  case W65816::CLD: case W65816::SED:
+  case W65816::CLI: case W65816::SEI:
+  case W65816::CLV:
+  case W65816::NOP:
+    return true;
+  default:
+    return false;
+  }
+}
+
+
+// Always-on: drop a redundant LDA following STA to the same slot when
+// any intermediate ops are "transparent" (don't write A or change S
+// or stack memory).  STA doesn't modify A, so A still holds the value.
+//
+//     STA off, s
+//     LDX #imm     ; transparent
+//     LDA off, s   ; redundant — A unchanged since STA
+//
+// Saves 1 instruction (3 bytes / 4 cyc) per match.
+static bool elideStoreForwarding(MachineFunction &MF) {
+  bool Changed = false;
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 4> ToErase;
+    for (auto It = MBB.begin(); It != MBB.end(); ++It) {
+      if (It->getOpcode() != W65816::STA_StackRel) continue;
+      MachineOperand &S = It->getOperand(0);
+      if (!S.isImm()) continue;
+      int64_t StaOff = S.getImm();
+      // Walk forward up to 3 ops looking for matching LDA.
+      MachineBasicBlock::iterator Walk = std::next(It);
+      int Steps = 0;
+      while (Walk != MBB.end() && Steps < 3) {
+        unsigned WOp = Walk->getOpcode();
+        if (WOp == W65816::LDA_StackRel) {
+          MachineOperand &L = Walk->getOperand(0);
+          if (L.isImm() && L.getImm() == StaOff) {
+            ToErase.push_back(&*Walk);
+          }
+          break;
+        }
+        if (!isStaLdaTransparent(WOp)) break;
+        ++Walk;
+        ++Steps;
+      }
+    }
+    for (MachineInstr *MI : ToErase) {
+      MI->eraseFromParent();
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+
+
+// Always-on: drop a consecutive PLA/PHA pair.  PLA restores A from
+// the stack; PHA immediately pushes the same A back.  Net is a no-op
+// in both A and stack memory.  Emerges when multiple adjacent IMG
+// copies are each bracketed with PHA/PLA for A-preservation:
+//
+//     PHA ; LDA dp ; STA dp ; PLA ; PHA ; LDA dp ; STA dp ; PLA
+//                                   ^^^^^^^^^^
+//                                   collapsed away
+//
+// Saves 2 instructions (2 bytes / 7 cyc) per match.
+static bool elidePlaPhaPair(MachineFunction &MF) {
+  bool Changed = false;
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 4> ToErase;
+    for (auto It = MBB.begin(); It != MBB.end(); ++It) {
+      if (It->getOpcode() != W65816::PLA) continue;
+      auto I1 = std::next(It);
+      if (I1 == MBB.end() || I1->getOpcode() != W65816::PHA) continue;
+      ToErase.push_back(&*It);
+      ToErase.push_back(&*I1);
+      ++It;  // advance past PHA (already-to-erase)
+    }
+    for (MachineInstr *MI : ToErase) {
+      MI->eraseFromParent();
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+
+
+// Always-on: drop a redundant LDA when the prior LDA loaded the same
+// source and the only intervening instruction was PHA (which reads A
+// but doesn't modify it).  Emerges from i64 arg-push sequences:
+//
+//     LDA off, s
+//     PHA
+//     LDA off, s   ; A still has this value — redundant
+//     PHA
+//
+// Saves 1 instruction (3 bytes / 4 cyc) per match.
+static bool elideRedundantLdaAfterPha(MachineFunction &MF) {
+  bool Changed = false;
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 4> ToErase;
+    for (auto It = MBB.begin(); It != MBB.end(); ++It) {
+      unsigned Op = It->getOpcode();
+      bool IsLdaSr = (Op == W65816::LDA_StackRel);
+      bool IsLdaDp = (Op == W65816::LDA_DP);
+      if (!IsLdaSr && !IsLdaDp) continue;
+      auto I1 = std::next(It);
+      if (I1 == MBB.end() || I1->getOpcode() != W65816::PHA) continue;
+      auto I2 = std::next(I1);
+      if (I2 == MBB.end() || I2->getOpcode() != Op) continue;
+      MachineOperand &S1 = It->getOperand(0);
+      MachineOperand &S2 = I2->getOperand(0);
+      if (!S1.isImm() || !S2.isImm()) continue;
+      if (S1.getImm() != S2.getImm()) continue;
+      ToErase.push_back(&*I2);
+    }
+    for (MachineInstr *MI : ToErase) {
+      MI->eraseFromParent();
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+
+
+// Always-on: drop a dead STA in the i32-carry-propagation pattern:
+//
+//     STA_StackRel off, s
+//     ADC_Imm16 #N         ; doesn't touch slot
+//     STA_StackRel off, s  ; overwrites first STA
+//
+// The first STA's value is shadowed by the second.  Drop it.
+// Saves 1 instruction (3 bytes / 5 cyc) per match.
+static bool elideDeadStaCarry(MachineFunction &MF) {
+  bool Changed = false;
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 4> ToErase;
+    for (auto It = MBB.begin(); It != MBB.end(); ++It) {
+      if (It->getOpcode() != W65816::STA_StackRel) continue;
+      auto I1 = std::next(It);
+      if (I1 == MBB.end()) continue;
+      unsigned MidOp = I1->getOpcode();
+      bool IsAddImm = (MidOp == W65816::ADC_Imm16 ||
+                       MidOp == W65816::ADCi16imm ||
+                       MidOp == W65816::ADCEi16imm ||
+                       MidOp == W65816::SBCi16imm ||
+                       MidOp == W65816::SBCEi16imm);
+      if (!IsAddImm) continue;
+      auto I2 = std::next(I1);
+      if (I2 == MBB.end() || I2->getOpcode() != W65816::STA_StackRel) continue;
+      MachineOperand &Off1 = It->getOperand(0);
+      MachineOperand &Off2 = I2->getOperand(0);
+      if (!Off1.isImm() || !Off2.isImm()) continue;
+      if (Off1.getImm() != Off2.getImm()) continue;
+      ToErase.push_back(&*It);
+    }
+    for (MachineInstr *MI : ToErase) {
+      MI->eraseFromParent();
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+
+
 bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
   if (skipFunction(MF.getFunction())) return false;
   if (MF.getFunction().hasOptNone()) return false;
@@ -139,26 +635,48 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
   // be from FP not SP and the PHP-wrap +1 adjustment differs.
   if (MF.getFrameInfo().hasVarSizedObjects()) return false;
 
+  // Always-on peepholes that run even when the main IMG promotion bails.
+  const W65816Subtarget &STIp = MF.getSubtarget<W65816Subtarget>();
+  // Run PLA;PHA collapse FIRST so adjacent brackets merge into a
+  // single multi-pair bracket — lets elidePhaBracket case (c) match
+  // the merged shape.
+  bool ChangedEarly = elidePlaPhaPair(MF);
+  ChangedEarly |= elidePhaBracket(MF, STIp.getInstrInfo());
+  ChangedEarly |= elideCallResultSaveSPReload(MF, STIp.getInstrInfo());
+  ChangedEarly |= elideDeadStaCarry(MF);
+  ChangedEarly |= elideRedundantLdaAfterPha(MF);
+  // elideStoreForwarding only when main IMG promotion would bail —
+  // running it early in non-bailing functions cascades into IMG-slot
+  // reallocation that regresses strcpy 1.63×.  Gated below.
+
   // 2. Bail if the function has any non-IMG-safe call (would clobber
   // our IMG0..7 promotions) or is recursive (same).  Tried allowing
-  // IMG8..15 + ImgCalleeSave fallback for these cases (gained 12
-  // inst on evalAt), but broke sprintf and fib due to subtle
-  // interactions with ImgCalleeSave's slot allocation.  Reverted.
+  // IMG8..15 + own-pass save/restore for these cases (today, after
+  // landing W65816LowerWide32 + ImgCalleeSave-writes-only fixes), and
+  // saw: evalAt 498→500 (NET LOSS due to save/restore overhead) AND
+  // qsort #70 regression.  The IMG8..15 path is not currently a win
+  // for our benchmarks; reverted.
   StringRef SelfName = MF.getName();
   for (MachineBasicBlock &MBB : MF) {
     for (MachineInstr &MI : MBB) {
       if (!MI.isCall()) continue;
-      if (!isImgSafeCall(MI)) return false;
+      if (!isImgSafeCall(MI)) {
+        ChangedEarly |= elideStoreForwarding(MF);
+        return ChangedEarly;
+      }
       for (const MachineOperand &MO : MI.operands()) {
         StringRef Name;
         if (MO.isGlobal()) Name = MO.getGlobal()->getName();
         else if (MO.isSymbol()) Name = MO.getSymbolName();
         else continue;
-        if (Name == SelfName) return false;
+        if (Name == SelfName) {
+          ChangedEarly |= elideStoreForwarding(MF);
+          return ChangedEarly;
+        }
       }
     }
   }
-  uint8_t imgBase = 0xD0;
+  uint8_t imgBase = 0xD0u;
 
   // 3. Count stack-rel accesses per offset.  CRITICAL: the stack
   // pointer shifts during the function due to PHP/PLP (+1 byte) and
@@ -614,23 +1132,65 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
                 auto Tya = std::next(Tcs);
                 while (Tya != EntryMBB.end() && Tya->isDebugInstr()) ++Tya;
                 if (Tya != EntryMBB.end() && Tya->getOpcode() == W65816::TYA) {
+                  // Walk past A-transparent ops (STX_DP, STY_DP) — these
+                  // don't touch A, so TAY/TYA can still be removed.
                   auto Sta = std::next(Tya);
-                  while (Sta != EntryMBB.end() && Sta->isDebugInstr()) ++Sta;
+                  while (Sta != EntryMBB.end() &&
+                         (Sta->isDebugInstr() ||
+                          Sta->getOpcode() == W65816::STX_DP ||
+                          Sta->getOpcode() == W65816::STY_DP)) {
+                    ++Sta;
+                  }
                   if (Sta != EntryMBB.end() &&
-                      Sta->getOpcode() == W65816::STA_DP &&
                       Sta->getNumOperands() >= 1 &&
                       Sta->getOperand(0).isImm()) {
-                    int64_t StaAddr = Sta->getOperand(0).getImm();
-                    // Build new STA_DP between REP and TSC.
-                    DebugLoc DL = Sta->getDebugLoc();
-                    BuildMI(EntryMBB, Tsc, DL, TII->get(W65816::STA_DP))
-                        .addImm(StaAddr)
-                        .addReg(W65816::A, RegState::Implicit);
-                    // Erase: TAY, TYA, old STA_DP.
-                    Tay->eraseFromParent();
-                    Tya->eraseFromParent();
-                    Sta->eraseFromParent();
-                    Changed = true;
+                    unsigned StaOp = Sta->getOpcode();
+                    bool IsStaDp = (StaOp == W65816::STA_DP);
+                    bool IsStaSr = (StaOp == W65816::STA_StackRel);
+                    if (IsStaDp || IsStaSr) {
+                      // For STA_StackRel: pre-TCS offset = post-TCS_off - N
+                      // where N = SBC immediate.  Only valid if off >= N.
+                      int64_t StaAddr = Sta->getOperand(0).getImm();
+                      int64_t SbcImm = Sbc->getOperand(0).isImm()
+                          ? Sbc->getOperand(0).getImm() : -1;
+                      // Drop ADCi16imm pseudo-tied operands: imm is at op 0 for
+                      // SBC_Imm16 but op 2 for SBCi16imm — handle uniformly.
+                      if (!Sbc->getOperand(0).isImm() &&
+                          Sbc->getNumOperands() >= 3 &&
+                          Sbc->getOperand(2).isImm()) {
+                        SbcImm = Sbc->getOperand(2).getImm();
+                      }
+                      int64_t NewAddr = IsStaDp ? StaAddr : (StaAddr - SbcImm);
+                      bool OffOk = IsStaDp || (NewAddr >= 1 && SbcImm > 0);
+                      // Safety: the op after the spill-STA must REDEFINE A
+                      // (not read it).  Otherwise A would be lost (TCS
+                      // clobbered it).
+                      auto Next = std::next(Sta);
+                      while (Next != EntryMBB.end() && Next->isDebugInstr())
+                        ++Next;
+                      bool NextRedef = false;
+                      if (Next != EntryMBB.end()) {
+                        unsigned NOp = Next->getOpcode();
+                        NextRedef =
+                            NOp == W65816::LDA_DP || NOp == W65816::LDA_StackRel ||
+                            NOp == W65816::LDA_Abs || NOp == W65816::LDA_Imm16 ||
+                            NOp == W65816::LDAabs || NOp == W65816::LDAi16imm ||
+                            NOp == W65816::TXA || NOp == W65816::TYA ||
+                            NOp == W65816::PLA;
+                      }
+                      if (OffOk && NextRedef) {
+                        // Build new STA_<DP|StackRel> between REP and TSC.
+                        DebugLoc DL = Sta->getDebugLoc();
+                        BuildMI(EntryMBB, Tsc, DL, TII->get(StaOp))
+                            .addImm(NewAddr)
+                            .addReg(W65816::A, RegState::Implicit);
+                        // Erase: TAY, TYA, old STA.
+                        Tay->eraseFromParent();
+                        Tya->eraseFromParent();
+                        Sta->eraseFromParent();
+                        Changed = true;
+                      }
+                    }
                   }
                 }
               }
@@ -1459,5 +2019,17 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
     }
   }
 
+  // Run elideStoreForwarding at the very end, AFTER IMG promotion has
+  // committed slot assignments.  Running this peephole earlier (with
+  // the other early peepholes) cascades into different IMG-promotion
+  // choices and was observed to regress strcpy 1.63×.  At this point
+  // promotion is done, so dropping a redundant LDA can no longer
+  // disturb slot allocation.
+  // End-of-pass: also try elideStoreForwarding for non-bailing
+  // functions.  After main IMG promotion finalizes slot assignments,
+  // dropping a redundant LDA can no longer disturb them.
+  Changed |= elideStoreForwarding(MF);
+
+  Changed |= ChangedEarly;
   return Changed;
 }

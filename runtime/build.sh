@@ -55,11 +55,10 @@ cc  "$SRC/libcxxabiSjlj.c"
 cc  "$SRC/desktop.c"
 asm "$SRC/iigsGsos.s"
 asm "$SRC/iigsToolbox.s"
-# softDouble.c builds at -O2.  dpack stays noinline (basic regalloc
-# overflows when dpack inlines into __adddf3/__muldf3).  dclass MUST
-# stay inline (its pointer-arg writes from a noinline boundary would
-# lower to `sta (d,s),y` which uses DBR — silently corrupted under
-# DBR != 0, caught by the dmul-after-bank-switch test).
+# softDouble.c builds at -O2.  dpack is noinline to dodge a backend
+# stack-slot aliasing bug; dclass stays inline because pointer-arg
+# stores from a noinline boundary use DBR-relative addressing (broken
+# under DBR != 0).  Both choices documented in the source.
 cc  "$SRC/softDouble.c"
 
 echo "runtime built: $(ls -1 "$OUT"/*.o | wc -l) objects"
