@@ -73,6 +73,31 @@ LLVMInitializeW65816Target() {
   if (auto *Opt = Opts.lookup("replexitval")) {
     Opt->addOccurrence(0, "replexitval", "never");
   }
+
+  // Default inline-threshold down from 225 to 50.  The LLVM default
+  // is tuned for desktop CPUs where call overhead is high relative
+  // to inlined-body byte cost.  On W65816 a `jsl long:foo` is just
+  // 4 bytes / ~8 cycles, but each inlined ptr32 deref expands to
+  // multiple instructions even with Layer 2's stack-rel-indirect-Y.
+  // The tradeoff inverts: aggressive inlining bloats code without
+  // commensurate cycle wins.
+  //
+  // History of this choice:
+  // - 225 (LLVM stock): bloats heavily — Lua's lapi.c 2.45x Calypsi
+  //   because index2adr (41 callers) gets copied into every API entry.
+  // - 75: Lua 0.94x Calypsi total, CoreMark 0.87x — major win.
+  // - 50 (current): captures CoreMark matrix.o's helper-inlining
+  //   regression (1.37x -> 0.97x at threshold=50) without changing
+  //   the cycle-benchmark numbers.  Lua shrinks another 2.5%.
+  // - 25: further size win (-1.7% on Lua) but pushes near the floor
+  //   where the inliner stops doing anything useful.
+  //
+  // The user can still override with `-mllvm -inline-threshold=N`.
+  // See memory: feedback_lapi_inline_threshold.md +
+  // feedback_coremark_matrix_test_regression.md.
+  if (auto *Opt = Opts.lookup("inline-threshold")) {
+    Opt->addOccurrence(0, "inline-threshold", "50");
+  }
 }
 
 static Reloc::Model getEffectiveRelocModel(std::optional<Reloc::Model> RM) {

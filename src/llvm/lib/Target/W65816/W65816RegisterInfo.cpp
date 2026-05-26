@@ -427,8 +427,80 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   case W65816::ORAfi: NewOpc = W65816::ORA_StackRel; break;
   case W65816::EORfi: NewOpc = W65816::EOR_StackRel; break;
   case W65816::CMPfi: NewOpc = W65816::CMP_StackRel; break;
-  case W65816::LDAfi_indY: NewOpc = W65816::LDA_StackRelIndY; break;
-  case W65816::STAfi_indY: NewOpc = W65816::STA_StackRelIndY; break;
+  case W65816::LDAfi_indY:
+  case W65816::STAfi_indY: {
+    // (d,S),Y indirect via 8-bit d-byte.  If the slot offset fits in
+    // 8 bits, fall through to the normal NewOpc-based lowering below.
+    // Else we need a fallback: long-indirect the slot read via $F6,
+    // stage the resulting 16-bit pointer at $E0 (bank = 0), then
+    // [dp],Y the actual deref.  Y is the caller's offset value and
+    // must be preserved across the slot read; stash it at $FA.
+    bool IsLoad = MI.getOpcode() == W65816::LDAfi_indY;
+    int FI = MI.getOperand(FIOperandNum).getIndex();
+    int FrameOffset = MFI.getObjectOffset(FI);
+    int ImmOffset = MI.getOperand(FIOperandNum + 1).getImm();
+    int Offset = FrameOffset + ImmOffset + (int)MFI.getStackSize() + SPAdj;
+    if (FrameOffset < 0) Offset += 1;
+    if (Offset >= 0 && Offset <= 0xFF && !MFI.hasVarSizedObjects()) {
+      NewOpc = IsLoad ? W65816::LDA_StackRelIndY
+                      : W65816::STA_StackRelIndY;
+      break;
+    }
+    // Fallback path.  Requires usesDpFP (we need [$F6],Y for the slot
+    // read).  If no DpFP, fall through to fatal error — caller can
+    // either drop the Layer 2 flag or use a smaller frame.
+    if (!MF.getInfo<W65816MachineFunctionInfo>()->getUsesDpFP())
+      report_fatal_error(
+          "W65816: LDAfi_indY/STAfi_indY needs usesDpFP for >0xFF slots");
+    int FPOff = FrameOffset + ImmOffset + (int)MFI.getStackSize();
+    if (FrameOffset < 0) FPOff += 1;
+    DebugLoc DL = MI.getDebugLoc();
+    MachineBasicBlock &MBB = *MI.getParent();
+    // STY $FA — save caller's Y.
+    BuildMI(MBB, II, DL, TII.get(W65816::STY_DP)).addImm(0xFA)
+        .addReg(W65816::Y, RegState::Implicit);
+    // LDY #FPOff — set Y for slot read.
+    BuildMI(MBB, II, DL, TII.get(W65816::LDY_Imm16)).addImm(FPOff)
+        .addReg(W65816::Y, RegState::ImplicitDefine);
+    if (IsLoad) {
+      // LDA [$F6],Y — A = 16-bit pointer at slot.
+      BuildMI(MBB, II, DL, TII.get(W65816::LDA_DPIndLongY)).addImm(0xF6)
+          .addReg(W65816::A, RegState::ImplicitDefine)
+          .addReg(W65816::Y, RegState::Implicit);
+      BuildMI(MBB, II, DL, TII.get(W65816::STA_DP)).addImm(0xE0)
+          .addReg(W65816::A, RegState::Implicit);
+      BuildMI(MBB, II, DL, TII.get(W65816::STZ_DP)).addImm(0xE2);
+      // LDY $FA — restore caller's offset.
+      BuildMI(MBB, II, DL, TII.get(W65816::LDY_DP)).addImm(0xFA)
+          .addReg(W65816::Y, RegState::ImplicitDefine);
+      // LDA [$E0],Y — deref.
+      BuildMI(MBB, II, DL, TII.get(W65816::LDA_DPIndLongY)).addImm(0xE0)
+          .addReg(W65816::A, RegState::ImplicitDefine)
+          .addReg(W65816::Y, RegState::Implicit);
+    } else {
+      // For STA: we need A (the value to store) preserved across the
+      // slot read.  Save A to $E0 (we'll overwrite it during slot
+      // read), restore after.
+      BuildMI(MBB, II, DL, TII.get(W65816::STA_DP)).addImm(0xFC)
+          .addReg(W65816::A, RegState::Implicit);
+      BuildMI(MBB, II, DL, TII.get(W65816::LDA_DPIndLongY)).addImm(0xF6)
+          .addReg(W65816::A, RegState::ImplicitDefine)
+          .addReg(W65816::Y, RegState::Implicit);
+      BuildMI(MBB, II, DL, TII.get(W65816::STA_DP)).addImm(0xE0)
+          .addReg(W65816::A, RegState::Implicit);
+      BuildMI(MBB, II, DL, TII.get(W65816::STZ_DP)).addImm(0xE2);
+      BuildMI(MBB, II, DL, TII.get(W65816::LDY_DP)).addImm(0xFA)
+          .addReg(W65816::Y, RegState::ImplicitDefine);
+      // Reload A.
+      BuildMI(MBB, II, DL, TII.get(W65816::LDA_DP)).addImm(0xFC)
+          .addReg(W65816::A, RegState::ImplicitDefine);
+      BuildMI(MBB, II, DL, TII.get(W65816::STA_DPIndLongY)).addImm(0xE0)
+          .addReg(W65816::A, RegState::Implicit)
+          .addReg(W65816::Y, RegState::Implicit);
+    }
+    MI.eraseFromParent();
+    return true;
+  }
   case W65816::STA8fi: {
     // i8 truncating store via stack-rel.  Wrap the store in
     // SEP #$20 / STA d,S / REP #$20 so only one byte is written.  We

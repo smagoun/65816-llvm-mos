@@ -81,7 +81,7 @@ for src in "$BENCH_DIR"/*.c; do
     name=$(basename "$src" .c)
     cObj=$(mktemp --suffix=.clang.o)
 
-    "$CLANG" --target=w65816 -O2 -ffunction-sections \
+    "$CLANG" --target=w65816 -O2 ${W65816_CC_EXTRA:-} -ffunction-sections \
         -c "$src" -o "$cObj" 2>/dev/null || { echo "clang failed on $name" >&2; rm -f "$cObj"; continue; }
 
     read clangText _ _ < <(clangSize "$cObj")

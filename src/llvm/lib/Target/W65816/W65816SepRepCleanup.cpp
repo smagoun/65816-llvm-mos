@@ -529,6 +529,20 @@ bool W65816SepRepCleanup::runOnMachineFunction(MachineFunction &MF) {
         // a slot we write (in-gap reads of our writes would observe
         // a stale value after hoist; in-gap writes to our reads would
         // produce a different value if hoisted before).
+        auto isStackRelIndYRead = [](unsigned O) {
+          switch (O) {
+          case W65816::LDA_StackRelIndY:
+          case W65816::ADC_StackRelIndY:
+          case W65816::SBC_StackRelIndY:
+          case W65816::CMP_StackRelIndY:
+          case W65816::AND_StackRelIndY:
+          case W65816::ORA_StackRelIndY:
+          case W65816::EOR_StackRelIndY:
+          case W65816::STA_StackRelIndY:
+            return true;
+          }
+          return false;
+        };
         auto Back = Php;
         if (Back == MBB.begin()) { ++It; continue; }
         --Back;
@@ -545,6 +559,19 @@ bool W65816SepRepCleanup::runOnMachineFunction(MachineFunction &MF) {
             if (ReadSlots.count(off)) { gapOK = false; break; }
           }
           if (BO == W65816::LDA_StackRel &&
+              Back->getNumOperands() >= 1 && Back->getOperand(0).isImm()) {
+            int64_t off = Back->getOperand(0).getImm();
+            if (WriteSlots.count(off)) { gapOK = false; break; }
+          }
+          // *_StackRelIndY ops use their slot operand AS A POINTER for
+          // the `(d,S),Y` deref.  Hoisting a STA WriteSlot above an
+          // IndY use of that slot changes which value the IndY reads
+          // through.  Forbid the hoist in that case.  Caught by Layer 2
+          // ptr32 sumByteToZero loop: PHP-wrapped `LDA stack.3, 1; STA
+          // stack.4` was being hoisted across `LDA_StackRelIndY stack.4`,
+          // making the deref use stack.3's NEW value instead of the
+          // LAGGED stack.4 value — off-by-one summing the byte stream.
+          if (isStackRelIndYRead(BO) &&
               Back->getNumOperands() >= 1 && Back->getOperand(0).isImm()) {
             int64_t off = Back->getOperand(0).getImm();
             if (WriteSlots.count(off)) { gapOK = false; break; }
@@ -596,6 +623,143 @@ bool W65816SepRepCleanup::runOnMachineFunction(MachineFunction &MF) {
         // Restart iteration from the beginning since we mutated.
         It = MBB.begin();
       }
+    }
+
+    // Lagged-ptr PHI-copy sink.  In strLen / strcpy / sumByteToZero
+    // loop bodies, the deref reads slot B (the "lagged" PHI value)
+    // while slot A holds the just-incremented iter.  At end of body,
+    // a PHP/PLP-wrapped `LDA slot A ; STA slot B` propagates the new
+    // iter to slot B for next iter.  The wrap costs 8 cyc/iter (PHP +
+    // PLP) plus 8 cyc for the LDA/STA pair.
+    //
+    // Equivalent rewrite: at the start of the body, BEFORE the
+    // iter++, A already holds slot A's OLD value (loaded for the
+    // INA).  Insert `STA slot B` THERE — it copies OLD iter to slot
+    // B, matching the lagged semantic.  Slot B is no longer touched
+    // at end of body, so the PHP/PLP wrap (+ its LDA/PLP/STA tail)
+    // can be erased.  Net: -11 cyc/iter on strLen (44 chars → -484
+    // cyc / -20%).
+    //
+    // Pattern at end of MBB (immediately before terminator):
+    //   ANDi #imm                       ; flag-setter
+    //   PHP
+    //   LDA_StackRel SrcOff             ; reload iter NEW (SrcOff is
+    //                                     PHP-bumped: actually =
+    //                                     IterSlotOff + 1)
+    //   PLP
+    //   STA_StackRel DstOff             ; slot B = iter NEW
+    //   Bxx ...                         ; conditional branch
+    //
+    // Earlier in MBB:
+    //   LDA_StackRel IterSlotOff        ; A = OLD iter
+    //   INA_PSEUDO (or ADCi16imm 1)     ; iter++
+    //   STA_StackRel IterSlotOff        ; iter = NEW
+    //
+    // Rewrite: insert `STA_StackRel DstOff` right after the LDA
+    // (between LDA and INA).  Erase the PHP/LDA/PLP/STA + the
+    // ANDi-after-PHP wrap entirely.  The ANDi at the front is kept
+    // since it's also the BNE's flag source.
+    {
+      auto isCondBranch = [](const MachineInstr &MI) {
+        unsigned O = MI.getOpcode();
+        return O == W65816::BNE || O == W65816::BEQ ||
+               O == W65816::BCC || O == W65816::BCS ||
+               O == W65816::BMI || O == W65816::BPL ||
+               O == W65816::BVC || O == W65816::BVS;
+      };
+      auto isFlagSetter = [](const MachineInstr &MI) {
+        unsigned O = MI.getOpcode();
+        return O == W65816::ANDi16imm || O == W65816::ANDi8imm ||
+               O == W65816::ORAi16imm || O == W65816::EORi16imm;
+      };
+      // Find Bxx terminator.
+      MachineInstr *Bxx = nullptr;
+      for (auto It = MBB.rbegin(); It != MBB.rend(); ++It) {
+        if (isCondBranch(*It)) { Bxx = &*It; break; }
+        if (It->isBranch()) break;  // BRA etc. — skip past it
+      }
+      if (!Bxx) goto skip_lagged_sink;
+      {
+        // Walk backward from Bxx to find STA, PLP, LDA, PHP.
+        auto It2 = MachineBasicBlock::iterator(Bxx);
+        if (It2 == MBB.begin()) goto skip_lagged_sink;
+        --It2;  // first non-branch
+        if (It2->getOpcode() != W65816::STA_StackRel ||
+            !It2->getOperand(0).isImm()) goto skip_lagged_sink;
+        MachineInstr *FinalSta = &*It2;
+        int64_t DstOff = FinalSta->getOperand(0).getImm();
+        if (It2 == MBB.begin()) goto skip_lagged_sink;
+        --It2;
+        if (It2->getOpcode() != W65816::PLP) goto skip_lagged_sink;
+        MachineInstr *Plp2 = &*It2;
+        if (It2 == MBB.begin()) goto skip_lagged_sink;
+        --It2;
+        if (It2->getOpcode() != W65816::LDA_StackRel ||
+            !It2->getOperand(0).isImm()) goto skip_lagged_sink;
+        MachineInstr *InnerLda = &*It2;
+        int64_t SrcOff = InnerLda->getOperand(0).getImm();
+        if (It2 == MBB.begin()) goto skip_lagged_sink;
+        --It2;
+        if (It2->getOpcode() != W65816::PHP) goto skip_lagged_sink;
+        MachineInstr *Php2 = &*It2;
+        if (It2 == MBB.begin()) goto skip_lagged_sink;
+        --It2;
+        if (!isFlagSetter(*It2)) goto skip_lagged_sink;
+        // The PHP-bumped SrcOff is the IterSlotOff + 1.
+        int64_t IterSlotOff = SrcOff - 1;
+        // Now find the iter++ sequence earlier in MBB: LDA IterSlotOff;
+        // INA_PSEUDO; STA IterSlotOff.
+        MachineInstr *IterLda = nullptr;
+        MachineInstr *IterIna = nullptr;
+        MachineInstr *IterSta = nullptr;
+        for (auto Walk = MBB.begin(); Walk != MachineBasicBlock::iterator(Php2); ++Walk) {
+          if (Walk->getOpcode() != W65816::LDA_StackRel) continue;
+          if (!Walk->getOperand(0).isImm() ||
+              Walk->getOperand(0).getImm() != IterSlotOff) continue;
+          auto N1 = std::next(Walk);
+          while (N1 != MBB.end() && N1->isDebugInstr()) ++N1;
+          if (N1 == MBB.end()) continue;
+          if (N1->getOpcode() != W65816::INA_PSEUDO &&
+              N1->getOpcode() != W65816::ADCi16imm) continue;
+          auto N2 = std::next(N1);
+          while (N2 != MBB.end() && N2->isDebugInstr()) ++N2;
+          if (N2 == MBB.end()) continue;
+          if (N2->getOpcode() != W65816::STA_StackRel) continue;
+          if (!N2->getOperand(0).isImm() ||
+              N2->getOperand(0).getImm() != IterSlotOff) continue;
+          IterLda = &*Walk;
+          IterIna = &*N1;
+          IterSta = &*N2;
+          break;
+        }
+        if (!IterLda) goto skip_lagged_sink;
+        // Safety: make sure DstOff isn't written between IterLda and
+        // the IndY use of DstOff.  Walk forward from IterLda looking
+        // for STA DstOff (other than our FinalSta) — if found, bail.
+        for (auto Walk = std::next(MachineBasicBlock::iterator(IterSta));
+             Walk != MachineBasicBlock::iterator(Php2); ++Walk) {
+          if (Walk->getOpcode() == W65816::STA_StackRel &&
+              Walk->getOperand(0).isImm() &&
+              Walk->getOperand(0).getImm() == DstOff) {
+            goto skip_lagged_sink;
+          }
+        }
+        // Apply: insert STA_StackRel DstOff right after IterLda,
+        // BEFORE INA.
+        const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
+        DebugLoc DL = IterLda->getDebugLoc();
+        BuildMI(MBB, std::next(MachineBasicBlock::iterator(IterLda)),
+                DL, TII->get(W65816::STA_StackRel))
+            .addImm(DstOff)
+            .addReg(W65816::A, RegState::Implicit);
+        // Erase PHP, InnerLda, PLP, FinalSta.
+        Php2->eraseFromParent();
+        InnerLda->eraseFromParent();
+        Plp2->eraseFromParent();
+        FinalSta->eraseFromParent();
+        Changed = true;
+      }
+      skip_lagged_sink:;
     }
 
     // i32 += i32 store-bypass.  Regalloc materializes the call result

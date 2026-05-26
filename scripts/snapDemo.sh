@@ -54,6 +54,15 @@ local function gf(p,n) local pp = manager.machine.ioport.ports[p]; return pp and
 local kcmd = gf(":macadb:KEY3", "Command / Open Apple")
 local function press(f) if f then f:set_value(1) end end
 local function release(f) if f then f:set_value(0) end end
+-- ADB mouse input ports (set when PARK_MOUSE is enabled to scroll the
+-- IIgs cursor out of the snapshot region — otherwise the Finder-left
+-- cursor sits on the menu bar and the inverted-XOR cursor shape leaves
+-- a visible dark square in the captured screen).
+local mx = gf(":macadb:MOUSE1", "Mouse X")
+local my = gf(":macadb:MOUSE2", "Mouse Y")
+local park_active = ${PARK_MOUSE:-0}
+local park_frame_start = 5500   -- after the Cmd-O that launches the demo
+local park_frame_end   = 5900   -- stop nudging once well off screen
 local steps = {
     {3300, function() nat:post("D") end},
     {3540, function() press(kcmd) end},
@@ -79,6 +88,16 @@ ${SNAP_STEPS}
 }
 emu.register_frame_done(function()
     frame = frame + 1
+    -- Park the cursor at the right edge of the screen when PARK_MOUSE=1.
+    -- ADB mouse takes deltas, so push X for a window of frames and the
+    -- cursor scrolls right until the IIgs cursor manager clamps it at
+    -- the screen edge.  Don't push Y — that moves the cursor INTO the
+    -- demo's content area (most demos sit in the upper screen, so a
+    -- downward-parked cursor lands ON visible content).
+    if park_active == 1 and mx and my and
+       frame >= park_frame_start and frame <= park_frame_end then
+        mx:set_value(100); my:set_value(0)
+    end
     while idx <= #steps and frame >= steps[idx][1] do
         steps[idx][2](); idx = idx + 1
     end

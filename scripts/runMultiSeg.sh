@@ -107,7 +107,12 @@ $LUA_CHECKS
 end)
 EOF
 
-OUT=$(timeout 30 mame apple2gs \
+RAMSIZE_ARG=()
+if [ -n "${MAME_RAMSIZE:-}" ]; then
+    RAMSIZE_ARG=(-ramsize "$MAME_RAMSIZE")
+fi
+OUT=$(timeout "${MAME_TIMEOUT:-30}" mame apple2gs \
+    "${RAMSIZE_ARG[@]}" \
     -rompath "$PROJECT_ROOT/tools/mame/roms" \
     -plugins -autoboot_script "$LUA_PATH" \
     -window -sound none -nothrottle -seconds_to_run "$SECS" 2>&1 | /usr/bin/grep -E "^(MAME-|SEG-)")

@@ -109,25 +109,22 @@ runOneBench() {
 
     cat > "$cwrap" <<EOF
 $extern_decl
-__attribute__((noinline)) static void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 volatile unsigned long sink;
 #define ITERS $iters
 int main(void) {
-    switchToBank2();
     /* warm-up */
     for (int w = 0; w < 5; w++) sink = (unsigned long)($call_expr);
-    *(volatile unsigned short *)0x5000 = 0xa1a1;  /* START */
+    /* START / DONE markers go to bank 2 via direct 24-bit writes. */
+    *(volatile unsigned short *)0x025000 = 0xa1a1;
     for (int i = 0; i < ITERS; i++) sink = (unsigned long)($call_expr);
-    *(volatile unsigned short *)0x5002 = 0xa2a2;  /* DONE */
+    *(volatile unsigned short *)0x025002 = 0xa2a2;
     while (1) {}
 }
 EOF
 
-    "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cwrap" -o "$owrap" 2>/dev/null \
+    "$CLANG" --target=w65816 -O2 ${W65816_CC_EXTRA:-} -ffunction-sections -c "$cwrap" -o "$owrap" 2>/dev/null \
         || { echo "compile-fail"; rm -f "$cwrap" "$owrap"; return; }
-    "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$BENCH_DIR/$name.c" -o "$obench" 2>/dev/null \
+    "$CLANG" --target=w65816 -O2 ${W65816_CC_EXTRA:-} -ffunction-sections -c "$BENCH_DIR/$name.c" -o "$obench" 2>/dev/null \
         || { echo "compile-fail"; rm -f "$cwrap" "$owrap" "$obench"; return; }
     "$LINK" -o "$bin" --text-base 0x1000 "$oCrt0" "$oLibgcc" "$owrap" "$obench" 2>/dev/null \
         || { echo "link-fail"; rm -f "$cwrap" "$owrap" "$obench" "$bin"; return; }

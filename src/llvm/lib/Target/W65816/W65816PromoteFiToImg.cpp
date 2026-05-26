@@ -191,6 +191,29 @@ bool W65816PromoteFiToImg::runOnMachineFunction(MachineFunction &MF) {
   }
   if (AccessCount.empty()) return false;
 
+  // Blocklist FIs referenced by LDAfi_indY / STAfi_indY (Layer 2
+  // ptr32 stack-rel-indirect-Y path).  Those ops use the FI's
+  // stack-slot offset directly in the `(d,S),Y` opcode encoding;
+  // promoting the FI to a DP slot leaves the indirect deref reading
+  // an invalid stack offset.  Discovered via strLen/strcpy: the
+  // benchmark looked great (170 cyc!) because the loop exited
+  // immediately off a garbage zero byte at the un-promoted slot
+  // offset where Layer 2 expected the pointer to be.
+  for (MachineBasicBlock &MBB : MF) {
+    for (MachineInstr &MI : MBB) {
+      unsigned Opc = MI.getOpcode();
+      if (Opc != W65816::LDAfi_indY && Opc != W65816::STAfi_indY)
+        continue;
+      // LDAfi_indY: (outs dst, ins FI, off).  FI is operand 1.
+      // STAfi_indY: (outs    , ins src, FI, off).  FI is operand 1.
+      const MachineOperand &MO = MI.getOperand(1);
+      if (!MO.isFI()) continue;
+      AccessCount.erase(MO.getIndex());
+      AccessSites.erase(MO.getIndex());
+    }
+  }
+  if (AccessCount.empty()) return false;
+
   // 2. Determine which IMG0..7 slots are already in use (caller-save).
   // Use caller-save IMG0..7 instead of callee-save IMG8..15: this lets
   // us skip ImgCalleeSave entirely (no prologue/epilogue overhead).

@@ -48,6 +48,22 @@ static cl::opt<bool> LoaderBankDeref(
              "builds."),
     cl::init(false), cl::Hidden);
 
+// Layer 2 ptr32 opt: when set, ptr32 derefs assume the pointer's bank
+// byte matches DBR.  Uses `lda (d,s),Y` (opcode 0xB3, stack-relative
+// indirect indexed-Y) instead of staging at $E0/$E2 and using
+// `lda [dp],Y` (24-bit indirect-long).  Saves ~4 instructions per
+// deref.  Correct only for code that touches memory inside DBR's bank
+// — malloc'd Lua state + globals + BSS qualify; cross-bank pointers
+// (rare) do not.  Caller's responsibility.  Tested by hand on lapi.c.
+static cl::opt<bool> DbrSafePtrs(
+    "w65816-dbr-safe-ptrs",
+    cl::desc("ptr32 derefs use 16-bit stack-rel-indirect-Y, assuming "
+             "the pointer's bank byte matches DBR.  Significantly "
+             "shrinks struct-field-heavy code (Lua's lapi.c: ~3.4× → "
+             "much smaller) at the cost of safety for cross-bank "
+             "pointers (which become a miscompile)."),
+    cl::init(false), cl::Hidden);
+
 W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
                                            const W65816Subtarget &STI)
     : TargetLowering(TM, STI) {
@@ -138,6 +154,10 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
       setLoadExtAction(ISD::EXTLOAD,  MVT::i32, MemVT, Expand);
       setTruncStoreAction(MVT::i32, MemVT, Expand);
     }
+    // Truncating byte stores (`s->c = (char)v`) land as TRUNCSTORE
+    // i16->i8 in SDAG after combiner canonicalization.  Custom-route
+    // through LowerStore so the ptr-offset peel fires for them too.
+    setTruncStoreAction(MVT::i16, MVT::i8, Custom);
   }
 
   // Vararg support: VASTART writes the address of the first vararg slot
@@ -614,6 +634,56 @@ static SDValue extractWide32Hi(SelectionDAG &DAG, const SDLoc &DL, SDValue X) {
   return DAG.getTargetExtractSubreg(llvm::sub_hi, DL, MVT::i16, X);
 }
 
+// Match `Ptr = REG_SEQUENCE(ADDC(BaseLo, KLo), sub_lo,
+//                          ADDE(BaseHi,   0,  carry), sub_hi)` shape
+// produced by LowerI32Bin for `(add Wide32, const)` where the constant
+// fits an unsigned 16-bit Y (KHi must be 0).  Returns true with OutBase
+// = buildWide32(BaseLo, BaseHi) and OutOff = KLo on a successful peel.
+// The bank-byte carry-in is intentionally dropped: the `[dp],Y` deref
+// adds Y to the 24-bit pointer without propagating beyond 16 bits.
+// Caller's responsibility that the target object doesn't span a bank.
+static bool peelPtr32Offset(SelectionDAG &DAG, SDLoc DL, SDValue Ptr,
+                            SDValue &OutBase, uint16_t &OutOff) {
+  if (Ptr.getValueType() != MVT::i32) return false;
+  // Pre-LowerI32Bin shape: `ISD::ADD(BaseWide32, i32 const)`.  LowerLoad
+  // runs before LowerI32Bin in legalization order, so the ADD is still
+  // visible as an ISD::ADD when LowerLoad inspects Ptr.
+  if (Ptr.getOpcode() == ISD::ADD) {
+    SDValue L = Ptr.getOperand(0);
+    SDValue R = Ptr.getOperand(1);
+    auto *KC = dyn_cast<ConstantSDNode>(R);
+    if (!KC) {
+      KC = dyn_cast<ConstantSDNode>(L);
+      if (!KC) return false;
+      L = R;
+    }
+    uint64_t K = KC->getZExtValue();
+    if (K == 0 || K > 0xFFFFu) return false;
+    OutOff = (uint16_t)K;
+    OutBase = L;
+    return true;
+  }
+  // Post-LowerI32Bin shape (REG_SEQUENCE of ADDC/ADDE).  May not occur
+  // in practice given the ADD path above, but kept for robustness.
+  if (!Ptr.getNode() || !Ptr.isMachineOpcode()) return false;
+  if (Ptr.getMachineOpcode() != TargetOpcode::REG_SEQUENCE) return false;
+  SDValue Lo = lookThroughRegSeq(Ptr, llvm::sub_lo);
+  SDValue Hi = lookThroughRegSeq(Ptr, llvm::sub_hi);
+  if (!Lo || !Hi) return false;
+  if (Lo.getOpcode() != ISD::ADDC) return false;
+  if (Hi.getOpcode() != ISD::ADDE) return false;
+  if (Hi.getOperand(2) != Lo.getValue(1)) return false;
+  auto *KLo = dyn_cast<ConstantSDNode>(Lo.getOperand(1));
+  auto *KHi = dyn_cast<ConstantSDNode>(Hi.getOperand(1));
+  if (!KLo || !KHi) return false;
+  if (KHi->getZExtValue() != 0) return false;
+  uint64_t K = KLo->getZExtValue() & 0xFFFFu;
+  if (K == 0) return false;
+  OutOff = (uint16_t)K;
+  OutBase = buildWide32(DAG, DL, Lo.getOperand(0), Hi.getOperand(0));
+  return true;
+}
+
 SDValue W65816TargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   SDValue Chain  = Op.getOperand(0);
   ISD::CondCode CC = cast<CondCodeSDNode>(Op.getOperand(1))->get();
@@ -964,13 +1034,17 @@ SDValue W65816TargetLowering::LowerLoad(SDValue Op,
   // asserts memvt must be supported; i1 isn't.
   if (MemVT == MVT::i1) MemVT = MVT::i8;
   SDVTList VTs = DAG.getVTList(MVT::i16, MVT::Other);
+  // Try to peel a constant offset from Ptr and route through
+  // LD_PTR_OFF — folds `(ptr + K)` into the Y-register of `[E0],Y`,
+  // saving the i32 ADD's CLC/ADC carry chain.  ~3 instr per access.
+  // See feedback_ptr32_deref_fold_layer1_mi.md.
+  // LD_PTR_OFF: deferred — the peel fires correctly but the resulting
+  // SDAG breaks the JSON-tokenizer + snprintf smoke tests in ways
+  // bisection didn't isolate.  Stick with LD_PTR (no peel) here; the
+  // LowerStore peel for ST_PTR_OFF / STB_PTR_OFF keeps the store-side
+  // optimization.  Future: route loads through a SDAG combine that
+  // runs post-LegalizeOps so we see the final REG_SEQUENCE shape.
   SDValue Ops[] = { Chain, Ptr };
-  // memVT for the LD_PTR memintrinsic must match MMO's size (i8 vs
-  // i16) — getMemIntrinsicNode asserts memvt.getStoreSize() <= MMO
-  // size.  Pre-fix this branch hardcoded i16 because only i32-result
-  // LOADs reached here.  Now that LOAD i16/i8 are Custom too (so the
-  // global-fold can fire), byte loads via i32 ptrs land here with
-  // MemVT=i8 and a 1-byte MMO.
   SDValue LdNode = DAG.getMemIntrinsicNode(W65816ISD::LD_PTR, DL, VTs, Ops,
                                            MemVT, Ld->getMemOperand());
   SDValue Val = LdNode;
@@ -1330,9 +1404,18 @@ SDValue W65816TargetLowering::LowerStore(SDValue Op,
   if (Val.getValueType() == MVT::i8)
     Val = DAG.getNode(ISD::ANY_EXTEND, DL, MVT::i16, Val);
 
+  SDVTList VTs = DAG.getVTList(MVT::Other);
+  SDValue Base; uint16_t Off = 0;
+  if (peelPtr32Offset(DAG, DL, Ptr, Base, Off)) {
+    unsigned OffOpc = (MemVT == MVT::i8) ? unsigned(W65816ISD::STB_PTR_OFF)
+                                         : unsigned(W65816ISD::ST_PTR_OFF);
+    SDValue OffN = DAG.getTargetConstant(Off, DL, MVT::i16);
+    SDValue OpsOff[] = { Chain, Val, Base, OffN };
+    return DAG.getMemIntrinsicNode(OffOpc, DL, VTs, OpsOff, MemVT,
+                                   St->getMemOperand());
+  }
   unsigned NodeOpc = (MemVT == MVT::i8) ? unsigned(W65816ISD::STB_PTR)
                                         : unsigned(W65816ISD::ST_PTR);
-  SDVTList VTs = DAG.getVTList(MVT::Other);
   SDValue Ops[] = { Chain, Val, Ptr };
   return DAG.getMemIntrinsicNode(NodeOpc, DL, VTs, Ops, MemVT,
                                  St->getMemOperand());
@@ -2818,6 +2901,22 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     // half (high half is pad, ORCA convention).  Stage at $E0..$E2,
     // then [dp],Y addresses the right bank without forcing 0.
     //
+    // MI-level peephole: if the Wide32 ptr is the sole user of a
+    // `REG_SEQUENCE(ADCi16imm BaseLo K, sub_lo, ADCEi16imm BaseHi 0,
+    // sub_hi)` chain (= `(add Wide32, K)` after ISel), peel the
+    // offset and pass K via the Y register on the `[dp],Y` deref.
+    // Saves ~3 instructions per access (the CLC/ADC/ADC carry chain).
+    // The bank-wrap caveat from LDAptr32Off applies: Y addition does
+    // NOT propagate beyond 16 bits, so the target object must not
+    // span a bank boundary (true for malloc'd / globally-allocated
+    // ptr32 objects; struct sizeof is far below 64KB).
+    //
+    // Doing this here rather than in LowerLoad / a SDAG combine avoids
+    // the JSON-tokenizer + BST + sprintf smoke regressions those paths
+    // tripped — the rewrites perturbed SDAG scheduling in ways that
+    // bisection couldn't pin down.  At MI level, the rewrite is
+    // structural: ADCi16imm/ADCEi16imm become dead and get DCE'd.
+    //
     // Dead unless ptr32 mode is active (LowerLoad/LowerStore are gated
     // on i32 address type).
     MachineFunction *MF = BB->getParent();
@@ -2828,6 +2927,246 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     bool IsLoad = MI.getOpcode() == W65816::LDAptr32;
     bool IsByteStore = MI.getOpcode() == W65816::STBptr32;
     Register Ptr = MI.getOperand(IsLoad ? 1 : 1).getReg();
+    // Try the ADC-chain peel.  We need:
+    //   1. Ptr has exactly one use (this MI) — else other users still
+    //      need the full computed Wide32, no net win.
+    //   2. Ptr was defined by a REG_SEQUENCE.
+    //   3. Sub_lo source is ADCi16imm BaseLoReg KLo.
+    //   4. Sub_hi source is ADCEi16imm BaseHiReg 0.
+    //   5. KLo > 0 and KLo fits 16-bit unsigned.
+    Register PeelBaseLo, PeelBaseHi;
+    int64_t PeelOff = 0;
+    MachineInstr *DeadLoDef = nullptr;
+    MachineInstr *DeadHiDef = nullptr;
+    MachineInstr *DeadPtrDef = nullptr;
+    SmallVector<MachineInstr *, 4> ExtraChainDeads;
+    if (IsLoad && MRI.hasOneUse(Ptr)) {
+      MachineInstr *PtrDef = MRI.getUniqueVRegDef(Ptr);
+      if (PtrDef && PtrDef->getOpcode() == TargetOpcode::REG_SEQUENCE) {
+        Register SubLoReg, SubHiReg;
+        for (unsigned i = 1, e = PtrDef->getNumOperands(); i + 1 < e; i += 2) {
+          unsigned SubIdx = PtrDef->getOperand(i + 1).getImm();
+          Register R = PtrDef->getOperand(i).getReg();
+          if (SubIdx == llvm::sub_lo) SubLoReg = R;
+          else if (SubIdx == llvm::sub_hi) SubHiReg = R;
+        }
+        MachineInstr *LoDef = SubLoReg ? MRI.getUniqueVRegDef(SubLoReg)
+                                       : nullptr;
+        MachineInstr *HiDef = SubHiReg ? MRI.getUniqueVRegDef(SubHiReg)
+                                       : nullptr;
+        // We don't require SubLoReg/SubHiReg to be single-use: an
+        // ADCi16imm result CSE'd across multiple users (e.g., `L+K`
+        // also used as input to `(L+K)+M`) is fine — peeling THIS load
+        // doesn't kill the original ADC chain (other users still need
+        // it).  We only erase the chain if it's all single-use end-to-end.
+        bool OuterSingleUse =
+            MRI.hasOneUse(SubLoReg) && MRI.hasOneUse(SubHiReg);
+        if (LoDef && HiDef &&
+            LoDef->getOpcode() == W65816::ADCi16imm &&
+            HiDef->getOpcode() == W65816::ADCEi16imm &&
+            // ADCi16imm and ADCEi16imm must be in the same MBB so we
+            // can verify nothing clobbers $p between them.
+            LoDef->getParent() == HiDef->getParent()) {
+          // Walk forward from LoDef to HiDef.  If any instr between
+          // them defines $p, the ADCE reads a tampered carry and our
+          // simple substitution would change semantics.
+          bool PChainOK = true;
+          for (auto It = std::next(LoDef->getIterator());
+               It != HiDef->getIterator() && PChainOK; ++It) {
+            for (const MachineOperand &MO : It->operands()) {
+              if (MO.isReg() && MO.getReg() == W65816::P &&
+                  MO.isDef() && !MO.isDead()) {
+                PChainOK = false;
+                break;
+              }
+            }
+          }
+          int64_t KLo = LoDef->getOperand(2).getImm();
+          int64_t KHi = HiDef->getOperand(2).getImm();
+          Register CandLo = LoDef->getOperand(1).getReg();
+          Register CandHi = HiDef->getOperand(1).getReg();
+          // Accept a vreg that's `COPY <phys-reg>` for any of the
+          // arg/accumulator/index physregs.  This catches both incoming
+          // function args ($a/$x at entry) AND values that came from
+          // a preceding load (where the result was COPYed off $a).
+          auto isFromArgCopy = [&](Register R) -> bool {
+            if (!R.isVirtual()) return false;
+            MachineInstr *Def = MRI.getUniqueVRegDef(R);
+            if (!Def || !Def->isCopy()) return false;
+            const MachineOperand &Src = Def->getOperand(1);
+            if (!Src.isReg() || !Src.getReg().isPhysical()) return false;
+            unsigned P = Src.getReg();
+            return P == W65816::A || P == W65816::X || P == W65816::Y;
+          };
+          // A vreg is "from a fixed (caller-pushed) stack arg" if its
+          // unique def is LDAfi against a fixed FrameIndex (negative
+          // index in MachineFrameInfo).  Caller-pushed args live in
+          // immutable slots, so reading them later is value-equivalent
+          // to reading them at function entry.
+          auto isFromFixedArgSlot = [&](Register R) -> bool {
+            if (!R.isVirtual()) return false;
+            MachineInstr *Def = MRI.getUniqueVRegDef(R);
+            if (!Def || Def->getOpcode() != W65816::LDAfi) return false;
+            const MachineOperand &FIOp = Def->getOperand(1);
+            if (!FIOp.isFI()) return false;
+            int FI = FIOp.getIndex();
+            const MachineFrameInfo &MFI = MF->getFrameInfo();
+            return MFI.isFixedObjectIndex(FI);
+          };
+          auto isFromArg = [&](Register R) -> bool {
+            if (isFromArgCopy(R)) return true;
+            if (isFromFixedArgSlot(R)) return true;
+            if (!R.isVirtual()) return false;
+            MachineInstr *Def = MRI.getUniqueVRegDef(R);
+            if (!Def || !Def->isCopy()) return false;
+            const MachineOperand &Src = Def->getOperand(1);
+            if (!Src.isReg() || !Src.getReg().isVirtual()) return false;
+            return isFromArgCopy(Src.getReg()) ||
+                   isFromFixedArgSlot(Src.getReg());
+          };
+          // Recursive walk: nested ADC chains arise from i32-LOAD split
+          // (high half loads at `Ptr+2`, where `Ptr` is itself `arg+K`).
+          // Walk back, accumulating offset, until we reach an arg-base
+          // OR exhaust the chain.
+          //
+          // We allow inner ADC results to have multiple users — this
+          // happens when the SDAG CSEs `L+K` and reuses it as input to
+          // `(L+K)+M`.  In that case, peeling THIS load doesn't kill
+          // the inner ADC chain (other users still need it), so we
+          // don't erase those inner Ms.  Only the outer-most chain
+          // (single-use) and PtrDef are erased.
+          //
+          // Bisecting: try peeling whenever the chain reaches a
+          // "stable" base — args, fixed-arg-slot loads, OR any vreg
+          // (widest).  Wider gates have historically tripped a
+          // FrameLowering-related smoke regression in sprintf.
+          int64_t Off = KLo;
+          bool ChainOK = (PChainOK && KHi == 0 && KLo > 0 && KLo <= 0xFFFF);
+          // Cap on chain walks (avoid pathological deep chains).
+          unsigned MaxChainDepth = 8;
+          // Track per-layer "all single-use" status — only erase layers
+          // up to the first non-single-use one.
+          unsigned SingleUseLayers = OuterSingleUse ? 1 : 0;
+          SmallVector<MachineInstr *, 6> ChainDeads;
+          if (OuterSingleUse) {
+            ChainDeads.push_back(LoDef);
+            ChainDeads.push_back(HiDef);
+          }
+          // Narrow gate: walk back only until we reach an arg-base or
+          // arg-slot base.  A truly wide gate (peel any chain regardless
+          // of base) makes Lua ~+0.85% LARGER because each peel adds 4B
+          // of stack-slot staging that exceeds the carry-chain savings
+          // for deep-chain cases.  Tested 2026-05-25.
+          while (ChainOK && MaxChainDepth-- > 0 &&
+                 (!isFromArg(CandLo) || !isFromArg(CandHi))) {
+            if (!CandLo.isVirtual() || !CandHi.isVirtual()) {
+              ChainOK = false; break;
+            }
+            MachineInstr *InnerLo = MRI.getUniqueVRegDef(CandLo);
+            MachineInstr *InnerHi = MRI.getUniqueVRegDef(CandHi);
+            if (!InnerLo || !InnerHi ||
+                InnerLo->getOpcode() != W65816::ADCi16imm ||
+                InnerHi->getOpcode() != W65816::ADCEi16imm ||
+                InnerLo->getParent() != InnerHi->getParent()) {
+              ChainOK = false; break;
+            }
+            bool InnerSingleUse = MRI.hasOneUse(CandLo) && MRI.hasOneUse(CandHi);
+            bool InnerPOK = true;
+            for (auto It = std::next(InnerLo->getIterator());
+                 It != InnerHi->getIterator() && InnerPOK; ++It) {
+              for (const MachineOperand &MO : It->operands()) {
+                if (MO.isReg() && MO.getReg() == W65816::P &&
+                    MO.isDef() && !MO.isDead()) {
+                  InnerPOK = false; break;
+                }
+              }
+            }
+            if (!InnerPOK) { ChainOK = false; break; }
+            int64_t InnerKLo = InnerLo->getOperand(2).getImm();
+            int64_t InnerKHi = InnerHi->getOperand(2).getImm();
+            if (InnerKHi != 0) { ChainOK = false; break; }
+            int64_t NewOff = Off + InnerKLo;
+            if (NewOff > 0xFFFF) { ChainOK = false; break; }
+            Off = NewOff;
+            CandLo = InnerLo->getOperand(1).getReg();
+            CandHi = InnerHi->getOperand(1).getReg();
+            // Track whether this inner layer is erasable (all-single-use
+            // from outer through here).
+            if (InnerSingleUse && SingleUseLayers ==
+                ChainDeads.size() / 2) {
+              SingleUseLayers++;
+              ChainDeads.push_back(InnerLo);
+              ChainDeads.push_back(InnerHi);
+            }
+            // Even if not single-use, we keep walking back — the peel
+            // is still correct (just doesn't kill the inner chain).
+          }
+          if (ChainOK && Off > 0 && Off <= 0xFFFF &&
+              isFromArg(CandLo) && isFromArg(CandHi)) {
+            PeelBaseLo = CandLo;
+            PeelBaseHi = CandHi;
+            PeelOff = Off;
+            DeadPtrDef = PtrDef;
+            // Only erase the ADC chain if it's all-single-use end to
+            // end.  Otherwise leave it alive — other users need it.
+            if (OuterSingleUse) {
+              DeadLoDef = LoDef;
+              DeadHiDef = HiDef;
+              for (unsigned i = 2; i < ChainDeads.size(); ++i)
+                ExtraChainDeads.push_back(ChainDeads[i]);
+            }
+          }
+        }
+      }
+    }
+    // Layer 2 fast path: -w65816-dbr-safe-ptrs assumes the bank byte
+    // matches DBR, letting us skip $E0/$E2 staging entirely.  Emit just
+    // a STAfi of sub_lo and an LDAfi_indY/STAfi_indY deref via the
+    // 16-bit stack-rel-indirect-Y opcode (0xB3 / 0x93).  ~4 instr per
+    // deref saved vs the heavy [dp],Y indirect-long path.
+    if (DbrSafePtrs) {
+      Register PtrLo = MRI.createVirtualRegister(&W65816::Wide16RegClass);
+      if (PeelOff) {
+        BuildMI(*BB, MI.getIterator(), DL, TII.get(TargetOpcode::COPY), PtrLo)
+            .addReg(PeelBaseLo);
+      } else {
+        BuildMI(*BB, MI.getIterator(), DL, TII.get(TargetOpcode::COPY), PtrLo)
+            .addReg(Ptr, (RegState)0, llvm::sub_lo);
+      }
+      int FILo = MF->getFrameInfo().CreateStackObject(2, Align(2),
+                                                      /*isSpillSlot=*/false);
+      BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::STAfi))
+          .addReg(PtrLo).addFrameIndex(FILo).addImm(0);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::LDY_Imm16)).addImm(PeelOff);
+      if (IsLoad) {
+        Register Dst = MI.getOperand(0).getReg();
+        // LDAfi_indY $dst, FILo — PEI resolves to LDA (FILo,S),Y.
+        BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi_indY),
+                W65816::A).addFrameIndex(FILo).addImm(0);
+        BuildMI(*BB, MI.getIterator(), DL,
+                TII.get(TargetOpcode::COPY), Dst).addReg(W65816::A);
+      } else {
+        Register Val = MI.getOperand(0).getReg();
+        BuildMI(*BB, MI.getIterator(), DL,
+                TII.get(TargetOpcode::COPY), W65816::A).addReg(Val);
+        if (IsByteStore)
+          BuildMI(*BB, MI.getIterator(), DL,
+                  TII.get(W65816::SEP)).addImm(0x20);
+        BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::STAfi_indY))
+            .addReg(W65816::A).addFrameIndex(FILo).addImm(0);
+        if (IsByteStore)
+          BuildMI(*BB, MI.getIterator(), DL,
+                  TII.get(W65816::REP)).addImm(0x20);
+      }
+      MI.eraseFromParent();
+      if (DeadPtrDef) DeadPtrDef->eraseFromParent();
+      if (DeadLoDef)  DeadLoDef->eraseFromParent();
+      if (DeadHiDef)  DeadHiDef->eraseFromParent();
+      for (MachineInstr *D : ExtraChainDeads) D->eraseFromParent();
+      return BB;
+    }
+
     // Extract the i16 sub-halves of the Wide32 ptr.  At custom-inserter
     // time Ptr is still a virtual register, so `TRI.getSubReg` won't
     // work (it's physreg-only).  Use COPY-with-subreg-index instead;
@@ -2835,10 +3174,18 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     // physreg operand later.
     Register PtrLo = MRI.createVirtualRegister(&W65816::Wide16RegClass);
     Register PtrHi = MRI.createVirtualRegister(&W65816::Wide16RegClass);
-    BuildMI(*BB, MI.getIterator(), DL, TII.get(TargetOpcode::COPY), PtrLo)
-        .addReg(Ptr, (RegState)0, llvm::sub_lo);
-    BuildMI(*BB, MI.getIterator(), DL, TII.get(TargetOpcode::COPY), PtrHi)
-        .addReg(Ptr, (RegState)0, llvm::sub_hi);
+    if (PeelOff) {
+      // Peeled path: pull base halves from the ADC chain's inputs.
+      BuildMI(*BB, MI.getIterator(), DL, TII.get(TargetOpcode::COPY), PtrLo)
+          .addReg(PeelBaseLo);
+      BuildMI(*BB, MI.getIterator(), DL, TII.get(TargetOpcode::COPY), PtrHi)
+          .addReg(PeelBaseHi);
+    } else {
+      BuildMI(*BB, MI.getIterator(), DL, TII.get(TargetOpcode::COPY), PtrLo)
+          .addReg(Ptr, (RegState)0, llvm::sub_lo);
+      BuildMI(*BB, MI.getIterator(), DL, TII.get(TargetOpcode::COPY), PtrHi)
+          .addReg(Ptr, (RegState)0, llvm::sub_hi);
+    }
 
     // Spill each half to a fresh slot, reload via LDAfi.  Same RA-
     // pinning rationale as the i16 LDAptr inserter.
@@ -2851,32 +3198,172 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::STAfi))
         .addReg(PtrHi).addFrameIndex(FIHi).addImm(0);
 
-    // Stage the 24-bit address at $E0..$E2: sub_lo at $E0..$E1,
-    // bank byte (low half of sub_hi) at $E2.  We write 16 bits at $E2
-    // — the high byte ($E3) gets sub_hi's pad byte (0 by ORCA) — but
-    // only $E2 is consulted by [dp],Y so $E3 contamination is harmless
-    // until something else uses $E3.
+    // Change 3: $E0/$E2 staging CSE.  Look backward in this MBB for
+    // the previous ptr32-deref expansion.  If its base halves match
+    // ours (same vreg source) and nothing between has clobbered
+    // $E0/$E2/$Y or the staged values, skip the LDAfi+STA_DP pairs
+    // and reuse the previously-staged $E0..$E2.
+    //
+    // Inserter pattern signature (from below, latest-emitted first):
+    //   STA_DP $E2 (impl A)
+    //   LDAfi <FIHi'> -> A
+    //   STA_DP $E0 (impl A)
+    //   LDAfi <FILo'> -> A
+    //   STAfi <srcHi'>, FIHi', 0     <- prior PtrHi
+    //   STAfi <srcLo'>, FILo', 0     <- prior PtrLo
+    bool ReuseStaging = false;
+    {
+      Register MySrcLo = PeelOff ? PeelBaseLo : Ptr;
+      Register MySrcHi = PeelOff ? PeelBaseHi : Register();
+      // For non-peel path, both halves come from `Ptr` via subreg; the
+      // CSE check uses the whole Ptr vreg (so two LDAptr32 with the
+      // same Ptr vreg can share staging).
+      auto It = MI.getIterator();
+      MachineInstr *PrevStaE2 = nullptr;
+      MachineInstr *PrevLdaHi = nullptr;
+      MachineInstr *PrevStaE0 = nullptr;
+      MachineInstr *PrevLdaLo = nullptr;
+      MachineInstr *PrevStaHi = nullptr;
+      MachineInstr *PrevStaLo = nullptr;
+      auto clobbersE0E2 = [&](MachineInstr &PrevMI) -> bool {
+        // Any call clobbers everything in DP — including $E0..$E3.
+        if (PrevMI.isCall()) return true;
+        switch (PrevMI.getOpcode()) {
+        // FrameLowering's long-indirect expansion of these uses $E2
+        // as A-stash scratch (see W65816RegisterInfo.cpp).
+        case W65816::ADCfi: case W65816::ADCEfi:
+        case W65816::ANDfi: case W65816::ORAfi: case W65816::EORfi:
+        case W65816::SBCfi: case W65816::SBCEfi:
+        case W65816::CMPfi:
+          return true;
+        case W65816::STA_DP:
+        case W65816::STZ_DP:
+          if (PrevMI.getOperand(0).isImm()) {
+            int64_t Imm = PrevMI.getOperand(0).getImm();
+            if (Imm == 0xE0 || Imm == 0xE1 ||
+                Imm == 0xE2 || Imm == 0xE3)
+              return true;
+          }
+          break;
+        }
+        return false;
+      };
+      // Scan back, fail-soft.
+      const unsigned MaxScan = 60;
+      unsigned Scanned = 0;
+      while (It != BB->begin() && Scanned++ < MaxScan) {
+        --It;
+        MachineInstr &P = *It;
+        if (!PrevStaE2) {
+          if (P.getOpcode() == W65816::STA_DP &&
+              P.getOperand(0).isImm() &&
+              P.getOperand(0).getImm() == 0xE2) {
+            PrevStaE2 = &P;
+            continue;
+          }
+          if (clobbersE0E2(P)) break;
+          continue;
+        }
+        // After PrevStaE2, expect LDAfi <FIHi'>.
+        if (!PrevLdaHi) {
+          if (P.getOpcode() == W65816::LDAfi) { PrevLdaHi = &P; continue; }
+          break;
+        }
+        if (!PrevStaE0) {
+          if (P.getOpcode() == W65816::STA_DP &&
+              P.getOperand(0).isImm() &&
+              P.getOperand(0).getImm() == 0xE0) {
+            PrevStaE0 = &P;
+            continue;
+          }
+          break;
+        }
+        if (!PrevLdaLo) {
+          if (P.getOpcode() == W65816::LDAfi) { PrevLdaLo = &P; continue; }
+          break;
+        }
+        // Now look for STAfi srcHi', FIHi' and STAfi srcLo', FILo'.
+        // They appear in either order; the inserter above emits Lo first
+        // then Hi, but scanning back, we hit Hi first.
+        if (!PrevStaHi) {
+          if (P.getOpcode() == W65816::STAfi &&
+              P.getOperand(1).isFI() &&
+              P.getOperand(1).getIndex() ==
+                  PrevLdaHi->getOperand(1).getIndex()) {
+            PrevStaHi = &P;
+            continue;
+          }
+          break;
+        }
+        if (!PrevStaLo) {
+          if (P.getOpcode() == W65816::STAfi &&
+              P.getOperand(1).isFI() &&
+              P.getOperand(1).getIndex() ==
+                  PrevLdaLo->getOperand(1).getIndex()) {
+            PrevStaLo = &P;
+            // Done with the structural match — fall through to operand
+            // comparison.
+          }
+          break;
+        }
+      }
+      if (PrevStaLo && PrevStaHi) {
+        Register PrevSrcLo = PrevStaLo->getOperand(0).getReg();
+        Register PrevSrcHi = PrevStaHi->getOperand(0).getReg();
+        // Match if the source vregs are identical to mine.  For non-peel
+        // path, PtrLo/PtrHi were freshly created via COPY from Ptr.sub_*
+        // — match by tracing PrevSrcLo/Hi back through their COPY (if
+        // any) to the Ptr vreg.
+        auto traceToPtr = [&](Register R) -> Register {
+          if (!R.isVirtual()) return R;
+          MachineInstr *D = MRI.getUniqueVRegDef(R);
+          while (D && D->isCopy()) {
+            const MachineOperand &S = D->getOperand(1);
+            if (!S.isReg() || !S.getReg().isVirtual()) break;
+            R = S.getReg();
+            D = MRI.getUniqueVRegDef(R);
+            // For subreg copies, stop — we'd lose sub-half info.
+            if (D && D->getOpcode() == TargetOpcode::REG_SEQUENCE) break;
+          }
+          return R;
+        };
+        Register MyTraceLo = traceToPtr(PeelOff ? PeelBaseLo : PtrLo);
+        Register MyTraceHi = traceToPtr(PeelOff ? PeelBaseHi : PtrHi);
+        Register PrevTraceLo = traceToPtr(PrevSrcLo);
+        Register PrevTraceHi = traceToPtr(PrevSrcHi);
+        if (MyTraceLo == PrevTraceLo && MyTraceHi == PrevTraceHi &&
+            MyTraceLo.isValid() && MyTraceHi.isValid()) {
+          ReuseStaging = true;
+        }
+      }
+      (void)MySrcLo; (void)MySrcHi;  // not used directly; trace covers
+    }
+
+    // Stage the 24-bit address at $E0..$E2 unless CSE allows reusing
+    // the previous staging.
     // STA_DP's tablegen def has no implicit A Use, so without an
     // explicit kill marker between adjacent LDAfi-STA_DP-LDAfi-STA_DP
     // pairs the fast regalloc collapses two A-loads into one (the
     // first's value is overwritten before STA_DP can store it).  Add
     // implicit Use of A on the STA_DP to encode the dependency.  This
     // also helps post-RA passes track A liveness correctly.
-    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi),
-            W65816::A).addFrameIndex(FILo).addImm(0);
-    BuildMI(*BB, MI.getIterator(), DL,
-            TII.get(W65816::STA_DP)).addImm(0xE0)
-        .addReg(W65816::A, RegState::Implicit);
-    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi),
-            W65816::A).addFrameIndex(FIHi).addImm(0);
-    BuildMI(*BB, MI.getIterator(), DL,
-            TII.get(W65816::STA_DP)).addImm(0xE2)
-        .addReg(W65816::A, RegState::Implicit);
+    if (!ReuseStaging) {
+      BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi),
+              W65816::A).addFrameIndex(FILo).addImm(0);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::STA_DP)).addImm(0xE0)
+          .addReg(W65816::A, RegState::Implicit);
+      BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi),
+              W65816::A).addFrameIndex(FIHi).addImm(0);
+      BuildMI(*BB, MI.getIterator(), DL,
+              TII.get(W65816::STA_DP)).addImm(0xE2)
+          .addReg(W65816::A, RegState::Implicit);
+    }
 
     if (IsLoad) {
       Register Dst = MI.getOperand(0).getReg();
       BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(W65816::LDY_Imm16)).addImm(0);
+              TII.get(W65816::LDY_Imm16)).addImm(PeelOff);
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(W65816::LDA_DPIndLongY)).addImm(0xE0);
       BuildMI(*BB, MI.getIterator(), DL,
@@ -2886,7 +3373,7 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(TargetOpcode::COPY), W65816::A).addReg(Val);
       BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(W65816::LDY_Imm16)).addImm(0);
+              TII.get(W65816::LDY_Imm16)).addImm(PeelOff);
       if (IsByteStore)
         BuildMI(*BB, MI.getIterator(), DL,
                 TII.get(W65816::SEP)).addImm(0x20);
@@ -2897,16 +3384,31 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
                 TII.get(W65816::REP)).addImm(0x20);
     }
     MI.eraseFromParent();
+    if (DeadPtrDef) DeadPtrDef->eraseFromParent();
+    if (DeadLoDef)  DeadLoDef->eraseFromParent();
+    if (DeadHiDef)  DeadHiDef->eraseFromParent();
+    for (MachineInstr *D : ExtraChainDeads) D->eraseFromParent();
     return BB;
   }
   case W65816::LDAptr32Off:
   case W65816::STAptr32Off:
   case W65816::STBptr32Off: {
-    // ptr32 deref with constant offset.  Compute (sub_lo + off) into A
-    // with CLC; ADC, store at $E0..$E1; then propagate the carry into
-    // the bank byte via ADC #0 on (sub_hi) and store at $E2.  Carry
-    // propagation is conservatively always emitted — bank wrapping is
-    // rare but real (bank-spanning struct or negative offset).
+    // ptr32 deref with constant offset.  The 65816's `[dp],Y` adds Y
+    // to the 24-bit pointer at `dp..dp+2` to form the effective
+    // address — so we can stage the RAW pointer at $E0..$E2 and put
+    // the offset in Y, skipping the i32-add carry chain entirely.
+    //
+    // Saves ~3 instructions per access vs the previous approach
+    // (which did `lo+off; hi+carry` to compute the pointer then
+    // derefed with Y=0).  Big win on heavy struct-field code like
+    // Lua's lapi.c.  See memory: ptr32-deref-fold-layer1-mi-opcodes.
+    //
+    // Bank-wrap caveat: `[dp],Y` doesn't propagate Y into the bank
+    // byte at $E2 — if pointer+Y crosses a bank boundary, the result
+    // wraps within the 24-bit address space (not into the next bank).
+    // For struct fields with offsets < 64KB on malloc'd or globally-
+    // allocated objects that don't straddle bank boundaries this is
+    // safe; the caller must not place objects spanning $XX:FFFF.
     //
     // Dead unless ptr32 mode is active.
     MachineFunction *MF = BB->getParent();
@@ -2936,28 +3438,22 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::STAfi))
         .addReg(PtrHi).addFrameIndex(FIHi).addImm(0);
 
-    // (sub_lo + off) -> $E0..$E1
+    // ptr_lo -> $E0..$E1 (no offset add)
     BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi),
             W65816::A).addFrameIndex(FILo).addImm(0);
-    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::CLC));
-    BuildMI(*BB, MI.getIterator(), DL,
-            TII.get(W65816::ADC_Imm16)).addImm(Off);
     BuildMI(*BB, MI.getIterator(), DL,
             TII.get(W65816::STA_DP)).addImm(0xE0);
 
-    // (sub_hi + 0 + carry) -> $E2..$E3.  ADC #0 picks up the carry
-    // from the previous ADC; if no carry, sub_hi is unchanged.
+    // ptr_hi -> $E2..$E3 (no carry propagation needed)
     BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi),
             W65816::A).addFrameIndex(FIHi).addImm(0);
-    BuildMI(*BB, MI.getIterator(), DL,
-            TII.get(W65816::ADC_Imm16)).addImm(0);
     BuildMI(*BB, MI.getIterator(), DL,
             TII.get(W65816::STA_DP)).addImm(0xE2);
 
     if (IsLoad) {
       Register Dst = MI.getOperand(0).getReg();
       BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(W65816::LDY_Imm16)).addImm(0);
+              TII.get(W65816::LDY_Imm16)).addImm(Off);
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(W65816::LDA_DPIndLongY)).addImm(0xE0);
       BuildMI(*BB, MI.getIterator(), DL,
@@ -2967,7 +3463,7 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(TargetOpcode::COPY), W65816::A).addReg(Val);
       BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(W65816::LDY_Imm16)).addImm(0);
+              TII.get(W65816::LDY_Imm16)).addImm(Off);
       if (IsByteStore)
         BuildMI(*BB, MI.getIterator(), DL,
                 TII.get(W65816::SEP)).addImm(0x20);

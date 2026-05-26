@@ -245,14 +245,15 @@ which runs correctly under MAME (apple2gs).
   scripts/bench.sh size-vs-Calypsi harness.  100% pass.
 
 - `scripts/benchCycles.sh` measures per-iteration cycle counts via
-  MAME's emulated HBL counter.  Eleven benchmarks under
-  `benchmarks/` (eight int + three FP).  Current numbers
-  (2026-05-20):
+  MAME's emulated HBL counter.  13 benchmarks under `benchmarks/`
+  (8 int micro + 3 soft-FP + 2 "game-like": particles, mandelbrot).
+  Current numbers (2026-05-20):
   bsearch 127, crc32 <65, dotProduct 144, fib 97, memcmp 113,
   popcount 93, strcpy 91, sumOfSquares 126 cyc/iter (100 iters);
-  dadd 1157, ddiv 1261, dmul 1033 cyc/iter (10 iters; FP benches
-  use fewer iters since each call is ~1000+ cyc).  Speed is the
-  optimization priority, not size.
+  dadd 1157, ddiv 1261, dmul 1033 cyc/iter (10 iters);
+  particles 2253 cyc/iter (3 iters — 32-particle physics tick);
+  mandelbrot 11570 cyc/iter (1 iter — 4×4 fixed-point tile, max 8
+  Mandelbrot iters).  Speed is the optimization priority, not size.
 
 - `compare/` holds three side-by-side C tests with our asm and
   Calypsi's listing for static-size comparison:
@@ -327,6 +328,46 @@ which runs correctly under MAME (apple2gs).
 Work is now optimization-focused; the toolchain is feature-complete
 for the common-case C / minimal-C++ workload.  Priority is speed
 (cycle counts), not size.
+
+**Recently landed (2026-05-25):**
+
+- **Layer 1 ptr32 deref-fold (always on)** — Constant offset on a
+  ptr32 deref folds into the `[dp],Y` Y register instead of a CLC/ADC
+  carry-chain pre-add.  Plus consecutive-deref CSE that shares the
+  `$E0/$E2` staging across `s->a`, `s->b`, ... accesses with the same
+  base.  Always on; saves ~3 instructions per struct-field access.
+  See `feedback_ptr32_deref_fold_layer1_landed.md`.
+
+- **Layer 2 ptr32 deref via `(d,S),Y` (opt-in)** —
+  `-mllvm -w65816-dbr-safe-ptrs` switches ptr32 derefs to the
+  one-instruction `lda (d,S),Y` (opcode 0xB3) at the cost of reading
+  only 16 bits of pointer.  Bank byte is implicit DBR.  Correct only
+  for code that touches memory inside DBR's bank — typical for
+  malloc/globals/BSS-only programs (Lua, Picol).  Lua 5.1.5 shrinks
+  20.6%, dropping our total from 1.45× to 1.15× Calypsi.  Default
+  off; per-TU opt-in.  See `feedback_ptr32_layer2_landed.md` and
+  `docs/USAGE.md` for the safety rules.
+
+- **Inline-threshold lowered target-wide to 50** (was LLVM default
+  225).  LLVM's default is tuned for desktop ISAs where call overhead
+  is high relative to inlined-body byte cost.  On W65816, `jsl` is
+  cheap (4 bytes / ~8 cycles) but inlined ptr32 derefs are expensive
+  even with Layer 2 — the tradeoff inverts.  At 225, Lua's
+  `index2adr` (41 callers in lapi.c) and CoreMark's `matrix_test`
+  helpers got copied everywhere.  At 50, neither does, and the cycle
+  benchmark suite is unchanged.  With Layer 2 + threshold=50, total
+  Lua is **0.93× Calypsi** and total CoreMark is **0.79× Calypsi
+  (we beat by 21%)**.  Override per-TU with
+  `-mllvm -inline-threshold=N`.  See
+  `feedback_lapi_inline_threshold.md` and
+  `feedback_coremark_matrix_test_regression.md`.
+
+- **CoreMark 1.0 ported** (`tests/coremark/`).  EEMBC's standard
+  embedded benchmark, ~2K LOC.  Exercises linked-list traversal,
+  matrix multiply, formal state machine, CRC — patterns Lua doesn't
+  hit.  Build requires `--layer2` to fit a single bank
+  (otherwise crosses the IO window at 0xC000).  See
+  `tests/coremark/README.md` and `feedback_coremark_landed.md`.
 
 **Speed wins queued, ranked by expected impact:**
 
@@ -466,6 +507,15 @@ for the common-case C / minimal-C++ workload.  Priority is speed
   (-36%)**.  Single-side check (just `a`) is correct since `b`'s
   high half being non-zero doesn't affect correctness — iters 32-63
   would just shift b without adding.
+
+- **Lua 5.1.5 compiles cleanly** (2026-05-20).  Reference C
+  implementation (17K lines, 24 source files) builds + links into a
+  multi-segment binary.  Loads in MAME.  Lives under `tests/lua/`.
+  Three large functions (luaV_execute, symbexec, auxsort) hit
+  greedy regalloc's complexity budget and need `-mllvm
+  -regalloc=basic` (still at -O2 — basic-regalloc -O2 is ~3.5×
+  smaller than fast-regalloc -O0).  Largest "real-world C" test
+  in the project.
 
 **Open limitations:**
 

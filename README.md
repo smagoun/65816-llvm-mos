@@ -82,9 +82,10 @@ ratio against commercial Calypsi 5.16 (lower is better):
 
 Per-iteration cycle measurements (via MAME's HBL counter, 2026-05-20):
 bsearch 127, dotProduct 144, fib 97, memcmp 113, popcount 93,
-strcpy 91, sumOfSquares 126 (cyc/iter at 100 iters);
-dadd 1157, ddiv 1261, dmul 1033 (cyc/iter at 10 iters — FP calls
-are ~1000+ cyc each).
+strcpy 91, sumOfSquares 126 cyc/iter (100 iters);
+dadd 1157, ddiv 1261, dmul 1033 cyc/iter (10 iters);
+particles 2253 (3 iters — 32-particle physics tick);
+mandelbrot 11570 (1 iter — 4×4 fixed-point tile).
 
 See [STATUS.md](STATUS.md) for full language and runtime feature
 coverage, and [LLVM_65816_DESIGN.md](LLVM_65816_DESIGN.md) for

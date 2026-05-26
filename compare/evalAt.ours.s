@@ -8,7 +8,7 @@ evalAt:                                 ; @evalAt
 	tay
 	tsc
 	sec
-	sbc	#0x32
+	sbc	#0x34
 	tcs
 	tya
 	pha
@@ -25,17 +25,14 @@ evalAt:                                 ; @evalAt
 	pla
 	stx	0xc0
 	sta	0x19, s
-	clc
-	adc	#0x2
-	sta	0x1f, s
+	pha
 	lda	0xc0
-	adc	#0x0
-	sta	0x21, s
-	lda	0x1f, s
+	sta	0x35, s
+	pla
 	sta	0xe0
-	lda	0x21, s
+	lda	0x33, s
 	sta	0xe2
-	ldy	#0x0
+	ldy	#0x2
 	lda	[0xe0], y
 	sta	0x1d, s
 	lda	0xc0
@@ -44,9 +41,10 @@ evalAt:                                 ; @evalAt
 	sta	0xe0
 	lda	0x31, s
 	sta	0xe2
+	ldy	#0x0
 	lda	[0xe0], y
 	sta	0x21, s
-	lda	0x36, s
+	lda	0x38, s
 	sta	0xb, s
 	lda	#0x0
 	sta	0xc4
@@ -508,7 +506,7 @@ evalAt:                                 ; @evalAt
 	sta	0xe0
 	tsc
 	clc
-	adc	#0x32
+	adc	#0x34
 	tcs
 	lda	0xe0
 	rtl

@@ -1,4 +1,4 @@
-# Session Recovery — last updated 2026-05-20
+# Session Recovery — last updated 2026-05-25
 
 Living recovery doc. Update on every meaningful change. If session is lost,
 read this top-to-bottom + the memory notes referenced inside, then reread
@@ -9,16 +9,33 @@ the actual diffs in tree to ground assumptions.
 - **Smoke**: 148/148 green.  Demos 9/9 (helloBeep/helloText/helloWindow/
   orcaFrame/qdProbe/heavyRelocs/frame/reversi/minicad).
 - **Active config**: ptr32 (`p:32:16`), full IMG0..IMG15 caller-clobber
-  on JSL, greedy regalloc at -O1+.
+  on JSL, greedy regalloc at -O1+.  **Inline-threshold lowered to 50
+  target-wide** (was LLVM default 225; was 75 earlier this session).
 - **Branch**: `main`.
-- **vs Calypsi static-inst ratio (2026-05-20)**:
+- **vs Calypsi (2026-05-25)**:
+  - **Lua 5.1.5**: default config 1.13× Calypsi; with Layer 2 0.93× (we
+    beat by 7%).
+  - **CoreMark 1.0**: with Layer 2 **0.79× Calypsi (we beat by 21%)**.
+- **vs Calypsi static-inst ratio (synthetic bench)**:
   sumSquares **0.84×** (26 vs 31 — we beat),
   mul16to32 **0.25×** (1 vs 4 — we beat),
   evalAt 1.86× (472 vs 254 — structural floor; ABI overhaul rejected).
+- **New code-gen options (2026-05-25)** — see docs/USAGE.md "Advanced:
+  pointer-deref code generation":
+  - Layer 1 ptr32 deref-fold (always on): LDY offset instead of
+    CLC/ADC carry chain.  ~3 instr saved per struct-field access.
+  - `-mllvm -w65816-dbr-safe-ptrs` (Layer 2, opt-in): uses
+    `lda (d,S),Y` for ptr32 derefs assuming bank-byte == DBR.
+    5 instr → 1 instr per deref.  Lua -20.6%.  **MISCOMPILES
+    cross-bank pointers — opt in per-TU only when safe.**
+  - Inline-threshold lowered to 50 (was 225).  Lua -23% total, CoreMark
+    matrix.o 1.37× → 0.97× Calypsi.  Override with
+    `-mllvm -inline-threshold=N`.
 - **Cycle benches (2026-05-20)**:
   popcount 93, strcpy 91, bsearch 127, memcmp 113, fib 97,
   dotProduct 144, sumOfSquares 126 cyc/iter (100 iters);
-  dadd 1157, ddiv 1261, dmul 1033 cyc/iter (10 iters).
+  dadd 1157, ddiv 1261, dmul 1033 cyc/iter (10 iters);
+  particles 2253 cyc/iter (3 iters), mandelbrot 11570 cyc/iter (1 iter).
 - **Recent session wins (2026-05-20)**:
   - 8 always-on peepholes + extended phase 4 in W65816StackRelToImg
     (evalAt 498→472, fib -35%, 35 libc fns shrunk)
@@ -27,6 +44,11 @@ the actual diffs in tree to ground assumptions.
     TAY/TYA round-trip in synergy
   - FP cycle benches added (dadd/dmul/ddiv) with per-bench iter count
   - Documented LSR-dp cycle mystery as HBL-counter wrap artifact
+  - Game-like benches added: particles (i16 physics), mandelbrot (i32 fp)
+  - **elideStoreForwarding now reached via early-return bail paths**:
+    particles 5005→2253 cyc/iter (-55%).  Was being skipped for any
+    function where main IMG promotion bailed (SpAdj invalid, no
+    accesses, or > 16 hot slots).
 
 ## Uncommitted, must keep
 

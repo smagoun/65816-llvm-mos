@@ -125,6 +125,22 @@ def W65816stPtr  : SDNode<"W65816ISD::ST_PTR",  SDT_W65816StPtr,
 def W65816stbPtr : SDNode<"W65816ISD::STB_PTR", SDT_W65816StPtr,
                           [SDNPHasChain, SDNPMayStore, SDNPMemOperand]>;
 
+// `Off` siblings: ptr32 deref with a folded constant offset.  Offset
+// is i16 (TargetConstant) — k must fit Y's 16-bit unsigned range and
+// not span a bank boundary (caller's responsibility).
+def SDT_W65816LdPtrOff
+    : SDTypeProfile<1, 2,
+                    [SDTCisVT<0, i16>, SDTCisVT<1, i32>, SDTCisVT<2, i16>]>;
+def SDT_W65816StPtrOff
+    : SDTypeProfile<0, 3,
+                    [SDTCisVT<0, i16>, SDTCisVT<1, i32>, SDTCisVT<2, i16>]>;
+def W65816ldPtrOff  : SDNode<"W65816ISD::LD_PTR_OFF",  SDT_W65816LdPtrOff,
+                              [SDNPHasChain, SDNPMayLoad, SDNPMemOperand]>;
+def W65816stPtrOff  : SDNode<"W65816ISD::ST_PTR_OFF",  SDT_W65816StPtrOff,
+                              [SDNPHasChain, SDNPMayStore, SDNPMemOperand]>;
+def W65816stbPtrOff : SDNode<"W65816ISD::STB_PTR_OFF", SDT_W65816StPtrOff,
+                              [SDNPHasChain, SDNPMayStore, SDNPMemOperand]>;
+
 //===----------------------------------------------------------------------===//
 // Pseudo Instructions
 //===----------------------------------------------------------------------===//
@@ -1231,11 +1247,22 @@ def : Pat<(i8 (load AnyWide32:$ptr)),
 def : Pat<(store Acc8:$val, AnyWide32:$ptr),
           (STBptr32 (COPY_TO_REGCLASS Acc8:$val, Acc16), AnyWide32:$ptr)>;
 
-// Off variants — folded constant-offset add patterns deferred until
-// ptr32 mode is activated and we can profile real cases.  The base
-// LDAptr32/STAptr32 pseudos handle the general (add ptr, off) case
-// correctly via a separate i32 ADD; the Off pseudos are an optional
-// optimization for small constant offsets.
+// Off variants — fold a constant-offset add into the ptr32 deref.
+// SDAG `(load (add ptr, K))` lowers directly to LDAptr32Off($ptr, K)
+// which puts K in Y and does `[E0],Y` — saves the i32-add carry chain
+// over splitting into a separate ADD + LDAptr32.  Wins big on heavy
+// struct-field access (Lua's lapi.c: 11× → ~3× Calypsi).  See memory:
+// feedback_ptr32_deref_fold_layer1_mi.md.
+// LowerLoad / LowerStore peel `(add Wide32, const)` from the address
+// in ptr32 mode and emit W65816ldPtrOff / stPtrOff / stbPtrOff —
+// memintrinsics carrying base ptr + i16 immediate offset separately
+// so we can match them here.
+def : Pat<(W65816ldPtrOff AnyWide32:$ptr, (i16 timm:$off)),
+          (LDAptr32Off AnyWide32:$ptr, imm:$off)>;
+def : Pat<(W65816stPtrOff Acc16:$val, AnyWide32:$ptr, (i16 timm:$off)),
+          (STAptr32Off Acc16:$val, AnyWide32:$ptr, imm:$off)>;
+def : Pat<(W65816stbPtrOff Acc16:$val, AnyWide32:$ptr, (i16 timm:$off)),
+          (STBptr32Off Acc16:$val, AnyWide32:$ptr, imm:$off)>;
 
 // Split-pair variants: same semantics as LDAptr32/STAptr32/STBptr32 but
 // the ptr is two separate i16 register operands (lo + hi) instead of

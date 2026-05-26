@@ -11,6 +11,10 @@ runtime/*.o
 runtime/*.o.bak
 runtime/*.o.tmp
 
+# Per-test build outputs.
+tests/coremark/build/
+tests/coremark/coreMark.bin
+
 # Editor / OS
 *.swp
 *.swo

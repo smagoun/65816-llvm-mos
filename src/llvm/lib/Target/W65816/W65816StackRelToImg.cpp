@@ -47,6 +47,7 @@
 #include "W65816InstrInfo.h"
 #include "W65816Subtarget.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -772,12 +773,29 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
       }
     }
   }
-  if (!SpAdjValid) return false;
+  if (!SpAdjValid) {
+    ChangedEarly |= elideStoreForwarding(MF);
+    return ChangedEarly;
+  }
 
   DenseMap<int64_t, unsigned> AccessCount;
   DenseMap<int64_t, unsigned> ReadCount;
   DenseMap<int64_t, unsigned> WriteCount;
   DenseMap<int64_t, SmallVector<MachineInstr *, 8>> AccessSites;
+  // Slots referenced by *_StackRelIndY (ptr32 Layer 2 deref pseudos).
+  // Those uses read the slot as a POINTER via `(d,S),Y` — the addressing
+  // mode REQUIRES stack-rel access; we cannot promote the slot to DP.
+  DenseSet<int64_t> IndYBlocked;
+  auto isStackRelIndY = [](unsigned Op) {
+    switch (Op) {
+    case W65816::LDA_StackRelIndY: case W65816::STA_StackRelIndY:
+    case W65816::ADC_StackRelIndY: case W65816::SBC_StackRelIndY:
+    case W65816::CMP_StackRelIndY: case W65816::AND_StackRelIndY:
+    case W65816::ORA_StackRelIndY: case W65816::EOR_StackRelIndY:
+      return true;
+    }
+    return false;
+  };
   // Also need to remember the SpAdj at each access site so the rewrite
   // can compute the right DP address (DP doesn't shift, but we need
   // to know which logical slot the access refers to).
@@ -801,12 +819,20 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
           AccessSites[LogicalOff].push_back(&MI);
           SiteSpAdj[&MI] = Sp;
         }
+      } else if (isStackRelIndY(MI.getOpcode())) {
+        if (MI.getNumOperands() >= 1 && MI.getOperand(0).isImm()) {
+          int64_t Off = MI.getOperand(0).getImm();
+          IndYBlocked.insert(Off + Sp);
+        }
       }
       Sp += miSpDelta(MI);
     }
   }
 
-  if (AccessCount.empty()) return false;
+  if (AccessCount.empty()) {
+    ChangedEarly |= elideStoreForwarding(MF);
+    return ChangedEarly;
+  }
 
   // 3b. Scan for existing DP-immediate usage in [imgBase..imgBase+0xE].
   // Regalloc / backend may have already used these slots (via STX_DP /
@@ -863,7 +889,10 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
   for (int64_t Off : Ordered) {
     if (AccessCount[Off] >= kThreshold) ++HotCount;
   }
-  if (HotCount > kMaxHotSlots) return false;
+  if (HotCount > kMaxHotSlots) {
+    ChangedEarly |= elideStoreForwarding(MF);
+    return ChangedEarly;
+  }
   DenseMap<int64_t, uint8_t> OffsetToDp;  // logical offset -> DP byte
   unsigned NextDpIdx = 0;
   // Caller-passed arg slots live ABOVE the return address on the stack;
@@ -876,6 +905,9 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
     if (OffsetToDp.size() >= kMaxPromote) break;
     // Skip arg slots (offset >= frame_size + 4 from canonical SP).
     if (Off >= ArgSlotMinOff) continue;
+    // Skip slots used as Layer 2 ptr32 deref source: those have
+    // `(d,S),Y` uses that require stack-rel addressing.
+    if (IndYBlocked.count(Off)) continue;
     // Skip already-used DP slots ($D0..$DE).
     while (NextDpIdx < 8 && UsedDp.test(NextDpIdx)) ++NextDpIdx;
     if (NextDpIdx >= 8) break;

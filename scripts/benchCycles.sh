@@ -44,6 +44,8 @@ benchInputs() {
         dmul)         echo 'dmul(da, db)';;
         dadd)         echo 'dadd(da, db)';;
         ddiv)         echo 'ddiv(da, db)';;
+        particles)    echo 'particleStep()';;
+        mandelbrot)   echo 'mandTile()';;
         *)            echo "/* unknown */";;
     esac
 }
@@ -61,6 +63,8 @@ benchExtern() {
         dmul)         echo 'extern double dmul(double a, double b); static volatile double da = 3.14, db = 2.71;';;
         dadd)         echo 'extern double dadd(double a, double b); static volatile double da = 3.14, db = 2.71;';;
         ddiv)         echo 'extern double ddiv(double a, double b); static volatile double da = 3.14, db = 2.71;';;
+        particles)    echo 'extern unsigned long particleStep(void);';;
+        mandelbrot)   echo 'extern unsigned long mandTile(void);';;
         *)            echo '';;
     esac
 }
@@ -76,13 +80,15 @@ runOneBench() {
         echo "(no input config)"
         return
     fi
-    # FP benches assign result to sinkD (double); rest assign to sink as ulong
-    # FP benches also use fewer iters (each call is ~1000+ cycles, so 100
-    # iters wraps the 8-bit HBL counter many times).
+    # FP benches assign result to sinkD (double); rest assign to sink as ulong.
+    # Per-bench iter count chosen so total time fits inside one 256-tick HBL
+    # wrap window (~16K cyc).  FP and heavy game-like benches use fewer iters.
     local sink_lhs sink_cast iters
     case "$name" in
         dmul|dadd|ddiv) sink_lhs='sinkD'; sink_cast=''; iters=10 ;;
-        *)              sink_lhs='sink';  sink_cast='(unsigned long)'; iters=100 ;;
+        particles)      sink_lhs='sink';  sink_cast='(unsigned long)'; iters=3 ;;
+        mandelbrot)     sink_lhs='sink';  sink_cast='(unsigned long)'; iters=1 ;;
+        *)              sink_lhs="sink";  sink_cast="(unsigned long)"; iters=100 ;;
     esac
 
     local cwrap=$(mktemp --suffix=.c)
@@ -92,9 +98,6 @@ runOneBench() {
 
     cat > "$cwrap" <<EOF
 $extern_decl
-__attribute__((noinline)) static void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 // Read VBL bit + scan-line position from the IIgs Mega II registers.
 // \$C02E (VertCnt low) increments at HBL rate (~15.7 kHz), wrapping at
 // 256.  Higher resolution than the soft-VBL counter at \$E1006B; works
@@ -120,9 +123,9 @@ int main(void) {
     unsigned char t1 = readVbl();
     __asm__ volatile ("sei\n" ::: "memory");
     unsigned char dt = t1 - t0;     // VBL ticks; wraps at 256
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)dt;
-    *(volatile unsigned short *)0x5002 = (unsigned short)(sink & 0xFFFF);
+    // Direct 24-bit writes to bank 2 (DBR-independent, no bank-switch).
+    *(volatile unsigned short *)0x025000 = (unsigned short)dt;
+    *(volatile unsigned short *)0x025002 = (unsigned short)(sink & 0xFFFF);
     while (1) {}
 }
 EOF
@@ -134,9 +137,17 @@ EOF
     "$LINK" -o "$bin" --text-base 0x1000 "$oCrt0" "$oLibgcc" "$oSoftDouble" "$owrap" "$obench" 2>/dev/null \
         || { echo "link-fail"; rm -f "$cwrap" "$owrap" "$obench" "$bin"; return; }
 
+    # Slow benches need a larger MAME check-frame budget — default 300
+    # frames (5 sec @ 60Hz) is enough for the fast int benches but not
+    # for soft-FP-heavy or large-loop ones.
+    local mame_env=""
+    case "$name" in
+        mandelbrot) mame_env="MAME_CHECK_FRAME=600 MAME_SECS=12" ;;
+    esac
+
     # Read VBL delta at $025000.
     local val
-    val=$(bash "$PROJECT_ROOT/scripts/runInMame.sh" "$bin" 0x025000 0000 2>&1 \
+    val=$(env $mame_env bash "$PROJECT_ROOT/scripts/runInMame.sh" "$bin" 0x025000 0000 2>&1 \
         | grep -oE 'val=0x[0-9a-f]+' | head -1 | sed 's/val=0x//')
     rm -f "$cwrap" "$owrap" "$obench" "$bin"
 

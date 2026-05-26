@@ -1426,17 +1426,13 @@ EOF
     # Reuse oCrt0File from the constructor test above.
     cat > "$cFltMame" <<'EOF'
 __attribute__((noinline))
-static void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9, 0x02\npha\nplb\nrep #0x20\n" ::: "memory");
-}
 int main(void) {
     float a = 1.5f, b = 2.5f;
     float c = a + b;
     unsigned long bits;
     __builtin_memcpy(&bits, &c, 4);
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)(bits & 0xFFFF);
-    *(volatile unsigned short *)0x5002 = (unsigned short)(bits >> 16);
+    *(volatile unsigned short *)0x025000 = (unsigned short)(bits & 0xFFFF);
+    *(volatile unsigned short *)0x025002 = (unsigned short)(bits >> 16);
     while (1) {}
     return 0;
 }
@@ -1462,19 +1458,15 @@ EOF
     binDblMame="$(mktemp --suffix=.bin)"
     cat > "$cDblMame" <<'EOF'
 __attribute__((noinline))
-static void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9, 0x02\npha\nplb\nrep #0x20\n" ::: "memory");
-}
 int main(void) {
     double a = 1.5, b = 2.5;
     double c = a + b;
     unsigned long long bits;
     __builtin_memcpy(&bits, &c, 8);
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)(bits & 0xFFFF);
-    *(volatile unsigned short *)0x5002 = (unsigned short)((bits >> 16) & 0xFFFF);
-    *(volatile unsigned short *)0x5004 = (unsigned short)((bits >> 32) & 0xFFFF);
-    *(volatile unsigned short *)0x5006 = (unsigned short)((bits >> 48) & 0xFFFF);
+    *(volatile unsigned short *)0x025000 = (unsigned short)(bits & 0xFFFF);
+    *(volatile unsigned short *)0x025002 = (unsigned short)((bits >> 16) & 0xFFFF);
+    *(volatile unsigned short *)0x025004 = (unsigned short)((bits >> 32) & 0xFFFF);
+    *(volatile unsigned short *)0x025006 = (unsigned short)((bits >> 48) & 0xFFFF);
     while (1) {}
     return 0;
 }
@@ -1578,17 +1570,13 @@ EOF
         oFactFile="$(mktemp --suffix=.o)"
         binFactFile="$(mktemp --suffix=.bin)"
         cat > "$cFactFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 unsigned short fact(unsigned short n) {
     if (n <= 1) return 1;
     return n * fact(n - 1);
 }
 int main(void) {
     unsigned short r = fact(5);
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = r;
+    *(volatile unsigned short *)0x025000 = r;
     while (1) {}
 }
 EOF
@@ -1647,9 +1635,6 @@ EOF
         oFibFile2="$(mktemp --suffix=.o)"
         binFibFile2="$(mktemp --suffix=.bin)"
         cat > "$cFibFile2" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline)) unsigned short fib(unsigned short n) {
     if (n < 2) return n;
     unsigned short a = 0, b = 1;
@@ -1660,8 +1645,7 @@ __attribute__((noinline)) unsigned short fib(unsigned short n) {
 }
 int main(void) {
     unsigned short r = fib(10);
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = r;
+    *(volatile unsigned short *)0x025000 = r;
     while (1) {}
 }
 EOF
@@ -1686,17 +1670,13 @@ EOF
         oFibFile3="$(mktemp --suffix=.o)"
         binFibFile3="$(mktemp --suffix=.bin)"
         cat > "$cFibFile3" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 unsigned short fib(unsigned short n) {
     if (n < 2) return n;
     return fib(n-1) + fib(n-2);
 }
 int main(void) {
     unsigned short r = fib(7);
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = r;
+    *(volatile unsigned short *)0x025000 = r;
     while (1) {}
 }
 EOF
@@ -1721,9 +1701,6 @@ EOF
         oArrFile="$(mktemp --suffix=.o)"
         binArrFile="$(mktemp --suffix=.bin)"
         cat > "$cArrFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 unsigned short table[8] = { 11, 22, 33, 44, 55, 66, 77, 88 };
 __attribute__((noinline)) unsigned short sumTable(unsigned short *arr, unsigned short n) {
     unsigned short s = 0;
@@ -1732,8 +1709,7 @@ __attribute__((noinline)) unsigned short sumTable(unsigned short *arr, unsigned 
 }
 int main(void) {
     unsigned short r = sumTable(table, 8);
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = r;
+    *(volatile unsigned short *)0x025000 = r;
     while (1) {}
 }
 EOF
@@ -1757,16 +1733,12 @@ EOF
         oPtrFile="$(mktemp --suffix=.o)"
         binPtrFile="$(mktemp --suffix=.bin)"
         cat > "$cPtrFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 unsigned short v = 0xBEEF;
 unsigned short *p = &v;
 unsigned short **pp = &p;
 int main(void) {
     unsigned short x = **pp;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = x;
+    *(volatile unsigned short *)0x025000 = x;
     while (1) {}
 }
 EOF
@@ -1788,17 +1760,13 @@ EOF
         oI32File="$(mktemp --suffix=.o)"
         binI32File="$(mktemp --suffix=.bin)"
         cat > "$cI32File" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline)) unsigned long shiftRight(unsigned long a, int n) {
     return a >> n;
 }
 int main(void) {
     unsigned long s = shiftRight(0x12345678UL, 4);
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)(s & 0xFFFF);
-    *(volatile unsigned short *)0x5002 = (unsigned short)((s >> 16) & 0xFFFF);
+    *(volatile unsigned short *)0x025000 = (unsigned short)(s & 0xFFFF);
+    *(volatile unsigned short *)0x025002 = (unsigned short)((s >> 16) & 0xFFFF);
     while (1) {}
 }
 EOF
@@ -1823,9 +1791,6 @@ EOF
         binVaFile="$(mktemp --suffix=.bin)"
         cat > "$cVaFile" <<'EOF'
 #include <stdarg.h>
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 int sum(int n, ...) {
     va_list ap; va_start(ap, n);
     int s = 0;
@@ -1835,8 +1800,7 @@ int sum(int n, ...) {
 }
 int main(void) {
     int s = sum(3, 10, 20, 30);
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)s;
+    *(volatile unsigned short *)0x025000 = (unsigned short)s;
     while (1) {}
 }
 EOF
@@ -1860,17 +1824,13 @@ EOF
         oNyFile="$(mktemp --suffix=.o)"
         binNyFile="$(mktemp --suffix=.bin)"
         cat > "$cNyFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 unsigned short data[4] = { 11, 22, 33, 44 };
 __attribute__((noinline)) unsigned short readPrev(unsigned short *p) {
     return p[-1];
 }
 int main(void) {
     unsigned short r = readPrev(&data[2]);
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = r;
+    *(volatile unsigned short *)0x025000 = r;
     while (1) {}
 }
 EOF
@@ -1894,9 +1854,6 @@ EOF
         oP2File="$(mktemp --suffix=.o)"
         binP2File="$(mktemp --suffix=.bin)"
         cat > "$cP2File" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline)) int parse(const char *fmt) {
     int n = 0;
     while (*fmt) {
@@ -1913,8 +1870,7 @@ __attribute__((noinline)) int parse(const char *fmt) {
 }
 int main(void) {
     int r = parse("HABCD");
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)r;
+    *(volatile unsigned short *)0x025000 = (unsigned short)r;
     while (1) {}
 }
 EOF
@@ -1938,9 +1894,6 @@ EOF
         oBsFile="$(mktemp --suffix=.o)"
         binBsFile="$(mktemp --suffix=.bin)"
         cat > "$cBsFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 unsigned short data[4] = { 4, 1, 3, 2 };
 __attribute__((noinline)) void bubbleSort(unsigned short *arr, unsigned short n) {
     for (unsigned short i = 0; i < n - 1; i++) {
@@ -1956,11 +1909,10 @@ __attribute__((noinline)) void bubbleSort(unsigned short *arr, unsigned short n)
 int main(void) {
     bubbleSort(data, 4);
     unsigned short d0 = data[0], d1 = data[1], d2 = data[2], d3 = data[3];
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = d0;
-    *(volatile unsigned short *)0x5002 = d1;
-    *(volatile unsigned short *)0x5004 = d2;
-    *(volatile unsigned short *)0x5006 = d3;
+    *(volatile unsigned short *)0x025000 = d0;
+    *(volatile unsigned short *)0x025002 = d1;
+    *(volatile unsigned short *)0x025004 = d2;
+    *(volatile unsigned short *)0x025006 = d3;
     while (1) {}
 }
 EOF
@@ -1987,13 +1939,9 @@ EOF
         binPfFile="$(mktemp --suffix=.bin)"
         cat > "$cPfFile" <<'EOF'
 #include <stdio.h>
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 int main(void) {
     int r = printf("ABCDE");
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)r;
+    *(volatile unsigned short *)0x025000 = (unsigned short)r;
     while (1) {}
 }
 EOF
@@ -2017,9 +1965,6 @@ EOF
         oFnFile="$(mktemp --suffix=.o)"
         binFnFile="$(mktemp --suffix=.bin)"
         cat > "$cFnFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline)) unsigned short f(unsigned short n) {
     unsigned short s = 0;
     for (unsigned short i = 0; i < n; i++)
@@ -2029,8 +1974,7 @@ __attribute__((noinline)) unsigned short f(unsigned short n) {
 }
 int main(void) {
     unsigned short r = f(4);
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = r;
+    *(volatile unsigned short *)0x025000 = r;
     while (1) {}
 }
 EOF
@@ -2073,16 +2017,12 @@ EOF
         binPdFile="$(mktemp --suffix=.bin)"
         cat > "$cPdFile" <<'EOF'
 #include <stdio.h>
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline)) int give42(void) { return 42; }
 int main(void) {
     // vprintf returns the increment count: 1 per format spec, 1 per
     // non-spec char.  "Hi %d ok\n" → H,i,' ',%d,' ',o,k,'\n' = 8.
     int n = printf("Hi %d ok\n", give42());
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)n;
+    *(volatile unsigned short *)0x025000 = (unsigned short)n;
     while (1) {}
 }
 EOF
@@ -2103,18 +2043,14 @@ EOF
         oDdFile="$(mktemp --suffix=.o)"
         binDdFile="$(mktemp --suffix=.bin)"
         cat > "$cDdFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline)) double dadd(double a, double b) { return a + b; }
 int main(void) {
     union { double d; unsigned short w[4]; } u;
     u.d = dadd(1.5, 2.5);
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = u.w[0];
-    *(volatile unsigned short *)0x5002 = u.w[1];
-    *(volatile unsigned short *)0x5004 = u.w[2];
-    *(volatile unsigned short *)0x5006 = u.w[3];
+    *(volatile unsigned short *)0x025000 = u.w[0];
+    *(volatile unsigned short *)0x025002 = u.w[1];
+    *(volatile unsigned short *)0x025004 = u.w[2];
+    *(volatile unsigned short *)0x025006 = u.w[3];
     while (1) {}
 }
 EOF
@@ -2135,9 +2071,6 @@ EOF
         oFkFile="$(mktemp --suffix=.o)"
         binFkFile="$(mktemp --suffix=.bin)"
         cat > "$cFkFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline)) unsigned long long fact_u64(unsigned int n) {
     if (n <= 1) return 1ULL;
     return (unsigned long long)n * fact_u64(n - 1);
@@ -2146,11 +2079,10 @@ int main(void) {
     unsigned long long r = fact_u64(20);
     union { unsigned long long u; unsigned short w[4]; } u;
     u.u = r;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = u.w[0];
-    *(volatile unsigned short *)0x5002 = u.w[1];
-    *(volatile unsigned short *)0x5004 = u.w[2];
-    *(volatile unsigned short *)0x5006 = u.w[3];
+    *(volatile unsigned short *)0x025000 = u.w[0];
+    *(volatile unsigned short *)0x025002 = u.w[1];
+    *(volatile unsigned short *)0x025004 = u.w[2];
+    *(volatile unsigned short *)0x025006 = u.w[3];
     while (1) {}
 }
 EOF
@@ -2171,9 +2103,6 @@ EOF
         oU64File="$(mktemp --suffix=.o)"
         binU64File="$(mktemp --suffix=.bin)"
         cat > "$cU64File" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline)) unsigned long long u64add(unsigned long long a, unsigned long long b) {
     return a + b;
 }
@@ -2181,11 +2110,10 @@ int main(void) {
     unsigned long long c = u64add(0x3FF8000000000000ULL, 0x4004000000000000ULL);
     union { unsigned long long u; unsigned short w[4]; } u;
     u.u = c;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = u.w[0];
-    *(volatile unsigned short *)0x5002 = u.w[1];
-    *(volatile unsigned short *)0x5004 = u.w[2];
-    *(volatile unsigned short *)0x5006 = u.w[3];
+    *(volatile unsigned short *)0x025000 = u.w[0];
+    *(volatile unsigned short *)0x025002 = u.w[1];
+    *(volatile unsigned short *)0x025004 = u.w[2];
+    *(volatile unsigned short *)0x025006 = u.w[3];
     while (1) {}
 }
 EOF
@@ -2211,16 +2139,12 @@ EOF
         # checking implicit-use $a), leaving A uninitialized going
         # into the callee → wrong product.
         cat > "$cMulSF" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline)) unsigned long mul16to32(unsigned short a, unsigned short b) {
     return (unsigned long)a * (unsigned long)b;
 }
 int main(void) {
     unsigned long r = mul16to32(0xFFFF, 0xFFFF);  // expect 0xFFFE0001
-    switchToBank2();
-    *(volatile unsigned long *)0x5000 = r;
+    *(volatile unsigned long *)0x025000 = r;
     while (1) {}
 }
 EOF
@@ -2241,9 +2165,6 @@ EOF
         oAofFile="$(mktemp --suffix=.o)"
         binAofFile="$(mktemp --suffix=.bin)"
         cat > "$cAofFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline)) short addOff(short *p, short i) {
     short b = p[i];
     p[i-1] = p[i-1] + b;
@@ -2253,9 +2174,8 @@ int main(void) {
     short stk[2] = { 5, 7 };
     short r = addOff(stk, 1);
     short s0 = stk[0];
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)r;
-    *(volatile unsigned short *)0x5002 = (unsigned short)s0;
+    *(volatile unsigned short *)0x025000 = (unsigned short)r;
+    *(volatile unsigned short *)0x025002 = (unsigned short)s0;
     while (1) {}
 }
 EOF
@@ -2276,9 +2196,6 @@ EOF
         oQsFile="$(mktemp --suffix=.o)"
         binQsFile="$(mktemp --suffix=.bin)"
         cat > "$cQsFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline)) void swap(short *a, short *b) {
     short t = *a; *a = *b; *b = t;
 }
@@ -2308,10 +2225,9 @@ int main(void) {
     static short data[3] = { 3, 1, 2 };
     qsortIter(data, 0, 2);
     short s0 = data[0], s1 = data[1], s2 = data[2];
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)s0;
-    *(volatile unsigned short *)0x5002 = (unsigned short)s1;
-    *(volatile unsigned short *)0x5004 = (unsigned short)s2;
+    *(volatile unsigned short *)0x025000 = (unsigned short)s0;
+    *(volatile unsigned short *)0x025002 = (unsigned short)s1;
+    *(volatile unsigned short *)0x025004 = (unsigned short)s2;
     while (1) {}
 }
 EOF
@@ -2333,9 +2249,6 @@ EOF
         binStFile="$(mktemp --suffix=.bin)"
         cat > "$cStFile" <<'EOF'
 extern long strtol(const char *, char **, int);
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 int main(void) {
     char *ep;
     union { long l; unsigned short w[2]; } a, b, c, d, e;
@@ -2345,15 +2258,14 @@ int main(void) {
     d.l = strtol("0755", &ep, 0);
     e.l = strtol("xyz", &ep, 10);
     short epOff = (short)(ep - "xyz");
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = a.w[0];
-    *(volatile unsigned short *)0x5002 = a.w[1];
-    *(volatile unsigned short *)0x5004 = b.w[0];
-    *(volatile unsigned short *)0x5006 = b.w[1];
-    *(volatile unsigned short *)0x5008 = c.w[0];
-    *(volatile unsigned short *)0x500a = d.w[0];
-    *(volatile unsigned short *)0x500c = e.w[0];
-    *(volatile unsigned short *)0x500e = (unsigned short)epOff;
+    *(volatile unsigned short *)0x025000 = a.w[0];
+    *(volatile unsigned short *)0x025002 = a.w[1];
+    *(volatile unsigned short *)0x025004 = b.w[0];
+    *(volatile unsigned short *)0x025006 = b.w[1];
+    *(volatile unsigned short *)0x025008 = c.w[0];
+    *(volatile unsigned short *)0x02500a = d.w[0];
+    *(volatile unsigned short *)0x02500c = e.w[0];
+    *(volatile unsigned short *)0x02500e = (unsigned short)epOff;
     while (1) {}
 }
 EOF
@@ -2378,9 +2290,6 @@ EOF
 extern int sprintf(char *buf, const char *fmt, ...);
 extern int snprintf(char *buf, unsigned long n, const char *fmt, ...);
 extern int strcmp(const char *a, const char *b);
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 static int eq(const char *a, const char *b) { return strcmp(a, b) == 0; }
 int main(void) {
     char buf[32];
@@ -2411,8 +2320,7 @@ int main(void) {
     r = snprintf(&guard[2], 0, "x");
     if (r == 1 && guard[1] == (char)0xCC && guard[2] == (char)0xCC)
                                                          ok |= 0x40;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    *(volatile unsigned short *)0x025000 = (unsigned short)ok;
     while (1) {}
 }
 EOF
@@ -2436,9 +2344,6 @@ extern void qsort(void *, unsigned long, unsigned long,
                   int (*)(const void *, const void *));
 extern void *bsearch(const void *, const void *, unsigned long, unsigned long,
                      int (*)(const void *, const void *));
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 static int cmpInt(const void *a, const void *b) {
     int x = *(const int *)a, y = *(const int *)b;
     return x < y ? -1 : (x > y ? 1 : 0);
@@ -2452,14 +2357,13 @@ int main(void) {
     int miss = 99;
     int *m = (int *)bsearch(&miss, arr, 5, sizeof(int), cmpInt);
     short missIdx = m ? 0 : -1;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)arr[0];
-    *(volatile unsigned short *)0x5002 = (unsigned short)arr[1];
-    *(volatile unsigned short *)0x5004 = (unsigned short)arr[2];
-    *(volatile unsigned short *)0x5006 = (unsigned short)arr[3];
-    *(volatile unsigned short *)0x5008 = (unsigned short)arr[4];
-    *(volatile unsigned short *)0x500a = (unsigned short)idx;
-    *(volatile unsigned short *)0x500c = (unsigned short)missIdx;
+    *(volatile unsigned short *)0x025000 = (unsigned short)arr[0];
+    *(volatile unsigned short *)0x025002 = (unsigned short)arr[1];
+    *(volatile unsigned short *)0x025004 = (unsigned short)arr[2];
+    *(volatile unsigned short *)0x025006 = (unsigned short)arr[3];
+    *(volatile unsigned short *)0x025008 = (unsigned short)arr[4];
+    *(volatile unsigned short *)0x02500a = (unsigned short)idx;
+    *(volatile unsigned short *)0x02500c = (unsigned short)missIdx;
     while (1) {}
 }
 EOF
@@ -2490,9 +2394,6 @@ extern double fabs(double);
 extern double floor(double);
 extern double ceil(double);
 extern double copysign(double, double);
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 static int eq(const char *a, const char *b) { return strcmp(a, b) == 0; }
 static int dEq(double a, double b) {
     unsigned long long x, y;
@@ -2514,8 +2415,7 @@ int main(void) {
     if (dEq(floor(2.7), 2.0))                  ok |= 0x20;
     if (dEq(ceil(2.3), 3.0))                   ok |= 0x40;
     if (dEq(copysign(1.0, -2.0), -1.0))        ok |= 0x80;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    *(volatile unsigned short *)0x025000 = (unsigned short)ok;
     while (1) {}
 }
 EOF
@@ -2538,9 +2438,6 @@ EOF
         cat > "$cRdFile" <<'EOF'
 extern int rand(void);
 extern void srand(unsigned int);
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 int main(void) {
     srand(1);
     int r1 = rand();
@@ -2555,8 +2452,7 @@ int main(void) {
     if (r2 != 0 && r2 == r2b) ok |= 0x02;  // reproducible
     if (r1 != r2 && r2 != r3) ok |= 0x04;  // diverse
     if (r1 >= 0 && r1 <= 0x7FFF) ok |= 0x08;  // RAND_MAX bound
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    *(volatile unsigned short *)0x025000 = (unsigned short)ok;
     while (1) {}
 }
 EOF
@@ -2583,9 +2479,6 @@ extern double sinh(double);
 extern double cosh(double);
 extern double tanh(double);
 extern double tan(double);
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 static int dApprox(double a, double b, double tol) {
     double d = a - b;
     if (d < 0) d = -d;
@@ -2600,8 +2493,7 @@ int main(void) {
     if (dApprox(asin(0.5), 0.5235987755, 0.001))    ok |= 0x10;
     if (dApprox(acos(1.0), 0.0, 0.001))             ok |= 0x20;
     if (dApprox(tan(0.7853981633), 1.0, 0.001))     ok |= 0x40;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = ok;
+    *(volatile unsigned short *)0x025000 = ok;
     while (1) {}
 }
 EOF
@@ -2626,9 +2518,6 @@ extern void *malloc(unsigned long);
 extern int strcmp(const char *, const char *);
 extern char *strcpy(char *, const char *);
 extern unsigned long strlen(const char *);
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 typedef struct EntryT {
     struct EntryT *next;
     char          *key;
@@ -2686,8 +2575,7 @@ int main(void) {
     if (v1 == 100)    ok |= 0x02;
     if (v2 == 3)      ok |= 0x04;
     if (miss == 0)    ok |= 0x08;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    *(volatile unsigned short *)0x025000 = (unsigned short)ok;
     while (1) {}
 }
 EOF
@@ -2718,9 +2606,6 @@ EOF
         oSignedFile="$(mktemp --suffix=.o)"
         binSignedFile="$(mktemp --suffix=.bin)"
         cat > "$cSignedFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline)) static int slt(int a, int b) { return a < b; }
 __attribute__((noinline)) static int sgt(int a, int b) { return a > b; }
 __attribute__((noinline)) static int sle(int a, int b) { return a <= b; }
@@ -2743,8 +2628,7 @@ int main(void) {
     if (!slt(0, -1))              ok |= 0x40;
     // INT16_MIN < INT16_MIN: false.
     if (!slt(-32768, -32768))     ok |= 0x80;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = ok;
+    *(volatile unsigned short *)0x025000 = ok;
     while (1) {}
 }
 EOF
@@ -2768,9 +2652,6 @@ EOF
         cat > "$cMcFile" <<'EOF'
 extern void *malloc(unsigned long);
 extern void free(void *);
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 int main(void) {
     // Allocate three same-sized adjacent blocks, then free in alloc
     // order so b's coalesce sees a-prev-to-b (the bug path).
@@ -2794,12 +2675,10 @@ int main(void) {
     // Verify big is intact.
     unsigned short ok = 1;
     for (int i = 0; i < 60; i++) if (big[i] != (char)(i + 1)) ok = 0;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = ok;
+    *(volatile unsigned short *)0x025000 = ok;
     while (1) {}
 fail:
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = 0xDEAD;
+    *(volatile unsigned short *)0x025000 = 0xDEAD;
     while (1) {}
 }
 EOF
@@ -2822,9 +2701,6 @@ EOF
         cat > "$cTkFile" <<'EOF'
 extern char *strtok(char *, const char *);
 extern int strcmp(const char *, const char *);
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 int main(void) {
     char buf[8];
     buf[0]='a'; buf[1]=','; buf[2]='b'; buf[3]=','; buf[4]=','; buf[5]='c'; buf[6]=0;
@@ -2837,8 +2713,7 @@ int main(void) {
     if (t2 && strcmp(t2, "b") == 0)         ok |= 0x02;
     if (t3 && strcmp(t3, "c") == 0)         ok |= 0x04;
     if (t4 == (char *)0)                    ok |= 0x08;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = ok;
+    *(volatile unsigned short *)0x025000 = ok;
     while (1) {}
 }
 EOF
@@ -2863,9 +2738,6 @@ extern char *strtok(char *, const char *);
 extern long atol(const char *);
 extern int snprintf(char *, unsigned long, const char *, ...);
 extern int strcmp(const char *, const char *);
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 #define STACK_SIZE 16
 static long g_stack[STACK_SIZE];
 static int  g_top;
@@ -2916,8 +2788,7 @@ int main(void) {
     if (g_r3 == 4)              ok |= 0x04;
     if (g_r4 == 40)             ok |= 0x08;
     if (strcmp(buf, "14") == 0) ok |= 0x10;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = ok;
+    *(volatile unsigned short *)0x025000 = ok;
     while (1) {}
 }
 EOF
@@ -2941,9 +2812,6 @@ EOF
 typedef unsigned char jmp_buf[8];
 int  setjmp(jmp_buf env)              __attribute__((returns_twice));
 void longjmp(jmp_buf env, int val)    __attribute__((noreturn));
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline))
 static void deep(jmp_buf env, int level) {
     if (level >= 3) longjmp(env, 99);
@@ -2959,8 +2827,7 @@ int main(void) {
     } else if (v == 99) {
         ok = 0x1234;
     }
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = ok;
+    *(volatile unsigned short *)0x025000 = ok;
     while (1) {}
 }
 EOF
@@ -2983,9 +2850,6 @@ EOF
         cat > "$cCrFile" <<'EOF'
 typedef unsigned long uint32_t;
 typedef unsigned char uint8_t;
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 static uint32_t crc32(const uint8_t *buf, unsigned int len) {
     uint32_t crc = 0xFFFFFFFFul;
     for (unsigned int i = 0; i < len; i++) {
@@ -3002,8 +2866,7 @@ int main(void) {
     unsigned int n = 0;
     while (s[n]) n++;
     uint32_t c = crc32((const uint8_t *)s, n);
-    switchToBank2();
-    *(volatile uint32_t *)0x5000 = c;
+    *(volatile uint32_t *)0x025000 = c;
     while (1) {}
 }
 EOF
@@ -3025,9 +2888,6 @@ EOF
         binBfFile="$(mktemp --suffix=.bin)"
         cat > "$cBfFile" <<'EOF'
 typedef unsigned char u8;
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 #define TAPE_SIZE 32
 static u8 g_tape[TAPE_SIZE];
 static u8 g_out[8];
@@ -3063,8 +2923,7 @@ int main(void) {
     // Capture g_out values BEFORE bank switch — after the switch DBR=2
     // and bank-0 globals can't be read absolutely.
     unsigned short out01 = (unsigned short)g_out[0] | ((unsigned short)g_out[1] << 8);
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = out01;
+    *(volatile unsigned short *)0x025000 = out01;
     while (1) {}
 }
 EOF
@@ -3085,9 +2944,6 @@ EOF
         oExprFile="$(mktemp --suffix=.o)"
         binExprFile="$(mktemp --suffix=.bin)"
         cat > "$cExprFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 static const char *g_p;
 static long parseExpr(void);
 static long parseFactor(void) {
@@ -3144,8 +3000,7 @@ int main(void) {
     if (g_r3 == 14)  ok |= 0x04;
     if (g_r4 == 35)  ok |= 0x08;
     if (g_r5 == 16)  ok |= 0x10;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = ok;
+    *(volatile unsigned short *)0x025000 = ok;
     while (1) {}
 }
 EOF
@@ -3173,9 +3028,6 @@ EOF
         oOrFile="$(mktemp --suffix=.o)"
         binOrFile="$(mktemp --suffix=.bin)"
         cat > "$cOrFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline))
 double evalAt(char **p, int prec) {
     double a = 0.0;
@@ -3202,8 +3054,7 @@ int main(void) {
     double v1 = evalAt(&p1, 0);
     unsigned long long b1;
     __builtin_memcpy(&b1, &v1, 8);
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)(b1 >> 48);
+    *(volatile unsigned short *)0x025000 = (unsigned short)(b1 >> 48);
     while (1) {}
 }
 EOF
@@ -3233,9 +3084,6 @@ extern char *strpbrk(const char *, const char *);
 extern unsigned long strspn(const char *, const char *);
 extern unsigned long strcspn(const char *, const char *);
 extern void *memchr(const void *, int, unsigned long);
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 static int dApprox(double a, double b, double tol) {
     double d = a - b;
     if (d < 0) d = -d;
@@ -3257,8 +3105,7 @@ int main(void) {
     if (strcspn("hello,world", ",") == 5)          ok |= 0x0400;
     p = (const char *)memchr("abcdef", 'd', 6);
     if (p && *p == 'd')                            ok |= 0x0800;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = ok;
+    *(volatile unsigned short *)0x025000 = ok;
     while (1) {}
 }
 EOF
@@ -3287,21 +3134,17 @@ struct tm {
     int tm_wday, tm_yday, tm_isdst;
 };
 extern struct tm *gmtime(const time_t *);
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 int main(void) {
     time_t t = 1710484245L;  // 2024-03-15 06:30:45 UTC, Friday, day 74
     struct tm *r = gmtime(&t);
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = r->tm_year;  // 124
-    *(volatile unsigned short *)0x5002 = r->tm_mon;   // 2
-    *(volatile unsigned short *)0x5004 = r->tm_mday;  // 15
-    *(volatile unsigned short *)0x5006 = r->tm_hour;  // 6
-    *(volatile unsigned short *)0x5008 = r->tm_min;   // 30
-    *(volatile unsigned short *)0x500a = r->tm_sec;   // 45
-    *(volatile unsigned short *)0x500c = r->tm_wday;  // 5
-    *(volatile unsigned short *)0x500e = r->tm_yday;  // 74
+    *(volatile unsigned short *)0x025000 = r->tm_year;  // 124
+    *(volatile unsigned short *)0x025002 = r->tm_mon;   // 2
+    *(volatile unsigned short *)0x025004 = r->tm_mday;  // 15
+    *(volatile unsigned short *)0x025006 = r->tm_hour;  // 6
+    *(volatile unsigned short *)0x025008 = r->tm_min;   // 30
+    *(volatile unsigned short *)0x02500a = r->tm_sec;   // 45
+    *(volatile unsigned short *)0x02500c = r->tm_wday;  // 5
+    *(volatile unsigned short *)0x02500e = r->tm_yday;  // 74
     while (1) {}
 }
 EOF
@@ -3325,9 +3168,6 @@ EOF
         binSfFile="$(mktemp --suffix=.bin)"
         cat > "$cSfFile" <<'EOF'
 #include <time.h>
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 int main(void) {
     time_t t = 1710484245L;  // 2024-03-15 06:30:45 UTC
     struct tm tm;
@@ -3347,18 +3187,17 @@ int main(void) {
     unsigned char b14 = (unsigned char)buf[14]; unsigned char b15 = (unsigned char)buf[15];
     unsigned char b16 = (unsigned char)buf[16]; unsigned char b17 = (unsigned char)buf[17];
     unsigned char b18 = (unsigned char)buf[18];
-    switchToBank2();
-    *(volatile unsigned int *)0x5000 = b00; *(volatile unsigned int *)0x5002 = b01;
-    *(volatile unsigned int *)0x5004 = b02; *(volatile unsigned int *)0x5006 = b03;
-    *(volatile unsigned int *)0x5008 = b04; *(volatile unsigned int *)0x500a = b05;
-    *(volatile unsigned int *)0x500c = b06; *(volatile unsigned int *)0x500e = b07;
-    *(volatile unsigned int *)0x5010 = b08; *(volatile unsigned int *)0x5012 = b09;
-    *(volatile unsigned int *)0x5014 = b10; *(volatile unsigned int *)0x5016 = b11;
-    *(volatile unsigned int *)0x5018 = b12; *(volatile unsigned int *)0x501a = b13;
-    *(volatile unsigned int *)0x501c = b14; *(volatile unsigned int *)0x501e = b15;
-    *(volatile unsigned int *)0x5020 = b16; *(volatile unsigned int *)0x5022 = b17;
-    *(volatile unsigned int *)0x5024 = b18;
-    *(volatile unsigned int *)0x5040 = n;
+    *(volatile unsigned int *)0x025000 = b00; *(volatile unsigned int *)0x025002 = b01;
+    *(volatile unsigned int *)0x025004 = b02; *(volatile unsigned int *)0x025006 = b03;
+    *(volatile unsigned int *)0x025008 = b04; *(volatile unsigned int *)0x02500a = b05;
+    *(volatile unsigned int *)0x02500c = b06; *(volatile unsigned int *)0x02500e = b07;
+    *(volatile unsigned int *)0x025010 = b08; *(volatile unsigned int *)0x025012 = b09;
+    *(volatile unsigned int *)0x025014 = b10; *(volatile unsigned int *)0x025016 = b11;
+    *(volatile unsigned int *)0x025018 = b12; *(volatile unsigned int *)0x02501a = b13;
+    *(volatile unsigned int *)0x02501c = b14; *(volatile unsigned int *)0x02501e = b15;
+    *(volatile unsigned int *)0x025020 = b16; *(volatile unsigned int *)0x025022 = b17;
+    *(volatile unsigned int *)0x025024 = b18;
+    *(volatile unsigned int *)0x025040 = n;
     while (1) {}
 }
 EOF
@@ -3393,17 +3232,13 @@ EOF
         oUdsFile="$(mktemp --suffix=.o)"
         binUdsFile="$(mktemp --suffix=.bin)"
         cat > "$cUdsFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline)) unsigned long divIt(unsigned long a, unsigned long b) {
     return a / b;
 }
 int main(void) {
     unsigned long q = divIt(1710484245UL, 86400UL);
-    switchToBank2();
-    *(volatile unsigned int *)0x5000 = (unsigned int)(q & 0xFFFFUL);
-    *(volatile unsigned int *)0x5002 = (unsigned int)((q >> 16) & 0xFFFFUL);
+    *(volatile unsigned int *)0x025000 = (unsigned int)(q & 0xFFFFUL);
+    *(volatile unsigned int *)0x025002 = (unsigned int)((q >> 16) & 0xFFFFUL);
     while (1) {}
 }
 EOF
@@ -3423,9 +3258,6 @@ EOF
         oUdmFile="$(mktemp --suffix=.o)"
         binUdmFile="$(mktemp --suffix=.bin)"
         cat > "$cUdmFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 typedef unsigned long long u64;
 __attribute__((noinline)) u64 udivmod(u64 a, u64 b, u64 *out_mod) {
     *out_mod = a % b;
@@ -3436,15 +3268,14 @@ int main(void) {
     u64 q = udivmod(0x123456789ABCDEFULL, 0x10000ULL, &m);
     union { u64 u; unsigned short w[4]; } qu, mu;
     qu.u = q; mu.u = m;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = qu.w[0];
-    *(volatile unsigned short *)0x5002 = qu.w[1];
-    *(volatile unsigned short *)0x5004 = qu.w[2];
-    *(volatile unsigned short *)0x5006 = qu.w[3];
-    *(volatile unsigned short *)0x5008 = mu.w[0];
-    *(volatile unsigned short *)0x500a = mu.w[1];
-    *(volatile unsigned short *)0x500c = mu.w[2];
-    *(volatile unsigned short *)0x500e = mu.w[3];
+    *(volatile unsigned short *)0x025000 = qu.w[0];
+    *(volatile unsigned short *)0x025002 = qu.w[1];
+    *(volatile unsigned short *)0x025004 = qu.w[2];
+    *(volatile unsigned short *)0x025006 = qu.w[3];
+    *(volatile unsigned short *)0x025008 = mu.w[0];
+    *(volatile unsigned short *)0x02500a = mu.w[1];
+    *(volatile unsigned short *)0x02500c = mu.w[2];
+    *(volatile unsigned short *)0x02500e = mu.w[3];
     while (1) {}
 }
 EOF
@@ -3466,14 +3297,10 @@ EOF
         oSqrFile="$(mktemp --suffix=.o)"
         binSqrFile="$(mktemp --suffix=.bin)"
         cat > "$cSqrFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline)) unsigned short sqr(unsigned short x) { return x * x; }
 int main(void) {
     unsigned short r = sqr(10);
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = r;
+    *(volatile unsigned short *)0x025000 = r;
     while (1) {}
 }
 EOF
@@ -3493,18 +3320,14 @@ EOF
         oDdvFile="$(mktemp --suffix=.o)"
         binDdvFile="$(mktemp --suffix=.bin)"
         cat > "$cDdvFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline)) double ddiv(double a, double b) { return a / b; }
 int main(void) {
     union { double d; unsigned short w[4]; } u;
     u.d = ddiv(8.0, 4.0);
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = u.w[0];
-    *(volatile unsigned short *)0x5002 = u.w[1];
-    *(volatile unsigned short *)0x5004 = u.w[2];
-    *(volatile unsigned short *)0x5006 = u.w[3];
+    *(volatile unsigned short *)0x025000 = u.w[0];
+    *(volatile unsigned short *)0x025002 = u.w[1];
+    *(volatile unsigned short *)0x025004 = u.w[2];
+    *(volatile unsigned short *)0x025006 = u.w[3];
     while (1) {}
 }
 EOF
@@ -3529,9 +3352,6 @@ EOF
         # used to report as 0 bytes, so it never promoted to BRL even
         # when the loop body grew well past +/-128 bytes).
         cat > "$cSqFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 // Newton iteration for sqrt — 2 iters under ptr32 (was 3).  Three or
 // more inlined `(g + x/g) * 0.5` iterations hang at runtime under
 // ptr32 (the third `jsl`'s RTL goes to the wrong PC; deeply bisected
@@ -3548,13 +3368,12 @@ __attribute__((noinline)) double sqrt3(double x) {
 int main(void) {
     union { double d; unsigned short w[4]; } u;
     u.d = sqrt3(2.0);
-    switchToBank2();
     // Only the high half is precision-stable (low halves vary slightly
     // due to truncation vs round-to-nearest in __divdf3).  Verify just
     // the high half — that's enough to prove the self-loop BRA was
     // promoted (the link would have failed otherwise) and __divdf3 is
     // converging to the right magnitude.
-    *(volatile unsigned short *)0x5006 = u.w[3];
+    *(volatile unsigned short *)0x025006 = u.w[3];
     while (1) {}
 }
 EOF
@@ -3590,14 +3409,10 @@ uint16_t sum_n(uint16_t n) {
     for (uint16_t i = 0; i < n; i++) s += a[i];
     return s;
 }
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 int main(void) {
     volatile uint16_t n = 3;
     uint16_t r = sum_n(n);
-    switchToBank2();
-    *(volatile uint16_t *)0x5000 = r;
+    *(volatile uint16_t *)0x025000 = r;
     while (1) {}
 }
 EOF
@@ -3618,14 +3433,10 @@ EOF
         oO0File="$(mktemp --suffix=.o)"
         binO0File="$(mktemp --suffix=.bin)"
         cat > "$cO0File" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 unsigned short addOne(unsigned short a) { return a + 1; }
 int main(void) {
     unsigned short r = addOne(7);
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = r;
+    *(volatile unsigned short *)0x025000 = r;
     while (1) {}
 }
 EOF
@@ -3645,9 +3456,6 @@ EOF
         oBshFile="$(mktemp --suffix=.o)"
         binBshFile="$(mktemp --suffix=.bin)"
         cat > "$cBshFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 unsigned short bsdata[4] = { 4, 1, 3, 2 };
 __attribute__((noinline)) void mySwap(unsigned short *a, unsigned short *b) {
     unsigned short t = *a; *a = *b; *b = t;
@@ -3661,11 +3469,10 @@ __attribute__((noinline)) void mySort(unsigned short *arr, unsigned short n) {
 int main(void) {
     mySort(bsdata, 4);
     unsigned short d0 = bsdata[0], d1 = bsdata[1], d2 = bsdata[2], d3 = bsdata[3];
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = d0;
-    *(volatile unsigned short *)0x5002 = d1;
-    *(volatile unsigned short *)0x5004 = d2;
-    *(volatile unsigned short *)0x5006 = d3;
+    *(volatile unsigned short *)0x025000 = d0;
+    *(volatile unsigned short *)0x025002 = d1;
+    *(volatile unsigned short *)0x025004 = d2;
+    *(volatile unsigned short *)0x025006 = d3;
     while (1) {}
 }
 EOF
@@ -3686,18 +3493,14 @@ EOF
         oDmFile="$(mktemp --suffix=.o)"
         binDmFile="$(mktemp --suffix=.bin)"
         cat > "$cDmFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline)) double dmul(double a, double b) { return a * b; }
 int main(void) {
     union { double d; unsigned short w[4]; } u;
-    switchToBank2();
     u.d = dmul(8.0, 2.0);
-    *(volatile unsigned short *)0x5000 = u.w[0];
-    *(volatile unsigned short *)0x5002 = u.w[1];
-    *(volatile unsigned short *)0x5004 = u.w[2];
-    *(volatile unsigned short *)0x5006 = u.w[3];
+    *(volatile unsigned short *)0x025000 = u.w[0];
+    *(volatile unsigned short *)0x025002 = u.w[1];
+    *(volatile unsigned short *)0x025004 = u.w[2];
+    *(volatile unsigned short *)0x025006 = u.w[3];
     while (1) {}
 }
 EOF
@@ -3718,9 +3521,6 @@ EOF
         oDmaFile="$(mktemp --suffix=.o)"
         binDmaFile="$(mktemp --suffix=.bin)"
         cat > "$cDmaFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline)) double dadd(double a, double b) { return a + b; }
 __attribute__((noinline)) double dsub(double a, double b) { return a - b; }
 __attribute__((noinline)) double dmul(double a, double b) { return a * b; }
@@ -3730,11 +3530,10 @@ __attribute__((noinline)) double dmath(double a, double b) {
 int main(void) {
     union { double d; unsigned short w[4]; } u;
     u.d = dmath(5.0, 3.0);
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = u.w[0];
-    *(volatile unsigned short *)0x5002 = u.w[1];
-    *(volatile unsigned short *)0x5004 = u.w[2];
-    *(volatile unsigned short *)0x5006 = u.w[3];
+    *(volatile unsigned short *)0x025000 = u.w[0];
+    *(volatile unsigned short *)0x025002 = u.w[1];
+    *(volatile unsigned short *)0x025004 = u.w[2];
+    *(volatile unsigned short *)0x025006 = u.w[3];
     while (1) {}
 }
 EOF
@@ -3760,9 +3559,6 @@ EOF
         oLifeFile="$(mktemp --suffix=.o)"
         binLifeFile="$(mktemp --suffix=.bin)"
         cat > "$cLifeFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 #define W 16
 #define H 16
 static unsigned char gridA[H][W];
@@ -3801,8 +3597,7 @@ int main(void) {
     if (gridB[6][4] == 1) ok |= 4;
     if (gridB[5][3] == 0) ok |= 8;
     if (gridB[5][5] == 0) ok |= 0x10;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = ok;
+    *(volatile unsigned short *)0x025000 = ok;
     while (1) {}
 }
 EOF
@@ -3827,9 +3622,6 @@ EOF
         binBstFile="$(mktemp --suffix=.bin)"
         cat > "$cBstFile" <<'EOF'
 extern void *malloc(unsigned long n);
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 typedef struct Node {
     int key;
     struct Node *left;
@@ -3868,8 +3660,7 @@ int main(void) {
     if (!bstFind(root, 11)) ok |= 4;
     if (!bstFind(root, 0))  ok |= 8;
     if (bstSum(root) == 55) ok |= 0x10;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = ok;
+    *(volatile unsigned short *)0x025000 = ok;
     while (1) {}
 }
 EOF
@@ -3894,9 +3685,6 @@ EOF
         oDpFile="$(mktemp --suffix=.o)"
         binDpFile="$(mktemp --suffix=.bin)"
         cat > "$cDpFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 typedef int (*OpFn)(int a, int b);
 __attribute__((noinline)) static int opAdd(int a, int b) { return a + b; }
 __attribute__((noinline)) static int opSub(int a, int b) { return a - b; }
@@ -3919,8 +3707,7 @@ int main(void) {
     t = apply(1, t, 5);
     t = apply(3, t, 30);
     if (t == 35) ok |= 0x20;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    *(volatile unsigned short *)0x025000 = (unsigned short)ok;
     while (1) {}
 }
 EOF
@@ -3949,9 +3736,6 @@ EOF
 #include <stdio.h>
 extern int mfsRegister(const char *path, void *buf, unsigned long size, unsigned long cap, int writable);
 extern int strcmp(const char *a, const char *b);
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 static char data[14] = "Hello, world!";
 static char wbuf[64];
 static char rbuf[32];
@@ -3972,8 +3756,7 @@ int main(void) {
     int wlen = fprintf(f, "n=%d", 42);
     if (wlen == 4 && wbuf[0] == 'n' && wbuf[1] == '=' && wbuf[2] == '4' && wbuf[3] == '2')
         ok |= 0x80;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = ok;
+    *(volatile unsigned short *)0x025000 = ok;
     while (1) {}
 }
 EOF
@@ -3999,9 +3782,6 @@ EOF
         binFsFile="$(mktemp --suffix=.bin)"
         cat > "$cFsFile" <<'EOF'
 #include <stdio.h>
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 int main(void) {
     static char buf[64] = "12 -7 0xFF 999\n";
     mfsRegister("rec.dat", buf, 16, 64, 0);
@@ -4010,12 +3790,11 @@ int main(void) {
     FILE *f = fopen("rec.dat", "r");
     int n = fscanf(f, "%d %d %x %d", &a, &b, &c, &d);
     fclose(f);
-    switchToBank2();
-    *(volatile int *)0x5000 = n;
-    *(volatile int *)0x5002 = a;
-    *(volatile int *)0x5004 = b;
-    *(volatile unsigned int *)0x5006 = c;
-    *(volatile int *)0x5008 = d;
+    *(volatile int *)0x025000 = n;
+    *(volatile int *)0x025002 = a;
+    *(volatile int *)0x025004 = b;
+    *(volatile unsigned int *)0x025006 = c;
+    *(volatile int *)0x025008 = d;
     while (1) {}
 }
 EOF
@@ -4033,23 +3812,18 @@ EOF
         fi
         rm -f "$cFsFile" "$oFsFile" "$binFsFile"
 
-        # Large-frame function across a bank-switched DBR: FP-relative
-        # addressing must use long-indirect [dp],Y (bank-independent)
-        # so locals/args remain readable even when the caller has
-        # changed DBR via pha;plb.  Previously used short-indirect
-        # (dp),Y which reads from DBR; switchToBank2 in the caller
-        # silently broke every FP-rel slot in the callee.  The fixed
-        # `largeFn(1, 2)` returns sum(1..100) + 100 + 2 = 5152... wait
-        # sum(i+1 for i in 0..99) = sum(1..100) = 5050; 5050 + arg2(2)
-        # = 5052 = 0x13BC.
-        log "check: MAME runs large-frame fn after switchToBank2 → 5052 (FP-rel long-indirect)"
+        # Large-frame function: FP-relative addressing must use
+        # long-indirect [dp],Y (bank-independent) so locals/args remain
+        # readable regardless of DBR.  Historically a pre-ptr32 DBR
+        # change in the caller silently broke every FP-rel slot in
+        # the callee; the fix routes those accesses through [dp],Y
+        # which carries its own bank byte.  `largeFn(1, 2)` returns
+        # sum(1..100) + arg2 = 5050 + 2 = 5052 = 0x13BC.
+        log "check: MAME runs large-frame fn → 5052 (FP-rel long-indirect)"
         cLfFile="$(mktemp --suffix=.c)"
         oLfFile="$(mktemp --suffix=.o)"
         binLfFile="$(mktemp --suffix=.bin)"
         cat > "$cLfFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline)) int largeFn(int arg1, int arg2) {
     int local[100];
     for (int i = 0; i < 100; i++) local[i] = i + arg1;
@@ -4058,9 +3832,8 @@ __attribute__((noinline)) int largeFn(int arg1, int arg2) {
     return sum;
 }
 int main(void) {
-    switchToBank2();
     int r = largeFn(1, 2);
-    *(volatile unsigned int *)0x5000 = (unsigned int)r;
+    *(volatile unsigned int *)0x025000 = (unsigned int)r;
     while (1) {}
 }
 EOF
@@ -4069,7 +3842,7 @@ EOF
             "$oCrt0F" "$oLibgccFile" "$oLfFile" >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binLfFile" --check \
                   0x025000=13bc >/dev/null 2>&1; then
-            die "MAME: large-frame fn after switchToBank2 != 5052"
+            die "MAME: large-frame fn != 5052"
         fi
         rm -f "$cLfFile" "$oLfFile" "$binLfFile"
 
@@ -4084,9 +3857,6 @@ EOF
         oBswapFile="$(mktemp --suffix=.o)"
         binBswapFile="$(mktemp --suffix=.bin)"
         cat > "$cBswapFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline)) unsigned long packBE(const unsigned char *p) {
     return ((unsigned long)p[0] << 24)
          | ((unsigned long)p[1] << 16)
@@ -4096,9 +3866,8 @@ __attribute__((noinline)) unsigned long packBE(const unsigned char *p) {
 volatile unsigned char buf[4] = { 0xDE, 0xAD, 0xBE, 0xEF };
 int main(void) {
     unsigned long r = packBE((const unsigned char *)buf);
-    switchToBank2();
-    *(volatile unsigned int *)0x5000 = (unsigned int)(r & 0xFFFFUL);
-    *(volatile unsigned int *)0x5002 = (unsigned int)((r >> 16) & 0xFFFFUL);
+    *(volatile unsigned int *)0x025000 = (unsigned int)(r & 0xFFFFUL);
+    *(volatile unsigned int *)0x025002 = (unsigned int)((r >> 16) & 0xFFFFUL);
     while (1) {}
 }
 EOF
@@ -4123,9 +3892,6 @@ EOF
         cat > "$cWsFile" <<'EOF'
 #include <wchar.h>
 #include <signal.h>
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 static volatile int sigSeen = 0;
 static void onSig(int s) { sigSeen = s; }
 int main(void) {
@@ -4148,8 +3914,7 @@ int main(void) {
     signal(SIGFPE, onSig);
     raise(SIGFPE);
     if (sigSeen == SIGFPE)              ok |= 0x80;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = ok;
+    *(volatile unsigned short *)0x025000 = ok;
     while (1) {}
 }
 EOF
@@ -4173,9 +3938,6 @@ EOF
         binWxFile="$(mktemp --suffix=.bin)"
         cat > "$cWxFile" <<'EOF'
 #include <wchar.h>
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 int main(void) {
     unsigned int ok = 0;
     static const wchar_t src[] = {'h','e','l','l','o',0};
@@ -4196,8 +3958,7 @@ int main(void) {
     if (n == 7)                                          ok |= 0x0020;
     if (pbuf[0]=='7' && pbuf[1]==' ' && pbuf[2]=='=')    ok |= 0x0040;
     if (pbuf[5]=='4' && pbuf[6]=='2' && pbuf[7]==0)      ok |= 0x0080;
-    switchToBank2();
-    *(volatile unsigned int *)0x5000 = ok;
+    *(volatile unsigned int *)0x025000 = ok;
     while (1) {}
 }
 EOF
@@ -4224,9 +3985,6 @@ EOF
         binCxFile="$(mktemp --suffix=.bin)"
         cat > "$cCxFile" <<'EOF'
 #include <complex.h>
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 volatile double gRe = 3.0;
 volatile double gIm = 4.0;
 int main(void) {
@@ -4236,11 +3994,10 @@ int main(void) {
     double _Complex w = conj(z);
     int wre = (int)creal(w);
     int wim = (int)cimag(w);
-    switchToBank2();
-    *(volatile unsigned int *)0x5000 = (unsigned int)re;
-    *(volatile unsigned int *)0x5002 = (unsigned int)im;
-    *(volatile unsigned int *)0x5004 = (unsigned int)wre;
-    *(volatile unsigned int *)0x5006 = (unsigned int)(short)wim;
+    *(volatile unsigned int *)0x025000 = (unsigned int)re;
+    *(volatile unsigned int *)0x025002 = (unsigned int)im;
+    *(volatile unsigned int *)0x025004 = (unsigned int)wre;
+    *(volatile unsigned int *)0x025006 = (unsigned int)(short)wim;
     while (1) {}
 }
 EOF
@@ -4272,9 +4029,6 @@ EOF
 #include <fenv.h>
 #include <tgmath.h>
 #include <stdlib.h>
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 int main(void) {
     unsigned int ok = 0;
     feclearexcept(FE_ALL_EXCEPT);
@@ -4302,8 +4056,7 @@ int main(void) {
     void *p = aligned_alloc(64, 128);
     if (p && ((unsigned long)p & 63) == 0)           ok |= 0x2000;
     aligned_free(p);
-    switchToBank2();
-    *(volatile unsigned int *)0x5000 = ok;
+    *(volatile unsigned int *)0x025000 = ok;
     while (1) {}
 }
 EOF
@@ -4335,9 +4088,6 @@ EOF
 #include <stdnoreturn.h>
 #include <uchar.h>
 #include <wctype.h>
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 noreturn static void unreached(void) { while (1) {} }
 int main(void) {
     unsigned int ok = 0;
@@ -4362,8 +4112,7 @@ int main(void) {
     if (towupper('y') == 'Y')                  ok |= 0x0400;
     if (not iswalpha(0x1234))                  ok |= 0x0800;
     (void)unreached;
-    switchToBank2();
-    *(volatile unsigned int *)0x5000 = ok;
+    *(volatile unsigned int *)0x025000 = ok;
     while (1) {}
 }
 EOF
@@ -4391,9 +4140,6 @@ EOF
         binMaFile="$(mktemp --suffix=.bin)"
         cat > "$cMaFile" <<'EOF'
 #include <math.h>
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 volatile double gA = 2.0, gB = 3.0, gC = 4.0;
 volatile double gX = 7.0, gY = 4.0;
 volatile double gPos = 2.7;
@@ -4430,8 +4176,7 @@ int main(void) {
     if (fpclassify(0.0) == FP_ZERO)            ok |= 0x0080;
     if (fpclassify(HUGE_VAL) == FP_INFINITE)   ok |= 0x0100;
     if (isnan(nan("")))                        ok |= 0x0200;
-    switchToBank2();
-    *(volatile unsigned int *)0x5000 = ok;
+    *(volatile unsigned int *)0x025000 = ok;
     while (1) {}
 }
 EOF
@@ -4455,9 +4200,6 @@ EOF
         binTcFile="$(mktemp --suffix=.bin)"
         cat > "$cTcFile" <<'EOF'
 #include <time.h>
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 int main(void) {
     clock_t c = clock();      // should not crash
     long t = 7;
@@ -4466,8 +4208,7 @@ int main(void) {
     if (r == 0 && t == 0) ok |= 1;        // time() without init
     (void)c;
     ok |= 2;                              // clock() didn't crash
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    *(volatile unsigned short *)0x025000 = (unsigned short)ok;
     while (1) {}
 }
 EOF
@@ -4493,9 +4234,6 @@ EOF
         oCppFile="$(mktemp --suffix=.o)"
         binCppFile="$(mktemp --suffix=.bin)"
         cat > "$cppFile" <<'EOF'
-extern "C" __attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 class Shape {
 public:
     virtual int area() const = 0;
@@ -4535,8 +4273,7 @@ int main(void) {
     if (s.area() == 25)      ok |= 4;
     if (c.area() == 12)      ok |= 8;
     if (total == 49)         ok |= 0x10;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    *(volatile unsigned short *)0x025000 = (unsigned short)ok;
     while (1) {}
 }
 EOF
@@ -4562,9 +4299,6 @@ EOF
         oCppMiFile="$(mktemp --suffix=.o)"
         binCppMiFile="$(mktemp --suffix=.bin)"
         cat > "$cppMiFile" <<'EOF'
-extern "C" __attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 class Drawable { public: virtual int draw() const = 0; virtual ~Drawable() {} };
 class Movable  { public: virtual int move(int dx) const = 0; virtual ~Movable() {} };
 class Sprite : public Drawable, public Movable {
@@ -4582,8 +4316,7 @@ int main(void) {
     if (d->draw() == 700)   ok |= 1;
     if (m->move(5) == 12)   ok |= 2;
     if (s.draw() == 700)    ok |= 4;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    *(volatile unsigned short *)0x025000 = (unsigned short)ok;
     while (1) {}
 }
 EOF
@@ -4609,9 +4342,6 @@ EOF
         oCppVbFile="$(mktemp --suffix=.o)"
         binCppVbFile="$(mktemp --suffix=.bin)"
         cat > "$cppVbFile" <<'EOF'
-extern "C" __attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 class Base {
 public:
     int b;
@@ -4637,8 +4367,7 @@ int main(void) {
     if (b->kind() == 99) ok |= 8;
     if (a->b == 42)      ok |= 0x10;
     if (b->b == 42)      ok |= 0x20;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    *(volatile unsigned short *)0x025000 = (unsigned short)ok;
     while (1) {}
 }
 EOF
@@ -4671,9 +4400,6 @@ EOF
             -I"$PROJECT_ROOT/runtime/include" \
             -c "$PROJECT_ROOT/runtime/src/libcxxabi.c" -o "$oCxxAbiFile"
         cat > "$cppRttiFile" <<'EOF'
-extern "C" __attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 class Animal { public: virtual ~Animal() {} virtual int kind() = 0; };
 class Dog    : public Animal { public: int kind() override { return 1; } };
 class Cat    : public Animal { public: int kind() override { return 2; } };
@@ -4709,8 +4435,7 @@ int main(void) {
     A *ap = &di;
     if (dynamic_cast<Diamond *>(ap) != 0) ok |= 0x040;
     if (dynamic_cast<B *>(ap) != 0)       ok |= 0x080;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    *(volatile unsigned short *)0x025000 = (unsigned short)ok;
     while (1) {}
 }
 EOF
@@ -4778,7 +4503,7 @@ int main(void) {
     ctab[1] = (unsigned short)(unsigned long)_ZTIi;
     ctab[2] = 0;
     ctab[3] = 0;
-    *(volatile unsigned short *)0x5000 = 0xa1a1;
+    *(volatile unsigned short *)0x025000 = 0xa1a1;
     FnCtx ctx;
     volatile unsigned int ctxLo = (unsigned int)(unsigned long)&ctx;
     volatile unsigned int ctxHi = (unsigned int)((unsigned long)&ctx >> 16);
@@ -4794,9 +4519,9 @@ int main(void) {
     }
     unsigned long d0 = readData0((unsigned long)ctxLo, (unsigned long)ctxHi);
     void *u = __cxa_begin_catch((void *)d0);
-    *(volatile unsigned short *)0x5002 = (unsigned short)*(int *)u;
+    *(volatile unsigned short *)0x025002 = (unsigned short)*(int *)u;
     __cxa_end_catch();
-    *(volatile unsigned short *)0x5004 = 0xc1c1;
+    *(volatile unsigned short *)0x025004 = 0xc1c1;
     while (1) {}
 }
 EOF
@@ -4814,7 +4539,7 @@ EOF
             "$oSjeAbi" "$oSjeRt" "$oSjeFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binSjeFile" --check \
-                  0x005000=a1a1 0x005002=002a 0x005004=c1c1 >/dev/null 2>&1; then
+                  0x025000=a1a1 0x025002=002a 0x025004=c1c1 >/dev/null 2>&1; then
             die "MAME: SJLJ throw/catch round-trip failed (libcxxabiSjlj or longjmp regression)"
         fi
         rm -f "$cSjeFile" "$oSjeFile" "$oSjeRt" "$oSjeAbi" "$binSjeFile"
@@ -4838,7 +4563,7 @@ EOF
 int main(void) {
     int ok = 0;
     try { throw 42; } catch (int e) { if (e == 42) ok = 1; }
-    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    *(volatile unsigned short *)0x025000 = (unsigned short)ok;
     while (1) {}
 }
 EOF
@@ -4871,9 +4596,6 @@ EOF
 #include <stdio.h>
 extern int mfsRegister(const char *path, void *buf, unsigned long size, unsigned long cap, int writable);
 extern char *strstr(const char *h, const char *n);
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline)) void hexdump(FILE *in, FILE *out) {
     unsigned int offset = 0;
     unsigned char line[16];
@@ -4915,8 +4637,7 @@ int main(void) {
     if (strstr(output, "0000:")) ok |= 1;
     if (strstr(output, "48 65 6c 6c 6f 21")) ok |= 2;
     if (strstr(output, "|Hello!.ABC......|")) ok |= 4;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    *(volatile unsigned short *)0x025000 = (unsigned short)ok;
     while (1) {}
 }
 EOF
@@ -4943,9 +4664,6 @@ EOF
         binJsFile="$(mktemp --suffix=.bin)"
         cat > "$cJsFile" <<'EOF'
 extern int strncmp(const char *a, const char *b, unsigned long n);
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 enum { TOK_LBRACE, TOK_RBRACE, TOK_LBRACK, TOK_RBRACK, TOK_COMMA, TOK_COLON,
        TOK_STRING, TOK_NUMBER, TOK_TRUE, TOK_FALSE, TOK_NULL, TOK_EOF, TOK_ERR };
 static const char *p;
@@ -4997,8 +4715,7 @@ int main(void) {
     if (counts[TOK_NUMBER] == 3) ok |= 0x80;
     if (counts[TOK_TRUE]   == 1) ok |= 0x100;
     if (counts[TOK_NULL]   == 1) ok |= 0x200;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    *(volatile unsigned short *)0x025000 = (unsigned short)ok;
     while (1) {}
 }
 EOF
@@ -5031,9 +4748,6 @@ extern int strcmp(const char *a, const char *b);
 extern char *strchr(const char *s, int c);
 extern char *strstr(const char *h, const char *n);
 extern int mfsRegister(const char *path, void *buf, unsigned long size, unsigned long cap, int writable);
-__attribute__((noinline)) static void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline)) static char *strdup_(const char *s) {
     unsigned int n = strlen(s) + 1;
     char *r = (char *)malloc(n);
@@ -5221,8 +4935,7 @@ int main(void) {
     if (matchIn(outbuf, "COUNT = 2"))                      ok |= 0x040;
     if (matchIn(outbuf, "COUNT = 1"))                      ok |= 0x080;
     if (matchIn(outbuf, "ran 10 cmds"))                    ok |= 0x100;
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = (unsigned short)ok;
+    *(volatile unsigned short *)0x025000 = (unsigned short)ok;
     while (1) {}
 }
 EOF
@@ -5252,17 +4965,13 @@ EOF
         binMseg="$(mktemp --suffix=.bin)"
         mfMseg="$(mktemp --suffix=.json)"
         cat > "$cMsegFile" <<'EOF'
-__attribute__((noinline)) static void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((noinline)) static int compute(int x) { return x * 3 + 1; }
 __attribute__((noinline)) static int helper1(int a, int b) { return compute(a) + compute(b); }
 __attribute__((noinline)) static int helper2(int a, int b) { return helper1(a, b) * 2; }
 __attribute__((noinline)) static int helper3(int a, int b) { return helper2(a, b) + 7; }
 int main(void) {
-    switchToBank2();
     int r = helper3(10, 20);
-    *(volatile unsigned short *)0x5000 = (unsigned short)r;
+    *(volatile unsigned short *)0x025000 = (unsigned short)r;
     while (1) {}
 }
 EOF
@@ -5460,17 +5169,13 @@ EOF
     binGsRt="$(mktemp --suffix=.bin)"
     cat > "$cGsRtFile" <<'EOF'
 extern unsigned short gsosOpen(void *p);
-__attribute__((noinline)) static void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 static unsigned char parm[1] = { 0 };
 int main(void) {
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = 0xaaaa;
+    *(volatile unsigned short *)0x025000 = 0xaaaa;
     unsigned short rc = gsosOpen(parm);
-    *(volatile unsigned short *)0x5002 = 0xbbbb;
-    *(volatile unsigned short *)0x5004 = rc;
-    *(volatile unsigned short *)0x5006 = (unsigned short)parm[0];
+    *(volatile unsigned short *)0x025002 = 0xbbbb;
+    *(volatile unsigned short *)0x025004 = rc;
+    *(volatile unsigned short *)0x025006 = (unsigned short)parm[0];
     while (1) {}
 }
 EOF
@@ -5787,9 +5492,6 @@ EOF
     oBmbFile="$(mktemp --suffix=.o)"
     binBmbFile="$(mktemp --suffix=.bin)"
     cat > "$cBmbFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 static unsigned short g_arr[8];
 int main(void) {
     g_arr[0] = 0x1234;
@@ -5797,9 +5499,8 @@ int main(void) {
     unsigned short s = g_arr[0] ^ g_arr[7];   // 0x1234 ^ 0x5678 = 0x444C
     unsigned short z = g_arr[1] | g_arr[2] | g_arr[3]
                      | g_arr[4] | g_arr[5] | g_arr[6];  // 0 if BSS zeroed
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = s;
-    *(volatile unsigned short *)0x5002 = z;
+    *(volatile unsigned short *)0x025000 = s;
+    *(volatile unsigned short *)0x025002 = z;
     while (1) {}
 }
 EOF
@@ -5826,9 +5527,6 @@ EOF
     oMbbFile="$(mktemp --suffix=.o)"
     binMbbFile="$(mktemp --suffix=.bin)"
     cat > "$cMbbFile" <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 __attribute__((used)) char arr1[50000];
 __attribute__((used)) char arr2[50000];
 int main(void) {
@@ -5850,11 +5548,10 @@ int main(void) {
     __asm__ volatile (
         "sep #0x20\n.byte 0xAF\n.word 0x8000\n.byte 4\nrep #0x20\nand #0xff\n"
         : "=a"(b3));
-    switchToBank2();
-    *(volatile unsigned int *)0x5000 = (unsigned int)b0;
-    *(volatile unsigned int *)0x5002 = (unsigned int)b1;
-    *(volatile unsigned int *)0x5004 = (unsigned int)b2;
-    *(volatile unsigned int *)0x5006 = (unsigned int)b3;
+    *(volatile unsigned int *)0x025000 = (unsigned int)b0;
+    *(volatile unsigned int *)0x025002 = (unsigned int)b1;
+    *(volatile unsigned int *)0x025004 = (unsigned int)b2;
+    *(volatile unsigned int *)0x025006 = (unsigned int)b3;
     while (1);
 }
 EOF

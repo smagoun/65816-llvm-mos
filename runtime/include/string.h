@@ -38,5 +38,7 @@ char  *strtok (char *str, const char *delim);
 char  *strtok_r(char *str, const char *delim, char **saveptr);
 
 char  *strerror(int err);
+int    strcoll(const char *a, const char *b);
+size_t strxfrm(char *dst, const char *src, size_t n);
 
 #endif
