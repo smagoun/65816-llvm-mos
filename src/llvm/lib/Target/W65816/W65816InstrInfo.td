@@ -1414,8 +1414,10 @@ def PEI_DP : InstDP<0xD4, "pei">;
 // AsmParser has no way to know the current M/X bits, so it always
 // reaches for the _Imm16 form.  Codegen can still select _Imm8
 // explicitly once we have 8-bit patterns.
+let hasSideEffects = 0, mayLoad = 0, mayStore = 0, isReMaterializable = 1, isAsCheapAsAMove = 1 in {
 def LDA_Imm8  : InstImm8<0xA9, "lda">  { let MHigh = 1; let DecoderNamespace = "W65816MHigh"; let isCodeGenOnly = 1; let Defs = [A]; }
 def LDA_Imm16 : InstImm16<0xA9, "lda"> { let MLow  = 1;                                                              let Defs = [A]; }
+}
 // Same opcode/encoding as LDA_Imm16, but the operand emits a fixup_bank16
 // so the linker / OMF Loader fills in (bankByte, 0) of the symbol.
 // Used by the LDAi16imm_bank pseudo for materializing the high half of
@@ -1455,8 +1457,10 @@ def STA_DPIndLongY : InstDPIndLongY<0x97, "sta"> { let Uses = [A, Y]; }
 def STA_LongX  : InstAbsLongX<0x9F, "sta">;
 
 //---------------------------------------------------------------- LDX (load X)
+let hasSideEffects = 0, mayLoad = 0, mayStore = 0, isReMaterializable = 1, isAsCheapAsAMove = 1 in {
 def LDX_Imm8  : InstImm8<0xA2, "ldx">  { let XHigh = 1; let DecoderNamespace = "W65816XHigh"; let isCodeGenOnly = 1; let Defs = [X]; }
 def LDX_Imm16 : InstImm16<0xA2, "ldx"> { let XLow  = 1;                                                              let Defs = [X]; }
+}
 def LDX_DP    : InstDP<0xA6, "ldx">;
 def LDX_Abs   : InstAbs<0xAE, "ldx">;
 def LDX_DPY   : InstDPY<0xB6, "ldx">;
@@ -1468,8 +1472,10 @@ def STX_Abs : InstAbs<0x8E, "stx">;
 def STX_DPY : InstDPY<0x96, "stx">;
 
 //---------------------------------------------------------------- LDY (load Y)
+let hasSideEffects = 0, mayLoad = 0, mayStore = 0, isReMaterializable = 1, isAsCheapAsAMove = 1 in {
 def LDY_Imm8  : InstImm8<0xA0, "ldy">  { let XHigh = 1; let DecoderNamespace = "W65816XHigh"; let isCodeGenOnly = 1; let Defs = [Y]; }
 def LDY_Imm16 : InstImm16<0xA0, "ldy"> { let XLow  = 1;                                                              let Defs = [Y]; }
+}
 def LDY_DP    : InstDP<0xA4, "ldy">;
 def LDY_Abs   : InstAbs<0xAC, "ldy">;
 def LDY_DPX   : InstDPX<0xB4, "ldy">;

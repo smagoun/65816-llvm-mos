@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
-# Install llvm-mos: clone source tree for backend development, plus
-# download prebuilt SDK for reference/smoke-testing existing 6502 targets.
+# Install + build the W65816 toolchain on top of llvm-mos:
+#   1. Clone llvm-mos source.
+#   2. Download the prebuilt llvm-mos-sdk (reference baseline).
+#   3. Apply our W65816 backend INTO the clone (symlinks + patches).
+#   4. Configure + build clang + llc + llvm-mc with the W65816 target.
+#   5. Build link816 + omfEmit (the linker).
+#   6. Build the runtime (libc.o, crt0.o, libgcc.o, etc.).
 #
 # Flags:
-#   --build   also build the source tree with cmake/ninja (slow, ~30-60 min)
+#   --build   (no-op; retained for backward compat — we always build)
 
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 
-doBuild=0
 for arg in "$@"; do
     case "$arg" in
-        --build) doBuild=1 ;;
+        --build) ;;  # no-op; we always build now (see step 4)
         *) die "unknown flag: $arg" ;;
     esac
 done
@@ -44,7 +48,9 @@ else
     git clone --depth=1 https://github.com/llvm-mos/llvm-mos.git "$LLVM_SRC"
 fi
 
-# 2. Prebuilt SDK for testing/reference.
+# 2. Prebuilt SDK for testing/reference (smoke tests against the
+# vanilla 6502 MOS target; mostly unused once you have a W65816
+# build).
 if [ -x "$LLVM_SDK/bin/mos-common-clang" ] || [ -x "$LLVM_SDK/bin/clang" ]; then
     log "llvm-mos-sdk already extracted"
 else
@@ -54,30 +60,57 @@ else
     tar -xJf "$archive" -C "$LLVM_SDK" --strip-components=1
 fi
 
-# 3. Optional source build.
-if [ "$doBuild" -eq 1 ]; then
-    needCmd cmake
-    needCmd ninja
-    log "configuring llvm-mos build (this takes a while)"
+# 3. Apply our W65816 backend INTO the clone (symlinks + patches).
+# Must run BEFORE cmake configure so the W65816 target dir + cmake
+# patch are present.
+log "applying W65816 backend (symlinks + patches)"
+bash "$(dirname "$0")/applyBackend.sh"
+
+# 4. Configure + build LLVM with W65816 enabled.  We always build —
+# without a built clang the rest of the toolchain (runtime, link816)
+# can't produce any usable output.  --build is kept as a no-op flag
+# for backward compat.
+needCmd cmake
+needCmd ninja
+if [ -x "$LLVM_BUILD/bin/clang" ] && \
+   [ -x "$LLVM_BUILD/bin/llc" ] && \
+   "$LLVM_BUILD/bin/llc" --version 2>/dev/null | grep -q "^[[:space:]]*w65816[[:space:]]"; then
+    log "llvm-mos-build/bin/clang already exists and supports w65816"
+else
+    log "configuring llvm-mos build (LLVM + clang + lld; ~5 min after the first cmake)"
     install -d "$LLVM_BUILD"
     cmake -S "$LLVM_SRC/llvm" -B "$LLVM_BUILD" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DLLVM_TARGETS_TO_BUILD="" \
-        -DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD="MOS" \
+        -DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD="MOS;W65816" \
         -DLLVM_ENABLE_PROJECTS="clang;lld" \
         -DLLVM_PARALLEL_LINK_JOBS=1 \
         -DLLVM_USE_LINKER=lld \
         -DLLVM_INCLUDE_TESTS=OFF \
         -DLLVM_INCLUDE_EXAMPLES=OFF \
         -DLLVM_INCLUDE_BENCHMARKS=OFF
-    log "building llvm-mos (background-friendly: use --build only when you have time)"
-    ninja -C "$LLVM_BUILD"
-    log "llvm-mos build complete: $LLVM_BUILD/bin/clang"
-else
-    log "skipped source build; rerun with --build when ready (cmake+ninja)"
+    log "building clang, llc, llvm-mc, llvm-objdump (the tools we actually use)"
+    ninja -C "$LLVM_BUILD" clang llc llvm-mc llvm-objdump llvm-readobj
+    log "llvm build done: $LLVM_BUILD/bin/clang"
 fi
+# Sanity check: llc must list w65816 as a registered target.
+if ! "$LLVM_BUILD/bin/llc" --version 2>/dev/null | grep -q "^[[:space:]]*w65816[[:space:]]"; then
+    "$LLVM_BUILD/bin/llc" --version 2>/dev/null | head -20
+    warn "llc built but does NOT list w65816 as a target.  Backend symlinks/patches may have failed.  Re-run scripts/applyBackend.sh and ninja -C tools/llvm-mos-build."
+fi
+
+# 5. Build link816 + omfEmit.
+log "building link816 + omfEmit"
+make -C "$PROJECT_ROOT/src/link816" all
+
+# 6. Build the runtime (libc.o, crt0.o, libgcc.o, etc.).
+log "building runtime"
+bash "$PROJECT_ROOT/runtime/build.sh"
 
 log "llvm-mos install done"
 log "  source:    $LLVM_SRC"
 log "  sdk:       $LLVM_SDK"
-[ "$doBuild" -eq 1 ] && log "  build:     $LLVM_BUILD"
+log "  build:     $LLVM_BUILD"
+log "  clang:     $LLVM_BUILD/bin/clang"
+log "  link816:   $PROJECT_ROOT/tools/link816"
+log "  omfEmit:   $PROJECT_ROOT/tools/omfEmit"

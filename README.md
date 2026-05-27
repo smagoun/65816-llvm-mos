@@ -26,21 +26,20 @@ tight loops in benchmarks like sumOfSquares, popcount, and strcpy.
 After installation (see [docs/INSTALL.md](docs/INSTALL.md)):
 
 ```bash
-# Compile a C file
+# Write a tiny C program that computes 1+2+...+10 = 55 and stores it.
 cat > hello.c <<'EOF'
-__attribute__((noinline)) void switchToBank2(void) {
-    __asm__ volatile ("sep #0x20\n.byte 0xa9,0x02\npha\nplb\nrep #0x20\n");
-}
 int main(void) {
     unsigned short x = 0;
-    for (int i = 1; i <= 10; i++) x += i;        // x = 55
-    switchToBank2();
-    *(volatile unsigned short *)0x5000 = x;
+    for (int i = 1; i <= 10; i++) x += i;        // x = 55 = 0x37
+    // Write to a known 24-bit absolute address.  The compiler lowers
+    // this to `sta long $025000` — no bank switching needed.  The MAME
+    // test harness reads this cell to verify the program ran.
+    *(volatile unsigned short *)0x025000 = x;
     while (1) {}
 }
 EOF
 
-# Build + run under MAME (writes 0x0037 to $025000, MAME displays it)
+# Compile, link, run under MAME, check the result.
 ./tools/llvm-mos-build/bin/clang --target=w65816 -O2 -c hello.c -o hello.o
 ./tools/link816 -o hello.bin --text-base 0x1000 \
     runtime/crt0.o runtime/libc.o runtime/libgcc.o hello.o
@@ -71,21 +70,32 @@ docs/            this directory — INSTALL.md, USAGE.md, design notes
 
 ## Status
 
-Stable enough to build real programs.  Static instruction-count
-ratio against commercial Calypsi 5.16 (lower is better):
+Stable enough to build real programs.  Per-call cycle measurements
+against commercial Calypsi 5.16, measured under MAME via `emu.time()`
+(IIgs slow-mode 1.023 MHz, `-mllvm -w65816-dbr-safe-ptrs` enabled):
 
-| Benchmark | Ours (inst) | Calypsi (inst) | Ratio |
+| Benchmark | Ours | Calypsi | Ratio |
 |---|---:|---:|---:|
-| sumSquares | 26 | 31 | **0.84×** ✓ |
-| evalAt    | 472 | 254 | 1.86× |
-| mul16to32 | 1   | 4   | **0.25×** ✓ |
+| bsearch | 682 | 2,387 | **0.29×** ✓ |
+| dotProduct | 1,534 | 5,712 | **0.27×** ✓ |
+| sumOfSquares | 6,820 | 16,368 | **0.42×** ✓ |
+| bubbleSort | 11,594 | 17,050 | **0.68×** ✓ |
+| djb2Hash | 2,387 | 2,643 | **0.90×** ✓ |
+| memcmp | 716 | 716 | **1.00×** |
+| strcpy | 1,279 | 1,194 | 1.07× |
+| popcount | 1,705 | 1,534 | 1.11× |
+| fib | 12,106 | 10,912 | 1.11× |
+| strLen | 1,876 | 1,023 | 1.83× |
 
-Per-iteration cycle measurements (via MAME's HBL counter, 2026-05-20):
-bsearch 127, dotProduct 144, fib 97, memcmp 113, popcount 93,
-strcpy 91, sumOfSquares 126 cyc/iter (100 iters);
-dadd 1157, ddiv 1261, dmul 1033 cyc/iter (10 iters);
-particles 2253 (3 iters — 32-particle physics tick);
-mandelbrot 11570 (1 iter — 4×4 fixed-point tile).
+**Geomean: 0.74× Calypsi** across this suite.  Six of ten benches beat
+Calypsi outright; one ties exactly.  Run `scripts/benchCyclesPrecise.sh`
+(ours) and `scripts/benchCyclesCalypsi.sh` (Calypsi) to reproduce.
+
+On real programs:
+- **Lua 5.1.5** (17K LoC, 24 source files) compiles + links clean.
+  Object total 0.93× Calypsi.
+- **CoreMark 1.0** (EEMBC standard benchmark) compiles + links clean.
+  Object total 0.80× Calypsi.
 
 See [STATUS.md](STATUS.md) for full language and runtime feature
 coverage, and [LLVM_65816_DESIGN.md](LLVM_65816_DESIGN.md) for

@@ -1731,28 +1731,28 @@ SDValue W65816TargetLowering::LowerShift(SDValue Op, SelectionDAG &DAG) const {
         SDValue X = Op.getOperand(0);
         SDValue Lo = extractWide32Lo(DAG, DL, X);
         SDValue Hi = extractWide32Hi(DAG, DL, X);
-        SDValue One = DAG.getConstant(1, DL, MVT::i16);
-        SDValue Fifteen = DAG.getConstant(15, DL, MVT::i16);
-        for (unsigned i = 0; i < N; i++) {
-          if (Op0 == ISD::SHL) {
-            // (Hi:Lo) << 1: carry = Lo bit15 → into Hi bit0.
-            SDValue NewLo = DAG.getNode(ISD::SHL, DL, MVT::i16, Lo, One);
-            SDValue HiBit0 = DAG.getNode(ISD::SRL, DL, MVT::i16, Lo, Fifteen);
-            SDValue HiShl  = DAG.getNode(ISD::SHL, DL, MVT::i16, Hi, One);
-            SDValue NewHi  = DAG.getNode(ISD::OR,  DL, MVT::i16, HiShl, HiBit0);
-            Lo = NewLo; Hi = NewHi;
-          } else {
-            // SRL/SRA: Hi shifts (logical or arithmetic), Lo gets the
-            // low bit of pre-shift Hi inserted at bit 15.
-            SDValue NewHi = DAG.getNode(Op0, DL, MVT::i16, Hi, One);
-            SDValue HiLow = DAG.getNode(ISD::AND, DL, MVT::i16, Hi, One);
-            SDValue LoTop = DAG.getNode(ISD::SHL, DL, MVT::i16, HiLow, Fifteen);
-            SDValue LoSrl = DAG.getNode(ISD::SRL, DL, MVT::i16, Lo, One);
-            SDValue NewLo = DAG.getNode(ISD::OR,  DL, MVT::i16, LoSrl, LoTop);
-            Lo = NewLo; Hi = NewHi;
-          }
+        SDValue ShN  = DAG.getConstant(N, DL, MVT::i16);
+        SDValue ShCo = DAG.getConstant(16 - N, DL, MVT::i16);
+        if (Op0 == ISD::SHL) {
+          // (Hi:Lo) << N == ((Hi << N) | (Lo >> (16-N))) : (Lo << N)
+          // 4 SDAG ops instead of N iterations of 4 ops.  Lets the
+          // combiner / isel produce ASLA16-cascade + SRL8A+LSRA16-
+          // cascade + single OR, avoiding the bit-by-bit OR cascade
+          // that the unrolled form produced.
+          SDValue NewLo  = DAG.getNode(ISD::SHL, DL, MVT::i16, Lo, ShN);
+          SDValue HiTop  = DAG.getNode(ISD::SRL, DL, MVT::i16, Lo, ShCo);
+          SDValue HiShl  = DAG.getNode(ISD::SHL, DL, MVT::i16, Hi, ShN);
+          SDValue NewHi  = DAG.getNode(ISD::OR,  DL, MVT::i16, HiShl, HiTop);
+          return buildWide32(DAG, DL, NewLo, NewHi);
+        } else {
+          // SRL/SRA by N: NewHi = Hi >> N (logical or arithmetic);
+          // NewLo = (Lo >> N) | (Hi << (16-N)).
+          SDValue NewHi  = DAG.getNode(Op0, DL, MVT::i16, Hi, ShN);
+          SDValue LoTop  = DAG.getNode(ISD::SHL, DL, MVT::i16, Hi, ShCo);
+          SDValue LoSrl  = DAG.getNode(ISD::SRL, DL, MVT::i16, Lo, ShN);
+          SDValue NewLo  = DAG.getNode(ISD::OR,  DL, MVT::i16, LoSrl, LoTop);
+          return buildWide32(DAG, DL, NewLo, NewHi);
         }
-        return buildWide32(DAG, DL, Lo, Hi);
       }
     }
   }
@@ -2662,6 +2662,32 @@ SDValue W65816TargetLowering::LowerMUL_I32(SDValue Op,
       return DAG.getNode(ISD::TRUNCATE, DL, MVT::i16, V);
     return SDValue();
   };
+
+  // Mul-by-constant strength reduction: (X * K) where K-1 or K+1 is
+  // a small power of 2 (shift count 1..5, matching our inlined i32
+  // SHL range) expands to (X << N) +/- X — saves a __mulsi3 libcall
+  // (~250 cyc) for ~70 cyc of inlined shift+add.  Catches djb2Hash's
+  // `h * 33` = (h << 5) + h.
+  //
+  // Patterns covered:
+  //   K = 2^N + 1 in {3,5,9,17,33}    → (X << N) + X
+  //   K = 2^N - 1 in {7,15,31}        → (X << N) - X
+  // Larger N hits the i32 SHL libcall path (no longer profitable).
+  if (auto *CN = dyn_cast<ConstantSDNode>(Rhs)) {
+    int64_t K = CN->getSExtValue();
+    for (unsigned N = 1; N <= 5; N++) {
+      int64_t Pow = int64_t{1} << N;
+      SDValue ShAmt = DAG.getConstant(N, DL, MVT::i16);
+      if (K == Pow + 1) {
+        SDValue Shl = DAG.getNode(ISD::SHL, DL, MVT::i32, Lhs, ShAmt);
+        return DAG.getNode(ISD::ADD, DL, MVT::i32, Shl, Lhs);
+      }
+      if (K == Pow - 1) {
+        SDValue Shl = DAG.getNode(ISD::SHL, DL, MVT::i32, Lhs, ShAmt);
+        return DAG.getNode(ISD::SUB, DL, MVT::i32, Shl, Lhs);
+      }
+    }
+  }
 
   SDValue A = narrowToI16(Lhs);
   SDValue B = narrowToI16(Rhs);

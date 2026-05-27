@@ -46,14 +46,15 @@ everywhere.
   distro-neutral.
 - **CPU:** any 64-bit x86 or ARM Linux machine.  We're cross-compiling,
   so the host CPU only matters for build speed.
-- **Disk:** ~10 GB free total (~5 GB during build, ~7 GB after install
-  with all reference compilers).  If you skip Calypsi (`--skip-calypsi`),
-  knock 580 MB off.
-- **RAM:** 8 GB minimum for the default install (downloads a prebuilt
-  llvm-mos SDK).  16 GB recommended if you use `--build-llvm` (compiles
-  LLVM from source).
-- **Time:** ~5 minutes for the default (prebuilt) path; 30-60 minutes
-  for `--build-llvm` on a modern laptop (depends on core count).
+- **Disk:** ~20 GB free during install (~12 GB peak for LLVM's cmake
+  intermediates, ~7 GB resident after the install + delete the
+  intermediates).  If you skip Calypsi (`--skip-calypsi`), knock
+  580 MB off the resident size.
+- **RAM:** 16 GB recommended (LLVM's link step is the memory-heavy
+  one).  8 GB works but the linker may swap, doubling build time.
+- **Time:** 30-60 minutes end-to-end (LLVM is the long pole).  After
+  the first build, incremental edits to the W65816 backend rebuild
+  in ~30 seconds.
 - **Network:** the install pulls ~500 MB of binaries from GitHub,
   archive.org, and the Calypsi releases page.  No proxy support
   baked in — set `http_proxy` / `https_proxy` if you need one.
@@ -89,7 +90,8 @@ running, see `scripts/installDeps.sh` for the exact list.
 ## One-command install
 
 ```bash
-git clone <this-repo-url> llvm816
+# Replace <REPO-URL> with the actual git URL for this repository.
+git clone <REPO-URL> llvm816
 cd llvm816
 ./setup.sh
 ```
@@ -99,33 +101,40 @@ That's it.  `setup.sh` runs five stages in order:
 | Stage | Script | What it does | Time |
 |---|---|---|---|
 | 1/5 | `installDeps.sh` | `sudo apt-get install` the packages listed above. | ~1 min |
-| 2/5 | `installLlvmMos.sh` | Clone `llvm-mos` source (5 GB), download prebuilt llvm-mos SDK (400 MB), build our W65816 clang under `tools/llvm-mos-build/`.  Without `--build-llvm`, downloads the prebuilt SDK only; clang for our target is then built incrementally. | ~5 min (no source build) or 30-60 min (with `--build-llvm`) |
+| 2/5 | `installLlvmMos.sh` | Clone `llvm-mos` source (5 GB), download prebuilt llvm-mos SDK (400 MB), **apply our W65816 backend** (symlinks + patches), **build clang/llc/llvm-mc with W65816 target enabled**, **build `link816` + `omfEmit`**, and **build the runtime libraries** (`libc.o`, `crt0.o`, `libgcc.o`, soft-float, etc.).  After this stage you have a working W65816 toolchain end-to-end. | ~30-60 min (first time; LLVM build is the long pole) |
 | 3/5 | `installMame.sh` | Install MAME via apt, download `apple2gs.zip` (ROM 03) and `apple2gsr1.zip` (ROM 01) into `tools/mame/roms/`. | ~30 s |
 | 4/5 | `installCalypsi.sh` | Download Calypsi 5.16 .deb, extract its payload into `tools/calypsi/` (no system-wide install). | ~30 s |
 | 5/5 | `installOrcaC.sh` | Shallow clone of byteworksinc's ORCA/C repo into `tools/orca-c/` for toolbox header reference. | ~15 s |
 
 After each stage, the script prints `=== N/5 stage-name ===` so you
 can follow progress.  At the end it runs `verify.sh` which sanity-
-checks every tool was installed.
+checks every tool was installed AND end-to-end compiles a tiny C
+program to confirm `clang` actually produces W65816 machine code.
 
 A successful install ends with:
 
 ```
+[llvm816] all checks passed
 [llvm816] setup complete
 ```
+
+If `verify.sh` reports failures, the most common cause is that the
+LLVM build didn't include the W65816 target.  Re-run
+`scripts/applyBackend.sh` followed by
+`ninja -C tools/llvm-mos-build clang llc llvm-mc llvm-objdump`.
 
 ### `setup.sh` flags
 
 | Flag | Effect |
 |---|---|
-| `--build-llvm` | Build clang from source (30-60 min) instead of using the prebuilt SDK.  Required if you plan to modify the W65816 backend. |
 | `--skip-deps` | Don't run apt (use if you've already installed the system packages). |
-| `--skip-llvm` | Skip the LLVM clone + build.  Useful for iterating on other parts. |
+| `--skip-llvm` | Skip the LLVM clone + build + runtime.  Useful for iterating on other parts. |
 | `--skip-mame` | Skip MAME + ROM download. |
 | `--skip-calypsi` | Skip Calypsi (saves 580 MB if you don't need the comparison benchmarks). |
 | `--skip-orca` | Skip ORCA/C (saves ~10 MB; only needed if you regenerate `iigs/toolbox.h`). |
 | `--skip-verify` | Don't run the post-install verification check. |
 | `--verify-only` | Just run the verification check, don't install anything. |
+| `--build-llvm` | Deprecated alias — the LLVM build is now always part of stage 2/5 (without it we wouldn't have a usable W65816 compiler). |
 
 ---
 
@@ -240,19 +249,11 @@ If you only want to *build* C programs (no benchmarks, no comparisons),
 
 ### Building W65816 clang from source
 
-The default install pulls a *prebuilt* llvm-mos SDK but builds our
-W65816 backend incrementally on top.  If you want to build everything
-from source (recommended for backend development):
-
-```bash
-./setup.sh --build-llvm
-```
-
-This adds about 30-60 minutes to install time but means you can edit
-files under `src/llvm/lib/Target/W65816/` and rebuild quickly.
-
-After the initial source build, incremental rebuilds after editing
-backend code take ~30 seconds:
+`setup.sh` always builds clang from source — that's the only way to
+get a `clang` that actually targets W65816 (the prebuilt llvm-mos SDK
+in `tools/llvm-mos-sdk/` only knows about the 6502 MOS target).  The
+initial build takes 30-60 minutes depending on core count; after that
+incremental rebuilds are ~30 seconds:
 
 ```bash
 ninja -C tools/llvm-mos-build llc clang
@@ -314,7 +315,7 @@ If you want a fully clean rebuild (e.g., to chase a "stale .o" bug):
 
 ```bash
 rm -rf tools/llvm-mos-build
-./setup.sh --build-llvm
+./setup.sh --skip-deps --skip-mame --skip-calypsi --skip-orca
 ```
 
 ---
@@ -417,11 +418,11 @@ bash scripts/updateLlvmMos.sh
 
 That script handles the symlinks safely.
 
-### Disk fills up during `--build-llvm`
+### Disk fills up during the LLVM build
 
 A full LLVM build needs ~12 GB of temporary build artifacts (cmake's
 intermediate `.o` files, .a archives, etc.) on top of the 5 GB source
-tree.  Free ~15 GB before running `--build-llvm`.
+tree.  Free ~15 GB before running `setup.sh`.
 
 Once the build completes, the *intermediate* artifacts under
 `tools/llvm-mos-build/CMakeFiles/` can be deleted — the binaries
@@ -431,7 +432,7 @@ under `tools/llvm-mos-build/bin/` are self-contained:
 rm -rf tools/llvm-mos-build/CMakeFiles tools/llvm-mos-build/lib
 ```
 
-But this disables incremental rebuilds.  Re-running `--build-llvm`
+But this disables incremental rebuilds.  Re-running `setup.sh`
 recreates everything.
 
 ### Calypsi install fails / I don't want it

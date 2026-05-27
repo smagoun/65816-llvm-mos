@@ -2051,6 +2051,396 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
     }
   }
 
+  // Shift-cascade dead-store elimination.  Greedy regalloc sometimes
+  // emits `LDA dp; (ASLA16; STA dp){×N}; ...` where each intermediate
+  // STA_DP is dead — the next ASLA16 reads $a (still holding the value)
+  // and shifts again, then stores again.  Only the final STA matters.
+  //
+  // Pattern:  LDA_DP X ; (ASLA16; STA_DP X){×N+1}
+  //           where every STA writes to the same DP slot the LDA read
+  //           from, and nothing in between reads $a or DP[X] except
+  //           the cascade itself.
+  // Rewrite:  LDA_DP X ; ASLA16{×N+1} ; STA_DP X
+  //           (final STA only; intermediate STAs erased.)
+  //
+  // For N=4 (i.e. 5 shifts), saves 4 STA_DPs = 12 cyc.  Hits djb2Hash's
+  // `Hi << 5` cascade (where greedy spills the intermediate vregs).
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 8> ToErase;
+    for (auto It = MBB.begin(); It != MBB.end(); ++It) {
+      if (It->getOpcode() != W65816::LDA_DP) continue;
+      if (It->getNumOperands() < 1 || !It->getOperand(0).isImm()) continue;
+      int64_t Slot = It->getOperand(0).getImm();
+      auto Cur = std::next(It);
+      // Track intermediate STAs in this cascade.
+      SmallVector<MachineInstr *, 6> Intermediates;
+      bool sawAny = false;
+      while (Cur != MBB.end()) {
+        if (Cur->isDebugInstr()) { ++Cur; continue; }
+        unsigned Op = Cur->getOpcode();
+        if (Op != W65816::ASLA16 && Op != W65816::LSRA16) break;
+        auto Sta = std::next(Cur);
+        while (Sta != MBB.end() && Sta->isDebugInstr()) ++Sta;
+        if (Sta == MBB.end()) break;
+        if (Sta->getOpcode() != W65816::STA_DP) break;
+        if (Sta->getNumOperands() < 1 || !Sta->getOperand(0).isImm()) break;
+        if (Sta->getOperand(0).getImm() != Slot) break;
+        sawAny = true;
+        Intermediates.push_back(&*Sta);
+        Cur = std::next(Sta);
+      }
+      if (!sawAny || Intermediates.size() < 2) continue;
+      // The LAST STA is the real one; mark everything before it for erase.
+      Intermediates.pop_back();
+      for (MachineInstr *MI : Intermediates)
+        ToErase.push_back(MI);
+    }
+    for (MachineInstr *MI : ToErase) {
+      MI->eraseFromParent();
+      Changed = true;
+    }
+  }
+
+  // i32-SRL-by-1 fold: detects the SDAG expansion for `(SRL i32 X, 1)`
+  // and rewrites to the two-instruction `LSR Hi ; ROR Lo` pair when
+  // both halves live in DP.
+  //
+  // Input pattern (after the DP-shift-fold above runs on the trailing
+  // `LDA Hi ; LSRA16 ; STA Hi` triplet):
+  //   LDA_DP Hi
+  //   SHL15A                  ; A = (Hi & 1) << 15
+  //   STA_DP Yc               ; carry slot
+  //   LDA_DP Lo
+  //   LSRA16                  ; Lo >>= 1
+  //   STA_DP Lo
+  //   ORA_DP Yc               ; combine with carry-at-bit-15
+  //   STA_DP Lo
+  //   LSR_DP Hi               ; (folded from the trailing triplet)
+  //
+  // Output:
+  //   LSR_DP Hi               ; Hi >>= 1, C = old bit 0 of Hi
+  //   ROR_DP Lo               ; Lo = (C, Lo >> 1)
+  //
+  // Same semantics, ~30 cyc saved per iter.  popcount measured at 2728
+  // cyc; expected post-fold ~1858 cyc (-32%) due to 29 iters of i32
+  // SRL by 1.
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 8> ToErase;
+    for (auto It = MBB.begin(); It != MBB.end();) {
+      auto LdaHi = It++;
+      if (LdaHi->getOpcode() != W65816::LDA_DP) continue;
+      if (LdaHi->getNumOperands() < 1 || !LdaHi->getOperand(0).isImm())
+        continue;
+      int64_t HiAddr = LdaHi->getOperand(0).getImm();
+      auto P = std::next(LdaHi);
+      auto skipDbg = [&](auto &P) {
+        while (P != MBB.end() && P->isDebugInstr()) ++P;
+      };
+      skipDbg(P);
+      if (P == MBB.end() || P->getOpcode() != W65816::SHL15A) continue;
+      auto Shl = P; ++P; skipDbg(P);
+      if (P == MBB.end() || P->getOpcode() != W65816::STA_DP) continue;
+      if (P->getNumOperands() < 1 || !P->getOperand(0).isImm()) continue;
+      int64_t YcAddr = P->getOperand(0).getImm();
+      auto StaYc = P; ++P; skipDbg(P);
+      if (P == MBB.end() || P->getOpcode() != W65816::LDA_DP) continue;
+      if (P->getNumOperands() < 1 || !P->getOperand(0).isImm()) continue;
+      int64_t LoAddr = P->getOperand(0).getImm();
+      auto LdaLo = P; ++P; skipDbg(P);
+      if (P == MBB.end() || P->getOpcode() != W65816::LSRA16) continue;
+      auto LsrA1 = P; ++P; skipDbg(P);
+      if (P == MBB.end() || P->getOpcode() != W65816::STA_DP) continue;
+      if (P->getOperand(0).getImm() != LoAddr) continue;
+      auto StaLo1 = P; ++P; skipDbg(P);
+      if (P == MBB.end() || P->getOpcode() != W65816::ORA_DP) continue;
+      if (P->getOperand(0).getImm() != YcAddr) continue;
+      auto OraYc = P; ++P; skipDbg(P);
+      if (P == MBB.end() || P->getOpcode() != W65816::STA_DP) continue;
+      if (P->getOperand(0).getImm() != LoAddr) continue;
+      auto StaLo2 = P; ++P; skipDbg(P);
+      if (P == MBB.end() || P->getOpcode() != W65816::LSR_DP) continue;
+      if (P->getOperand(0).getImm() != HiAddr) continue;
+      auto LsrHi = P;
+      // Check that YcAddr is not READ after LsrHi before being
+      // overwritten.  If the next op touching YcAddr is a STA (write),
+      // the carry-slot value is dead — safe to drop our STA Yc.  If
+      // it's a load-style op (LDA/ORA/AND/etc.) before any STA, then
+      // some downstream code is consuming our stored carry — bail.
+      bool YcReadBeforeWrite = false;
+      for (auto Q = std::next(LsrHi); Q != MBB.end(); ++Q) {
+        if (Q->isDebugInstr()) continue;
+        bool touchesYc = false;
+        bool isWriteOfYc = false;
+        for (const MachineOperand &MO : Q->operands()) {
+          if (MO.isImm() && MO.getImm() == YcAddr) {
+            unsigned QO = Q->getOpcode();
+            if (QO == W65816::STA_DP || QO == W65816::STZ_DP ||
+                QO == W65816::STX_DP || QO == W65816::STY_DP) {
+              touchesYc = true; isWriteOfYc = true;
+            } else if (QO == W65816::LDA_DP || QO == W65816::ORA_DP ||
+                       QO == W65816::AND_DP || QO == W65816::EOR_DP ||
+                       QO == W65816::ADC_DP || QO == W65816::SBC_DP ||
+                       QO == W65816::CMP_DP || QO == W65816::LSR_DP ||
+                       QO == W65816::ROR_DP || QO == W65816::ASL_DP ||
+                       QO == W65816::ROL_DP || QO == W65816::INC_DP ||
+                       QO == W65816::DEC_DP) {
+              touchesYc = true; // any of these is a read or RMW
+            }
+            break;
+          }
+        }
+        if (touchesYc) {
+          if (!isWriteOfYc) YcReadBeforeWrite = true;
+          break;  // first touch decides
+        }
+      }
+      if (YcReadBeforeWrite) continue;
+      // Apply: replace the 8-op sequence with LSR_DP Hi ; ROR_DP Lo.
+      // The LSR_DP Hi already exists (at LsrHi); just insert ROR_DP Lo
+      // immediately after it and erase the rest.
+      BuildMI(MBB, std::next(MachineBasicBlock::iterator(LsrHi)),
+              LsrHi->getDebugLoc(), TII->get(W65816::ROR_DP))
+          .addImm(LoAddr);
+      ToErase.push_back(&*LdaHi);
+      ToErase.push_back(&*Shl);
+      ToErase.push_back(&*StaYc);
+      ToErase.push_back(&*LdaLo);
+      ToErase.push_back(&*LsrA1);
+      ToErase.push_back(&*StaLo1);
+      ToErase.push_back(&*OraYc);
+      ToErase.push_back(&*StaLo2);
+      It = std::next(MachineBasicBlock::iterator(LsrHi));
+    }
+    for (MachineInstr *MI : ToErase) {
+      MI->eraseFromParent();
+      Changed = true;
+    }
+  }
+
+  // DP dead-store elimination — runs LAST (after the i32-SRL-by-1
+  // fold, which depends on the `STA_DP Lo` between LSRA16 and ORA_DP
+  // staying intact).  When two STA_DP X stores write the same DP slot
+  // with no intervening read or write of that slot, the first is dead.
+  // Emerges from popcount's `bit = x & 1` pattern at end of body.
+  // Saves 5 cyc per match.
+  //
+  // Conservative: branches / calls / inline asm and all DP-indirect
+  // addressing modes (which use the slot AS a pointer) block the
+  // elim — those reads must see the intended store value.
+  {
+    auto touchesDpSlot = [](const MachineInstr &MI, int64_t Addr) {
+      unsigned Op = MI.getOpcode();
+      switch (Op) {
+      // Direct DP ops.
+      case W65816::LDA_DP: case W65816::STA_DP: case W65816::STZ_DP:
+      case W65816::LDX_DP: case W65816::STX_DP:
+      case W65816::LDY_DP: case W65816::STY_DP:
+      case W65816::ADC_DP: case W65816::SBC_DP:
+      case W65816::AND_DP: case W65816::ORA_DP:
+      case W65816::EOR_DP: case W65816::CMP_DP:
+      case W65816::CPX_DP: case W65816::CPY_DP:
+      case W65816::LSR_DP: case W65816::ROR_DP:
+      case W65816::ASL_DP: case W65816::ROL_DP:
+      case W65816::INC_DP: case W65816::DEC_DP:
+      case W65816::BIT_DP: case W65816::TSB_DP:
+      case W65816::TRB_DP:
+      // DP-indexed ops.
+      case W65816::LDA_DPX: case W65816::STA_DPX: case W65816::STZ_DPX:
+      case W65816::LDY_DPX: case W65816::STY_DPX:
+      case W65816::ADC_DPX: case W65816::SBC_DPX:
+      case W65816::AND_DPX: case W65816::ORA_DPX:
+      case W65816::EOR_DPX: case W65816::CMP_DPX:
+      case W65816::LDX_DPY: case W65816::STX_DPY:
+      case W65816::LSR_DPX: case W65816::ROR_DPX:
+      case W65816::ASL_DPX: case W65816::ROL_DPX:
+      case W65816::BIT_DPX:
+      // DP-indirect ops — read the slot AS a pointer.
+      case W65816::LDA_DPInd: case W65816::STA_DPInd:
+      case W65816::LDA_DPIndY: case W65816::STA_DPIndY:
+      case W65816::LDA_DPIndX: case W65816::STA_DPIndX:
+      case W65816::LDA_DPIndLong: case W65816::STA_DPIndLong:
+      case W65816::LDA_DPIndLongY: case W65816::STA_DPIndLongY:
+      case W65816::ADC_DPInd: case W65816::SBC_DPInd:
+      case W65816::AND_DPInd: case W65816::ORA_DPInd:
+      case W65816::EOR_DPInd: case W65816::CMP_DPInd:
+      case W65816::ADC_DPIndY: case W65816::SBC_DPIndY:
+      case W65816::AND_DPIndY: case W65816::ORA_DPIndY:
+      case W65816::EOR_DPIndY: case W65816::CMP_DPIndY:
+      case W65816::ADC_DPIndLong: case W65816::SBC_DPIndLong:
+      case W65816::AND_DPIndLong: case W65816::ORA_DPIndLong:
+      case W65816::EOR_DPIndLong: case W65816::CMP_DPIndLong:
+      case W65816::ADC_DPIndLongY: case W65816::SBC_DPIndLongY:
+      case W65816::AND_DPIndLongY: case W65816::ORA_DPIndLongY:
+      case W65816::EOR_DPIndLongY: case W65816::CMP_DPIndLongY:
+        if (MI.getNumOperands() >= 1 && MI.getOperand(0).isImm() &&
+            MI.getOperand(0).getImm() == Addr)
+          return true;
+        // Indirect ops read addr AND addr+1 (16-bit ptr) or addr+1,2
+        // (24-bit ptr).  Bail when the candidate dead-store target is
+        // within those bytes.
+        if (MI.getNumOperands() >= 1 && MI.getOperand(0).isImm()) {
+          int64_t IndAddr = MI.getOperand(0).getImm();
+          if (IndAddr == Addr - 1 || IndAddr == Addr - 2)
+            return true;
+        }
+        break;
+      }
+      return false;
+    };
+    for (MachineBasicBlock &MBB : MF) {
+      SmallVector<MachineInstr *, 8> ToErase;
+      SmallPtrSet<MachineInstr *, 8> ErasedSet;
+      for (auto It = MBB.begin(); It != MBB.end(); ++It) {
+        if (ErasedSet.count(&*It)) continue;
+        if (It->getOpcode() != W65816::STA_DP) continue;
+        if (It->getNumOperands() < 1 || !It->getOperand(0).isImm())
+          continue;
+        int64_t Sta1Addr = It->getOperand(0).getImm();
+        auto Walk = std::next(It);
+        while (Walk != MBB.end()) {
+          if (Walk->isDebugInstr()) { ++Walk; continue; }
+          if (Walk->isBranch() || Walk->isCall() || Walk->isReturn() ||
+              Walk->isInlineAsm()) break;
+          if (Walk->getOpcode() == W65816::STA_DP &&
+              Walk->getNumOperands() >= 1 && Walk->getOperand(0).isImm() &&
+              Walk->getOperand(0).getImm() == Sta1Addr) {
+            ToErase.push_back(&*It);
+            ErasedSet.insert(&*It);
+            break;
+          }
+          if (touchesDpSlot(*Walk, Sta1Addr)) break;
+          ++Walk;
+        }
+      }
+      for (MachineInstr *MI : ToErase) {
+        MI->eraseFromParent();
+        Changed = true;
+      }
+    }
+  }
+
+  // DP-slot zero-check bridge via X.  Pattern:
+  //   [op that sets Z on A]
+  //   STA_DP slot
+  //   [ops that don't read/write slot, don't touch X, don't branch/call]
+  //   LDA_DP slot
+  //   Bcond  (BNE/BEQ)
+  //
+  // The STA/LDA round-trip exists purely to preserve A's value across
+  // the clobbers.  TAX/TXA does the same job in 4 cyc instead of 8.
+  // Saves 4 cyc/match.  Hits popcount's `x_lo | x_hi ; (work) ; bne`.
+  //
+  // Safety: X register must be dead.  Conservative check — fires only
+  // when the entire MBB doesn't reference X register except as our new
+  // TAX/TXA, AND all MBB successors don't have X as live-in.
+  for (MachineBasicBlock &MBB : MF) {
+    // First: does this MBB reference X at all?  If yes, bail.  This is
+    // conservative — refining would need full liveness.
+    bool MbbTouchesX = false;
+    for (const MachineInstr &MI : MBB) {
+      for (const MachineOperand &MO : MI.operands()) {
+        if (MO.isReg() && MO.getReg() == W65816::X) {
+          MbbTouchesX = true; break;
+        }
+      }
+      if (MbbTouchesX) break;
+      // Also handle InstImplied ops that don't list X explicitly.
+      switch (MI.getOpcode()) {
+      case W65816::TAX: case W65816::TYX: case W65816::TSX:
+      case W65816::PLX: case W65816::TXA: case W65816::TXY:
+      case W65816::TXS: case W65816::PHX: case W65816::INX:
+      case W65816::DEX:
+        MbbTouchesX = true; break;
+      }
+      if (MI.isCall()) { MbbTouchesX = true; break; }
+      if (MbbTouchesX) break;
+    }
+    if (MbbTouchesX) continue;
+    // Successors with X as live-in?
+    bool SuccUsesX = false;
+    for (MachineBasicBlock *Succ : MBB.successors()) {
+      if (Succ->isLiveIn(W65816::X)) { SuccUsesX = true; break; }
+    }
+    if (SuccUsesX) continue;
+    // Walk forward looking for STA_DP / ... / LDA_DP / Bcond patterns.
+    SmallVector<MachineInstr *, 4> ToErase;
+    for (auto It = MBB.begin(); It != MBB.end(); ++It) {
+      if (It->getOpcode() != W65816::STA_DP) continue;
+      if (It->getNumOperands() < 1 || !It->getOperand(0).isImm()) continue;
+      int64_t StaAddr = It->getOperand(0).getImm();
+      auto Walk = std::next(It);
+      MachineInstr *LdaMI = nullptr;
+      MachineInstr *BcondMI = nullptr;
+      bool blocked = false;
+      while (Walk != MBB.end()) {
+        if (Walk->isDebugInstr()) { ++Walk; continue; }
+        unsigned WO = Walk->getOpcode();
+        if (Walk->isBranch() || Walk->isCall() || Walk->isReturn() ||
+            Walk->isInlineAsm()) {
+          // If this is the Bcond AFTER our LDA, capture it.
+          if (LdaMI && (WO == W65816::BNE || WO == W65816::BEQ)) {
+            BcondMI = &*Walk;
+          }
+          break;
+        }
+        if (WO == W65816::LDA_DP &&
+            Walk->getNumOperands() >= 1 && Walk->getOperand(0).isImm() &&
+            Walk->getOperand(0).getImm() == StaAddr) {
+          LdaMI = &*Walk;
+          // Next non-debug must be BNE/BEQ.
+          auto Next = std::next(Walk);
+          while (Next != MBB.end() && Next->isDebugInstr()) ++Next;
+          if (Next != MBB.end()) {
+            unsigned NO = Next->getOpcode();
+            if (NO == W65816::BNE || NO == W65816::BEQ) BcondMI = &*Next;
+          }
+          break;
+        }
+        // Anything touching our DP slot bails.
+        for (const MachineOperand &MO : Walk->operands()) {
+          if (MO.isImm() && MO.getImm() == StaAddr) {
+            // Conservatively assume DP-op refs StaAddr unless we know
+            // it's a different opcode entirely.  The dead-store-elim
+            // has similar logic but more refined; here we keep it
+            // simple: bail on any imm-matching op.
+            blocked = true; break;
+          }
+        }
+        if (blocked) break;
+        ++Walk;
+      }
+      if (blocked || !LdaMI || !BcondMI) continue;
+      // Global-use check: if any OTHER MBB references the DP slot, the
+      // STA we'd erase may be initializing it for a later use.  Bail.
+      // Caught by sumOfSquares' counter at $D0 — entry-BB's STA_DP 208
+      // initializes the countdown counter that bb.4 reads via DEC_DP.
+      bool referencedElsewhere = false;
+      for (MachineBasicBlock &OtherMBB : MF) {
+        if (&OtherMBB == &MBB) continue;
+        for (const MachineInstr &OtherMI : OtherMBB) {
+          for (const MachineOperand &MO : OtherMI.operands()) {
+            if (MO.isImm() && MO.getImm() == StaAddr) {
+              referencedElsewhere = true; break;
+            }
+          }
+          if (referencedElsewhere) break;
+        }
+        if (referencedElsewhere) break;
+      }
+      if (referencedElsewhere) continue;
+      // Replace STA_DP with TAX, LDA_DP with TXA.
+      const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
+      BuildMI(MBB, It, It->getDebugLoc(), TII->get(W65816::TAX));
+      BuildMI(MBB, LdaMI, LdaMI->getDebugLoc(), TII->get(W65816::TXA));
+      ToErase.push_back(&*It);
+      ToErase.push_back(LdaMI);
+    }
+    for (MachineInstr *MI : ToErase) {
+      MI->eraseFromParent();
+      Changed = true;
+    }
+  }
+
   // Run elideStoreForwarding at the very end, AFTER IMG promotion has
   // committed slot assignments.  Running this peephole earlier (with
   // the other early peepholes) cascades into different IMG-promotion

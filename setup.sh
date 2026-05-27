@@ -2,15 +2,24 @@
 # Top-level installer for the llvm816 project. Installs everything into
 # ./tools/ so the tree is self-contained and deletable.
 #
+# Stages (5/5):
+#   1. apt dependencies
+#   2. llvm-mos clone + W65816 backend apply + cmake/ninja build of
+#      clang/llc/llvm-mc + build link816/omfEmit + build runtime (.o)
+#   3. MAME + apple2gs ROMs
+#   4. Calypsi 5.16 (reference compiler — optional)
+#   5. ORCA/C source (header reference — optional)
+#
 # Usage:
-#   ./setup.sh                    # install everything (no llvm-mos source build)
-#   ./setup.sh --build-llvm       # also cmake+ninja build llvm-mos (slow)
+#   ./setup.sh                    # install + build everything (~30-60 min)
 #   ./setup.sh --skip-deps        # skip apt packages
-#   ./setup.sh --skip-llvm        # skip llvm-mos
+#   ./setup.sh --skip-llvm        # skip stage 2 (clang/runtime/link816)
 #   ./setup.sh --skip-mame        # skip MAME + ROM fetch
 #   ./setup.sh --skip-calypsi     # skip Calypsi
 #   ./setup.sh --skip-orca        # skip ORCA/C reference
+#   ./setup.sh --skip-verify      # skip the post-install verification
 #   ./setup.sh --verify-only      # run verification only
+#   ./setup.sh --build-llvm       # deprecated alias for the default behavior
 
 set -euo pipefail
 
