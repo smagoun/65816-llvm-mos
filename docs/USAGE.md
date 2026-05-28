@@ -817,39 +817,40 @@ Useful pass names to filter on:
 
 ## Cycle-count benchmarks
 
-13 microbenchmarks live under [`benchmarks/`](../benchmarks/) — eight
-integer/string micro-benches, three soft-double FP benches (`dadd`,
-`dmul`, `ddiv`), and two "game-like" workloads: `particles` (32-particle
-physics tick with i16 bounce/wall collision) and `mandelbrot` (4×4
-fixed-point Mandelbrot tile exercising i32 multiply and conditional
-control flow).
+Microbenchmarks live under [`benchmarks/`](../benchmarks/) — integer/
+string micro-benches plus soft-double FP benches.
 
 ```bash
-bash scripts/benchCycles.sh
+W65816_CC_EXTRA="-mllvm -w65816-dbr-safe-ptrs" bash scripts/benchCyclesPrecise.sh
 ```
 
-Output (2026-05-21):
+This measures per-call cycle counts via MAME's `emu.time()` between
+markers — apples-to-apples vs the matching
+`scripts/benchCyclesCalypsi.sh` runner (commercial Calypsi 5.16).
+Current ratios (2026-05-27, Layer 2):
 
 ```
-| Benchmark | Per-iteration cycles |
-|-----------|---------------------:|
-| bsearch | 127 cyc/iter (100 iters) |
-| crc32 | <65 (under timer resolution) |
-| dadd | 1157 cyc/iter (10 iters) |
-| ddiv | 1261 cyc/iter (10 iters) |
-| dmul | 1033 cyc/iter (10 iters) |
-| dotProduct | 144 cyc/iter (100 iters) |
-| fib | 97 cyc/iter (100 iters) |
-| mandelbrot | 11570 cyc/iter (1 iter, GRID=4 MAX_ITER=8) |
-| memcmp | 113 cyc/iter (100 iters) |
-| particles | 2253 cyc/iter (3 iters, N=32) |
-| popcount | 93 cyc/iter (100 iters) |
-| strcpy | 91 cyc/iter (100 iters) |
-| sumOfSquares | 126 cyc/iter (100 iters) |
+| Benchmark    | Ours  | Calypsi | Ratio |
+|--------------|------:|--------:|------:|
+| dotProduct   | 1534  | 5712    | 0.27× |
+| bsearch      | 682   | 2387    | 0.29× |
+| sumOfSquares | 6820  | 16368   | 0.42× |
+| bubbleSort   | 11594 | 17050   | 0.68× |
+| strLen       | 767   | 1023    | 0.75× |
+| djb2Hash     | 2046  | 2643    | 0.77× |
+| popcount     | 1194  | 1534    | 0.78× |
+| strcpy       | 1108  | 1194    | 0.93× |
+| memcmp       | 682   | 716     | 0.95× |
+| fib          | 11594 | 10912   | 1.06× |
 ```
 
-The legacy `scripts/benchCyclesPrecise.sh` (per-call cycle count via
-`emu.time()`) is still available but slower to run.
+**Geomean: 0.62× Calypsi.**  9 of 10 below 1.0×.  The Layer 2 flag
+(`-mllvm -w65816-dbr-safe-ptrs`) enables stack-rel-indirect-Y ptr32
+derefs — required for parity since Calypsi's pointer ABI assumes
+DBR matches the pointer's bank.
+
+The `scripts/benchCycles.sh` (HBL-tick-based) script is still around
+but lower-resolution.  Prefer the `Precise` runner above.
 
 The [`compare/`](../compare/) directory has side-by-side `.s` files vs
 Calypsi 5.16 for sumSquares, evalAt, and mul16to32.  Rerun with:

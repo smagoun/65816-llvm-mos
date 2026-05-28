@@ -107,14 +107,7 @@ bool W65816UnLSR::runOnFunction(Function &F) {
   for (Loop *L : LI) {
     Changed |= processLoop(L);
     Changed |= processCounterToPtrPHIs(L);
-    // NOTE: processReturnedCounter (strLen-shape counter → ptr-difference
-    // at exit) is correct but produces a NET LOSS on strLen: without the
-    // counter PHI, the i32 pointer arithmetic falls back to clc+adc
-    // chains (16+ cyc/iter) instead of inc-A on the lo half (5 cyc/iter
-    // for ptr update + 5 for counter inc).  See feedback memory.
-    // Disabled until codegen can use inc-DP for the lo half of a pointer
-    // PHI's increment without the SDAG materializing a full i32 add.
-    // Recurse into nested loops.
+    // processReturnedCounter remains disabled — see note above.
     SmallVector<Loop *, 4> Worklist(L->begin(), L->end());
     while (!Worklist.empty()) {
       Loop *Sub = Worklist.pop_back_val();

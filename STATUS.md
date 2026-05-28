@@ -244,26 +244,34 @@ which runs correctly under MAME (apple2gs).
   + dispatch + chained collisions over fprintf-to-mfs),
   scripts/bench.sh size-vs-Calypsi harness.  100% pass.
 
-- `scripts/benchCycles.sh` measures per-iteration cycle counts via
-  MAME's emulated HBL counter.  13 benchmarks under `benchmarks/`
-  (8 int micro + 3 soft-FP + 2 "game-like": particles, mandelbrot).
-  Current numbers (2026-05-20):
-  bsearch 127, crc32 <65, dotProduct 144, fib 97, memcmp 113,
-  popcount 93, strcpy 91, sumOfSquares 126 cyc/iter (100 iters);
-  dadd 1157, ddiv 1261, dmul 1033 cyc/iter (10 iters);
-  particles 2253 cyc/iter (3 iters — 32-particle physics tick);
-  mandelbrot 11570 cyc/iter (1 iter — 4×4 fixed-point tile, max 8
-  Mandelbrot iters).  Speed is the optimization priority, not size.
+- `scripts/benchCyclesPrecise.sh` measures per-call cycle counts via
+  MAME's `emu.time()` between A1A1/A2A2 markers.  Runs vs commercial
+  Calypsi 5.16 (`scripts/benchCyclesCalypsi.sh`) for an apples-to-
+  apples speed comparison.  Current numbers (2026-05-27, Layer 2):
+
+  | Bench        | Ours  | Calypsi | Ratio  |
+  |--------------|------:|--------:|-------:|
+  | dotProduct   | 1534  | 5712    | 0.27×  |
+  | bsearch      | 682   | 2387    | 0.29×  |
+  | sumOfSquares | 6820  | 16368   | 0.42×  |
+  | bubbleSort   | 11594 | 17050   | 0.68×  |
+  | strLen       | 767   | 1023    | 0.75×  |
+  | djb2Hash     | 2046  | 2643    | 0.77×  |
+  | popcount     | 1194  | 1534    | 0.78×  |
+  | strcpy       | 1108  | 1194    | 0.93×  |
+  | memcmp       | 682   | 716     | 0.95×  |
+  | fib          | 11594 | 10912   | 1.06×  |
+
+  **Geomean: 0.62× Calypsi.**  9 of 10 below 1.0×; only fib trails
+  (recursive call overhead, structural).  Speed is the optimization
+  priority, not size.
 
 - `compare/` holds three side-by-side C tests with our asm and
   Calypsi's listing for static-size comparison:
   `sumSquares`/`evalAt`/`mul16to32`.  `bash compare/regen.sh`
   recompiles each under both `clang --target=w65816 -O2 -S` and
   `cc65816 --speed -O 2 --64bit-doubles` and prints an
-  ours/Calypsi instruction-count ratio.  Current ratios (2026-05-20):
-  sumSquares **0.84×** (26 inst — we beat Calypsi's 31),
-  evalAt 1.86× (472 inst), mul16to32 **0.25×** (1 inst — we beat
-  Calypsi's 4).  See `compare/README.md`.
+  ours/Calypsi instruction-count ratio.  See `compare/README.md`.
 
 **Backend register allocation:**
 

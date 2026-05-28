@@ -76,20 +76,22 @@ against commercial Calypsi 5.16, measured under MAME via `emu.time()`
 
 | Benchmark | Ours | Calypsi | Ratio |
 |---|---:|---:|---:|
-| bsearch | 682 | 2,387 | **0.29×** ✓ |
 | dotProduct | 1,534 | 5,712 | **0.27×** ✓ |
+| bsearch | 682 | 2,387 | **0.29×** ✓ |
 | sumOfSquares | 6,820 | 16,368 | **0.42×** ✓ |
 | bubbleSort | 11,594 | 17,050 | **0.68×** ✓ |
-| djb2Hash | 2,387 | 2,643 | **0.90×** ✓ |
-| memcmp | 716 | 716 | **1.00×** |
-| strcpy | 1,279 | 1,194 | 1.07× |
-| popcount | 1,705 | 1,534 | 1.11× |
-| fib | 12,106 | 10,912 | 1.11× |
-| strLen | 1,876 | 1,023 | 1.83× |
+| strLen | 767 | 1,023 | **0.75×** ✓ |
+| djb2Hash | 2,046 | 2,643 | **0.77×** ✓ |
+| popcount | 1,194 | 1,534 | **0.78×** ✓ |
+| strcpy | 1,108 | 1,194 | **0.93×** ✓ |
+| memcmp | 682 | 716 | **0.95×** ✓ |
+| fib | 11,594 | 10,912 | 1.06× |
 
-**Geomean: 0.74× Calypsi** across this suite.  Six of ten benches beat
-Calypsi outright; one ties exactly.  Run `scripts/benchCyclesPrecise.sh`
-(ours) and `scripts/benchCyclesCalypsi.sh` (Calypsi) to reproduce.
+**Geomean: 0.62× Calypsi** across this suite.  Nine of ten benches beat
+Calypsi outright; only fib trails at 1.06×.  Run
+`scripts/benchCyclesPrecise.sh` (ours, with
+`W65816_CC_EXTRA="-mllvm -w65816-dbr-safe-ptrs"`) and
+`scripts/benchCyclesCalypsi.sh` (Calypsi) to reproduce.
 
 On real programs:
 - **Lua 5.1.5** (17K LoC, 24 source files) compiles + links clean.

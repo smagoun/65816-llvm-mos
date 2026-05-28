@@ -64,16 +64,18 @@ binary; the run only works in an unrestricted shell.  Workaround: copy
 
 ## Size vs Calypsi (5 core files, ITERATIONS=1, PERFORMANCE_RUN)
 
-| File | Ours (L2+threshold=75) | Calypsi 5.16 | Ratio |
+| File | Ours (L2+threshold=50) | Calypsi 5.16 | Ratio |
 |------|----------------------:|-------------:|------:|
-| core_list_join.o | 10,188 | 9,073 | 1.12× |
-| core_main.o      | 11,656 | 19,772 | 0.59× |
-| core_matrix.o    | 15,180 | 11,078 | 1.37× |
-| core_state.o     | 7,348 | 9,944 | 0.74× |
+| core_list_join.o | 10,008 | 9,073 | 1.10× |
+| core_main.o      | 11,588 | 19,772 | 0.59× |
+| core_matrix.o    | 10,660 | 11,078 | 0.96× |
+| core_state.o     | 7,256 | 9,944 | 0.73× |
 | core_util.o      | 3,156 | 4,631 | 0.68× |
-| **TOTAL**        | **47,528** | **54,498** | **0.87×** |
+| **TOTAL**        | **42,668** | **54,498** | **0.78×** |
 
-We beat Calypsi by 13% on CoreMark overall.
+We beat Calypsi by 22% on CoreMark overall.  (Since the inline-
+threshold dropped from 75 to 50 target-wide, `core_matrix.o` improved
+from 1.37× → 0.96× by no longer inlining 5 nested-loop helpers.)
 
 ## Notes on the porting layer
 

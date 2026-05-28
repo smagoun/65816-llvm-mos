@@ -1,4 +1,4 @@
-# Session Recovery — last updated 2026-05-25
+# Session Recovery — last updated 2026-05-27
 
 Living recovery doc. Update on every meaningful change. If session is lost,
 read this top-to-bottom + the memory notes referenced inside, then reread
@@ -12,10 +12,12 @@ the actual diffs in tree to ground assumptions.
   on JSL, greedy regalloc at -O1+.  **Inline-threshold lowered to 50
   target-wide** (was LLVM default 225; was 75 earlier this session).
 - **Branch**: `main`.
-- **vs Calypsi (2026-05-25)**:
-  - **Lua 5.1.5**: default config 1.13× Calypsi; with Layer 2 0.93× (we
-    beat by 7%).
-  - **CoreMark 1.0**: with Layer 2 **0.79× Calypsi (we beat by 21%)**.
+- **vs Calypsi (2026-05-27)** — Layer 2 + recent peepholes:
+  - **Cycle benches geomean**: **0.62× Calypsi**.  9 of 10 below 1.0×;
+    only `fib` trails at 1.06× (recursive overhead, structural).  See
+    cycle bench table below.
+  - **Lua 5.1.5**: default config 1.13× Calypsi; with Layer 2 0.93×.
+  - **CoreMark 1.0**: with Layer 2 0.79× Calypsi (we beat by 21%).
 - **vs Calypsi static-inst ratio (synthetic bench)**:
   sumSquares **0.84×** (26 vs 31 — we beat),
   mul16to32 **0.25×** (1 vs 4 — we beat),
@@ -31,12 +33,39 @@ the actual diffs in tree to ground assumptions.
   - Inline-threshold lowered to 50 (was 225).  Lua -23% total, CoreMark
     matrix.o 1.37× → 0.97× Calypsi.  Override with
     `-mllvm -inline-threshold=N`.
-- **Cycle benches (2026-05-20)**:
-  popcount 93, strcpy 91, bsearch 127, memcmp 113, fib 97,
-  dotProduct 144, sumOfSquares 126 cyc/iter (100 iters);
-  dadd 1157, ddiv 1261, dmul 1033 cyc/iter (10 iters);
-  particles 2253 cyc/iter (3 iters), mandelbrot 11570 cyc/iter (1 iter).
-- **Recent session wins (2026-05-20)**:
+- **Cycle benches per-call (2026-05-27, Layer 2)** — via
+  `scripts/benchCyclesPrecise.sh` vs `scripts/benchCyclesCalypsi.sh`:
+  ```
+  Bench         Ours   Calypsi  Ratio
+  dotProduct    1534   5712     0.27×
+  bsearch       682    2387     0.29×
+  sumOfSquares  6820   16368    0.42×
+  bubbleSort    11594  17050    0.68×
+  strLen        767    1023     0.75×
+  djb2Hash      2046   2643     0.77×
+  popcount      1194   1534     0.78×
+  strcpy        1108   1194     0.93×
+  memcmp        682    716      0.95×
+  fib           11594  10912    1.06×
+  ```
+  Geomean **0.62×**.  Older HBL-tick numbers (per-iter, 100 iter loops)
+  from `benchCycles.sh` are still available but lower resolution.
+- **Recent session wins (2026-05-27)**:
+  - **Y-as-counter for strLen** — structural rewrite: drop STX/INX/INC,
+    use Y as offset AND counter.  strLen 1279 → 767 cyc (-40%); 0.75×
+    Calypsi (was 1.25×).
+  - **Stack-rel dead-store elim** — companion to DP version with SP
+    tracking across PHA/PHP/PEA/PEI/PER/PLA/PLP/PLX/PLY/PHX/PHY.
+    strcpy 1194 → 1108 (-7%, 0.93× Calypsi, beats by 7%).  Refactored
+    as a static helper called from the recursive-call bail too so fib
+    gets it.  fib 12106 → 11594 (-4%, 1.06× Calypsi).
+  - **DP-indirect-Y for iter** (follow-on to X-iter peephole): rewrites
+    `TXA;STA stack-rel S;INX;…;LDA (S,s),Y` to `STX_DP D;INX;…;LDA
+    (D),Y`.  Saves 4 cyc/iter.
+  - **Dead INC_HI_IF_CARRY elim** — when the StackRel ptr-hi slot is
+    never read, elide the carry-bookkeeping for Layer 2 ptr32 loops.
+    Wide impact across strLen/strcpy/djb2Hash/memcmp.
+- **Recent session wins (earlier — 2026-05-20)**:
   - 8 always-on peepholes + extended phase 4 in W65816StackRelToImg
     (evalAt 498→472, fib -35%, 35 libc fns shrunk)
   - __muldi3 32-bit short-circuit (dmul 1605→1033, -36%)
