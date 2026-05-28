@@ -1575,7 +1575,9 @@ SDValue W65816TargetLowering::LowerOperation(SDValue Op,
     return buildWide32(DAG, DL, Lo, Hi);
   }
   default:
+#ifndef NDEBUG
     Op.dump();
+#endif
     llvm_unreachable("W65816: unexpected operation in LowerOperation");
   }
 }
