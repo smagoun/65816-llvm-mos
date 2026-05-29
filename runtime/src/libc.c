@@ -227,10 +227,18 @@ int atoi(const char *s) {
 // emulator harness can poll).  Real targets (MAME with our IIgs
 // glue, or a console emulator) override this with a strong
 // definition.  Marked `weak` so users can replace it.
-__attribute__((weak))
-// Console byte sink.  Default writes the IIgs MAME console hook at $E2.
-// A hosted environment (e.g. GNO/ME) provides a strong __putByte that
-// routes to its console (see runtime/src/libcGno.c).
+//
+// NB: this is a weak DECLARATION (no definition here), NOT a weak
+// default definition.  A weak default defined in this same TU would
+// lose to itself: the strong override in libcGno.o gets gc'd / out-
+// resolved (verified — `putchar`'s call bound to the local weak $E2
+// default and the GNO console went silent).  Keeping it an undefined-
+// weak ref forces link-time resolution to whatever strong def is
+// linked (libcGno's console putByte under GNO, else nothing -> the
+// $E2 fallback below).  The `&__putByte` footgun this creates is
+// handled in the backend: W65816AsmPrinter emits `lda #0` (not the PBR
+// `lda $BE`) for an external-weak symbol's bank half, and link816 skips
+// recording a cRELOC for a sub-text-base (weak-null) target.
 extern void __putByte(char c) __attribute__((weak));
 
 int putchar(int c) {
@@ -260,7 +268,8 @@ int puts(const char *s) {
 // should call ReadCh/GetNextEvent directly via iigs/toolbox.h.
 // Console byte source.  Default polls the IIgs keyboard at $C000.  A
 // hosted environment (GNO/ME) provides a strong __getByte that reads
-// its console (returns -1 on EOF).
+// its console (returns -1 on EOF).  Weak DECLARATION, not a default
+// definition — see __putByte for why.
 extern int __getByte(void) __attribute__((weak));
 
 int getchar(void) {
@@ -953,6 +962,7 @@ clock_t clock(void) {
 // Console byte sink for stderr.  A hosted environment (GNO/ME) provides
 // a strong __putByteErr that targets the stderr stream (GNO fd 3); when
 // absent, stderr just shares stdout's sink (the historical behavior).
+// Weak DECLARATION, not a default definition — see __putByte for why.
 extern void __putByteErr(char c) __attribute__((weak));
 
 // Write one byte to the stdout (kind 1) or stderr (kind 2) console

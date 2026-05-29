@@ -9,7 +9,7 @@
   3444  /home/scott/claude/llvm816/runtime/libcGno.o
    925  /home/scott/claude/llvm816/runtime/gnoKernel.o
     34  /home/scott/claude/llvm816/runtime/gnoGsos.o
- 32173  /home/scott/claude/llvm816/runtime/libc.o
+ 31400  /home/scott/claude/llvm816/runtime/libc.o
   9075  /home/scott/claude/llvm816/runtime/snprintf.o
  10814  /home/scott/claude/llvm816/runtime/extras.o
   4364  /home/scott/claude/llvm816/runtime/softFloat.o

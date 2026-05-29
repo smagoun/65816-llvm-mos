@@ -507,6 +507,99 @@ addresses afterward.  Otherwise, the direct form is simpler.
 
 ---
 
+## Running under GNO/ME
+
+The MAME path above runs your program bare-metal.  GNO/ME 2.0.6 is a
+Unix-like multitasking environment that runs *on top of* real GS/OS, and
+a llvm816-compiled C (or C++) program can run as a native GNO **shell
+command** — with console stdio, `argv`, and `FILE*` file I/O — booted
+through GS/OS 6.0.4 in MAME.  This is a sibling to the MAME path: a
+different way to run the same C, inside a real OS.
+
+This is verified headless and end-to-end.  Three steps take you from C
+source to a running command.
+
+### 1. Build the base GNO disk (once)
+
+```bash
+bash tools/gno/buildDisk.sh        # -> tools/gno/gnobase.po
+```
+
+This assembles the GNO/ME userland into an 800 KB ProDOS volume.  Re-run
+it only when the GNO archive set changes.
+
+**One-time prerequisites.** `buildDisk.sh` needs `nulib2` (a system
+package: `sudo apt-get install nulib2`) and `tools/cadius/cadius` (run
+`bash scripts/installCadius.sh` if it is missing), plus the GNO/ME 2.0.6
+`.shk` archives under `tools/gno/dist/`.  The runner in step 3 also needs
+the GS/OS 6.0.4 system disk at `tools/gsos/6.0.4 - System.Disk.po` and
+the same IIgs ROMs the MAME path uses.  None of these are installed by
+`setup.sh` today — see [INSTALL.md](INSTALL.md) for the full list.  You
+also need the GNO runtime objects, which `bash runtime/build.sh` builds
+automatically.
+
+### 2. Compile a C program into a GNO OMF
+
+```bash
+bash demos/buildGno.sh gnoHello    # demos/gnoHello.c -> demos/gnoHello.omf
+```
+
+`buildGno.sh` takes a single basename (required); it reads
+`demos/<name>.c` and emits `demos/<name>.omf` (plus `.o`/`.bin`/`.map`/
+`.reloc` sidecars).  Bundled examples: `gnoHello`, `gnoCat`, `gnoFile`,
+`gnoFmt`, `gnoStdin`.
+
+It links the GNO crt0 and runtime, then runs `omfEmit --expressload
+--relocs ... --stack-size 0x4000`.  Override the DP/Stack size with the
+`GNO_STACK_SIZE` environment variable if needed (default `0x4000`).
+
+### 3. Boot, log in, run, and check
+
+```bash
+bash scripts/runInGno.sh demos/gnoHello.omf --check 0x025000=C0DE
+```
+
+The runner boots GS/OS 6.0.4 + GNO in headless MAME, logs in as `root`,
+runs your command, then probes memory.  `gnoHello` writes `0xC0DE` to
+`$02:5000` as a harness marker, so a successful run prints:
+
+```
+[llvm816] GNO check OK: 0x025000 = 0xc0de
+```
+
+`--check` takes `ADDR=VALUE` pairs (multiple allowed after one
+`--check`).  **The address uses `0x` form (`0x025000`); the expected
+value is bare hex with no prefix (`C0DE`, not `0xC0DE`).**  The runner
+prints the matched value lowercased.  Add `--snapshots` to capture a PNG
+of each boot/login/run stage to `/tmp/gnosnaps`.
+
+### Things you must know
+
+- **The OMF command basename must be ProDOS-legal — no hyphen.**  Name
+  it `testgno`, not `test-gno`, or the command never launches.
+- **stdio needs `libcGno` linked.**  `buildGno.sh` does this for C.
+  Without it the program runs but prints nothing (the console hooks fall
+  through to a dead sink).
+- Console file descriptors follow GNO's convention: **stdin=1,
+  stdout=2, stderr=3** (a documented deviation from POSIX 0/1/2).
+- Commands that do GS/OS file I/O need the `--stack-size` DP/Stack OMF
+  segment that `buildGno.sh` passes (`0x4000`); the 4 KB default crashes.
+
+### C++ shell commands
+
+For a C++ command use `clang++` and link `libcGno` *before* `libc` so
+its strong console hooks win.  See the `gno` target in
+[`stuff/baztest/Makefile`](../stuff/baztest/Makefile) for a worked
+recipe.
+
+For the full picture — disk layout, the inline GS/OS QUIT convention,
+the double-run/QUIT trap, `argv` handover, `FILE*` round-trips, and the
+`runInGno.sh` environment hooks (`GNO_STDIN`, `GNO_ADDFILE`,
+`GNO_RUNCMD`, `GNO_POLL_FRAMES`) — see
+[`tools/gno/README.md`](../tools/gno/README.md).
+
+---
+
 ## Worked examples
 
 ### Recursion + printing
@@ -891,6 +984,9 @@ bash compare/regen.sh
   [`docs/multiSegmentPlan.md`](multiSegmentPlan.md) and the
   `demos/launch.sh` script for booting through real GS/OS 6.0.2 in
   MAME.  The 9 demos under `demos/` are reasonable starting points.
+- **Running as a GNO/ME shell command:** see [Running under
+  GNO/ME](#running-under-gnome) above, [`tools/gno/README.md`](../tools/gno/README.md),
+  and the `demos/gno*.c` examples.
 - **Backend internals (you're hacking on the compiler):**
   [LLVM_65816_DESIGN.md](../LLVM_65816_DESIGN.md).
 - **Smoke tests:** `scripts/smokeTest.sh` runs ~150 end-to-end checks.
