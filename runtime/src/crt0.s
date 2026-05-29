@@ -84,6 +84,9 @@ __start:
 	phb                      ; save current DBR
 
 	; ---- segment 0 ----
+	; The `sep #0x20` that sets the segment's data bank also puts us in
+	; M=8 for the whole store loop (X stays 16-bit), so we don't flip
+	; SEP/REP per byte; each segment label below re-enters via `rep`.
 	rep #0x20
 	ldx #__bss_seg0_size
 	beq .Lbss_seg1
@@ -92,14 +95,11 @@ __start:
 	.byte __bss_seg0_bank
 	pha
 	plb
-	rep #0x20
 	ldx #0
 .Lbss_loop0:
 	cpx #__bss_seg0_size
 	bcs .Lbss_seg1
-	sep #0x20
 	stz __bss_seg0_lo16, x
-	rep #0x20
 	inx
 	bra .Lbss_loop0
 .Lbss_seg1:
@@ -112,14 +112,11 @@ __start:
 	.byte __bss_seg1_bank
 	pha
 	plb
-	rep #0x20
 	ldx #0
 .Lbss_loop1:
 	cpx #__bss_seg1_size
 	bcs .Lbss_seg2
-	sep #0x20
 	stz __bss_seg1_lo16, x
-	rep #0x20
 	inx
 	bra .Lbss_loop1
 .Lbss_seg2:
@@ -132,14 +129,11 @@ __start:
 	.byte __bss_seg2_bank
 	pha
 	plb
-	rep #0x20
 	ldx #0
 .Lbss_loop2:
 	cpx #__bss_seg2_size
 	bcs .Lbss_seg3
-	sep #0x20
 	stz __bss_seg2_lo16, x
-	rep #0x20
 	inx
 	bra .Lbss_loop2
 .Lbss_seg3:
@@ -152,17 +146,15 @@ __start:
 	.byte __bss_seg3_bank
 	pha
 	plb
-	rep #0x20
 	ldx #0
 .Lbss_loop3:
 	cpx #__bss_seg3_size
 	bcs .Lbss_done
-	sep #0x20
 	stz __bss_seg3_lo16, x
-	rep #0x20
 	inx
 	bra .Lbss_loop3
 .Lbss_done:
+	rep #0x20                ; back to M=16 after the M=8 store loop
 	plb                      ; restore caller's DBR
 
 	; Run static constructors.  The linker emits
@@ -225,8 +217,12 @@ __start:
 	; nothing.  After return, A holds the exit code.
 	jsl main
 
-	; Halt via BRK $00.  MAME / debuggers catch this as a clean
-	; program termination.
-	.byte 0x00, 0x00
+	; main returned.  Bare metal has no OS to return to, so spin.
+	; (Previously a BRK $00 here, but headless MAME mis-vectors BRK to
+	; $0000 and wild-jumps, which reads as a crash.  A tight loop is the
+	; conventional bare-metal halt; IRQs are already masked above, so
+	; this just idles.)
+.Lhalt:
+	bra .Lhalt
 
 	.size __start, . - __start

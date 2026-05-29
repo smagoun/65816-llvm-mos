@@ -20,3 +20,6 @@ tests/coremark/coreMark.bin
 *.swo
 .DS_Store
 *~
+
+stuff/
+ROM Source Code.zip

@@ -39,6 +39,10 @@ cc() {
 
 asm "$SRC/crt0.s"
 asm "$SRC/crt0Gsos.s"
+asm "$SRC/crt0Gno.s"
+asm "$SRC/gnoKernel.s"
+asm "$SRC/gnoGsos.s"
+cc  "$SRC/libcGno.c"
 asm "$SRC/libgcc.s"
 cc  "$SRC/libc.c"
 cc  "$SRC/strtol.c"

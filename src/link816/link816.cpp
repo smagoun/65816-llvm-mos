@@ -363,7 +363,14 @@ static void applyReloc(std::vector<uint8_t> &buf, uint32_t off,
         if (gRecordSites) {
             uint32_t targetBank = target & 0xFF0000;
             uint32_t baseBank   = gTextBaseForSites & 0xFF0000;
-            if (targetBank == baseBank) {
+            // A target below the text base is never an intra-segment
+            // relocatable site: it is an undefined-weak symbol (resolveSym
+            // resolves those to 0) or an absolute address.  Recording a
+            // cRELOC for it would (a) underflow offsetRef = target - textBase
+            // (omfEmit rejects it as out-of-range) and (b) make the Loader
+            // rewrite a genuine null to segPlacedBase, breaking the
+            // `if (weakFn) weakFn()` null test that the null is meant to fail.
+            if (targetBank == baseBank && target >= gTextBaseForSites) {
                 Imm24Site s;
                 s.patchOff  = patchAddr - gTextBaseForSites;
                 s.offsetRef = target    - gTextBaseForSites;
@@ -386,7 +393,9 @@ static void applyReloc(std::vector<uint8_t> &buf, uint32_t off,
         if (gRecordSites) {
             uint32_t targetBank = target & 0xFF0000;
             uint32_t baseBank   = gTextBaseForSites & 0xFF0000;
-            if (targetBank == baseBank) {
+            // See R_W65816_IMM16: skip undefined-weak/absolute targets
+            // below the text base (no valid intra-segment cRELOC).
+            if (targetBank == baseBank && target >= gTextBaseForSites) {
                 Imm24Site s;
                 s.patchOff  = patchAddr - gTextBaseForSites;
                 s.offsetRef = target    - gTextBaseForSites;
@@ -413,7 +422,9 @@ static void applyReloc(std::vector<uint8_t> &buf, uint32_t off,
             // and shouldn't be relocated by the Loader.
             uint32_t targetBank = target & 0xFF0000;
             uint32_t baseBank   = gTextBaseForSites & 0xFF0000;
-            if (targetBank == baseBank) {
+            // See R_W65816_IMM16: skip undefined-weak/absolute targets
+            // below the text base (no valid intra-segment cRELOC).
+            if (targetBank == baseBank && target >= gTextBaseForSites) {
                 Imm24Site s;
                 s.patchOff  = patchAddr - gTextBaseForSites;
                 s.offsetRef = target    - gTextBaseForSites;
@@ -464,6 +475,15 @@ struct Linker {
     uint32_t segmentCap        = 0;
     uint32_t segmentBankBase   = 0x040000;
     std::string manifestPath;
+    // ProDOS file metadata for the resulting OMF.  Set via --filetype /
+    // --aux.  Used by disk-image builders (e.g. cppo, Cadius) to set
+    // the on-disk filetype/aux when copying the .bin onto a 2mg.
+    // For GS/OS apps: filetype=$B3 (S16), aux=0.
+    // For GNO shell commands: filetype=$B5 (EXE), aux=0 (or $DC00 for
+    // non-compliant programs that bypass GNO's keyboard buffer).
+    // -1 sentinel = "not set" (caller hasn't asked for a sidecar).
+    int32_t  fileType = -1;
+    int32_t  auxType  = -1;
 
     // Per-section identity: (object index, section index within obj).
     using SecID = std::pair<size_t, uint32_t>;
@@ -1433,12 +1453,20 @@ static void usage(const char *argv0) {
         "usage: %s -o <output> [--text-base ADDR] [--rodata-base ADDR]\n"
         "           [--bss-base ADDR] [--map FILE] [--debug-out FILE]\n"
         "           [--reloc-out FILE] [--no-gc-sections]\n"
+        "           [--filetype N] [--aux N]\n"
         "           <input.o> ...\n"
         "\n"
         "  --reloc-out FILE   write IMM24 relocation site list (binary:\n"
         "                     <count:u32><patchOff:u32 offsetRef:u32>...)\n"
         "                     consumed by omfEmit --relocs to emit cRELOC\n"
-        "                     opcodes for runtime bank-byte fixup.\n",
+        "                     opcodes for runtime bank-byte fixup.\n"
+        "  --filetype N       ProDOS filetype (0..0xFF) for the OMF.  $B3=S16\n"
+        "                     (GS/OS app), $B5=EXE (GNO shell command).  Writes\n"
+        "                     <output>.meta sidecar consumed by disk-image\n"
+        "                     builders.\n"
+        "  --aux N            ProDOS auxtype (0..0xFFFF).  Typically 0 for\n"
+        "                     compliant programs; $DC00 = GNO non-compliant\n"
+        "                     (bypasses interrupt-driven keyboard buffer).\n",
         argv0);
     std::exit(2);
 }
@@ -1497,6 +1525,16 @@ int main(int argc, char **argv) {
         } else if (a == "--manifest") {
             if (++i >= argc) usage(argv[0]);
             linker.manifestPath = argv[i++];
+        } else if (a == "--filetype") {
+            if (++i >= argc) usage(argv[0]);
+            linker.fileType = (int32_t)parseInt(argv[i++]);
+            if (linker.fileType < 0 || linker.fileType > 0xFF)
+                die("--filetype must be 0..0xFF");
+        } else if (a == "--aux") {
+            if (++i >= argc) usage(argv[0]);
+            linker.auxType = (int32_t)parseInt(argv[i++]);
+            if (linker.auxType < 0 || linker.auxType > 0xFFFF)
+                die("--aux must be 0..0xFFFF");
         } else if (a == "-h" || a == "--help") {
             usage(argv[0]);
         } else if (!a.empty() && a[0] == '-') {
@@ -1522,6 +1560,21 @@ int main(int argc, char **argv) {
     std::ofstream f(outPath, std::ios::binary);
     if (!f) die("cannot open '" + outPath + "' for writing");
     f.write(reinterpret_cast<const char *>(image.data()), image.size());
+
+    // ProDOS filetype/aux sidecar.  Emit as `<output>.meta` — simple
+    // line-oriented `key: 0xVALUE` format consumed by the disk-image
+    // builder (cppo/Cadius/our scripts).  Default filetype if not
+    // specified: 0xB3 (S16) for single-segment, the multi-segment
+    // builder writes 0xB3 anyway.
+    if (linker.fileType >= 0 || linker.auxType >= 0) {
+        std::string metaPath = outPath + ".meta";
+        std::ofstream mf(metaPath);
+        if (!mf) die("cannot open '" + metaPath + "' for writing");
+        if (linker.fileType >= 0)
+            mf << "filetype: 0x" << std::hex << linker.fileType << "\n";
+        if (linker.auxType >= 0)
+            mf << "aux: 0x" << std::hex << linker.auxType << "\n";
+    }
 
     if (!mapPath.empty()) linker.writeMap(mapPath);
     if (!debugOutPath.empty()) linker.writeDebugSidecar(debugOutPath);

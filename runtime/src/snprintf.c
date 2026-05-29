@@ -204,9 +204,6 @@ static void emitDouble(double v, int prec, char spec) {
 
 
 // fmt is arg0 (A register); see banner comment for why the order matters.
-// Previously optnone (slot-alias bug under p:16:16; see
-// feedback_snprintf_va_arg_slot_alias.md).  Re-enabled greedy under
-// ptr32 — testing whether the bug recurs.
 static int format(const char *fmt, va_list ap) {
     while (*fmt) {
         char c = *fmt++;

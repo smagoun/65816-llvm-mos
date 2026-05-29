@@ -884,6 +884,14 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
       // real test and a flag-using branch.
       return Opc == W65816::LDAi16imm ||
              Opc == W65816::LDAi8imm  ||
+             // LDAi16imm_bank lowers to `lda $BE` (LDA_DP of the program-
+             // bank byte).  Under GNO/ME the program bank is non-zero, so
+             // this load sets N/Z != the CMP's result.  Between a CMP and a
+             // BEQ/BNE (e.g. the bank half of an i32 `select`/`if(!p)`
+             // pointer pick), it corrupts the test and the wrong half is
+             // selected -- the `%s`-of-stack-string garbling bug.  Plain
+             // LDAi16imm was already listed; its _bank sibling must be too.
+             Opc == W65816::LDAi16imm_bank ||
              Opc == W65816::LDXi16imm ||
              Opc == W65816::LDA_StackRel ||
              Opc == W65816::LDA_StackRelIndY ||

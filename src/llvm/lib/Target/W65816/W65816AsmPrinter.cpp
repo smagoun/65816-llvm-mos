@@ -18,6 +18,7 @@
 #include "TargetInfo/W65816TargetInfo.h"
 #include "llvm/CodeGen/AsmPrinter.h"
 #include "llvm/CodeGen/MachineInstr.h"
+#include "llvm/IR/GlobalValue.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
@@ -311,12 +312,30 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     // first; the Loader's cRELOC `BitShift=16` mechanism doesn't track
     // the placed bank (segPlacedBase appears 16-bit-only in the formula
     // it actually uses).  `lda $BE` is also 2 bytes vs 3 for `lda #imm`
-    // so this is a size win too.  The symbol operand on the pseudo is
-    // ignored — only the SDNode's value-type matters, which is i16
-    // bank|pad.
+    // so this is a size win too.
+    //
+    // EXCEPTION — external-weak symbols: a `&weakfn` whose definition may
+    // be absent at link time must be representable as NULL.  If we emit
+    // `lda $BE` for its bank, the runtime PBR (non-zero when GS/OS loads
+    // the segment in a non-zero bank) makes the pointer always non-null,
+    // so `if (weakfn) weakfn()` is always taken and jumps to the
+    // unresolved (=0) target — a crash.  For an external-weak global the
+    // bank must be a literal 0 instead, so an undefined-weak ref is a
+    // genuine null and a strong link-time def still works (its low16 is
+    // non-zero so the null test passes and the direct call uses the
+    // symbol's own reloc, not this bank byte).  Defined/normal globals
+    // and compiler external symbols (libgcc helpers) keep `lda $BE`.
+    const MachineOperand &Sym = MI->getOperand(1);
+    bool WeakUndef = Sym.isGlobal() &&
+                     Sym.getGlobal()->hasExternalWeakLinkage();
     MCInst Lda;
-    Lda.setOpcode(W65816::LDA_DP);
-    Lda.addOperand(MCOperand::createImm(0xBE));
+    if (WeakUndef) {
+      Lda.setOpcode(W65816::LDA_Imm16);
+      Lda.addOperand(MCOperand::createImm(0));
+    } else {
+      Lda.setOpcode(W65816::LDA_DP);
+      Lda.addOperand(MCOperand::createImm(0xBE));
+    }
     EmitToStreamer(*OutStreamer, Lda);
     return;
   }

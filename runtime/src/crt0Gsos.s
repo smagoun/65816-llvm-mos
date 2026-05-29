@@ -6,9 +6,9 @@
 ;   - No language-card RAM enable (GS/OS configures memory).
 ;   - No stack base reset (GS/OS allocated and set our SP).
 ;   - Honors GS/OS's DBR=our-bank, DP=allocated-page setup.
-;   - On main() return, calls GS/OS QUIT(pcount=2) to chain to a
-;     known next application (default: /SYSTEM/START.ORIG which
-;     test setups must save off the original boot launcher to).
+;   - On main() return, calls GS/OS QUIT(pcount=0) to return control to
+;     the launching program (Finder / shell / boot chain) — the standard
+;     GS/OS application exit.
 ;
 ; Entry from the System Loader (per Apple IIgs Toolbox Reference):
 ;   E=0 (native), M=0 (16-bit accumulator), X=0 (16-bit index)
@@ -33,18 +33,6 @@ __start:
 	; wrong bank without this. PHK + PLB copies PBR into DBR.
 	phk
 	plb
-	; Diagnostic: stash a marker at $00:007F via `sta long` (bank-
-	; explicit, immune to DBR uncertainty) immediately on entry.
-	; Runtime probes use this to detect whether the Loader actually
-	; reached our code or silently rejected the OMF earlier.
-	; The assembler doesn't track SEP/REP state, so the LDA #imm
-	; needs explicit `.byte` form: the standard `lda #$7F` would
-	; assemble as 3 bytes (16-bit imm) and the trailing $00 would
-	; execute as BRK at runtime once M=8.
-	sep #0x20
-	.byte 0xa9, 0x7f                 ; lda #$7F (8-bit imm)
-	.byte 0x8f, 0x7f, 0x00, 0x00     ; sta long $00:007F
-	rep #0x20
 
 	; Set DP=0. The C compiler assumes DP=0 for all `sta dp` and
 	; `[dp],y`-style accesses; GS/OS hands us a Memory-Manager-
@@ -69,44 +57,28 @@ __start:
 	              ; LDAi16imm_bank expansion)
 	rep #0x20
 
-	; --- Diagnostic markers between crt0 phases.  Bank-explicit
-	; `sta long` to $00:007E so they're visible from a host probe
-	; regardless of DBR/PBR.
-	sep #0x20
-	.byte 0xa9, 0x7e               ; lda #$7E
-	.byte 0x8f, 0x7e, 0x00, 0x00   ; sta long $00:007E  (post-DP)
-	rep #0x20
-
-	; BSS zero-init. With DBR=our bank, `stz abs,X` writes to
-	; ourBank:X — correct as long as __bss_start/__bss_end fit in
-	; the segment's bank.
-	rep #0x30
+	; BSS zero-init.  With DBR=our bank, `stz abs,X` writes to
+	; ourBank:X — correct as long as __bss_start/__bss_end fit in the
+	; segment's bank.  M held at 8 across the loop (X stays 16-bit) so
+	; we don't flip SEP/REP per byte.
+	rep #0x30                ; M=16, X=16
+	sep #0x20                ; M=8 for the byte stores; X remains 16-bit
 	ldx #__bss_start
 .Lbss_loop:
 	cpx #__bss_end
 	bcs .Lbss_done
-	sep #0x20
-	stz 0x0000, x
-	rep #0x20
+	stz 0x0000, x            ; 1-byte store (M=8)
 	inx
 	bra .Lbss_loop
 .Lbss_done:
-	sep #0x20
-	.byte 0xa9, 0x7d               ; lda #$7D
-	.byte 0x8f, 0x7d, 0x00, 0x00   ; sta long $00:007D  (post-BSS)
-	rep #0x20
+	rep #0x20                ; restore M=16
 
-	; Walk .init_array (C++ ctors).
-	;
-	; ⚠ KNOWN BROKEN under real GS/OS Loader for non-zero-bank
-	; placement: `jsl __jsl_indir` bakes a bank-0 operand at link
-	; time. When the Loader places us at bank $1f or similar, the
-	; JSL targets bank 0 (= GS/OS code) instead of our actual bank
-	; — so this loop crashes if init_array has any entries. Same
-	; applies to `jsl main` below. Closing the gap requires either
-	; RELOC opcode emission in omfEmit (so the Loader patches the
-	; JSL bank bytes at load time) or runtime self-patching of JSL
-	; opcodes in crt0. Tracked separately.
+	; Walk .init_array (C++ ctors).  The `jsl __jsl_indir` and the
+	; `jsl main` below are relocated by the GS/OS Loader: omfEmit emits
+	; a cRELOC (0xF5) IMM24 site for each intra-segment JSL, so the
+	; Loader patches the full 24-bit operand (bank included) to the
+	; placed address.  Non-zero-bank placement works as long as the OMF
+	; is built with --relocs (demos/build.sh / buildGno.sh do).
 	rep #0x30
 	ldx #__init_array_start
 .Linit_loop:
@@ -127,86 +99,31 @@ __start:
 	bra .Linit_loop
 .Linit_done:
 
-	; Marker: about to JSL main.
-	sep #0x20
-	.byte 0xa9, 0x7c               ; lda #$7C
-	.byte 0x8f, 0x7c, 0x00, 0x00   ; sta long $00:007C  (about to call main)
-	rep #0x20
-
 	; Call main. Standard W65816 C ABI: arg0 in A; we pass none.
 	rep #0x30
 	jsl main
 
-	; ---- QUIT (pcount=2) chain to gChainPath ---------------------
-	; Parm block layout in DP $80..$87:
-	;   $80,$81  pcount = 2
-	;   $82..$85 pathname long ptr  (lo, mid, bank, pad)
-	;   $86,$87  flags = 0
-	;
-	; The path is a GSString (2-byte length + chars). It must live
-	; in bank-0 memory (GS/OS reads parm fields as bank-0). DP is in
-	; bank 0, so we copy the GSString from our segment into DP $A0.
-
+	; ---- QUIT (pcount=0): return to the launching program ----------
+	; The standard GS/OS application exit.  A pcount=0 parm block (just
+	; a zero pcount word) tells QUIT to return control to whoever
+	; launched us (Finder, a shell, the boot chain) with default flags
+	; (non-restartable) — no hardcoded chain path needed.  A program
+	; that wants to chain elsewhere can provide its own _exit/crt0.
 	rep #0x30
-
-	; Copy length byte first to compute total bytes to copy.
-	sep #0x20
-	lda gChainPath           ; low byte of GSString length
-	clc
-	adc #2                   ; +2 for the length word itself
-	tay                      ; Y = bytes to copy (paths < 256 chars)
-	rep #0x20
-
-	ldx #0
-.LcopyPath:
-	sep #0x20
-	lda gChainPath, x        ; DBR-relative read (DBR = our bank)
-	sta 0xa0, x              ; DP write (in bank 0)
-	rep #0x20
-	inx
-	dey
-	bne .LcopyPath
-
-	; Build parm block at DP $80.
-	rep #0x30
-	lda #2
-	sta 0x80                 ; pcount
-
-	tdc
-	clc
-	adc #0xa0
-	sta 0x82                 ; pathname long-ptr low+mid 16
-	lda #0
-	sta 0x84                 ; bank byte (0) + pad byte (0)
-	sta 0x86                 ; flags = 0
-
-	; Push 32-bit parm-block pointer (low half + bank-0).
+	stz 0x80                 ; pcount = 0 (parm block at DP $0080, bank 0)
 	tdc
 	clc
 	adc #0x80
-	pha
-	pea 0
+	pha                      ; parm-block ptr: low 16 (offset)
+	pea 0                    ; parm-block ptr: high 16 (bank 0)
 	ldx #0x2029              ; QUIT class-1 call number
 	jsl 0xe100a8             ; GS/OS dispatcher
 
-	; QUIT only returns on failure. Clean up + BRK.
+	; QUIT only returns on failure.  Clean up the pushed pointer and
+	; spin (don't fall into a BRK, which headless MAME mis-vectors).
 	pla
 	pla
-	.byte 0x00, 0x00
+.Lhang:
+	bra .Lhang
 
 	.size __start, . - __start
-
-
-; gChainPath — GSString chain target for QUIT after main(). Default
-; is "/SYSTEM/START.ORIG" (saved-original boot launcher). Programs
-; that need a different target must rename this symbol; the linker
-; resolves whichever def is present.
-;
-; GSString: 2-byte length word + N chars. Length here = 18
-; ("/SYSTEM/START.ORIG").
-
-	.section .rodata,"a"
-	.globl gChainPath
-gChainPath:
-	.byte 18, 0
-	.ascii "/SYSTEM/START.ORIG"

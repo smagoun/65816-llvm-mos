@@ -51,6 +51,14 @@ typedef struct {
     u16            refNum;
     unsigned long  position;
 } __GsosMarkRecGS;
+typedef struct {
+    u16            pCount;
+    void          *pathname;
+    u16            access;
+    u16            fileType;
+    unsigned long  auxType;
+    u16            storageType;
+} __GsosCreateParm;
 // Weak so programs that never call into the GS/OS file backend don't
 // drag iigsGsos.o into the link.  fopen guards GSOS path on a NULL
 // check (see __gsosAvailable below).
@@ -62,6 +70,7 @@ extern u16 gsosGetEOF (__GsosEOFRecGS    *p) __attribute__((weak));
 extern u16 gsosSetEOF (__GsosEOFRecGS    *p) __attribute__((weak));
 extern u16 gsosSetMark(__GsosMarkRecGS   *p) __attribute__((weak));
 extern u16 gsosGetMark(__GsosMarkRecGS   *p) __attribute__((weak));
+extern u16 gsosCreate (__GsosCreateParm  *p) __attribute__((weak));
 
 static int __gsosAvailable(void) {
     // gsosOpen is the entry point — if iigsGsos.o is linked, all the
@@ -219,8 +228,16 @@ int atoi(const char *s) {
 // glue, or a console emulator) override this with a strong
 // definition.  Marked `weak` so users can replace it.
 __attribute__((weak))
+// Console byte sink.  Default writes the IIgs MAME console hook at $E2.
+// A hosted environment (e.g. GNO/ME) provides a strong __putByte that
+// routes to its console (see runtime/src/libcGno.c).
+extern void __putByte(char c) __attribute__((weak));
+
 int putchar(int c) {
-    *(volatile char *)0xE2 = (char)c;
+    if (__putByte)
+        __putByte((char)c);
+    else
+        *(volatile char *)0xE2 = (char)c;
     return c;
 }
 
@@ -241,7 +258,14 @@ int puts(const char *s) {
 //
 // Callers wanting non-blocking input or Event Manager integration
 // should call ReadCh/GetNextEvent directly via iigs/toolbox.h.
+// Console byte source.  Default polls the IIgs keyboard at $C000.  A
+// hosted environment (GNO/ME) provides a strong __getByte that reads
+// its console (returns -1 on EOF).
+extern int __getByte(void) __attribute__((weak));
+
 int getchar(void) {
+    if (__getByte)
+        return __getByte();
     volatile unsigned char *kbd  = (volatile unsigned char *)0xC000;
     volatile unsigned char *strb = (volatile unsigned char *)0xC010;
     while (((*kbd) & 0x80) == 0) {
@@ -926,6 +950,22 @@ clock_t clock(void) {
 #define FILE_KIND_MEM    3
 #define FILE_KIND_GSOS   4
 
+// Console byte sink for stderr.  A hosted environment (GNO/ME) provides
+// a strong __putByteErr that targets the stderr stream (GNO fd 3); when
+// absent, stderr just shares stdout's sink (the historical behavior).
+extern void __putByteErr(char c) __attribute__((weak));
+
+// Write one byte to the stdout (kind 1) or stderr (kind 2) console
+// stream.  Single dispatch point so every stderr write path routes to
+// the right backend hook without duplicating the test.
+static int putcharStd(int kind, int c) {
+    if (kind == FILE_KIND_STDERR && __putByteErr) {
+        __putByteErr((char)c);
+        return c;
+    }
+    return putchar(c);
+}
+
 typedef struct __sFILE {
     u8           kind;
     u8           writable;
@@ -1006,7 +1046,7 @@ int mfsUnregister(const char *path) {
 int fputc(int c, FILE *stream) {
     if (!stream) return -1;
     if (stream->kind == FILE_KIND_STDOUT || stream->kind == FILE_KIND_STDERR)
-        return putchar(c);
+        return putcharStd(stream->kind, c);
     if (stream->kind == FILE_KIND_MEM) {
         if (!stream->writable) { stream->err = 1; return -1; }
         if (stream->pos >= stream->cap) { stream->err = 1; return -1; }
@@ -1030,7 +1070,7 @@ int fputc(int c, FILE *stream) {
 int fputs(const char *s, FILE *stream) {
     if (!stream || !s) return -1;
     if (stream->kind == FILE_KIND_STDOUT || stream->kind == FILE_KIND_STDERR) {
-        while (*s) { putchar(*s); s++; }
+        while (*s) { putcharStd(stream->kind, *s); s++; }
         return 0;
     }
     if (stream->kind == FILE_KIND_MEM || stream->kind == FILE_KIND_GSOS) {
@@ -1083,8 +1123,21 @@ int fprintf(FILE *stream, const char *fmt, ...) {
 
 int vfprintf(FILE *stream, const char *fmt, va_list ap) {
     if (!stream) return -1;
-    if (stream->kind == FILE_KIND_STDOUT || stream->kind == FILE_KIND_STDERR)
+    if (stream->kind == FILE_KIND_STDOUT)
         return vprintf(fmt, ap);
+    if (stream->kind == FILE_KIND_STDERR) {
+        // Route formatted stderr output to the stderr console hook (GNO
+        // fd 3) rather than vprintf's stdout putchar.  Format into a
+        // stack buffer, then emit byte-by-byte via putcharStd.
+        char tmp[256];
+        int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+        if (n < 0) return -1;
+        size_t outLen = ((size_t)n < sizeof(tmp) - 1)
+                          ? (size_t)n : sizeof(tmp) - 1;
+        for (size_t i = 0; i < outLen; i++)
+            putcharStd(FILE_KIND_STDERR, tmp[i]);
+        return n;
+    }
     if (stream->kind == FILE_KIND_GSOS) {
         // Format into a stack buffer, then push to GS/OS via fwrite.
         // 256 bytes covers most format-string outputs; longer strings
@@ -1269,6 +1322,16 @@ FILE *fopen(const char *path, const char *mode) {
     // → NULL.
     if (!__gsosAvailable()) return (FILE *)0;
     if (__buildGSString(path) < 0) return (FILE *)0;
+    // For write/append modes, Create the file first (GS/OS Open does
+    // not create).  A "duplicate filename" ($47) result is fine — the
+    // file already exists.  Guarded on the weak gsosCreate so bare
+    // builds without it keep the old write-existing-only behavior.
+    if (wantWrite && gsosCreate) {
+        // access $C3 (destroy/rename/write/read), fileType $04 (TXT),
+        // auxType 0, storageType 1 (seedling — GS/OS grows as needed).
+        __GsosCreateParm cp = { 5, &__gsosPathBuf, 0xC3, 0x04, 0, 1 };
+        (void)gsosCreate(&cp);   // ignore result; Open reports real errors
+    }
     // pCount=3 covers refNum + pathname + requestAccess.  GS/OS 6.0.2
     // Open ($2010) requires requestAccess to be non-zero for any actual
     // open; passing only pCount=2 (refNum + pathname) leaves the access
@@ -1372,7 +1435,7 @@ size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
     if (stream->kind == FILE_KIND_STDOUT || stream->kind == FILE_KIND_STDERR) {
         size_t items = 0;
         while (items < nmemb) {
-            for (size_t b = 0; b < size; b++) putchar(*in++);
+            for (size_t b = 0; b < size; b++) putcharStd(stream->kind, *in++);
             items++;
         }
         return items;
