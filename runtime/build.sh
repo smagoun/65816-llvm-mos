@@ -57,6 +57,8 @@ cc  "$SRC/softFloat.c"
 cc  "$SRC/libcxxabi.c"
 cc  "$SRC/libcxxabiSjlj.c"
 cc  "$SRC/desktop.c"
+cc  "$SRC/sound.c"
+cc  "$SRC/eventLoop.c"
 asm "$SRC/iigsGsos.s"
 asm "$SRC/iigsToolbox.s"
 # softDouble.c builds at -O2.  dpack is noinline to dodge a backend

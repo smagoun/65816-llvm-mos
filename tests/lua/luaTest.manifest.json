@@ -7,7 +7,7 @@
       "num": 1,
       "name": "SEG1",
       "base": "0x001000",
-      "size": 42899,
+      "size": 42092,
       "image": "luaTest.bin",
       "entry_offset": "0x0000"
     },
@@ -15,7 +15,7 @@
       "num": 2,
       "name": "SEG2",
       "base": "0x040000",
-      "size": 44197,
+      "size": 45028,
       "image": "luaTest.seg2.bin",
       "entry_offset": "0x0000"
     },
@@ -23,16 +23,8 @@
       "num": 3,
       "name": "SEG3",
       "base": "0x050000",
-      "size": 44706,
+      "size": 36298,
       "image": "luaTest.seg3.bin",
-      "entry_offset": "0x0000"
-    },
-    {
-      "num": 4,
-      "name": "SEG4",
-      "base": "0x060000",
-      "size": 31415,
-      "image": "luaTest.seg4.bin",
       "entry_offset": "0x0000"
     }
   ]

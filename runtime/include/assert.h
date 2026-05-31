@@ -1,6 +1,10 @@
 #ifndef _ASSERT_H
 #define _ASSERT_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 void __assert_fail(const char *expr, const char *file, unsigned int line,
                    const char *func) __attribute__((noreturn));
 
@@ -15,6 +19,10 @@ void __assert_fail(const char *expr, const char *file, unsigned int line,
 // The macro spelling allows portable code that uses `static_assert(...)`.
 #ifndef __cplusplus
 # define static_assert _Static_assert
+#endif
+
+#ifdef __cplusplus
+}
 #endif
 
 #endif

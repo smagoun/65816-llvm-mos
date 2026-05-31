@@ -45,6 +45,15 @@ public:
     IntPtrType = SignedLong;
     PtrDiffType = SignedLong;
     SigAtomicType = SignedLong;
+    // Per [basic.fundamental]: char32_t has the same size/signedness as
+    // uint_least32_t — i.e. 32 bits on every conforming implementation.
+    // Without this override the default `Char32Type = UnsignedInt`
+    // picks up our 16-bit int, leaving char32_t too small (ETL hits
+    // this in integral_limits<char32_t>::max).  Char16Type's
+    // UnsignedShort default is already 16-bit (correct).  WCharType
+    // stays at SignedInt (= 16) to match stddef.h's
+    // `typedef int wchar_t`.
+    Char32Type = UnsignedLong;
     resetDataLayout("e-m:e-p:32:16-i16:16-i32:16-i64:16-f32:16-f64:16-a:8-n8:16-S8");
   }
 

@@ -2027,22 +2027,23 @@ W65816TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
 
   // Indirect calls (function pointers): redirect through the runtime
   // trampoline `__jsl_indir`.  The 65816 has no JSL-indirect; instead,
-  // we store the dynamic target to a global (`__indirTarget`), then
-  // JSL the trampoline, which immediately does `JMP (__indirTarget)`.
-  // The target's RTL pops the original JSL's return frame and returns
-  // straight back to the caller — no double-RTL or extra frame.
-  // Caveat: single-bank only (JMP indirect is bank-local).
+  // we store the dynamic target to a fixed bank-0 slot ($00:00B8 — see
+  // libgcc.s for why) and JSL the trampoline, which does
+  // `JMP ($00B8)`.  JMP (abs) reads its vector from bank 0 unconditionally,
+  // so anchoring the slot in bank 0 makes the dispatch work under GS/OS
+  // Loader / GNO non-bank-0 placement (where the program's BSS would
+  // otherwise live in PBR — the JMP couldn't reach it).  Single-bank
+  // assumption remains on the *target's* code (JMP indirect keeps PBR).
   bool IsIndirect = !isa<GlobalAddressSDNode>(Callee) &&
                     !isa<ExternalSymbolSDNode>(Callee);
   if (IsIndirect) {
-    // Store the dynamic target to __indirTarget *before* any other
-    // setup, since pushing args clobbers A.  STAabs takes an
-    // ExternalSymbol-wrapped address operand.
-    SDValue TargetSym = DAG.getTargetExternalSymbol("__indirTarget",
-                                                    MVT::i16);
-    SDValue WrappedSym = DAG.getNode(W65816ISD::Wrapper, DL, MVT::i16,
-                                     TargetSym);
-    Chain = DAG.getStore(Chain, DL, Callee, WrappedSym,
+    // Emit a constant-address store: tblgen pattern (store Acc16,
+    // (iPTR imm:$addr)) -> STA_Long $0000B8 (4-byte abs-long, bank
+    // explicit, ignores DBR).
+    SDValue ConstAddr =
+        DAG.getConstant(0xB8, DL,
+                        getPointerTy(DAG.getDataLayout()));
+    Chain = DAG.getStore(Chain, DL, Callee, ConstAddr,
                          MachinePointerInfo());
     // Replace the callee with __jsl_indir for the actual JSL.
     Callee = DAG.getExternalSymbol("__jsl_indir", MVT::i16);

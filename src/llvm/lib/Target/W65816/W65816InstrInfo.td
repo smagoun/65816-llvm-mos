@@ -1415,8 +1415,8 @@ def PEI_DP : InstDP<0xD4, "pei">;
 // reaches for the _Imm16 form.  Codegen can still select _Imm8
 // explicitly once we have 8-bit patterns.
 let hasSideEffects = 0, mayLoad = 0, mayStore = 0, isReMaterializable = 1, isAsCheapAsAMove = 1 in {
-def LDA_Imm8  : InstImm8<0xA9, "lda">  { let MHigh = 1; let DecoderNamespace = "W65816MHigh"; let isCodeGenOnly = 1; let Defs = [A]; }
-def LDA_Imm16 : InstImm16<0xA9, "lda"> { let MLow  = 1;                                                              let Defs = [A]; }
+def LDA_Imm8  : InstImm8<0xA9, "lda">  { let MHigh = 1; let DecoderNamespace = "W65816MHigh"; let Predicates = [HasMHigh]; let Defs = [A]; }
+def LDA_Imm16 : InstImm16<0xA9, "lda"> { let MLow  = 1; let Predicates = [HasMLow];                                                              let Defs = [A]; }
 }
 // Same opcode/encoding as LDA_Imm16, but the operand emits a fixup_bank16
 // so the linker / OMF Loader fills in (bankByte, 0) of the symbol.
@@ -1458,8 +1458,8 @@ def STA_LongX  : InstAbsLongX<0x9F, "sta">;
 
 //---------------------------------------------------------------- LDX (load X)
 let hasSideEffects = 0, mayLoad = 0, mayStore = 0, isReMaterializable = 1, isAsCheapAsAMove = 1 in {
-def LDX_Imm8  : InstImm8<0xA2, "ldx">  { let XHigh = 1; let DecoderNamespace = "W65816XHigh"; let isCodeGenOnly = 1; let Defs = [X]; }
-def LDX_Imm16 : InstImm16<0xA2, "ldx"> { let XLow  = 1;                                                              let Defs = [X]; }
+def LDX_Imm8  : InstImm8<0xA2, "ldx">  { let XHigh = 1; let DecoderNamespace = "W65816XHigh"; let Predicates = [HasXHigh]; let Defs = [X]; }
+def LDX_Imm16 : InstImm16<0xA2, "ldx"> { let XLow  = 1; let Predicates = [HasXLow];                                                              let Defs = [X]; }
 }
 def LDX_DP    : InstDP<0xA6, "ldx">;
 def LDX_Abs   : InstAbs<0xAE, "ldx">;
@@ -1473,8 +1473,8 @@ def STX_DPY : InstDPY<0x96, "stx">;
 
 //---------------------------------------------------------------- LDY (load Y)
 let hasSideEffects = 0, mayLoad = 0, mayStore = 0, isReMaterializable = 1, isAsCheapAsAMove = 1 in {
-def LDY_Imm8  : InstImm8<0xA0, "ldy">  { let XHigh = 1; let DecoderNamespace = "W65816XHigh"; let isCodeGenOnly = 1; let Defs = [Y]; }
-def LDY_Imm16 : InstImm16<0xA0, "ldy"> { let XLow  = 1;                                                              let Defs = [Y]; }
+def LDY_Imm8  : InstImm8<0xA0, "ldy">  { let XHigh = 1; let DecoderNamespace = "W65816XHigh"; let Predicates = [HasXHigh]; let Defs = [Y]; }
+def LDY_Imm16 : InstImm16<0xA0, "ldy"> { let XLow  = 1; let Predicates = [HasXLow];                                                              let Defs = [Y]; }
 }
 def LDY_DP    : InstDP<0xA4, "ldy">;
 def LDY_Abs   : InstAbs<0xAC, "ldy">;
@@ -1495,8 +1495,8 @@ def STZ_DPX  : InstDPX<0x74, "stz">;
 def STZ_AbsX : InstAbsX<0x9E, "stz">;
 
 //------------------------------------------------------------------------- ADC
-def ADC_Imm8  : InstImm8<0x69, "adc">  { let MHigh = 1; let DecoderNamespace = "W65816MHigh"; let isCodeGenOnly = 1; }
-def ADC_Imm16 : InstImm16<0x69, "adc"> { let MLow  = 1; }
+def ADC_Imm8  : InstImm8<0x69, "adc">  { let MHigh = 1; let DecoderNamespace = "W65816MHigh"; let Predicates = [HasMHigh]; }
+def ADC_Imm16 : InstImm16<0x69, "adc"> { let MLow  = 1; let Predicates = [HasMLow]; }
 def ADC_DP    : InstDP<0x65, "adc">;
 def ADC_Abs   : InstAbs<0x6D, "adc">;
 def ADC_DPX   : InstDPX<0x75, "adc">;
@@ -1511,8 +1511,8 @@ def ADC_DPIndLong   : InstDPIndLong<0x67, "adc">;
 def ADC_DPIndLongY  : InstDPIndLongY<0x77, "adc">;
 
 //------------------------------------------------------------------------- SBC
-def SBC_Imm8  : InstImm8<0xE9, "sbc">  { let MHigh = 1; let DecoderNamespace = "W65816MHigh"; let isCodeGenOnly = 1; }
-def SBC_Imm16 : InstImm16<0xE9, "sbc"> { let MLow  = 1; }
+def SBC_Imm8  : InstImm8<0xE9, "sbc">  { let MHigh = 1; let DecoderNamespace = "W65816MHigh"; let Predicates = [HasMHigh]; }
+def SBC_Imm16 : InstImm16<0xE9, "sbc"> { let MLow  = 1; let Predicates = [HasMLow]; }
 def SBC_DP    : InstDP<0xE5, "sbc">;
 def SBC_Abs   : InstAbs<0xED, "sbc">;
 def SBC_DPX   : InstDPX<0xF5, "sbc">;
@@ -1527,8 +1527,8 @@ def SBC_DPIndLong   : InstDPIndLong<0xE7, "sbc">;
 def SBC_DPIndLongY  : InstDPIndLongY<0xF7, "sbc">;
 
 //------------------------------------------------------------------------- CMP
-def CMP_Imm8  : InstImm8<0xC9, "cmp">  { let MHigh = 1; let mayLoad=0; let mayStore=0; let DecoderNamespace = "W65816MHigh"; let isCodeGenOnly = 1; }
-def CMP_Imm16 : InstImm16<0xC9, "cmp"> { let MLow  = 1; let mayLoad=0; let mayStore=0; }
+def CMP_Imm8  : InstImm8<0xC9, "cmp">  { let MHigh = 1; let mayLoad=0; let mayStore=0; let DecoderNamespace = "W65816MHigh"; let Predicates = [HasMHigh]; }
+def CMP_Imm16 : InstImm16<0xC9, "cmp"> { let MLow  = 1; let Predicates = [HasMLow]; let mayLoad=0; let mayStore=0; }
 def CMP_DP    : InstDP<0xC5, "cmp">    { let mayStore = 0; }
 def CMP_Abs   : InstAbs<0xCD, "cmp">   { let mayStore = 0; }
 def CMP_DPX   : InstDPX<0xD5, "cmp">   { let mayStore = 0; }
@@ -1543,18 +1543,18 @@ def CMP_DPIndLong  : InstDPIndLong<0xC7, "cmp">  { let mayStore = 0; }
 def CMP_DPIndLongY : InstDPIndLongY<0xD7, "cmp"> { let mayStore = 0; }
 
 //---------------------------------------------------------------- CPX/CPY
-def CPX_Imm8  : InstImm8<0xE0, "cpx">  { let XHigh = 1; let mayLoad=0; let mayStore=0; let DecoderNamespace = "W65816XHigh"; let isCodeGenOnly = 1; }
-def CPX_Imm16 : InstImm16<0xE0, "cpx"> { let XLow  = 1; let mayLoad=0; let mayStore=0; }
+def CPX_Imm8  : InstImm8<0xE0, "cpx">  { let XHigh = 1; let mayLoad=0; let mayStore=0; let DecoderNamespace = "W65816XHigh"; let Predicates = [HasXHigh]; }
+def CPX_Imm16 : InstImm16<0xE0, "cpx"> { let XLow  = 1; let Predicates = [HasXLow]; let mayLoad=0; let mayStore=0; }
 def CPX_DP    : InstDP<0xE4, "cpx">    { let mayStore = 0; }
 def CPX_Abs   : InstAbs<0xEC, "cpx">   { let mayStore = 0; }
-def CPY_Imm8  : InstImm8<0xC0, "cpy">  { let XHigh = 1; let mayLoad=0; let mayStore=0; let DecoderNamespace = "W65816XHigh"; let isCodeGenOnly = 1; }
-def CPY_Imm16 : InstImm16<0xC0, "cpy"> { let XLow  = 1; let mayLoad=0; let mayStore=0; }
+def CPY_Imm8  : InstImm8<0xC0, "cpy">  { let XHigh = 1; let mayLoad=0; let mayStore=0; let DecoderNamespace = "W65816XHigh"; let Predicates = [HasXHigh]; }
+def CPY_Imm16 : InstImm16<0xC0, "cpy"> { let XLow  = 1; let Predicates = [HasXLow]; let mayLoad=0; let mayStore=0; }
 def CPY_DP    : InstDP<0xC4, "cpy">    { let mayStore = 0; }
 def CPY_Abs   : InstAbs<0xCC, "cpy">   { let mayStore = 0; }
 
 //---------------------------------------------------------------- AND/ORA/EOR
-def AND_Imm8  : InstImm8<0x29, "and">  { let MHigh = 1; let mayLoad=0; let mayStore=0; let DecoderNamespace = "W65816MHigh"; let isCodeGenOnly = 1; }
-def AND_Imm16 : InstImm16<0x29, "and"> { let MLow  = 1; let mayLoad=0; let mayStore=0; }
+def AND_Imm8  : InstImm8<0x29, "and">  { let MHigh = 1; let mayLoad=0; let mayStore=0; let DecoderNamespace = "W65816MHigh"; let Predicates = [HasMHigh]; }
+def AND_Imm16 : InstImm16<0x29, "and"> { let MLow  = 1; let Predicates = [HasMLow]; let mayLoad=0; let mayStore=0; }
 def AND_DP    : InstDP<0x25, "and">    { let mayStore = 0; }
 def AND_Abs   : InstAbs<0x2D, "and">   { let mayStore = 0; }
 def AND_DPX   : InstDPX<0x35, "and">   { let mayStore = 0; }
@@ -1568,8 +1568,8 @@ def AND_DPIndX     : InstDPIndX<0x21, "and">     { let mayStore = 0; }
 def AND_DPIndLong  : InstDPIndLong<0x27, "and">  { let mayStore = 0; }
 def AND_DPIndLongY : InstDPIndLongY<0x37, "and"> { let mayStore = 0; }
 
-def ORA_Imm8  : InstImm8<0x09, "ora">  { let MHigh = 1; let mayLoad=0; let mayStore=0; let DecoderNamespace = "W65816MHigh"; let isCodeGenOnly = 1; }
-def ORA_Imm16 : InstImm16<0x09, "ora"> { let MLow  = 1; let mayLoad=0; let mayStore=0; }
+def ORA_Imm8  : InstImm8<0x09, "ora">  { let MHigh = 1; let mayLoad=0; let mayStore=0; let DecoderNamespace = "W65816MHigh"; let Predicates = [HasMHigh]; }
+def ORA_Imm16 : InstImm16<0x09, "ora"> { let MLow  = 1; let Predicates = [HasMLow]; let mayLoad=0; let mayStore=0; }
 def ORA_DP    : InstDP<0x05, "ora">    { let mayStore = 0; }
 def ORA_Abs   : InstAbs<0x0D, "ora">   { let mayStore = 0; }
 def ORA_DPX   : InstDPX<0x15, "ora">   { let mayStore = 0; }
@@ -1583,8 +1583,8 @@ def ORA_DPIndX     : InstDPIndX<0x01, "ora">     { let mayStore = 0; }
 def ORA_DPIndLong  : InstDPIndLong<0x07, "ora">  { let mayStore = 0; }
 def ORA_DPIndLongY : InstDPIndLongY<0x17, "ora"> { let mayStore = 0; }
 
-def EOR_Imm8  : InstImm8<0x49, "eor">  { let MHigh = 1; let mayLoad=0; let mayStore=0; let DecoderNamespace = "W65816MHigh"; let isCodeGenOnly = 1; }
-def EOR_Imm16 : InstImm16<0x49, "eor"> { let MLow  = 1; let mayLoad=0; let mayStore=0; }
+def EOR_Imm8  : InstImm8<0x49, "eor">  { let MHigh = 1; let mayLoad=0; let mayStore=0; let DecoderNamespace = "W65816MHigh"; let Predicates = [HasMHigh]; }
+def EOR_Imm16 : InstImm16<0x49, "eor"> { let MLow  = 1; let Predicates = [HasMLow]; let mayLoad=0; let mayStore=0; }
 def EOR_DP    : InstDP<0x45, "eor">    { let mayStore = 0; }
 def EOR_Abs   : InstAbs<0x4D, "eor">   { let mayStore = 0; }
 def EOR_DPX   : InstDPX<0x55, "eor">   { let mayStore = 0; }
@@ -1598,8 +1598,8 @@ def EOR_DPIndX     : InstDPIndX<0x41, "eor">     { let mayStore = 0; }
 def EOR_DPIndLong  : InstDPIndLong<0x47, "eor">  { let mayStore = 0; }
 def EOR_DPIndLongY : InstDPIndLongY<0x57, "eor"> { let mayStore = 0; }
 
-def BIT_Imm8  : InstImm8<0x89, "bit">  { let MHigh = 1; let mayLoad=0; let mayStore=0; let DecoderNamespace = "W65816MHigh"; let isCodeGenOnly = 1; }
-def BIT_Imm16 : InstImm16<0x89, "bit"> { let MLow  = 1; let mayLoad=0; let mayStore=0; }
+def BIT_Imm8  : InstImm8<0x89, "bit">  { let MHigh = 1; let mayLoad=0; let mayStore=0; let DecoderNamespace = "W65816MHigh"; let Predicates = [HasMHigh]; }
+def BIT_Imm16 : InstImm16<0x89, "bit"> { let MLow  = 1; let Predicates = [HasMLow]; let mayLoad=0; let mayStore=0; }
 def BIT_DP    : InstDP<0x24, "bit">    { let mayStore = 0; }
 def BIT_Abs   : InstAbs<0x2C, "bit">   { let mayStore = 0; }
 def BIT_DPX   : InstDPX<0x34, "bit">   { let mayStore = 0; }

@@ -1,6 +1,10 @@
 #ifndef _STDLIB_H
 #define _STDLIB_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef unsigned long size_t;
 
 #ifndef NULL
@@ -69,5 +73,9 @@ int    system(const char *cmd);
 #define RAND_MAX 0x7FFF
 int    rand(void);
 void   srand(unsigned int seed);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

@@ -308,11 +308,25 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     // and $00:00BF = 0 (pad), so `lda $BE` in 16-bit M reads the 16-bit
     // value $00PBR — exactly the bank|pad word we want.
     //
-    // Why not a fixup_bank16 reloc that the OMF Loader patches?  Tried
-    // first; the Loader's cRELOC `BitShift=16` mechanism doesn't track
-    // the placed bank (segPlacedBase appears 16-bit-only in the formula
-    // it actually uses).  `lda $BE` is also 2 bytes vs 3 for `lda #imm`
-    // so this is a size win too.
+    // Why not a fixup_bank16 reloc the OMF Loader patches?  The whole
+    // BANK16 pipeline IS wired (LDA_Imm16_Bank pseudo -> fixup_bank16 ->
+    // R_W65816_BANK16 -> link816 BANK16 reloc -> cRELOC ByteCnt=2
+    // BitShift=16) and currently dormant.  Empirically retested 2026-05-29
+    // against real GS/OS 6.0.4 via scripts/runViaFinder.sh + a one-shot
+    // demos/bankProbe.c (writes (uint32_t)&probe >> 16 to $70 and the
+    // crt0-stashed $BE to $72):
+    //
+    //   control build (lda $BE):   $70 = 0x08, $72 = 0x08   -- placed bank
+    //   patched build (BANK16):    $70 = 0x00, $72 = 0x08   -- LOADER BUG
+    //
+    // The Loader's BitShift=16 formula truncates `segPlacedBase` to 16
+    // bits before adding offsetRef and shifting, so the result is always
+    // 0 for our segment sizes.  The sibling IMM24 path (ByteCnt=3,
+    // BitShift=0, e.g. `jsl main`) delivers the placed 24-bit address
+    // correctly, so this is specifically a >>16 truncation in the bank
+    // extraction.  OMF RELOC (0xE2) uses the identical formula and is
+    // no help; INTERSEG is for cross-segment refs.  Reading PBR at
+    // runtime via $BE is the only working mechanism on real hardware.
     //
     // EXCEPTION — external-weak symbols: a `&weakfn` whose definition may
     // be absent at link time must be representable as NULL.  If we emit
@@ -497,34 +511,69 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     return;
   }
   case W65816::LDAabs: {
-    // Same bank-byte detection as STAabs above.  `*(uint16 *)0xE19E00UL`
-    // needs LDA_Long; `*(uint16 *)0x5000` stays DBR-relative.
+    // Pick addressing form by address range:
+    //   $00..$FF      -> LDA_DP   (DP-relative; DP=0 in our runtime
+    //                              makes this bank-0 fixed regardless
+    //                              of DBR — correct for const literals
+    //                              like *(uint16*)0x70).
+    //   $100..$FFFF   -> LDA_Abs  (DBR-relative).
+    //   non-zero bank -> LDA_Long (4-byte, bank-explicit).
+    // The DP pickup is what makes the bank-0-anchored __indirTarget
+    // slot at $00:00B8 (see runtime/src/libgcc.s) addressable correctly
+    // from codegen-emitted indirect-call sequences when DBR != 0 (crt0
+    // sets DBR=PBR for the small-data model; under non-bank-0 OMF
+    // placement that's not 0).
     const MachineOperand &AddrOp = MI->getOperand(1);
-    bool UseLong = false;
-    if (AddrOp.isImm() && (AddrOp.getImm() & 0xFF0000) != 0)
-      UseLong = true;
+    if (AddrOp.isImm()) {
+      uint64_t A = AddrOp.getImm();
+      if ((A & ~0xFFULL) == 0) {
+        MCInst Lda;
+        Lda.setOpcode(W65816::LDA_DP);
+        Lda.addOperand(MCOperand::createImm(A));
+        EmitToStreamer(*OutStreamer, Lda);
+        return;
+      }
+      if ((A & 0xFF0000) != 0) {
+        MCInst Lda;
+        Lda.setOpcode(W65816::LDA_Long);
+        Lda.addOperand(lowerOperand(AddrOp, MCInstLowering));
+        EmitToStreamer(*OutStreamer, Lda);
+        return;
+      }
+    }
     MCInst Lda;
-    Lda.setOpcode(UseLong ? W65816::LDA_Long : W65816::LDA_Abs);
+    Lda.setOpcode(W65816::LDA_Abs);
     Lda.addOperand(lowerOperand(AddrOp, MCInstLowering));
     EmitToStreamer(*OutStreamer, Lda);
     return;
   }
   case W65816::STAabs: {
-    // STAabs is (outs), (ins Acc16:$src, addr:$addr).  The MC STA_Abs
-    // takes only $addr; $src lives in the implicit A.
-    //
-    // If the address is an immediate with a non-zero bank byte (e.g.
-    // `*(uint16 *)0xE19E00UL = v` for an SHR palette write), emit
-    // STA_Long (4-byte, bank-explicit) instead of STA_Abs (3-byte,
-    // DBR-relative).  Without this the bank byte gets dropped and
-    // the store lands in whatever bank DBR happens to be — wrong for
-    // any IIgs hardware region outside bank 0.
+    // Symmetric with LDAabs above — same address-range dispatch.  The
+    // DP-form pickup is what makes `sta __indirTarget` from
+    // LowerCall's indirect-call sequence write to the bank-0-anchored
+    // slot at $00:00B8 (since DP=0) regardless of where the program
+    // was placed.  Bare-metal / GS/OS / GNO all converge on the same
+    // bytes for the dispatch.
     const MachineOperand &AddrOp = MI->getOperand(1);
-    bool UseLong = false;
-    if (AddrOp.isImm() && (AddrOp.getImm() & 0xFF0000) != 0)
-      UseLong = true;
+    if (AddrOp.isImm()) {
+      uint64_t A = AddrOp.getImm();
+      if ((A & ~0xFFULL) == 0) {
+        MCInst Sta;
+        Sta.setOpcode(W65816::STA_DP);
+        Sta.addOperand(MCOperand::createImm(A));
+        EmitToStreamer(*OutStreamer, Sta);
+        return;
+      }
+      if ((A & 0xFF0000) != 0) {
+        MCInst Sta;
+        Sta.setOpcode(W65816::STA_Long);
+        Sta.addOperand(lowerOperand(AddrOp, MCInstLowering));
+        EmitToStreamer(*OutStreamer, Sta);
+        return;
+      }
+    }
     MCInst Sta;
-    Sta.setOpcode(UseLong ? W65816::STA_Long : W65816::STA_Abs);
+    Sta.setOpcode(W65816::STA_Abs);
     Sta.addOperand(lowerOperand(AddrOp, MCInstLowering));
     EmitToStreamer(*OutStreamer, Sta);
     return;

@@ -1064,8 +1064,11 @@ EOF
 
     # Indirect calls (function pointers).  Lowered via the runtime
     # trampoline at runtime/src/libgcc.s::__jsl_indir, which does
-    # JMP (__indirTarget) — caller stores target to __indirTarget then
-    # JSL __jsl_indir.  Pre-fix, LowerCall reported a fatal error.
+    # JMP ($00B8) — caller stores target to the bank-0-anchored DP slot
+    # $B8 (the new home of __indirTarget; pre-fix it was in BSS but
+    # JMP (abs) reads bank 0 unconditionally, so the BSS form crashed
+    # under non-bank-0 placement).  Pre-fix, LowerCall reported a fatal
+    # error; we still check the trampoline-JSL site name.
     log "check: clang compiles an indirect call (via __jsl_indir trampoline)"
     cIndFile="$(mktemp --suffix=.c)"
     sIndFile="$(mktemp --suffix=.s)"
@@ -1077,12 +1080,83 @@ EOF
     if ! "$CLANG" --target=w65816 -O2 -S "$cIndFile" -o "$sIndFile" 2>&1 >/dev/null; then
         die "indirect call failed to compile"
     fi
-    if ! grep -q '__indirTarget' "$sIndFile"; then
-        die "indirect call missing __indirTarget store"
+    if ! grep -qE 'sta[[:space:]]+(0x)?[bB]8\b' "$sIndFile"; then
+        die "indirect call missing store to DP $B8 (__indirTarget slot)"
     fi
     if ! grep -q '__jsl_indir' "$sIndFile"; then
         die "indirect call missing JSL to __jsl_indir trampoline"
     fi
+
+    # pc2line.py end-to-end: compile a 3-function program with -g,
+    # produce the link816 DWARF sidecar + map, then verify pc2line
+    # resolves each function's entry PC to the expected source line.
+    # Self-contained .o setup — the crt0 + libc objects defined later
+    # in the script aren't visible yet.
+    log "check: pc2line.py resolves PC to source line via DWARF sidecar"
+    cDbgFile="$(mktemp --suffix=.c)"
+    oDbgFile="$(mktemp --suffix=.o)"
+    oDbgCrt0="$(mktemp --suffix=.o)"
+    binDbgFile="$(mktemp --suffix=.bin)"
+    mapDbgFile="$(mktemp --suffix=.map)"
+    dwarfDbgFile="$(mktemp --suffix=.dwarf)"
+    cat > "$cDbgFile" <<'EOF'
+int add(int a, int b) {
+    int c = a + b;
+    return c;
+}
+int main(void) {
+    return add(3, 4);
+}
+EOF
+    "$CLANG" --target=w65816 -O0 -g -ffunction-sections \
+        -c "$cDbgFile" -o "$oDbgFile" 2>/dev/null
+    "$PROJECT_ROOT/tools/llvm-mos-build/bin/llvm-mc" -arch=w65816 \
+        -filetype=obj "$PROJECT_ROOT/runtime/src/crt0.s" -o "$oDbgCrt0" 2>/dev/null
+    oDbgLibgcc="$(mktemp --suffix=.o)"
+    "$PROJECT_ROOT/tools/llvm-mos-build/bin/llvm-mc" -arch=w65816 \
+        -filetype=obj "$PROJECT_ROOT/runtime/src/libgcc.s" -o "$oDbgLibgcc" 2>/dev/null
+    "$PROJECT_ROOT/tools/link816" -o "$binDbgFile" --text-base 0x1000 \
+        --map "$mapDbgFile" --debug-out "$dwarfDbgFile" \
+        "$oDbgCrt0" "$oDbgFile" "$oDbgLibgcc" \
+        >/dev/null 2>&1 || true
+    ADD_PC=$(awk '$2 == "add" { print $1; exit }' "$mapDbgFile")
+    if [ -z "$ADD_PC" ]; then
+        die "pc2line: linker didn't emit 'add' symbol in map"
+    fi
+    RESULT=$(python3 "$PROJECT_ROOT/scripts/pc2line.py" \
+                --sidecar "$dwarfDbgFile" --map "$mapDbgFile" "$ADD_PC" 2>&1)
+    if ! echo "$RESULT" | grep -qE 'LINE=[12]\b'; then
+        echo "pc2line output: $RESULT" >&2
+        die "pc2line didn't resolve 'add' entry to line 1 or 2"
+    fi
+    rm -f "$cDbgFile" "$oDbgFile" "$oDbgCrt0" "$oDbgLibgcc" "$binDbgFile" "$mapDbgFile" "$dwarfDbgFile"
+
+    # iigs/sound.h + iigs/eventLoop.h headers compile cleanly through
+    # clang with the runtime include path.  Catches missing extern "C"
+    # wraps, broken struct layouts, or unresolved tool-call stubs.
+    log "check: iigs/sound.h + iigs/eventLoop.h headers compile"
+    cHelpersFile="$(mktemp --suffix=.c)"
+    oHelpersFile="$(mktemp --suffix=.o)"
+    cat > "$cHelpersFile" <<'EOF'
+#include <iigs/sound.h>
+#include <iigs/eventLoop.h>
+static void onClose(unsigned long w) { (void)w; iigsEventLoopQuit(); }
+int main(void) {
+    iigsBeep();
+    iigsSoundStop(0xFF);
+    iigsPlayDocSample(0, 1, 0x80, 128, 0);
+    IigsEventCallbacksT cb = {0};
+    cb.onClose = onClose;
+    iigsEventLoop(&cb);
+    return 0;
+}
+EOF
+    if ! "$CLANG" --target=w65816 -O2 -ffunction-sections \
+            -I"$PROJECT_ROOT/runtime/include" -c \
+            "$cHelpersFile" -o "$oHelpersFile" 2>&1 >/dev/null; then
+        die "iigs/sound.h or iigs/eventLoop.h failed to compile"
+    fi
+    rm -f "$cHelpersFile" "$oHelpersFile"
 
     # SEP/REP toggle coalescing (W65816SepRepCleanup, addPreEmitPass).
     # Each STA8fi expands to `SEP #$20 ; STA d,S ; REP #$20`.  When two
@@ -1617,7 +1691,7 @@ EOF
         "$PROJECT_ROOT/tools/llvm-mos-build/bin/llvm-mc" -arch=w65816 \
             -filetype=obj "$PROJECT_ROOT/runtime/src/crt0.s" -o "$oCrt0F"
         "$PROJECT_ROOT/tools/link816" -o "$binFactFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oFactFile" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oFactFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
                   "$binFactFile" 0x025000 0078 >/dev/null 2>&1; then
@@ -1652,7 +1726,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cFibFile2" -o "$oFibFile2"
         "$PROJECT_ROOT/tools/link816" -o "$binFibFile2" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oFibFile2" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oFibFile2" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
                   "$binFibFile2" 0x025000 0037 >/dev/null 2>&1; then
@@ -1683,7 +1757,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cFibFile3" -o "$oFibFile3"
         "$PROJECT_ROOT/tools/link816" -o "$binFibFile3" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oFibFile3" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oFibFile3" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
                   "$binFibFile3" 0x025000 000d >/dev/null 2>&1; then
@@ -1716,7 +1790,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cArrFile" -o "$oArrFile"
         "$PROJECT_ROOT/tools/link816" -o "$binArrFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oArrFile" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oArrFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
                   "$binArrFile" 0x025000 018c >/dev/null 2>&1; then
@@ -1745,7 +1819,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cPtrFile" -o "$oPtrFile"
         "$PROJECT_ROOT/tools/link816" -o "$binPtrFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oPtrFile" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oPtrFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
                   "$binPtrFile" 0x025000 beef >/dev/null 2>&1; then
@@ -1773,7 +1847,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cI32File" -o "$oI32File"
         "$PROJECT_ROOT/tools/link816" -o "$binI32File" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oI32File" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oI32File" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
                   "$binI32File" --check 0x025000=4567 0x025002=0123 >/dev/null 2>&1; then
@@ -1807,7 +1881,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cVaFile" -o "$oVaFile"
         "$PROJECT_ROOT/tools/link816" -o "$binVaFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oVaFile" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oVaFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
                   "$binVaFile" 0x025000 003c >/dev/null 2>&1; then
@@ -1837,7 +1911,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cNyFile" -o "$oNyFile"
         "$PROJECT_ROOT/tools/link816" -o "$binNyFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oNyFile" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oNyFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
                   "$binNyFile" 0x025000 0016 >/dev/null 2>&1; then
@@ -1877,7 +1951,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cP2File" -o "$oP2File"
         "$PROJECT_ROOT/tools/link816" -o "$binP2File" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oP2File" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oP2File" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
                   "$binP2File" 0x025000 000d >/dev/null 2>&1; then
@@ -1919,7 +1993,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cBsFile" -o "$oBsFile"
         "$PROJECT_ROOT/tools/link816" -o "$binBsFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oBsFile" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oBsFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
                   "$binBsFile" --check 0x025000=0001 0x025002=0002 \
@@ -1948,7 +2022,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections \
             -I"$PROJECT_ROOT/runtime/include" -c "$cPfFile" -o "$oPfFile"
         "$PROJECT_ROOT/tools/link816" -o "$binPfFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oPfFile" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oPfFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
                   "$binPfFile" 0x025000 0005 >/dev/null 2>&1; then
@@ -1981,7 +2055,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cFnFile" -o "$oFnFile"
         "$PROJECT_ROOT/tools/link816" -o "$binFnFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oFnFile" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oFnFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
                   "$binFnFile" 0x025000 0078 >/dev/null 2>&1; then
@@ -2019,8 +2093,8 @@ EOF
 #include <stdio.h>
 __attribute__((noinline)) int give42(void) { return 42; }
 int main(void) {
-    // vprintf returns the increment count: 1 per format spec, 1 per
-    // non-spec char.  "Hi %d ok\n" → H,i,' ',%d,' ',o,k,'\n' = 8.
+    // C99: printf returns the number of characters actually emitted.
+    // "Hi 42 ok\n" = H,i,' ',4,2,' ',o,k,'\n' = 9.
     int n = printf("Hi %d ok\n", give42());
     *(volatile unsigned short *)0x025000 = (unsigned short)n;
     while (1) {}
@@ -2030,11 +2104,11 @@ EOF
             -I"$PROJECT_ROOT/runtime/include" -c \
             "$cPdFile" -o "$oPdFile"
         "$PROJECT_ROOT/tools/link816" -o "$binPdFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oPdFile" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oPdFile" \
             >/dev/null 2>&1
-        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binPdFile" 0x025000 0008 \
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binPdFile" 0x025000 0009 \
                   >/dev/null 2>&1; then
-            die "MAME: printf('Hi %d ok\\n', 42) != 8 (vprintf isLong / MachineCSE)"
+            die "MAME: printf('Hi %d ok\\n', 42) != 9 (C99 char-count)"
         fi
         rm -f "$cPdFile" "$oPdFile" "$binPdFile"
 
@@ -2057,7 +2131,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cDdFile" -o "$oDdFile"
         "$PROJECT_ROOT/tools/link816" -o "$binDdFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oDdFile" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oDdFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binDdFile" --check \
                   0x025000=0000 0x025002=0000 0x025004=0000 0x025006=4010 \
@@ -2089,7 +2163,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cFkFile" -o "$oFkFile"
         "$PROJECT_ROOT/tools/link816" -o "$binFkFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oFkFile" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oFkFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binFkFile" --check \
                   0x025000=0000 0x025002=82b4 0x025004=677c 0x025006=21c3 \
@@ -2120,7 +2194,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cU64File" -o "$oU64File"
         "$PROJECT_ROOT/tools/link816" -o "$binU64File" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oU64File" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oU64File" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binU64File" --check \
                   0x025000=0000 0x025002=0000 0x025004=0000 0x025006=7ffc \
@@ -2151,7 +2225,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cMulSF" -o "$oMulSF"
         "$PROJECT_ROOT/tools/link816" -o "$binMulSF" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oMulSF" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oMulSF" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binMulSF" --check \
                   0x025000=0001 0x025002=fffe \
@@ -2182,7 +2256,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cAofFile" -o "$oAofFile"
         "$PROJECT_ROOT/tools/link816" -o "$binAofFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oAofFile" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oAofFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
                   "$binAofFile" --check 0x025000=000c 0x025002=000c \
@@ -2234,7 +2308,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cQsFile" -o "$oQsFile"
         "$PROJECT_ROOT/tools/link816" -o "$binQsFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oQsFile" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oQsFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
                   "$binQsFile" --check 0x025000=0001 0x025002=0002 \
@@ -3061,7 +3135,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cOrFile" -o "$oOrFile"
         "$PROJECT_ROOT/tools/link816" -o "$binOrFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" \
             "$oLibgccFile" "$oOrFile" >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binOrFile" \
                   0x025000 3ff0 >/dev/null 2>&1; then
@@ -3245,7 +3319,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cUdsFile" -o "$oUdsFile"
         "$PROJECT_ROOT/tools/link816" -o "$binUdsFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oUdsFile" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oUdsFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binUdsFile" --check \
                   0x025000=4d55 0x025002=0000 >/dev/null 2>&1; then
@@ -3282,7 +3356,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cUdmFile" -o "$oUdmFile"
         "$PROJECT_ROOT/tools/link816" -o "$binUdmFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oUdmFile" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oUdmFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binUdmFile" --check \
                   0x025000=89ab 0x025002=4567 0x025004=0123 0x025006=0000 \
@@ -3307,7 +3381,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cSqrFile" -o "$oSqrFile"
         "$PROJECT_ROOT/tools/link816" -o "$binSqrFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oSqrFile" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oSqrFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
                   "$binSqrFile" --check 0x025000=0064 >/dev/null 2>&1; then
@@ -3334,7 +3408,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cDdvFile" -o "$oDdvFile"
         "$PROJECT_ROOT/tools/link816" -o "$binDdvFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oDdvFile" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oDdvFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
                   "$binDdvFile" --check 0x025000=0000 0x025002=0000 \
@@ -3380,7 +3454,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cSqFile" -o "$oSqFile"
         "$PROJECT_ROOT/tools/link816" -o "$binSqFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oSqFile" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oSqFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
                   "$binSqFile" --check 0x025006=3ff6 >/dev/null 2>&1; then
@@ -3420,7 +3494,7 @@ EOF
             "$cVlaFile" -o "$oVlaFile" 2>/dev/null \
             || die "clang failed to compile a function with a VLA"
         "$PROJECT_ROOT/tools/link816" -o "$binVlaFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oVlaFile" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oVlaFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
                   "$binVlaFile" 0x025000 0006 >/dev/null 2>&1; then
@@ -3443,7 +3517,7 @@ EOF
         "$CLANG" --target=w65816 -O0 -ffunction-sections -c \
             "$cO0File" -o "$oO0File"
         "$PROJECT_ROOT/tools/link816" -o "$binO0File" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oO0File" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oO0File" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
                   "$binO0File" --check 0x025000=0008 >/dev/null 2>&1; then
@@ -3479,7 +3553,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cBshFile" -o "$oBshFile"
         "$PROJECT_ROOT/tools/link816" -o "$binBshFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oBshFile" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oBshFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" \
                   "$binBshFile" --check 0x025000=0001 0x025002=0002 \
@@ -3507,7 +3581,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cDmFile" -o "$oDmFile"
         "$PROJECT_ROOT/tools/link816" -o "$binDmFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oDmFile" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oDmFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binDmFile" --check \
                   0x025000=0000 0x025002=0000 0x025004=0000 0x025006=4030 \
@@ -3540,7 +3614,7 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
             "$cDmaFile" -o "$oDmaFile"
         "$PROJECT_ROOT/tools/link816" -o "$binDmaFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oSfF" "$oSdF" "$oLibgccFile" "$oDmaFile" \
+            "$oCrt0F" "$oLibcF" "$oSnprintfF" "$oSfF" "$oSdF" "$oLibgccFile" "$oDmaFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binDmaFile" --check \
                   0x025000=0000 0x025002=0000 0x025004=0000 0x025006=4030 \
@@ -5988,5 +6062,41 @@ log "check: W65816 FileCheck regressions pass"
     cat /tmp/fcOut >&2
     die "W65816 FileCheck regressions failed"
 }
+
+# GNO/ME end-to-end: build a known-good GNO shell command and run it
+# under real GS/OS 6.0.4 + GNO in headless MAME, then verify the bank-2
+# marker.  Catches regressions in any of crt0Gno, libcGno, gnoKernel,
+# gnoGsos, buildGno.sh, runInGno.sh, and the OMF Loader path.  Adds ~2
+# min wall to smoke; the bare-metal stages above don't exercise GNO at
+# all and have missed GNO-only bugs in the past.
+#
+# Gated on the GNO prerequisites that scripts/installGno.sh provisions:
+# if a user ran `setup.sh --skip-gno`, none of these will be present and
+# the stage skips cleanly with a warn (not a die).  Override with
+# SMOKE_SKIP_GNO=1 to force-skip even when prereqs are present (CI tier
+# that doesn't want the extra emulator time).
+gnoBase="$PROJECT_ROOT/tools/gno/gnobase.po"
+sysDisk="$PROJECT_ROOT/tools/gsos/6.0.4 - System.Disk.po"
+cadius="$PROJECT_ROOT/tools/cadius/cadius"
+if [ "${SMOKE_SKIP_GNO:-0}" = 1 ]; then
+    warn "SMOKE_SKIP_GNO=1; skipping GNO end-to-end stage"
+elif [ ! -f "$gnoBase" ] || [ ! -f "$sysDisk" ] || [ ! -x "$cadius" ]; then
+    warn "GNO prerequisites missing; skipping (run scripts/installGno.sh + tools/gno/buildDisk.sh)"
+    [ ! -f "$gnoBase" ] && warn "  missing: $gnoBase"
+    [ ! -f "$sysDisk" ] && warn "  missing: $sysDisk"
+    [ ! -x "$cadius" ]  && warn "  missing: $cadius"
+else
+    log "check: gnoHello builds + runs under GS/OS 6.0.4 + GNO in MAME"
+    bash "$PROJECT_ROOT/demos/buildGno.sh" gnoHello >/tmp/gnoBuildOut 2>&1 || {
+        cat /tmp/gnoBuildOut >&2
+        die "buildGno.sh gnoHello failed"
+    }
+    bash "$PROJECT_ROOT/scripts/runInGno.sh" "$PROJECT_ROOT/demos/gnoHello.omf" \
+        --check 0x025000=C0DE >/tmp/gnoRunOut 2>&1 || {
+        cat /tmp/gnoRunOut >&2
+        die "gnoHello did not set marker 0xC0DE under GNO"
+    }
+    log "OK: gnoHello set 0xC0DE under GS/OS 6.0.4 + GNO"
+fi
 
 log "all smoke checks passed"

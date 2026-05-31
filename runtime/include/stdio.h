@@ -1,6 +1,10 @@
 #ifndef _STDIO_H
 #define _STDIO_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include <stdarg.h>
 
 typedef struct __sFILE FILE;
@@ -103,5 +107,9 @@ void  rewind(FILE *stream);  // = fseek(s, 0, SEEK_SET) + clearerr
 int  mfsRegister(const char *path, void *buf, size_t size, size_t cap,
                  int writable);
 int  mfsUnregister(const char *path);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

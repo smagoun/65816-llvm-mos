@@ -202,3 +202,182 @@ FUND_TI(_ZTIv, v, "v");
 const void *abiPtrTypeInfoVtable[3] __asm__("_ZTVN10__cxxabiv119__pointer_type_infoE") = { 0, 0, 0 };
 static const char abiTSname_Pv[] = "Pv";
 const TypeInfo _ZTIPv __asm__("_ZTIPv") = { &abiPtrTypeInfoVtable[2], abiTSname_Pv };
+
+
+// ---- operator new / operator new[] ---------------------------------------
+//
+// On this target size_t is `unsigned long`, so clang emits `_Znwm` /
+// `_Znam` (the `m`-suffix manglings).  We provide both `m` and `j`
+// variants defensively so changing the size_t typedef won't break linkage.
+//
+// Failure model: malloc() returns NULL on OOM.  Standard says
+// `operator new` should throw `std::bad_alloc`, but that drags the
+// entire exception runtime + a typeinfo for bad_alloc into every C++
+// program that just allocates.  Embedded convention is to halt instead.
+// A spin loop here is deterministic + dependency-free; programs that
+// want graceful failure should use the nothrow form `new (std::nothrow) T`
+// (which clang inlines and doesn't reach these symbols).
+
+extern void *malloc(unsigned long);
+extern void free(void *);
+
+
+static void *abiNewImpl(unsigned long sz) {
+    void *p = malloc(sz);
+    if (!p) {
+        for (;;) {
+            // halt-on-OOM
+        }
+    }
+    return p;
+}
+
+
+void *abiOperatorNew(unsigned long sz) __asm__("_Znwm");
+void *abiOperatorNew(unsigned long sz) {
+    return abiNewImpl(sz);
+}
+
+
+void *abiOperatorNewJ(unsigned int sz) __asm__("_Znwj");
+void *abiOperatorNewJ(unsigned int sz) {
+    return abiNewImpl((unsigned long)sz);
+}
+
+
+// `new T[N]` — the compiler may prepend an array-size cookie itself;
+// the size we receive already accounts for it, so we just allocate.
+void *abiOperatorNewArr(unsigned long sz) __asm__("_Znam");
+void *abiOperatorNewArr(unsigned long sz) {
+    return abiNewImpl(sz);
+}
+
+
+void *abiOperatorNewArrJ(unsigned int sz) __asm__("_Znaj");
+void *abiOperatorNewArrJ(unsigned int sz) {
+    return abiNewImpl((unsigned long)sz);
+}
+
+
+// ---- operator delete[] (unsized + sized) ---------------------------------
+// Companion to the existing operator delete (sized + unsized) above.
+
+void abiOperatorDeleteArr(void *p) __asm__("_ZdaPv");
+void abiOperatorDeleteArr(void *p) {
+    if (p) {
+        free(p);
+    }
+}
+
+
+void abiOperatorDeleteArrLong(void *p, unsigned long sz) __asm__("_ZdaPvm");
+void abiOperatorDeleteArrLong(void *p, unsigned long sz) {
+    (void)sz;
+    if (p) {
+        free(p);
+    }
+}
+
+
+void abiOperatorDeleteArrInt(void *p, unsigned int sz) __asm__("_ZdaPvj");
+void abiOperatorDeleteArrInt(void *p, unsigned int sz) {
+    (void)sz;
+    if (p) {
+        free(p);
+    }
+}
+
+
+// `__dso_handle` is a per-shared-library cookie used by Itanium ABI to
+// scope atexit registrations to a specific DSO (so unloading a library
+// runs only its dtors).  We don't have shared libraries — a single
+// static executable — but clang emits `__cxa_atexit(fn, arg, &__dso_handle)`
+// for every global with a non-trivial dtor, and the linker would fail
+// without the symbol.  Any unique address works; the value is never
+// dereferenced.  Place in BSS so it costs only one storage slot.
+void *__dso_handle;
+
+
+// ---- __cxa_atexit --------------------------------------------------------
+//
+// Itanium ABI: `int __cxa_atexit(void (*fn)(void*), void *arg, void *dso)`.
+// Programs with any non-trivial global dtor reach this at program startup
+// to register the dtor.  The registrations are walked in LIFO order by
+// `__run_cxa_atexit()` — each crt0 variant calls it after `main()`
+// returns and before halt/QUIT, so static-storage-duration objects with
+// non-trivial destructors actually run their dtors.
+
+#define ABI_ATEXIT_CAP 32
+typedef struct {
+    void (*fn)(void *);
+    void  *arg;
+} AbiAtexitEntry;
+static AbiAtexitEntry abiAtexitTab[ABI_ATEXIT_CAP];
+static unsigned int   abiAtexitCount = 0;
+
+
+int abiCxaAtexit(void (*fn)(void *), void *arg, void *dso) __asm__("__cxa_atexit");
+int abiCxaAtexit(void (*fn)(void *), void *arg, void *dso) {
+    (void)dso;
+    if (abiAtexitCount >= ABI_ATEXIT_CAP) {
+        return -1;
+    }
+    abiAtexitTab[abiAtexitCount].fn  = fn;
+    abiAtexitTab[abiAtexitCount].arg = arg;
+    abiAtexitCount++;
+    return 0;
+}
+
+
+// Walk the registered dtors in LIFO order.  Itanium ABI says exit-time
+// dtors run in reverse order of registration, which is also reverse
+// order of construction for typical programs (init_array walks first
+// to last; ctors register dtors as they complete; LIFO unwind matches).
+//
+// Re-entrancy: if a dtor itself registers another atexit entry, the
+// new entry must run before the remaining older ones.  We loop on
+// abiAtexitCount and drop the count BEFORE calling, so a dtor's
+// __cxa_atexit() lands at the slot we just freed and the outer loop
+// picks it up on the next iteration.
+void abiRunCxaAtexit(void) __asm__("__run_cxa_atexit");
+void abiRunCxaAtexit(void) {
+    while (abiAtexitCount > 0) {
+        abiAtexitCount--;
+        AbiAtexitEntry e = abiAtexitTab[abiAtexitCount];
+        e.fn(e.arg);
+    }
+}
+
+
+// ---- __cxa_guard_acquire / release / abort -------------------------------
+//
+// Itanium ABI: a 64-bit guard variable per static local with a non-trivial
+// constructor.  Byte 0 is the "init complete" flag; byte 1 is the
+// "in-progress" flag (used by the threaded variant for waiter handling).
+// Single-threaded: check byte 0, mark byte 1 while running the ctor,
+// flip byte 0 on success or rollback byte 1 on early-exit.
+//
+// (The full 64-bit guard storage exists in user code as a __guard_var
+// symbol; we only touch the first two bytes here.)
+
+int abiCxaGuardAcquire(unsigned char *g) __asm__("__cxa_guard_acquire");
+int abiCxaGuardAcquire(unsigned char *g) {
+    if (g[0]) {
+        return 0;
+    }
+    g[1] = 1;
+    return 1;
+}
+
+
+void abiCxaGuardRelease(unsigned char *g) __asm__("__cxa_guard_release");
+void abiCxaGuardRelease(unsigned char *g) {
+    g[0] = 1;
+    g[1] = 0;
+}
+
+
+void abiCxaGuardAbort(unsigned char *g) __asm__("__cxa_guard_abort");
+void abiCxaGuardAbort(unsigned char *g) {
+    g[1] = 0;
+}

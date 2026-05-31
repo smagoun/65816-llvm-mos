@@ -12,9 +12,11 @@
 	sta 0xe4             ; DP $E4..$E5
 	ldy #0               ; X=0 here, so 3-byte encoding
 	sep #0x20            ; M=8 for the 1-byte store
-	.byte 0xa9, 0x42     ; lda #$42 (8-bit imm under M=8)
+	.a8                  ; following lda #imm8 uses 1-byte immediate
+	lda #0x42
 	sta (0xe4), y        ; *parm = $42
 	rep #0x20            ; M=16
+	.a16                 ; restore M=16 for the code that follows
 	pla                  ; restore A
 	plp
 	lda #0               ; status = 0

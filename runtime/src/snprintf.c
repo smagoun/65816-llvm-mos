@@ -10,9 +10,17 @@
 //   int vsprintf (char *buf, const char *fmt, va_list ap);
 //   int sprintf  (char *buf, const char *fmt, ...);
 //
-// Format support matches vprintf: %d %i %u %x %X %c %s %p %f and the
-// `l` length modifier (%ld %lu).  Width is honoured for %x.  %f
-// precision is capped at 9 fractional digits.
+// Format support:
+//   conversions   %d %i %u %x %X %o %c %s %p %f %F %e %E %g %G %n %%
+//   flags         - + (space) # 0
+//   width         decimal or `*` (from va_arg int)
+//   precision     .N or .*
+//   length        hh, h, l, ll, j, z, t
+//
+// Floats are soft-double (double + float promote-to-double via va_arg);
+// precision capped at 9 fractional digits.  Hex-float (%a / %A) is NOT
+// implemented (niche).  Multibyte / wide-char specifiers (%lc, %ls)
+// fall through and emit `%lc` literally.
 //
 // Return value: number of characters that would have been written had
 // the buffer been unbounded (C99 vsnprintf semantics), not just the
@@ -52,77 +60,153 @@ static void emitStr(const char *p) {
 }
 
 
-static void emitUDec(unsigned int n) {
-    char buf[6];
-    int  i = 0;
-    if (n == 0) {
-        emit('0');
-        return;
-    }
-    while (n > 0) {
-        buf[i++] = '0' + (n % 10);
-        n /= 10;
-    }
-    while (i > 0) emit(buf[--i]);
-}
+// ---- Number-to-buffer helpers (reverse order, returns digit count) -----
 
-
-static void emitDec(int n) {
-    // -n on INT_MIN is signed-overflow UB; negate as unsigned.
-    if (n < 0) {
-        emit('-');
-        emitUDec(0u - (unsigned int)n);
-    } else {
-        emitUDec((unsigned int)n);
-    }
-}
-
-
-static void emitULong(unsigned long n) {
-    char buf[11];
-    int  i = 0;
-    if (n == 0) {
-        emit('0');
-        return;
-    }
-    while (n > 0) {
-        buf[i++] = '0' + (n % 10);
-        n /= 10;
-    }
-    while (i > 0) emit(buf[--i]);
-}
-
-
-static void emitSignedLong(long n) {
-    // See emitDec: avoid the signed-overflow UB on LONG_MIN.
-    if (n < 0) {
-        emit('-');
-        emitULong(0ul - (unsigned long)n);
-    } else {
-        emitULong((unsigned long)n);
-    }
-}
-
-
-static void emitHex(unsigned int n, int width) {
-    static const char digits[] = "0123456789abcdef";
-    // unsigned int is 16-bit on this target -> at most 4 hex digits.
-    // Cap width to that; without it `snprintf("%08x", ...)` blew past
-    // the buf[] tail and corrupted the stack.
-    char buf[4];
-    if (width > 4) width = 4;
-    int  i = 0;
+// uint64 -> decimal digits in reverse order.  buf must be >= 20 bytes
+// (UINT64_MAX = 18446744073709551615 = 20 digits).
+static int u64ToDec(unsigned long long n, char *buf) {
+    int i = 0;
     if (n == 0) {
         buf[i++] = '0';
+        return i;
     }
-    while (n > 0 && i < 4) {
-        buf[i++] = digits[n & 0xF];
+    while (n > 0) {
+        buf[i++] = (char)('0' + (n % 10ull));
+        n /= 10ull;
+    }
+    return i;
+}
+
+
+// uint64 -> hex digits in reverse order.  Returns digit count.  Buf
+// must be >= 16 bytes (UINT64_MAX = 16 hex digits).
+static int u64ToHex(unsigned long long n, int upper, char *buf) {
+    const char *digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    int i = 0;
+    if (n == 0) {
+        buf[i++] = '0';
+        return i;
+    }
+    while (n > 0) {
+        buf[i++] = digits[n & 0xFull];
         n >>= 4;
     }
-    while (i < width) {
+    return i;
+}
+
+
+// uint64 -> octal digits in reverse order.  Returns digit count.
+static int u64ToOct(unsigned long long n, char *buf) {
+    int i = 0;
+    if (n == 0) {
         buf[i++] = '0';
+        return i;
     }
-    while (i > 0) emit(buf[--i]);
+    while (n > 0) {
+        buf[i++] = (char)('0' + (n & 7ull));
+        n >>= 3;
+    }
+    return i;
+}
+
+
+// Emit n copies of c (used for width / precision padding).
+static void emitPad(int n, char c) {
+    while (n-- > 0) emit(c);
+}
+
+
+// Emit a reversed buffer in forward order.
+static void emitRev(const char *buf, int n) {
+    while (n-- > 0) emit(buf[n]);
+}
+
+
+// ---- Integer formatting with full flag/width/prec/length surface ----
+
+typedef struct {
+    int leftAlign;   // '-'
+    int signPlus;    // '+'
+    int signSpace;   // ' '
+    int altForm;     // '#'
+    int zeroPad;     // '0'
+    int width;
+    int prec;        // -1 if unset
+} Spec;
+
+
+// Emit an integer with all the conversion flags.  `value` is the
+// magnitude (always non-negative); `isNeg` says whether to prefix '-'.
+// `base` is 8 / 10 / 16.  `upper` selects A-F vs a-f for base 16.
+static void emitNumber(unsigned long long value,
+                       int isSigned, int isNeg,
+                       int base, int upper,
+                       const Spec *s) {
+    char buf[20];
+    int len;
+    if (base == 16) {
+        len = u64ToHex(value, upper, buf);
+    } else if (base == 8) {
+        len = u64ToOct(value, buf);
+    } else {
+        len = u64ToDec(value, buf);
+    }
+    // Sign / alt-form prefix.
+    char  prefix1 = 0;        // '-', '+', or ' '
+    char  prefix2 = 0;        // 'x' / 'X' / '0' for # alt-form
+    char  prefix0 = 0;        // '0' before the 'x' for hex alt
+    if (isSigned) {
+        if (isNeg)             prefix1 = '-';
+        else if (s->signPlus)  prefix1 = '+';
+        else if (s->signSpace) prefix1 = ' ';
+    }
+    if (s->altForm && base == 16 && value != 0ull) {
+        prefix0 = '0';
+        prefix2 = upper ? 'X' : 'x';
+    } else if (s->altForm && base == 8 && (s->prec < 0 || s->prec < len + 1)) {
+        // Octal alt-form: ensure leading 0.  Easiest: bump precision.
+        if (buf[len - 1] != '0') {
+            buf[len++] = '0';
+        }
+    }
+    // Precision (min number of digits — left-pad with '0').
+    int digitPad = 0;
+    if (s->prec >= 0 && len < s->prec) {
+        digitPad = s->prec - len;
+    }
+    int prefixLen = (prefix1 ? 1 : 0) + (prefix0 ? 1 : 0) + (prefix2 ? 1 : 0);
+    int contentLen = prefixLen + digitPad + len;
+    int fieldPad = s->width > contentLen ? s->width - contentLen : 0;
+    // When zero-padding is requested AND no precision, the zero pad
+    // counts toward digitPad (so '+' / sign goes first, then zeros,
+    // then digits).  Precision specified disables zero pad per C99.
+    if (s->zeroPad && !s->leftAlign && s->prec < 0) {
+        digitPad += fieldPad;
+        fieldPad = 0;
+    }
+    if (!s->leftAlign) {
+        emitPad(fieldPad, ' ');
+    }
+    if (prefix1) emit(prefix1);
+    if (prefix0) emit(prefix0);
+    if (prefix2) emit(prefix2);
+    emitPad(digitPad, '0');
+    emitRev(buf, len);
+    if (s->leftAlign) {
+        emitPad(fieldPad, ' ');
+    }
+}
+
+
+// Emit a string with width + precision honored (precision = max chars).
+static void emitStrField(const char *p, const Spec *s) {
+    if (!p) p = "(null)";
+    int len = 0;
+    while (p[len] && (s->prec < 0 || len < s->prec)) len++;
+    int fieldPad = s->width > len ? s->width - len : 0;
+    if (!s->leftAlign) emitPad(fieldPad, ' ');
+    for (int i = 0; i < len; i++) emit(p[i]);
+    if (s->leftAlign) emitPad(fieldPad, ' ');
 }
 
 
@@ -174,7 +258,11 @@ static void emitDouble(double v, int prec, char spec) {
         intPart += 1;
         frcPart = 0;
     }
-    emitULong(intPart);
+    {
+        char ibuf[20];
+        int  ilen = u64ToDec(intPart, ibuf);
+        emitRev(ibuf, ilen);
+    }
     if (prec == 0) {
         return;
     }
@@ -203,6 +291,19 @@ static void emitDouble(double v, int prec, char spec) {
 }
 
 
+// Length modifiers — encoded as small ints to keep the dispatch flat.
+enum {
+    LEN_NONE = 0,
+    LEN_HH,         // hh: char-promoted-to-int
+    LEN_H,          // h:  short-promoted-to-int
+    LEN_L,          // l:  long
+    LEN_LL,         // ll: long long
+    LEN_J,          // j:  intmax_t (= long long)
+    LEN_Z,          // z:  size_t (= unsigned long)
+    LEN_T           // t:  ptrdiff_t (= int)
+};
+
+
 // fmt is arg0 (A register); see banner comment for why the order matters.
 static int format(const char *fmt, va_list ap) {
     while (*fmt) {
@@ -211,55 +312,145 @@ static int format(const char *fmt, va_list ap) {
             emit(c);
             continue;
         }
-        int width = 0;
-        while (*fmt >= '0' && *fmt <= '9') {
-            width = width * 10 + (*fmt - '0');
+        Spec s;
+        s.leftAlign = 0;
+        s.signPlus  = 0;
+        s.signSpace = 0;
+        s.altForm   = 0;
+        s.zeroPad   = 0;
+        s.width     = 0;
+        s.prec      = -1;
+        // Flags (any subset, any order).
+        for (;;) {
+            char f = *fmt;
+            if      (f == '-') s.leftAlign = 1;
+            else if (f == '+') s.signPlus  = 1;
+            else if (f == ' ') s.signSpace = 1;
+            else if (f == '#') s.altForm   = 1;
+            else if (f == '0') s.zeroPad   = 1;
+            else break;
             fmt++;
         }
-        int prec = -1;
-        if (*fmt == '.') {
+        // Width: decimal or `*`.
+        if (*fmt == '*') {
+            int w = va_arg(ap, int);
+            if (w < 0) { s.leftAlign = 1; w = -w; }
+            s.width = w;
             fmt++;
-            prec = 0;
+        } else {
             while (*fmt >= '0' && *fmt <= '9') {
-                prec = prec * 10 + (*fmt - '0');
+                s.width = s.width * 10 + (*fmt - '0');
                 fmt++;
             }
         }
-        int isLong = 0;
-        if (*fmt == 'l') {
-            isLong = 1;
+        // Precision: `.N` or `.*` (presence enables, default 0 if no digits).
+        if (*fmt == '.') {
             fmt++;
+            if (*fmt == '*') {
+                s.prec = va_arg(ap, int);
+                fmt++;
+            } else {
+                s.prec = 0;
+                while (*fmt >= '0' && *fmt <= '9') {
+                    s.prec = s.prec * 10 + (*fmt - '0');
+                    fmt++;
+                }
+            }
         }
+        // Length modifier (one of hh / h / l / ll / j / z / t).
+        int len = LEN_NONE;
+        if (*fmt == 'h') {
+            fmt++;
+            if (*fmt == 'h') { fmt++; len = LEN_HH; }
+            else len = LEN_H;
+        } else if (*fmt == 'l') {
+            fmt++;
+            if (*fmt == 'l') { fmt++; len = LEN_LL; }
+            else len = LEN_L;
+        } else if (*fmt == 'j') { fmt++; len = LEN_J; }
+        else if (*fmt == 'z')   { fmt++; len = LEN_Z; }
+        else if (*fmt == 't')   { fmt++; len = LEN_T; }
         char spec = *fmt++;
+        // Signed integers.
         if (spec == 'd' || spec == 'i') {
-            if (isLong) {
-                emitSignedLong(va_arg(ap, long));
-            } else {
-                emitDec(va_arg(ap, int));
+            long long v;
+            switch (len) {
+                case LEN_HH: v = (signed char)va_arg(ap, int);      break;
+                case LEN_H:  v = (short)va_arg(ap, int);            break;
+                case LEN_L:  v = (long)va_arg(ap, long);            break;
+                case LEN_LL:
+                case LEN_J:  v = va_arg(ap, long long);             break;
+                case LEN_Z:  v = (long)va_arg(ap, unsigned long);   break;
+                case LEN_T:  v = va_arg(ap, int);                   break;
+                default:     v = va_arg(ap, int);                   break;
             }
-        } else if (spec == 'u') {
-            if (isLong) {
-                emitULong(va_arg(ap, unsigned long));
-            } else {
-                emitUDec(va_arg(ap, unsigned int));
+            int isNeg = v < 0;
+            unsigned long long mag = isNeg ? (0ull - (unsigned long long)v)
+                                            : (unsigned long long)v;
+            emitNumber(mag, /*isSigned=*/1, isNeg, 10, 0, &s);
+        }
+        // Unsigned bases: %u %x %X %o.
+        else if (spec == 'u' || spec == 'x' || spec == 'X' || spec == 'o') {
+            unsigned long long v;
+            switch (len) {
+                case LEN_HH: v = (unsigned char)va_arg(ap, unsigned int);  break;
+                case LEN_H:  v = (unsigned short)va_arg(ap, unsigned int); break;
+                case LEN_L:  v = va_arg(ap, unsigned long);                break;
+                case LEN_LL:
+                case LEN_J:  v = va_arg(ap, unsigned long long);           break;
+                case LEN_Z:  v = va_arg(ap, unsigned long);                break;
+                case LEN_T:  v = (unsigned int)va_arg(ap, int);            break;
+                default:     v = va_arg(ap, unsigned int);                 break;
             }
-        } else if (spec == 'x' || spec == 'X') {
-            emitHex(va_arg(ap, unsigned int), width);
-        } else if (spec == 'c') {
-            emit((char)va_arg(ap, int));
-        } else if (spec == 's') {
-            emitStr(va_arg(ap, const char *));
-        } else if (spec == 'f' || spec == 'F' ||
-                   spec == 'g' || spec == 'G' ||
-                   spec == 'e' || spec == 'E') {
-            emitDouble(va_arg(ap, double), prec, spec);
-        } else if (spec == 'p') {
+            int base  = (spec == 'u') ? 10 : (spec == 'o') ? 8 : 16;
+            int upper = (spec == 'X');
+            emitNumber(v, /*isSigned=*/0, 0, base, upper, &s);
+        }
+        else if (spec == 'c') {
+            char ch = (char)va_arg(ap, int);
+            int fieldPad = s.width > 1 ? s.width - 1 : 0;
+            if (!s.leftAlign) emitPad(fieldPad, ' ');
+            emit(ch);
+            if (s.leftAlign) emitPad(fieldPad, ' ');
+        }
+        else if (spec == 's') {
+            emitStrField(va_arg(ap, const char *), &s);
+        }
+        else if (spec == 'f' || spec == 'F' ||
+                 spec == 'g' || spec == 'G' ||
+                 spec == 'e' || spec == 'E') {
+            emitDouble(va_arg(ap, double), s.prec, spec);
+        }
+        else if (spec == 'p') {
+            // ptr32 — print as "0xBBBBOOOO" (8 hex digits, bank + offset).
+            unsigned long pp = (unsigned long)(unsigned long)va_arg(ap, void *);
             emit('0');
             emit('x');
-            emitHex(va_arg(ap, unsigned int), 4);
-        } else if (spec == '%') {
+            Spec p = s;
+            p.prec  = 8;
+            p.width = 0;
+            emitNumber(pp, 0, 0, 16, 0, &p);
+        }
+        else if (spec == 'n') {
+            // Store the number of chars emitted so far through the
+            // pointer arg.  Length modifier picks the integer width.
+            int count = (int)gTotal;
+            switch (len) {
+                case LEN_HH: *va_arg(ap, signed char *) = (signed char)count; break;
+                case LEN_H:  *va_arg(ap, short *)       = (short)count;       break;
+                case LEN_L:  *va_arg(ap, long *)        = (long)count;        break;
+                case LEN_LL:
+                case LEN_J:  *va_arg(ap, long long *)   = (long long)count;   break;
+                case LEN_Z:  *va_arg(ap, unsigned long *) = (unsigned long)count; break;
+                case LEN_T:  *va_arg(ap, int *)         = count;              break;
+                default:     *va_arg(ap, int *)         = count;              break;
+            }
+        }
+        else if (spec == '%') {
             emit('%');
-        } else {
+        }
+        else {
+            // Unknown conversion — echo `%spec` literally.
             emit('%');
             emit(spec);
         }

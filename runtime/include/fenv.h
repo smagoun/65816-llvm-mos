@@ -17,6 +17,10 @@
 #ifndef _FENV_H
 #define _FENV_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef unsigned short fenv_t;
 typedef unsigned short fexcept_t;
 
@@ -47,5 +51,9 @@ int fegetenv(fenv_t *envp);
 int feholdexcept(fenv_t *envp);
 int fesetenv(const fenv_t *envp);
 int feupdateenv(const fenv_t *envp);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

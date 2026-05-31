@@ -392,57 +392,20 @@ static void writeDouble(double v, int prec) {
     for (int i = 0; i < n; i++) putchar(buf[i]);
 }
 
+extern int vsnprintf(char *buf, size_t n, const char *fmt, va_list ap);
+
+
+// vprintf used to carry its own format dispatcher (subset of vsnprintf's).
+// That meant `%lld`, `%zu`, `%n`, flag/width/`*` etc. quietly worked in
+// snprintf but NOT in printf — confusing for portable code.  Route
+// through vsnprintf via a stack buffer; the buffer is sized to handle
+// most lines in one shot.  Single-threaded use only.
 int vprintf(const char *fmt, va_list ap) {
-    int count = 0;
-    while (*fmt) {
-        char c = *fmt++;
-        if (c != '%') { putchar(c); count++; continue; }
-        // Optional width (honoured for %x and %f).
-        int width = 0;
-        while (*fmt >= '0' && *fmt <= '9') {
-            width = width * 10 + (*fmt - '0');
-            fmt++;
-        }
-        // Optional precision (.N) — used by %f.
-        int prec = -1;
-        if (*fmt == '.') {
-            fmt++;
-            prec = 0;
-            while (*fmt >= '0' && *fmt <= '9') {
-                prec = prec * 10 + (*fmt - '0');
-                fmt++;
-            }
-        }
-        int isLong = 0;
-        if (*fmt == 'l') { isLong = 1; fmt++; }
-        char spec = *fmt++;
-        if (spec == 'd' || spec == 'i') {
-            if (isLong) writeSignedLong(va_arg(ap, long));
-            else        writeDec(va_arg(ap, int));
-        } else if (spec == 'u') {
-            if (isLong) writeULong(va_arg(ap, unsigned long));
-            else        writeUDec(va_arg(ap, unsigned int));
-        } else if (spec == 'x' || spec == 'X') {
-            writeHex(va_arg(ap, unsigned int), width);
-        } else if (spec == 'c') {
-            putchar(va_arg(ap, int));
-        } else if (spec == 's') {
-            writeStr(va_arg(ap, const char *));
-        } else if (spec == 'f' || spec == 'F' ||
-                   spec == 'g' || spec == 'G' ||
-                   spec == 'e' || spec == 'E') {
-            writeDouble(va_arg(ap, double), prec);
-        } else if (spec == 'p') {
-            putchar('0'); putchar('x');
-            writeHex(va_arg(ap, unsigned int), 4);
-        } else if (spec == '%') {
-            putchar('%');
-        } else {
-            putchar('%'); putchar(spec);
-        }
-        count++;
-    }
-    return count;
+    char tmp[256];
+    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    int emitted = n < (int)sizeof(tmp) ? n : (int)sizeof(tmp) - 1;
+    for (int i = 0; i < emitted; i++) putchar(tmp[i]);
+    return n;
 }
 
 int printf(const char *fmt, ...) {
@@ -795,6 +758,15 @@ void perror(const char *prefix) {
 // the Tool Locator initialised, JSL $E10000 crashes.  Programs
 // that need real time() should call iigsToolboxInit() early from
 // main; otherwise time() returns 0 (no crash, but no clock).
+//
+// Under crt0Gsos (GS/OS app) and crt0Gno (GNO shell command) the Tool
+// Locator is already initialised by the host (the GS/OS Loader before
+// __start, or by the GNO kernel which itself calls JSL $E10000), so
+// iigsToolboxInit() is effectively a no-op there but harmless to call.
+// Under crt0.s (bare metal, no GS/OS), this is the ONLY way to get TL
+// up — and the explicit SEI is critical because TLStartUp's internal
+// CLI re-enables the ROM VBL IRQ which runs in M=X=8 and would
+// corrupt our in-progress M=16 register state.
 //
 // clock() reads the IIgs vertical-blank counter at $00/E1/006B (1
 // byte that increments every VBL ~= 60 Hz) via inline asm with a

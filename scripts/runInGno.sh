@@ -158,7 +158,11 @@ echo "$OUT" | grep -E "^MAME-" || true
 rc=0
 for i in "${!ADDR_LIST[@]}"; do
     a="${ADDR_LIST[$i]}"; exp="${EXPECT_LIST[$i]}"
-    got=$(echo "$OUT" | awk -v a="$a" 'index($0, "addr=" a) { print $NF }' | tail -1)
+    # MAME's Lua `string.format("%06x", ...)` lowercases hex digits, but a
+    # user-supplied --check arg like `0x02500A` keeps the uppercase A.
+    # Normalize both sides for a literal compare.
+    aLower=$(echo "$a" | tr 'A-F' 'a-f')
+    got=$(echo "$OUT" | awk -v a="$aLower" 'index($0, "addr=" a) { print $NF }' | tail -1)
     got="${got#val=}"
     want="0x$(printf '%04x' "0x$exp")"
     if [ "$got" = "$want" ]; then

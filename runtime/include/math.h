@@ -1,10 +1,16 @@
 #ifndef _MATH_H
 #define _MATH_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 // ---- Special values --------------------------------------------------
 // Use compiler builtins so const-folding works in user code.
 #define HUGE_VAL  (__builtin_huge_val())
 #define HUGE_VALF (__builtin_huge_valf())
+// long double on this target is not distinct from double; alias HUGE_VAL.
+#define HUGE_VALL (__builtin_huge_val())
 #define INFINITY  (__builtin_inff())
 #define NAN       (__builtin_nanf(""))
 
@@ -164,5 +170,9 @@ int fpclassify(double x);
 #define M_2_SQRTPI  1.12837916709551257390
 #define M_SQRT2     1.41421356237309504880
 #define M_SQRT1_2   0.70710678118654752440
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

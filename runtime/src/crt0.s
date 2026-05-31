@@ -91,8 +91,8 @@ __start:
 	ldx #__bss_seg0_size
 	beq .Lbss_seg1
 	sep #0x20
-	.byte 0xA9
-	.byte __bss_seg0_bank
+	.a8                       ; following lda #imm8 uses 1-byte immediate
+	lda #__bss_seg0_bank
 	pha
 	plb
 	ldx #0
@@ -108,8 +108,8 @@ __start:
 	ldx #__bss_seg1_size
 	beq .Lbss_seg2
 	sep #0x20
-	.byte 0xA9
-	.byte __bss_seg1_bank
+	.a8                       ; following lda #imm8 uses 1-byte immediate
+	lda #__bss_seg1_bank
 	pha
 	plb
 	ldx #0
@@ -125,8 +125,8 @@ __start:
 	ldx #__bss_seg2_size
 	beq .Lbss_seg3
 	sep #0x20
-	.byte 0xA9
-	.byte __bss_seg2_bank
+	.a8                       ; following lda #imm8 uses 1-byte immediate
+	lda #__bss_seg2_bank
 	pha
 	plb
 	ldx #0
@@ -142,8 +142,8 @@ __start:
 	ldx #__bss_seg3_size
 	beq .Lbss_done
 	sep #0x20
-	.byte 0xA9
-	.byte __bss_seg3_bank
+	.a8                       ; following lda #imm8 uses 1-byte immediate
+	lda #__bss_seg3_bank
 	pha
 	plb
 	ldx #0
@@ -175,7 +175,7 @@ __start:
 	stx 0xe0                 ; entry addr -> DP scratch
 	ldy #0
 	lda (0xe0), y            ; A = mem[X] (DP-indirect-Y, opcode 0xb1)
-	sta __indirTarget        ; __indirTarget = function pointer (lo16)
+	sta 0xb8                 ; __indirTarget pinned at DP $B8 (bank-0 fixed; see libgcc.s)
 	phx                      ; preserve X across the call
 	jsl __jsl_indir
 	plx
@@ -187,14 +187,22 @@ __start:
 	bra .Linit_loop
 .Linit_done:
 
-	; Note: the IIgs Tool Locator (JSL $E10000 dispatch) is NOT
-	; initialised here.  We tried wiring TLStartUp into crt0 and
-	; MAME segfaulted in our specific test harness — the dispatcher
-	; appears to want some pre-setup we're missing.  Programs that
-	; need toolbox calls should call `iigsToolboxInit()` from the
-	; runtime (declared in iigs/toolbox.h), which performs the
-	; sequence in a controlled context.  time()/clock() check an
-	; in-process flag and return 0 if init hasn't been done.
+	; Tool Locator init is the OS's job, not crt0's:
+	;   - GS/OS Loader (crt0Gsos.s path) pre-inits TL before transferring
+	;     control to __start.  helloBeep proves this: it does `SysBeep`
+	;     (JSL $E10000 dispatch) with zero init in user code and works.
+	;   - GNO kernel (crt0Gno.s path) uses JSL $E10000 itself, so TL is
+	;     up before __start runs.
+	;   - Bare metal (this crt0.s): ROM pre-boot has already run
+	;     TLBootInit/MMBootInit; libc.c's iigsToolboxInit() does a per-
+	;     process TLStartUp + explicit SEI for clients of time()/clock().
+	;     Do NOT inline TLStartUp here — it CLI's internally, and the ROM
+	;     VBL handler runs in M=X=8 and would corrupt our in-progress
+	;     M=16 register state (the most plausible root of the earlier
+	;     attempt's "MAME segfault" mystery).
+	; Programs that use per-process tools (MM/QD/EM/WM) must call
+	; MMStartUp() and per-tool StartUps themselves — typically via
+	; iigs/desktop.h's startdesk(640) helper.
 
 	; Set DBR to the BSS bank before calling main.  Without this, the
 	; user has to manually switch the data bank register (with a
@@ -207,15 +215,24 @@ __start:
 	; Programs that need bank-0 access (e.g., for $C0xx soft
 	; switches) can use STA_Long or temporarily switch DBR back.
 	sep #0x20
-	.byte 0xA9               ; lda #imm8 (1 byte) — llvm-mc can't
-	.byte __bss_seg0_bank    ;   reliably encode this with a symbol;
-	pha                      ;   spell it out to keep the bytes right.
+	.a8                      ; following lda #imm8 uses 1-byte immediate
+	lda #__bss_seg0_bank
+	pha
 	plb
 	rep #0x20
+	.a16                     ; restore M=16 for the code that follows
 
 	; Call main.  Standard W65816 ABI: i16 first arg in A; we pass
 	; nothing.  After return, A holds the exit code.
 	jsl main
+
+	; Run global dtors registered via __cxa_atexit (LIFO order).  No
+	; OS exit on bare metal — they run before we spin.  A holds main()'s
+	; return; preserve it (harmless on bare metal but keeps the
+	; convention uniform across crt0 variants).
+	pha
+	jsl __run_cxa_atexit
+	pla
 
 	; main returned.  Bare metal has no OS to return to, so spin.
 	; (Previously a BRK $00 here, but headless MAME mis-vectors BRK to

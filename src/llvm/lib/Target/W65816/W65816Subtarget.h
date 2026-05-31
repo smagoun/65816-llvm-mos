@@ -37,6 +37,19 @@ class W65816Subtarget : public W65816GenSubtargetInfo {
   std::unique_ptr<const SelectionDAGTargetInfo> TSInfo;
   W65816FrameLowering FrameLowering;
 
+  // Assembler-side M/X processor-status mode bits.  Backing fields for the
+  // FeatureMLow/MHigh/XLow/XHigh SubtargetFeatures in W65816.td.  These
+  // gate the AsmMatcher between the _Imm8 and _Imm16 forms of width-
+  // sensitive instructions (LDA/CMP/.../LDX/.../CPY) when the user toggles
+  // the mode via the .a8/.a16/.i8/.i16 (and .as/.al/.xs/.xl) directives.
+  // Default subtarget has MLow + XLow set (matches the C ABI).  Not used
+  // by codegen — clang emits LDA_Imm8 etc. via direct BuildMI().
+public:
+  bool MLow  = false;
+  bool MHigh = false;
+  bool XLow  = false;
+  bool XHigh = false;
+
 public:
   W65816Subtarget(const Triple &TT, const std::string &CPU,
                   const std::string &FS, const TargetMachine &TM);

@@ -6,6 +6,10 @@
 #ifndef _SIGNAL_H
 #define _SIGNAL_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef int sig_atomic_t;
 
 typedef void (*__sighandler_t)(int);
@@ -23,5 +27,9 @@ typedef void (*__sighandler_t)(int);
 
 __sighandler_t signal(int sig, __sighandler_t handler);
 int            raise(int sig);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

@@ -470,34 +470,36 @@ with the failing check's output.
 
 ---
 
-## GNO/ME shell-command support (optional)
+## GNO/ME shell-command support
 
-`setup.sh` does not provision GNO/ME — it's an optional extra for running
-compiled programs as native GNO shell commands under real GS/OS (see
+`setup.sh` provisions GNO/ME as stage 6 (`scripts/installGno.sh`) — the
+runtime needed by `demos/buildGno.sh` and `scripts/runInGno.sh` for
+running compiled programs as native GNO shell commands.  See
 [Running under GNO/ME](USAGE.md#running-under-gnome) in USAGE.md and
-[`tools/gno/README.md`](../tools/gno/README.md)).  A fresh checkout needs
-these one-time steps, in order; **none are run by `setup.sh`**:
+[`tools/gno/README.md`](../tools/gno/README.md) for the user flow.
 
-1. **`nulib2`** — extracts the GNO `.shk` archives; required by
-   `tools/gno/buildDisk.sh`.  Not in the apt list above:
-   `sudo apt-get install nulib2`.
-2. **cadius** — builds the GNO/GS-OS disk images; required by
-   `buildDisk.sh` and `scripts/runInGno.sh`.  Run
-   `bash scripts/installCadius.sh` (clones and builds it to
-   `tools/cadius/cadius`).
-3. **GNO/ME 2.0.6 `.shk` archives** in `tools/gno/dist/`
-   (`gno.01`..`gno.16.shk`, `gnoboot.shk`, `gnohfs.shk`).  These are *not*
-   git-tracked and *not* downloaded by any installer; fetch the GNO Base
-   Distribution (15 Feb 1999) from gno.org and place them there — see
-   `tools/gno/dist/README` for the source.
-4. **GS/OS 6.0.4 system disk** at `tools/gsos/6.0.4 - System.Disk.po`.
-   This is **6.0.4 specifically** (the GNO boot chain requires it), not the
-   6.0.2 disk the bare-metal `demos/launch.sh` path uses; no installer
-   fetches it.  Source it from an Apple IIgs System 6.0.4 `.po` disk image.
+The stage:
 
-The IIgs ROMs (installed by `setup.sh`) and the GNO runtime objects (built
-by `bash runtime/build.sh`) are handled automatically.  Then follow the
-three-step flow in [USAGE.md](USAGE.md#running-under-gnome).
+1. adds `nulib2` to the apt list (extracts the `.shk` archives);
+2. invokes `scripts/installCadius.sh` (clones + builds
+   `tools/cadius/cadius`);
+3. downloads the **GNO/ME 2.0.6 Base Distribution** (18 `.shk` archives —
+   `gno.01..16`, `gnoboot`, `gnohfs`) into `tools/gno/dist/`;
+4. downloads the **Apple IIgs System 6.0.4** PO disk images
+   (`System.Disk`, `Fonts`, `Fonts2`) into `tools/gsos/`.
+
+Skip with `./setup.sh --skip-gno` if you don't need it.  The IIgs ROMs
+are still installed by stage 3 (MAME).  Once the stage completes, run
+`bash tools/gno/buildDisk.sh` once to assemble `tools/gno/gnobase.po` —
+then follow [USAGE.md](USAGE.md#running-under-gnome).
+
+If an upstream mirror has moved and a download 404s, override the URL
+before re-running:
+
+```bash
+GNO_DIST_URL=<mirror>  bash scripts/installGno.sh   # for .shk archives
+GSOS_DISK_URL=<mirror> bash scripts/installGno.sh   # for the system disks
+```
 
 ---
 

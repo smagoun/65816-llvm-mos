@@ -95,7 +95,7 @@ __start:
 	stx 0xe0
 	ldy #0
 	lda (0xe0), y
-	sta __indirTarget
+	sta 0xb8                 ; __indirTarget pinned at DP $B8 (bank-0 fixed; see libgcc.s)
 	phx
 	jsl __jsl_indir
 	plx
@@ -105,6 +105,11 @@ __start:
 	inx
 	bra .Linit_loop
 .Linit_done:
+
+	; NOTE: do NOT add TLStartUp/MMStartUp here.  The GNO kernel pre-inits
+	; the Tool Locator (the kernel itself uses JSL $E10000 to make GS/OS
+	; calls), so TL is up before __start runs.  Per-process tool init
+	; (MM/QD/EM/WM) is the program's responsibility.
 
 	; Reload cmdline ptr from $00:00B0..$00:00B3 into A:X.
 	; Use bank-explicit `lda long` so we don't depend on DBR.
@@ -120,6 +125,13 @@ __start:
 	;   2. calls main(argc, argv),
 	;   3. returns whatever main returned.
 	jsl __gnoStartup
+
+	; Run global dtors registered via __cxa_atexit (LIFO order) before
+	; QUIT.  A holds main()'s return value (exit status), which _exit
+	; consumes — preserve it across the call.
+	pha
+	jsl __run_cxa_atexit
+	pla
 
 	; ---- Terminate via _exit (libcGno.c) ----
 	; __gnoStartup returned with A = main()'s exit status.  _exit issues

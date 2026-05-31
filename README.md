@@ -14,6 +14,17 @@ tight loops in benchmarks like sumOfSquares, popcount, and strcpy.
 - **C standard library subset** — `stdio.h`, `stdlib.h`, `string.h`,
   `math.h`, `time.h`, `setjmp.h`, etc. See
   [`runtime/include/`](runtime/include/) for the complete list.
+- **C++ via `clang++`** — single + multiple inheritance, virtual base
+  diamonds, RTTI, `dynamic_cast`, `new` / `delete` / `new[]` / `delete[]`,
+  Meyers singletons (`__cxa_guard_*`), global ctors via `.init_array`,
+  global / static-local dtors actually run at exit (`__cxa_atexit` +
+  `__run_cxa_atexit`), SJLJ exceptions.  Backed by `runtime/libcxxabi.o`
+  + `libcxxabiSjlj.o`.
+- **ETL** — vendored [Embedded Template Library](https://www.etlcpp.com/)
+  at `runtime/include/c++/etl/` (MIT, header-only).  Fixed-capacity
+  `etl::vector<T,N>`, `etl::string<N>`, `etl::map<K,V,N>`,
+  `etl::optional`, `etl::delegate`, etc. — no malloc, no exceptions,
+  fits the IIgs memory model.
 - **`link816`** — relocating linker producing GS/OS-loadable OMF
   binaries (single- or multi-segment).
 - **MAME integration scripts** — compile, link, and run a program
@@ -97,7 +108,9 @@ On real programs:
 - **Lua 5.1.5** (17K LoC, 24 source files) compiles + links clean.
   Object total 0.93× Calypsi.
 - **CoreMark 1.0** (EEMBC standard benchmark) compiles + links clean.
-  Object total 0.80× Calypsi.
+  Linked binary 39.6 KB (0.73× Calypsi's 54.5 KB).
+- **ETL** containers (vector, string, map, optional, delegate) — full
+  end-to-end probe in `demos/etlProbe.cpp`, ~20 KB total under GNO.
 
 See [STATUS.md](STATUS.md) for full language and runtime feature
 coverage, and [LLVM_65816_DESIGN.md](LLVM_65816_DESIGN.md) for

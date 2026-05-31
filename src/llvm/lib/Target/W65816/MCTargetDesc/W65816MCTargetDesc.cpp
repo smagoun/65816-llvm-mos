@@ -54,7 +54,14 @@ static MCAsmInfo *createW65816MCAsmInfo(const MCRegisterInfo &MRI,
 
 static MCSubtargetInfo *
 createW65816MCSubtargetInfo(const Triple &TT, StringRef CPU, StringRef FS) {
-  return createW65816MCSubtargetInfoImpl(TT, CPU, /*TuneCPU=*/CPU, FS);
+  // Default CPU to "w65816" when none is given, so the Proc's default
+  // features (FeatureMLow + FeatureXLow, matching the C ABI) are applied
+  // to the MC-layer Subtarget — without this, both llvm-mc and the
+  // disassembler start with an empty feature mask, which makes the
+  // Predicated `_Imm16` instruction defs (LDA/LDX/LDY/CMP/CPX/CPY/ADC/SBC
+  // /AND/ORA/EOR/BIT) invisible to both the AsmMatcher and the Decoder.
+  StringRef CPUName = CPU.empty() ? StringRef("w65816") : CPU;
+  return createW65816MCSubtargetInfoImpl(TT, CPUName, /*TuneCPU=*/CPUName, FS);
 }
 
 static MCInstPrinter *createW65816MCInstPrinter(const Triple &T,

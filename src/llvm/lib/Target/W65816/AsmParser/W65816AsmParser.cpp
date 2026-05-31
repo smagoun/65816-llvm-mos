@@ -175,7 +175,15 @@ public:
     return Expr && isa<MCConstantExpr>(Expr);
   }
 
-  bool isImm8()  const { return isImm() && constFitsUnsigned(Imm, 8); }
+  // Accept symbolic expressions in BOTH isImm8 and isImm16 — for symbols the
+  // value isn't known at parse time, so we let the matcher's M/X-flag
+  // Predicate (HasMHigh vs HasMLow) pick the right width; the encoder emits
+  // a 1-byte fixup_8 or 2-byte fixup_16 accordingly, and link816 resolves it.
+  // For constants, gate by the value width so out-of-range constants fail
+  // loudly (e.g. `.a8 ; lda #0x100` has no valid form -> error).
+  bool isImm8()  const {
+    return isImm() && (!isConstant(Imm) || constFitsUnsigned(Imm, 8));
+  }
   bool isImm16() const {
     return isImm() && (!isConstant(Imm) || constFitsUnsigned(Imm, 16));
   }
@@ -302,6 +310,16 @@ class W65816AsmParser : public MCTargetAsmParser {
   MCAsmParser &getParser() const { return Parser; }
   AsmLexer &getLexer() const { return Parser.getLexer(); }
 
+  // Assembler-side M/X mode state.  Held in a FeatureBitset rather than two
+  // bools so a single ComputeAvailableFeatures(CurFeatures) call refreshes
+  // the AsmMatcher's mask after any toggle.  Initialised to MLow+XLow in
+  // the constructor below, matching the C ABI default; the .a8/.a16 and
+  // .i8/.i16 directives flip the relevant pair.
+  FeatureBitset CurFeatures;
+  void updateMatcherFeatures() {
+    setAvailableFeatures(ComputeAvailableFeatures(CurFeatures));
+  }
+
   /// @name Auto-generated Matcher Functions
   /// {
 
@@ -315,7 +333,21 @@ public:
                   const MCInstrInfo &MII, const MCTargetOptions &Options)
       : MCTargetAsmParser(Options, STI, MII), Parser(Parser) {
     MCAsmParserExtension::Initialize(Parser);
-    setAvailableFeatures(ComputeAvailableFeatures(STI.getFeatureBits()));
+    // Seed CurFeatures from the Subtarget, then enforce conflict resolution:
+    // M and X each must be EXACTLY one direction.  If the user explicitly
+    // set -mattr=+mhigh on top of the default +mlow, drop +mlow (vice versa
+    // for X).  If neither side is set, default to M=16/X=16 (the C ABI) —
+    // belt-and-suspenders with the MC-layer Subtarget's CPU=w65816 default.
+    CurFeatures = STI.getFeatureBits();
+    if (CurFeatures[W65816::FeatureMHigh])
+      CurFeatures.reset(W65816::FeatureMLow);
+    else if (!CurFeatures[W65816::FeatureMLow])
+      CurFeatures.set(W65816::FeatureMLow);
+    if (CurFeatures[W65816::FeatureXHigh])
+      CurFeatures.reset(W65816::FeatureXLow);
+    else if (!CurFeatures[W65816::FeatureXLow])
+      CurFeatures.set(W65816::FeatureXLow);
+    updateMatcherFeatures();
   }
 };
 
@@ -567,6 +599,34 @@ bool W65816AsmParser::parseOperand(OperandVector &Operands) {
 
 ParseStatus W65816AsmParser::parseDirective(AsmToken DirectiveID) {
   StringRef IDVal = DirectiveID.getIdentifier().lower();
+
+  // M/X processor-status mode directives.  Each toggles the appropriate
+  // feature pair on CurFeatures and refreshes the AsmMatcher's mask, so
+  // subsequent `lda #imm`/`ldx #imm`/etc. encode with the right operand
+  // width.  Both ca65 (.a8/.a16, .i8/.i16) and WDC/Merlin32 (.as/.al,
+  // .xs/.xl) spellings are accepted.  No operands; expect EOL.
+  auto setM = [this](bool High) {
+    CurFeatures.reset(High ? W65816::FeatureMLow  : W65816::FeatureMHigh);
+    CurFeatures.set  (High ? W65816::FeatureMHigh : W65816::FeatureMLow);
+    updateMatcherFeatures();
+  };
+  auto setX = [this](bool High) {
+    CurFeatures.reset(High ? W65816::FeatureXLow  : W65816::FeatureXHigh);
+    CurFeatures.set  (High ? W65816::FeatureXHigh : W65816::FeatureXLow);
+    updateMatcherFeatures();
+  };
+  bool IsModeDir = true;
+  if      (IDVal == ".a8"  || IDVal == ".as") setM(true);
+  else if (IDVal == ".a16" || IDVal == ".al") setM(false);
+  else if (IDVal == ".i8"  || IDVal == ".xs") setX(true);
+  else if (IDVal == ".i16" || IDVal == ".xl") setX(false);
+  else IsModeDir = false;
+  if (IsModeDir) {
+    if (!getLexer().is(AsmToken::EndOfStatement))
+      return ParseStatus::Failure;
+    return ParseStatus::Success;
+  }
+
   unsigned Size = 0;
   if (IDVal == ".long")
     Size = 4;

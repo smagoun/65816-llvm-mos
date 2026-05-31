@@ -6,6 +6,10 @@
 #ifndef _INTTYPES_H
 #define _INTTYPES_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include <stdint.h>
 
 // strtoimax / strtoumax — `intmax_t` is 64-bit on this target.  The
@@ -72,5 +76,9 @@ static inline imaxdiv_t imaxdiv(intmax_t n, intmax_t d) {
 #define PRIiPTR  PRIi16
 #define PRIuPTR  PRIu16
 #define PRIxPTR  PRIx16
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

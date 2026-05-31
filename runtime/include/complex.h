@@ -19,6 +19,10 @@
 #ifndef _COMPLEX_H
 #define _COMPLEX_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include <math.h>
 
 // Per C11: `complex` and `_Complex_I` are macros provided by
@@ -96,5 +100,9 @@ static inline float _Complex cprojf(float _Complex z) {
     return (float _Complex)cproj((double _Complex)z);
 }
 static inline double _Complex cprojl(double _Complex z) { return cproj(z); }
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

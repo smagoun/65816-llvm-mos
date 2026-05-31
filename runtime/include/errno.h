@@ -1,6 +1,10 @@
 #ifndef _ERRNO_H
 #define _ERRNO_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 extern int errno;
 int *__errno_location(void);
 
@@ -45,5 +49,9 @@ int *__errno_location(void);
 #define ENOTEMPTY 39  // Directory not empty
 #define ELOOP   40    // Too many symbolic links
 #define EILSEQ  84    // Illegal byte sequence (C standard)
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

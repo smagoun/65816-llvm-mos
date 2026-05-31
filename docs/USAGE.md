@@ -317,9 +317,34 @@ The compiler is invoked just like a normal clang, with one extra flag:
 - `<stdarg.h>` varargs
 - `<setjmp.h>` setjmp/longjmp (SJLJ, no DWARF unwinder)
 - Inline `__asm__` with `"a"`, `"x"`, `"y"` register constraints
-- C++ subset: classes, single+multiple inheritance, virtual functions,
-  RTTI, `dynamic_cast`.  **No exceptions** (DWARF unwinder not
-  implemented; SJLJ exceptions work via `-fsjlj-exceptions`).
+- C++ subset: classes, single + multiple inheritance, virtual base
+  diamonds, RTTI, `dynamic_cast`, `new` / `delete` / `new[]` / `delete[]`,
+  global ctors via `.init_array` (walked by the crt0), Meyers singletons
+  (gated by `__cxa_guard_acquire`/`release`), and **global + static-local
+  dtors actually run** at exit time — each crt0 calls
+  `__run_cxa_atexit` after `main()` returns to walk the registered
+  table LIFO.  SJLJ exceptions via `clang++ -fsjlj-exceptions` (no
+  DWARF unwinder).
+- `printf` / `snprintf` family: full C99 conversion + flag + width +
+  precision + length surface — `%d %i %u %x %X %o %c %s %p %f %F %e
+  %E %g %G %n %%`, flags `- + space # 0`, width and precision via
+  decimal or `*`, length modifiers `hh h l ll j z t`.  Hex-float
+  `%a` / `%A` is the only intentional gap (niche).
+- IIgs desktop helpers: `<iigs/desktop.h>` (startdesk/enddesk),
+  `<iigs/sound.h>` (SysBeep + FFStartSound wrappers),
+  `<iigs/eventLoop.h>` (callback-based TaskMaster dispatch — close,
+  menu, key, mouse, idle).  See `demos/cxxProbe.cpp` / the smoke
+  helpers test for usage.
+- Source-level debugger (post-mortem): build with `clang -g` and link
+  with `link816 --debug-out FOO.dwarf --map FOO.map`, then resolve a
+  runtime PC to source with `scripts/pc2line.py --sidecar FOO.dwarf
+  --map FOO.map 0xADDR`.  Output: `PC=0x123A FILE=foo.c LINE=42
+  FUNC=add`.  See `scripts/mameDebug.sh` for a wrapper that takes
+  `--break FUNC` / `--break FILE:LINE` and runs under MAME.
+- C++ containers via vendored **ETL** (Embedded Template Library) —
+  `#include "etl/vector.h"`, `#include "etl/string.h"`, `#include "etl/map.h"`,
+  `#include "etl/optional.h"`, `#include "etl/delegate.h"`, etc.  See
+  the `C++ shell commands` section below for usage.
 
 See [STATUS.md](../STATUS.md) for the full feature matrix.
 
@@ -587,8 +612,71 @@ of each boot/login/run stage to `/tmp/gnosnaps`.
 
 ### C++ shell commands
 
-For a C++ command use `clang++` and link `libcGno` *before* `libc` so
-its strong console hooks win.  See the `gno` target in
+`demos/buildGno.sh <name>` auto-detects `.c` vs `.cpp` and switches to
+`clang++ -fno-exceptions -fno-rtti` for the latter, linking
+`runtime/libcxxabi.o` + `libcxxabiSjlj.o` so the C++ ABI hooks
+(`operator new`/`delete`, `__cxa_guard_*`, `__cxa_atexit` +
+`__run_cxa_atexit`, RTTI typeinfo, `dynamic_cast`, SJLJ exception
+runtime) resolve.  Link-time GC strips whatever isn't used, so a
+pure-C `.c` program pays nothing extra for the additional `.o`s on
+the link line.
+
+**Global / static-local dtors run at exit.**  Each crt0 calls
+`__run_cxa_atexit` after `main()` returns and before halt/QUIT — the
+registered dtor table is walked in LIFO order, so destructors for
+file-scope objects and `static T x;` locals actually execute.
+`demos/cxxProbe.cpp` is the worked example.
+
+**ETL containers** — the vendored Embedded Template Library at
+`runtime/include/c++/etl/` provides fixed-capacity STL-style containers
+with no `malloc` and no exceptions.  `buildGno.sh` adds
+`-I runtime/include/c++` to the compile line, so:
+
+```cpp
+#include "etl/vector.h"
+#include "etl/string.h"
+#include "etl/map.h"
+#include "etl/optional.h"
+#include "etl/delegate.h"
+
+static int doubler(int x) { return x * 2; }
+
+int main(void) {
+    etl::vector<int, 8> v;
+    for (int i = 1; i <= 5; i++) v.push_back(i);
+
+    etl::string<32> s("Hello, ");
+    s += "ETL";
+
+    etl::map<int, int, 8> m;
+    m[1] = 100;
+
+    etl::optional<int> opt = 42;
+
+    // etl::delegate is the std::function-equivalent (type-erased callable).
+    // etl::function is for binding object methods, NOT general callables.
+    etl::delegate<int(int)> fn = etl::delegate<int(int)>::create<doubler>();
+    return fn(s.size());   // 20
+}
+```
+
+The capacity `N` in `etl::vector<T, N>` (and `etl::string<N>`,
+`etl::map<K,V,N>`, …) is a **template parameter**, so storage is
+in-struct (no heap, no allocator).  Pick `N` like you'd pick the size
+of a C array.  Same trade-off — too small overflows, too large wastes
+BSS.  Overflow today silently corrupts past the storage array (no
+exceptions, default `ETL_ASSERT` is a no-op); install a callback via
+`etl::error_handler::set_callback(...)` at startup if you want a halt
+on overflow.
+
+The target profile at `runtime/include/c++/etl_profile.h` sets
+`ETL_NO_STL`, no atomics, no exceptions, no `std::ostream` — **do not
+override it** in user code.  Full container list at
+[etlcpp.com](https://www.etlcpp.com/).  `demos/etlProbe.cpp` exercises
+vector + string + map + optional + delegate end-to-end (20 KB total).
+
+For hand-driven builds without `buildGno.sh`, link `libcGno` *before*
+`libc` so its strong console hooks win.  See the `gno` target in
 [`stuff/baztest/Makefile`](../stuff/baztest/Makefile) for a worked
 recipe.
 

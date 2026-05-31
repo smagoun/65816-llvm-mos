@@ -1,6 +1,10 @@
 #ifndef _CTYPE_H
 #define _CTYPE_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 int isdigit(int c);
 int isupper(int c);
 int islower(int c);
@@ -15,5 +19,9 @@ int isgraph(int c);
 int isblank(int c);
 int toupper(int c);
 int tolower(int c);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

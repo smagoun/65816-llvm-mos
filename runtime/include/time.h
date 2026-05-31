@@ -1,6 +1,10 @@
 #ifndef _TIME_H
 #define _TIME_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef long          time_t;
 typedef unsigned long clock_t;
 typedef unsigned long size_t;
@@ -69,5 +73,9 @@ size_t strftime(char *buf, size_t n, const char *fmt, const struct tm *tm);
 // Call once before any time() use.  Idempotent — repeated calls
 // are no-ops.  clock() works regardless of whether this is called.
 void    iigsToolboxInit(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

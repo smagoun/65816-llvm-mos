@@ -87,7 +87,7 @@ __start:
 	stx 0xe0
 	ldy #0
 	lda (0xe0), y
-	sta __indirTarget
+	sta 0xb8                 ; __indirTarget pinned at DP $B8 (bank-0 fixed; see libgcc.s)
 	phx
 	jsl __jsl_indir
 	plx
@@ -99,9 +99,24 @@ __start:
 	bra .Linit_loop
 .Linit_done:
 
+	; NOTE: do NOT add TLStartUp/MMStartUp here.  The GS/OS Loader has
+	; already initialised the Tool Locator before transferring control to
+	; __start (helloBeep proves this — it does a SysBeep JSL $E10000 with
+	; zero init code).  Per-process tool init (MM/QD/EM/WM) is the
+	; program's responsibility; the desktop demos use startdesk(640)
+	; from runtime/include/iigs/desktop.h.
+
 	; Call main. Standard W65816 C ABI: arg0 in A; we pass none.
 	rep #0x30
 	jsl main
+
+	; Run global dtors registered via __cxa_atexit (LIFO order) before
+	; QUIT.  A holds main()'s return value; QUIT itself doesn't consume
+	; it (we set up the parm block immediately below), but keep the
+	; save/restore for parity with crt0Gno.
+	pha
+	jsl __run_cxa_atexit
+	pla
 
 	; ---- QUIT (pcount=0): return to the launching program ----------
 	; The standard GS/OS application exit.  A pcount=0 parm block (just

@@ -141,6 +141,15 @@ which runs correctly under MAME (apple2gs).
   routines (csin/ccos/cexp/etc.) intentionally not provided —
   they would each need a polynomial-expansion implementation
   with limited IIgs value.
+- `<iigs/sound.h>`: thin convenience wrappers around the SoundManager
+  toolset (`iigsBeep`, `iigsPlayDocSample`, `iigsSoundStop`,
+  `iigsSoundWait`).  Sample staging into DOC RAM is intentionally NOT
+  wrapped — use the raw `iigs/toolbox.h` calls for that.
+- `<iigs/eventLoop.h>`: callback-based TaskMaster event loop
+  (`iigsEventLoop(callbacks)` + `iigsEventLoopQuit()`).  Dispatches
+  close-box clicks, menu picks, key events, mouse clicks, idle.
+  Saves the typical 30-line dispatch switch every desktop app
+  otherwise carries.
 - `<assert.h>`: adds C11 `static_assert` as a macro alias for
   the `_Static_assert` keyword.
 - `<errno.h>`: full C standard error codes (EDOM, ERANGE,
@@ -164,6 +173,25 @@ which runs correctly under MAME (apple2gs).
   the three typeinfo class vtables (`__class_type_info`,
   `__si_class_type_info`, `__vmi_class_type_info`) + sized
   `operator delete` + `__cxa_pure_virtual`.
+- C++ ABI: `operator new` / `operator new[]` / `operator delete[]`
+  (sized + unsized variants, both `j` and `m` size-type manglings),
+  `__cxa_atexit` + `__run_cxa_atexit` (each crt0 walks the registered
+  dtor table in LIFO order after `main()` returns — global / static-
+  local non-trivial dtors actually run before halt/QUIT),
+  `__cxa_guard_acquire` / `__cxa_guard_release` / `__cxa_guard_abort`
+  (Meyers-singleton gates), `__dso_handle` (single-DSO cookie).
+  All in `runtime/src/libcxxabi.c`; libgcc.s carries a weak no-op
+  `__run_cxa_atexit` so pure-C programs that don't link libcxxabi
+  still resolve.  Global ctors with non-trivial bodies are picked up
+  by `crt0Gno` / `crt0Gsos` / `crt0` walking `.init_array` via the
+  bank-0-anchored `__indirTarget` slot at DP `$B8`.
+- C++ containers via **vendored ETL** (MIT, header-only at
+  `runtime/include/c++/etl/`): `etl::vector<T,N>`, `etl::string<N>`,
+  `etl::map<K,V,N>`, `etl::optional`, `etl::array`, etc.  Fixed-capacity
+  (no malloc).  Target profile at `runtime/include/c++/etl_profile.h`
+  disables `ETL_NO_STL`, exceptions, atomics, `std::ostream`.
+  `demos/etlProbe.cpp` is the worked example (vector + string in 6.3 KB
+  text).
 - C++ exceptions via `clang++ -fsjlj-exceptions`: throw, catch,
   catch-by-value, multiple catch handlers, exception destruction.
   `W65816SjLjFinalize` IR pass inserts the call-site dispatch and
@@ -364,8 +392,11 @@ for the common-case C / minimal-C++ workload.  Priority is speed
   `index2adr` (41 callers in lapi.c) and CoreMark's `matrix_test`
   helpers got copied everywhere.  At 50, neither does, and the cycle
   benchmark suite is unchanged.  With Layer 2 + threshold=50, total
-  Lua is **0.93× Calypsi** and total CoreMark is **0.79× Calypsi
-  (we beat by 21%)**.  Override per-TU with
+  Lua is **0.93× Calypsi** and total CoreMark is **0.73× Calypsi
+  (we beat by 27%)** — the latter improved from 0.79× after the
+  STA_DP / LDA_DP form pickup landed (W65816AsmPrinter now emits
+  the 2-byte DP form for constant addresses in `$00..$FF`, saving
+  ~1 byte per applicable op).  Override per-TU with
   `-mllvm -inline-threshold=N`.  See
   `feedback_lapi_inline_threshold.md` and
   `feedback_coremark_matrix_test_regression.md`.

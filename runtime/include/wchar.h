@@ -8,9 +8,16 @@
 #ifndef _WCHAR_H
 #define _WCHAR_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// wchar_t is a built-in keyword in C++; only typedef in C.
+#ifndef __cplusplus
 #ifndef _WCHAR_T_DEFINED
 # define _WCHAR_T_DEFINED
 typedef int          wchar_t;          // matches clang builtin signature
+#endif
 #endif
 typedef unsigned long size_t;
 typedef long           wint_t;
@@ -18,7 +25,11 @@ typedef long           wint_t;
 #define WEOF ((wint_t)-1)
 
 #ifndef NULL
-#define NULL ((void *)0)
+# ifdef __cplusplus
+#  define NULL 0
+# else
+#  define NULL ((void *)0)
+# endif
 #endif
 
 size_t   wcslen (const wchar_t *s);
@@ -72,5 +83,9 @@ int vswprintf(wchar_t *buf, size_t n, const wchar_t *fmt, va_list ap);
 // wchar_t.  Implementation defers to strftime via a byte buffer.
 struct tm;
 size_t wcsftime(wchar_t *buf, size_t n, const wchar_t *fmt, const struct tm *tm);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

@@ -18,11 +18,13 @@ APT_PACKAGES=(
     libedit-dev
     libxml2-dev
     libncurses-dev
-    # archive handling (calypsi ships zst; rom zips; llvm-mos-sdk tar.xz)
+    # archive handling (calypsi ships zst; rom zips; llvm-mos-sdk tar.xz;
+    # GNO/ME ships as ShrinkIt .shk archives extracted by nulib2)
     zstd
     xz-utils
     unzip
     tar
+    nulib2
     # MAME Lua scripting & debug
     lua5.4
     liblua5.4-dev

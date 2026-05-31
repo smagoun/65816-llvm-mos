@@ -1,6 +1,10 @@
 #ifndef _STRING_H
 #define _STRING_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef unsigned long size_t;
 
 #ifndef NULL
@@ -40,5 +44,9 @@ char  *strtok_r(char *str, const char *delim, char **saveptr);
 char  *strerror(int err);
 int    strcoll(const char *a, const char *b);
 size_t strxfrm(char *dst, const char *src, size_t n);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

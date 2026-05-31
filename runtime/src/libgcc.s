@@ -34,20 +34,41 @@
 ;   ... arg pushes ...
 ;   jsl __jsl_indir
 ;
-; Single-bank only (the IIgs convention assumes code in bank 0/1
-; via JSL — JMP indirect is bank-local).
+; __indirTarget MUST live at a fixed bank-0 storage slot.  On the
+; 65816, JMP (abs) (opcode 0x6C) reads its vector from BANK 0
+; unconditionally — it ignores both PBR and DBR.  If __indirTarget
+; were in normal BSS, GS/OS Loader / GNO would relocate the BSS
+; storage into the program's bank (e.g., $01:9180), but the JMP would
+; still read from $00:9180 — wherever, garbage, crash.  Pinning it
+; at DP $B8 sidesteps the relocation: DP=0 in our runtime, so DP slot
+; $B8 IS bank-0 byte $00:00B8.  Callers store via `sta $B8` (DP form),
+; which writes to the same $00:00B8 regardless of DBR; the trampoline
+; below reads via `jmp ($00B8)` (16-bit abs operand into bank-0
+; indirect).  Single-bank assumption on the *target's* code remains
+; (JMP indirect transfers to current PBR), but program data location
+; no longer matters.
 ; --------------------------------------------------------------------
 	.globl __indirTarget
-	.bss
-__indirTarget:
-	.zero 2
+__indirTarget = 0xb8
 
 	.text
 	.globl __jsl_indir
 __jsl_indir:
-	; PC <- mem[__indirTarget].  Indirect dispatch through a function-
-	; pointer slot — opcode 0x6C (JMP (abs)).
+	; PC <- mem[$00:00B8].  Indirect dispatch through the bank-0-
+	; anchored function-pointer slot — opcode 0x6C (JMP (abs)).
 	jmp	(__indirTarget)
+
+; --------------------------------------------------------------------
+; __run_cxa_atexit — weak no-op fallback.
+;
+; Each crt0 variant calls `jsl __run_cxa_atexit` after main() returns,
+; so pure-C programs that don't link libcxxabi must still resolve the
+; symbol.  libcxxabi.c overrides this with a strong implementation that
+; walks the registered dtor table.
+; --------------------------------------------------------------------
+	.weak __run_cxa_atexit
+__run_cxa_atexit:
+	rtl
 
 ; --------------------------------------------------------------------
 ; __mulhi3 — 16-bit multiply.  A * (4,S) -> A.
