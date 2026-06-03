@@ -6,8 +6,14 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Skeleton assembly printer.  The MCInst lowering path is wired up but no
-// target-specific operand formatting is implemented yet.
+// W65816 assembly printer.  Owns the late pseudo-expansion path
+// (MCInst lowering for the IR-pseudo opcodes that we keep through PEI
+// because their machine encoding depends on AsmPrinter-time peepholes
+// or runtime ABI knowledge -- BRK_pseudo, LDAi16imm_bank, JSLpseudo,
+// the SEP/REP-wrapped i8 forms, etc.), plus a small set of mode-aware
+// peepholes (PEA / PEI substitution for LDA+PUSH16 chains, STZ
+// folding, etc.) that prefer to run after the rest of codegen has
+// stabilised the MIR.
 //
 //===----------------------------------------------------------------------===//
 
@@ -30,6 +36,39 @@
 using namespace llvm;
 
 #define DEBUG_TYPE "asm-printer"
+
+// W65816 processor-status flag masks used by SEP/REP wrapping.
+// (See W65816 datasheet 6.10.)  M = accumulator width (1 = 8-bit,
+// 0 = 16-bit); X = index width (same convention).  The wraps in this
+// file toggle M only; X never changes in normal codegen.
+static constexpr unsigned kPStatusM = 0x20;
+[[maybe_unused]] static constexpr unsigned kPStatusX = 0x10;
+
+// IIgs runtime DP slots referenced from emitted code.  Both are part of
+// the runtime ABI -- AsmPrinter / ISelLowering / libgcc must agree.
+//   kRuntimePbrStashDP -- crt0 stashes the runtime PBR here so
+//                         LDAi16imm_bank can emit `lda $BE` (PBR-byte
+//                         load) for &symbol values in non-bank-0 placements.
+//   kRuntimeIndirTargetDP -- __indirTarget vector used by the
+//                            JMP (abs) indirect-call thunk.
+static constexpr unsigned kRuntimePbrStashDP    = 0xBE;
+[[maybe_unused]] static constexpr unsigned kRuntimeIndirTargetDP = 0x00B8;
+
+// DP scratch byte used by ADJCALLSTACKUP / ALLOCAfi to save A across a
+// TSC/TCS bracket.  Lives in the project-wide $E0..$DF DP scratch
+// range; coordinate with W65816ISelLowering / W65816RegisterInfo if
+// the layout changes.
+static constexpr unsigned kDpScratch0 = 0xE0;
+
+// IIgs bank-byte mask: a 24-bit address whose top 8 bits are non-zero
+// is in a non-zero bank and must be encoded via the LONG form.
+static constexpr uint64_t kBankByteMask = 0xFF0000;
+
+// ADJCALLSTACKUP fan-out limit: PLY (1 byte / 4 cyc per pair-pop) wins
+// over the 8-byte / ~14-cyc TAY/TSC/CLC/ADC/TCS/TYA bracket up through
+// N = 14 even bytes; beyond that the bracket is cheaper.  See the
+// dispatch in the ADJCALLSTACKUP expansion.
+static constexpr int kAdjStackUpPlyMaxN = 14;
 
 namespace {
 
@@ -267,7 +306,7 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     if (YLive) {
       // Route through DP $E0 to preserve both A and Y.
       MCInst Sta; Sta.setOpcode(W65816::STA_DP);
-      Sta.addOperand(MCOperand::createImm(0xE0));
+      Sta.addOperand(MCOperand::createImm(kDpScratch0));
       EmitToStreamer(*OutStreamer, Sta);
       MCInst Tsc; Tsc.setOpcode(W65816::TSC); EmitToStreamer(*OutStreamer, Tsc);
       MCInst Clc; Clc.setOpcode(W65816::CLC); EmitToStreamer(*OutStreamer, Clc);
@@ -276,9 +315,13 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
       EmitToStreamer(*OutStreamer, Adc);
       MCInst Tcs; Tcs.setOpcode(W65816::TCS); EmitToStreamer(*OutStreamer, Tcs);
       MCInst Lda; Lda.setOpcode(W65816::LDA_DP);
-      Lda.addOperand(MCOperand::createImm(0xE0));
+      Lda.addOperand(MCOperand::createImm(kDpScratch0));
       EmitToStreamer(*OutStreamer, Lda);
-    } else if (N <= 14 && (N % 2) == 0) {
+    } else if (N <= kAdjStackUpPlyMaxN && (N % 2) == 0) {
+      // Repeated PLY (1 byte / 4 cyc each) wins over the TAY/TSC/CLC/
+      // ADC/TCS/TYA bracket (8 bytes / ~14 cyc fixed) for N <= 14;
+      // beyond that the bracket is cheaper.  Must be even (PLY pops
+      // 16-bit pairs).
       for (int i = 0; i < N / 2; ++i) {
         MCInst Ply; Ply.setOpcode(W65816::PLY);
         EmitToStreamer(*OutStreamer, Ply);
@@ -348,7 +391,7 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
       Lda.addOperand(MCOperand::createImm(0));
     } else {
       Lda.setOpcode(W65816::LDA_DP);
-      Lda.addOperand(MCOperand::createImm(0xBE));
+      Lda.addOperand(MCOperand::createImm(kRuntimePbrStashDP));
     }
     EmitToStreamer(*OutStreamer, Lda);
     return;
@@ -380,7 +423,7 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
       // writes `*(uint16 *)0xE19E00UL = 0` we MUST keep the
       // LDA #0 + STA_Long pair so the bank-explicit form survives.
       bool AddrFitsIn16 = !It->getOperand(1).isImm() ||
-                          (It->getOperand(1).getImm() & 0xFF0000) == 0;
+                          (It->getOperand(1).getImm() & kBankByteMask) == 0;
       if (AddrFitsIn16) {
         MCInst Stz;
         Stz.setOpcode(W65816::STZ_Abs);
@@ -401,6 +444,10 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     if (It != MI->getParent()->end() && It->getOpcode() == W65816::PUSH16) {
       auto It2 = std::next(It);
       while (It2 != MI->getParent()->end() && It2->isDebugInstr()) ++It2;
+      // If PUSH16 is the last MI in the BB we leave the peephole as a
+      // no-op (conservative): the PUSH chain almost always feeds a JSL
+      // within the same BB, and proving A-dead at BB exit via successor
+      // live-in scan is not worth the bookkeeping.
       bool ADead = false;
       if (It2 != MI->getParent()->end()) {
         const TargetRegisterInfo *TRI =
@@ -408,13 +455,6 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
         if (It2->modifiesRegister(W65816::A, TRI) &&
             !It2->readsRegister(W65816::A, TRI))
           ADead = true;
-      } else {
-        // PUSH16 is the last instruction in the BB.  A is dead at
-        // BB exit iff it's not live-out.  Check the BB's live-out
-        // set via successors; if no successor lists A as live-in,
-        // it's safe.  Conservative: treat as not-dead (skip peephole).
-        // This case is uncommon — the PUSH chain almost always feeds
-        // a JSL within the same BB.
       }
       if (ADead) {
         MCInst Pea;
@@ -445,7 +485,7 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     // hit.  We mark the next-SEP-to-skip via a per-AsmPrinter flag
     // so the SEP visit drops it.
     MCInst Sep; Sep.setOpcode(W65816::SEP);
-    Sep.addOperand(MCOperand::createImm(0x20));
+    Sep.addOperand(MCOperand::createImm(kPStatusM));
     EmitToStreamer(*OutStreamer, Sep);
     MCInst Lda;
     Lda.setOpcode(W65816::LDA_Imm8);
@@ -487,9 +527,9 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     if (It != MI->getParent()->end() &&
         It->getOpcode() == W65816::SEP &&
         It->getNumOperands() >= 1 && It->getOperand(0).isImm() &&
-        It->getOperand(0).getImm() == 0x20) {
+        It->getOperand(0).getImm() == kPStatusM) {
       SkipRep = true;
-      SkipNextSepImm = 0x20;
+      SkipNextSepImm = static_cast<int>(kPStatusM);
     }
     // STA8abs / STA8long don't expose their SEP at MIR — the wrap is
     // emitted at MC layer.  Detect them here so we can elide the
@@ -505,7 +545,7 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     }
     if (!SkipRep) {
       MCInst Rep; Rep.setOpcode(W65816::REP);
-      Rep.addOperand(MCOperand::createImm(0x20));
+      Rep.addOperand(MCOperand::createImm(kPStatusM));
       EmitToStreamer(*OutStreamer, Rep);
     }
     return;
@@ -533,7 +573,7 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
         EmitToStreamer(*OutStreamer, Lda);
         return;
       }
-      if ((A & 0xFF0000) != 0) {
+      if ((A & kBankByteMask) != 0) {
         MCInst Lda;
         Lda.setOpcode(W65816::LDA_Long);
         Lda.addOperand(lowerOperand(AddrOp, MCInstLowering));
@@ -564,7 +604,7 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
         EmitToStreamer(*OutStreamer, Sta);
         return;
       }
-      if ((A & 0xFF0000) != 0) {
+      if ((A & kBankByteMask) != 0) {
         MCInst Sta;
         Sta.setOpcode(W65816::STA_Long);
         Sta.addOperand(lowerOperand(AddrOp, MCInstLowering));
@@ -649,7 +689,7 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     bool IsSub = MI->getOpcode() == W65816::SBCi8imm;
     // SEP/REP wrap (see LDAi8imm comment).
     MCInst Sep; Sep.setOpcode(W65816::SEP);
-    Sep.addOperand(MCOperand::createImm(0x20));
+    Sep.addOperand(MCOperand::createImm(kPStatusM));
     EmitToStreamer(*OutStreamer, Sep);
     MCInst Carry;
     Carry.setOpcode(IsSub ? W65816::SEC : W65816::CLC);
@@ -660,7 +700,7 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     Op.addOperand(MCOperand::createImm(Val));
     EmitToStreamer(*OutStreamer, Op);
     MCInst Rep; Rep.setOpcode(W65816::REP);
-    Rep.addOperand(MCOperand::createImm(0x20));
+    Rep.addOperand(MCOperand::createImm(kPStatusM));
     EmitToStreamer(*OutStreamer, Rep);
     return;
   }
@@ -682,11 +722,11 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     Op.addOperand(MCOperand::createImm(Val));
     // SEP/REP wrap (see LDAi8imm comment).
     MCInst Sep; Sep.setOpcode(W65816::SEP);
-    Sep.addOperand(MCOperand::createImm(0x20));
+    Sep.addOperand(MCOperand::createImm(kPStatusM));
     EmitToStreamer(*OutStreamer, Sep);
     EmitToStreamer(*OutStreamer, Op);
     MCInst Rep; Rep.setOpcode(W65816::REP);
-    Rep.addOperand(MCOperand::createImm(0x20));
+    Rep.addOperand(MCOperand::createImm(kPStatusM));
     EmitToStreamer(*OutStreamer, Rep);
     return;
   }
@@ -696,7 +736,7 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     // LDA_Long (0xAF, bank-explicit) for const-int MMIO addresses.
     bool IsLong = MI->getOpcode() == W65816::LDA8long;
     MCInst Sep; Sep.setOpcode(W65816::SEP);
-    Sep.addOperand(MCOperand::createImm(0x20));
+    Sep.addOperand(MCOperand::createImm(kPStatusM));
     EmitToStreamer(*OutStreamer, Sep);
     MCInst Lda;
     Lda.setOpcode(IsLong ? W65816::LDA_Long : W65816::LDA_Abs);
@@ -709,7 +749,7 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     Lda.addOperand(Addr);
     EmitToStreamer(*OutStreamer, Lda);
     MCInst Rep; Rep.setOpcode(W65816::REP);
-    Rep.addOperand(MCOperand::createImm(0x20));
+    Rep.addOperand(MCOperand::createImm(kPStatusM));
     EmitToStreamer(*OutStreamer, Rep);
     return;
   }
@@ -717,14 +757,14 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     // i8 indexed-global load: SEP #0x20 ; LDA <addr>, X ; REP #0x20
     // X holds the index (set up by CopyToReg before this MI).
     MCInst Sep; Sep.setOpcode(W65816::SEP);
-    Sep.addOperand(MCOperand::createImm(0x20));
+    Sep.addOperand(MCOperand::createImm(kPStatusM));
     EmitToStreamer(*OutStreamer, Sep);
     MCInst Lda;
     Lda.setOpcode(W65816::LDA_AbsX);
     Lda.addOperand(lowerOperand(MI->getOperand(0), MCInstLowering));
     EmitToStreamer(*OutStreamer, Lda);
     MCInst Rep; Rep.setOpcode(W65816::REP);
-    Rep.addOperand(MCOperand::createImm(0x20));
+    Rep.addOperand(MCOperand::createImm(kPStatusM));
     EmitToStreamer(*OutStreamer, Rep);
     return;
   }
@@ -732,14 +772,14 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     // i8 indexed-global store: SEP #0x20 ; STA <addr>, X ; REP #0x20
     // A holds the value, X holds the index.
     MCInst Sep; Sep.setOpcode(W65816::SEP);
-    Sep.addOperand(MCOperand::createImm(0x20));
+    Sep.addOperand(MCOperand::createImm(kPStatusM));
     EmitToStreamer(*OutStreamer, Sep);
     MCInst Sta;
     Sta.setOpcode(W65816::STA_AbsX);
     Sta.addOperand(lowerOperand(MI->getOperand(0), MCInstLowering));
     EmitToStreamer(*OutStreamer, Sta);
     MCInst Rep; Rep.setOpcode(W65816::REP);
-    Rep.addOperand(MCOperand::createImm(0x20));
+    Rep.addOperand(MCOperand::createImm(kPStatusM));
     EmitToStreamer(*OutStreamer, Rep);
     return;
   }
@@ -764,7 +804,7 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     SkipNextSta8Wrap = false;
     if (!UsesAcc8 && !SkipOpenSep) {
       MCInst Sep; Sep.setOpcode(W65816::SEP);
-      Sep.addOperand(MCOperand::createImm(0x20));
+      Sep.addOperand(MCOperand::createImm(kPStatusM));
       EmitToStreamer(*OutStreamer, Sep);
     }
     MCInst Sta;
@@ -784,7 +824,7 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     EmitToStreamer(*OutStreamer, Sta);
     if (!UsesAcc8) {
       MCInst Rep; Rep.setOpcode(W65816::REP);
-      Rep.addOperand(MCOperand::createImm(0x20));
+      Rep.addOperand(MCOperand::createImm(kPStatusM));
       EmitToStreamer(*OutStreamer, Rep);
     }
     return;
@@ -825,7 +865,7 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     // i8 immediate compare — needs M=1 so the CPU only reads 1 byte
     // for the immediate.  See LDAi8imm comment for the wrap rationale.
     MCInst Sep; Sep.setOpcode(W65816::SEP);
-    Sep.addOperand(MCOperand::createImm(0x20));
+    Sep.addOperand(MCOperand::createImm(kPStatusM));
     EmitToStreamer(*OutStreamer, Sep);
     MCInst Cmp;
     Cmp.setOpcode(W65816::CMP_Imm8);
@@ -833,7 +873,7 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     Cmp.addOperand(MCOperand::createImm(Val));
     EmitToStreamer(*OutStreamer, Cmp);
     MCInst Rep; Rep.setOpcode(W65816::REP);
-    Rep.addOperand(MCOperand::createImm(0x20));
+    Rep.addOperand(MCOperand::createImm(kPStatusM));
     EmitToStreamer(*OutStreamer, Rep);
     return;
   }
@@ -965,12 +1005,12 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     // Size is in A on entry — but we need A=SP after TSC, so first
     // stash the size to DP scratch.
     MCInst Sta1; Sta1.setOpcode(W65816::STA_DP);
-    Sta1.addOperand(MCOperand::createImm(0xE0));
+    Sta1.addOperand(MCOperand::createImm(kDpScratch0));
     EmitToStreamer(*OutStreamer, Sta1);
     MCInst Tsc; Tsc.setOpcode(W65816::TSC); EmitToStreamer(*OutStreamer, Tsc);
     MCInst Sec; Sec.setOpcode(W65816::SEC); EmitToStreamer(*OutStreamer, Sec);
     MCInst Sbc; Sbc.setOpcode(W65816::SBC_DP);
-    Sbc.addOperand(MCOperand::createImm(0xE0));
+    Sbc.addOperand(MCOperand::createImm(kDpScratch0));
     EmitToStreamer(*OutStreamer, Sbc);
     MCInst Tcs; Tcs.setOpcode(W65816::TCS); EmitToStreamer(*OutStreamer, Tcs);
     MCInst Ina; Ina.setOpcode(W65816::INA); EmitToStreamer(*OutStreamer, Ina);

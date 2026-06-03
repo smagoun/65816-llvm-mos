@@ -41,6 +41,13 @@
 
 using namespace llvm;
 
+// DP scratch byte used to park X when the negative-Y inserter needs to
+// route through TAX/TXA.  Lives in the project-wide $E0..$DF scratch
+// range; $E0 is reserved for ADJCALLSTACKUP's A-preserve so we use
+// $E2 here.  Coordinate with W65816AsmPrinter / W65816ISelLowering /
+// W65816RegisterInfo if the layout changes.
+static constexpr unsigned kDpScratchX = 0xE2;
+
 #define DEBUG_TYPE "w65816-neg-y-indy"
 
 namespace {
@@ -110,9 +117,9 @@ bool W65816NegYIndY::runOnMachineFunction(MachineFunction &MF) {
           if (XLive || xDef) break;
         }
         if (XLive) {
-          // Save X to DP $E2 (don't use $E0 — that's the A-preserve
-          // slot in call-frame teardown and may be live).
-          BuildMI(MBB, MI, DL, TII->get(W65816::STX_DP)).addImm(0xE2);
+          // Save X to DP kDpScratchX ($E2) -- $E0 is reserved as the
+          // A-preserve slot in call-frame teardown and may be live.
+          BuildMI(MBB, MI, DL, TII->get(W65816::STX_DP)).addImm(kDpScratchX);
         }
         if (IsLDA) {
           // LDA disp,S ; CLC ; ADC #neg ; TAX ; LDA $0000,X
@@ -154,7 +161,7 @@ bool W65816NegYIndY::runOnMachineFunction(MachineFunction &MF) {
         }
         if (XLive) {
           // Restore X from DP $E2.
-          BuildMI(MBB, MI, DL, TII->get(W65816::LDX_DP)).addImm(0xE2);
+          BuildMI(MBB, MI, DL, TII->get(W65816::LDX_DP)).addImm(kDpScratchX);
         }
         // Erase original LDY and the (sr,s),Y op.
         if (LastLDY) { LastLDY->eraseFromParent(); LastLDY = nullptr; }

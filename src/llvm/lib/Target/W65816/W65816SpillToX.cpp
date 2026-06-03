@@ -127,7 +127,7 @@ static bool touchesX(const MachineInstr &MI, const TargetRegisterInfo *TRI) {
   return xEffect(MI, TRI) != XNone;
 }
 
-// Returns true if MI is `STAfi $a, slot, 0`.
+// Returns FI if MI is `STAfi $a, slot, 0`, else -1.
 static int matchSTAfi(const MachineInstr &MI) {
   if (MI.getOpcode() != W65816::STAfi) return -1;
   if (MI.getNumOperands() < 3) return -1;

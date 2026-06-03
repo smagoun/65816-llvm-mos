@@ -68,10 +68,6 @@ char W65816I32IncFold::ID = 0;
 INITIALIZE_PASS(W65816I32IncFold, DEBUG_TYPE,
                 "W65816 i32 += 1 fold", false, false)
 
-namespace llvm {
-void initializeW65816I32IncFoldPass(PassRegistry &);
-}
-
 // Match the 6-instruction sequence; returns the post-pattern iterator
 // and fills in the lo/hi stack-rel offsets if the pattern matches.
 // Tolerates intervening TAX/TXA pairs (which regalloc inserts as

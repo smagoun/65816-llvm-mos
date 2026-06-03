@@ -87,10 +87,6 @@ char W65816ImgCalleeSave::ID = 0;
 INITIALIZE_PASS(W65816ImgCalleeSave, DEBUG_TYPE,
                 "W65816 IMG8..IMG15 callee save/restore", false, false)
 
-namespace llvm {
-void initializeW65816ImgCalleeSavePass(PassRegistry &);
-}
-
 FunctionPass *llvm::createW65816ImgCalleeSave() {
   return new W65816ImgCalleeSave();
 }
@@ -188,7 +184,7 @@ bool W65816ImgCalleeSave::runOnMachineFunction(MachineFunction &MF) {
   //
   // copyPhysReg lowers `COPY $imgN = $a` to `STA_DP imm:0xCx`, so we
   // check both the physreg-DEF form AND the DP-imm-store form.
-  bool WrittenSlot[8] = {false};
+  bool UsedSlot[8] = {false};
   bool AnyWritten = false;
   for (auto &MBB : MF) {
     for (auto &MI : MBB) {
@@ -197,7 +193,7 @@ bool W65816ImgCalleeSave::runOnMachineFunction(MachineFunction &MF) {
         if (!MO.isReg() || MO.getReg() == 0 || !MO.isDef()) continue;
         int idx = classifyImgReg(MO.getReg());
         if (idx >= 0) {
-          WrittenSlot[idx] = true;
+          UsedSlot[idx] = true;
           AnyWritten = true;
         }
       }
@@ -205,15 +201,12 @@ bool W65816ImgCalleeSave::runOnMachineFunction(MachineFunction &MF) {
       auto [idx, mode] = classifyDpImmAsImg(MI);
       if (idx >= 0 &&
           (mode == DpAccess::Write || mode == DpAccess::ReadWrite)) {
-        WrittenSlot[idx] = true;
+        UsedSlot[idx] = true;
         AnyWritten = true;
       }
     }
   }
   if (!AnyWritten) return false;
-  // Rename for downstream Step 2/3/4 readability — they use UsedSlot.
-  bool (&UsedSlot)[8] = WrittenSlot;
-  (void)AnyWritten;
 
   // Step 2: allocate one frame slot per used IMG.  Size = 2 bytes (each
   // Img16 holds a 16-bit value).  Mark as a spill slot so PEI accounts

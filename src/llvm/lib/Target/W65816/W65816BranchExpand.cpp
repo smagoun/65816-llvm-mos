@@ -162,8 +162,7 @@ static unsigned estimateDistance(MachineFunction &MF,
 // sliced after each non-final conditional, so every MBB ends up with
 // at most one conditional terminator.  Returns true if any MBB was
 // split.
-static bool splitMultiBranchMBBs(MachineFunction &MF,
-                                 const TargetInstrInfo *TII) {
+static bool splitMultiBranchMBBs(MachineFunction &MF) {
   bool Changed = false;
   // Snapshot MBBs first (we mutate the list during iteration).
   SmallVector<MachineBasicBlock *, 16> MBBs;
@@ -233,7 +232,6 @@ static bool splitMultiBranchMBBs(MachineFunction &MF,
       // see if another split is needed (multi-multi-branch case).
       Changed = true;
       Sliced = true;
-      (void)TII;  // unused for now
     }
   }
   return Changed;
@@ -354,7 +352,7 @@ bool W65816BranchExpand::runOnMachineFunction(MachineFunction &MF) {
   AnyChanged |= dropDeadConditionalsToBRATarget(MF);
 
   // Step 1: split multi-conditional-terminator MBBs.
-  AnyChanged |= splitMultiBranchMBBs(MF, TII);
+  AnyChanged |= splitMultiBranchMBBs(MF);
 
   // Step 2: iterate to fixed-point.  Each expansion adds 3 bytes
   // (bridge BRA), which may push another previously-OK branch over

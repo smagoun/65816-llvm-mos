@@ -800,33 +800,6 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
     // unhandled — they can shift SP arbitrarily.  Caller must bail.
     return 0;
   };
-  auto miBailsAnalysis = [](const MachineInstr &MI) -> bool {
-    // We don't bail on TCS or ADJCALLSTACK*.  TCS in prologue/epilogue
-    // resets SP to a known value (the "canonical" SP for that region);
-    // since stack-rel accesses don't span TCS in well-formed code (the
-    // prologue allocates, body uses, epilogue deallocates), treating
-    // SP as continuing across TCS gives correct relative offsets for
-    // accesses inside each region.  ADJCALLSTACK* aren't usually
-    // present at pre-emit time (PEI eliminates them or AsmPrinter
-    // handles).  If they're still present, treat as 0 SP-shift —
-    // the actual PUSH16 ops carry the real shift.
-    return false;
-  };
-  auto miSpDeltaWithAdj = [&](const MachineInstr &MI) -> int {
-    if (MI.getOpcode() == W65816::ADJCALLSTACKDOWN ||
-        MI.getOpcode() == W65816::ADJCALLSTACKUP) {
-      // Skip — the actual PUSH16/PEA/PHA ops inside the call seq
-      // carry the SP delta.
-      return 0;
-    }
-    if (MI.getOpcode() == W65816::TCS) {
-      // TCS sets SP; we treat it as a "reset to canonical SP" point.
-      // Return 0 here; the calling code can do the reset.
-      return 0;
-    }
-    return 0;
-  };
-  (void)miSpDeltaWithAdj;
   while (!Worklist.empty() && SpAdjValid) {
     MachineBasicBlock *MBB = Worklist.pop_back_val();
     if (!Visited.insert(MBB).second) continue;

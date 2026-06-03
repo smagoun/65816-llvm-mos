@@ -1146,6 +1146,20 @@ EOF
         fi
     fi
 
+    # Phase 3.3: mameDebug.py --repl non-interactive smoke.  Pipes a
+    # canned `break main / run / where / quit` script into the REPL and
+    # asserts that (1) the bp resolves via the link816 map, (2) MAME
+    # launches and surfaces a BP-HIT, (3) the captured PC is decoded
+    # through DWARF into FUNC=main on the where output, and (4) the
+    # captured PC equals the map's entry for main.  MAME-gated.
+    if command -v mame >/dev/null && [ -d "$PROJECT_ROOT/tools/mame/roms" ]; then
+        log "check: mameDebug.py --repl non-interactive (break/run/where/quit)"
+        if ! bash "$PROJECT_ROOT/scripts/probeReplSmoke.sh" >/dev/null 2>&1; then
+            bash "$PROJECT_ROOT/scripts/probeReplSmoke.sh" --verbose >&2 || true
+            die "mameDebug.py --repl smoke probe failed"
+        fi
+    fi
+
     # iigs/sound.h + iigs/eventLoop.h headers compile cleanly through
     # clang with the runtime include path.  Catches missing extern "C"
     # wraps, broken struct layouts, or unresolved tool-call stubs.
@@ -5988,12 +6002,19 @@ EOF
 
     # omfEmit --stack-size: append a ~Direct DP/Stack segment so the
     # GS/OS Loader allocates an explicit-sized DP+stack chunk instead
-    # of its 4KB default.  KIND=0x1012 (DP/Stack | PRIVATE), LENGTH and
-    # RESSPC both = requested size, ALIGN=0x100 (page-aligned per spec).
-    # Plain (non-ExpressLoad) multi-segment OMFs do not launch under
-    # GS/OS 6.0.2 Loader (verified empirically), so --stack-size auto-
-    # enables --expressload: the OMF becomes 3 segments (ExpressLoad,
-    # code, DP/Stack), with DP/Stack as segnum 3.
+    # of its 4KB default.  KIND=0x4012 (DP/Stack | RELOAD), LENGTH =
+    # requested size, RESSPC=0 (the stack bytes are carried in LCONST
+    # because the ExpressLoad fast path can't be trusted to honor
+    # RESSPC — same trick the user CODE seg uses for BSS).  ALIGN=
+    # 0x100 (page-aligned per spec).  Plain (non-ExpressLoad) multi-
+    # segment OMFs do not launch under GS/OS 6.0.2 Loader (verified
+    # empirically), so --stack-size auto-enables --expressload: the
+    # OMF becomes 3 segments (ExpressLoad, code, DP/Stack), with
+    # DP/Stack as segnum 3.  The ExpressLoad load script also carries
+    # a segtable + remap + header_info entry for the DP/Stack so the
+    # Loader's fast path actually honors it (without that the Loader
+    # silently drops the seg and uses its default 4KB allocation —
+    # see feedback_gsos_fopen_partial_diagnosis).
     log "check: omfEmit --stack-size emits a DP/Stack ~Direct segment"
     omfStk="$(mktemp --suffix=.omf)"
     "$PROJECT_ROOT/tools/omfEmit" \
@@ -6022,16 +6043,34 @@ align  = struct.unpack_from('<I', data, sp+28)[0]
 segnum = struct.unpack_from('<H', data, sp+34)[0]
 dispnm = struct.unpack_from('<H', data, sp+40)[0]
 name   = data[sp+dispnm+10:sp+dispnm+20].decode('ascii', errors='replace').rstrip()
-if kind != 0x1012:
-    sys.exit(f"DP/Stack KIND=0x{kind:04x} (expected 0x1012)")
-if length != 4096 or resspc != 4096:
-    sys.exit(f"DP/Stack LENGTH={length} RESSPC={resspc} (expected 4096)")
+if kind != 0x4012:
+    sys.exit(f"DP/Stack KIND=0x{kind:04x} (expected 0x4012 = DP/Stack|RELOAD)")
+if length != 4096:
+    sys.exit(f"DP/Stack LENGTH={length} (expected 4096)")
+if resspc != 0:
+    sys.exit(f"DP/Stack RESSPC={resspc} (expected 0; stack carried as LCONST zeros)")
 if align != 0x100:
     sys.exit(f"DP/Stack ALIGN=0x{align:x} (expected 0x100 = page-aligned)")
 if segnum != 3:
     sys.exit(f"DP/Stack SEGNUM={segnum} (expected 3)")
 if name != "~Direct":
     sys.exit(f"DP/Stack name='{name}' (expected ~Direct)")
+# ExpressLoad seg must carry a header_info record for the DP/Stack so
+# the Loader's fast path honors it.  count=N-2 where N=total segs (3),
+# so count=1.  Walk the script and confirm.
+elBody = 0 + 44 + 23  # ExpressLoad hdr + LABLEN=0 name area (10 + 1 + 12)
+if data[elBody] != 0xF2:
+    sys.exit(f"ExpressLoad body op 0x{data[elBody]:02x} (expected 0xF2 LCONST)")
+elLen = struct.unpack_from('<I', data, elBody+1)[0]
+elData = data[elBody+5:elBody+5+elLen]
+count = struct.unpack_from('<H', elData, 4)[0]
+if count != 1:
+    sys.exit(f"ExpressLoad count={count} (expected 1 = N-2 for 3 segs)")
+# Second remap entry (DP/Stack) should map old seg 2 -> new seg 3
+remapOff = 6 + 8*2
+rm = struct.unpack_from('<H', elData, remapOff+2)[0]
+if rm != 3:
+    sys.exit(f"DP/Stack ExpressLoad remap={rm} (expected 3)")
 PY
     rm -f "$omfStk"
 
@@ -6355,6 +6394,93 @@ EOF
           "$omfGsf" "$testFileGsf"
 fi
 
+# Stack-size end-to-end: omfEmit --stack-size must actually propagate a
+# larger DP/Stack chunk to the GS/OS Loader.  Background: prior to the
+# 2026-06-02 fix, the ~Direct DP/Stack segment was appended to the OMF
+# but the ExpressLoad fast path silently ignored it (no segtable +
+# remap + header_info entries for the seg), so --stack-size was a no-op
+# under ExpressLoad mode.  Default Loader allocation = 4KB at $0800 →
+# SP=$17FF; --stack-size 0x4000 should yield a 16KB chunk → SP=$47FF.
+# This check captures SP at entry to main() and confirms the high byte.
+# Gated on the same prereqs as the GSOS_FILE_SMOKE check above; toggled
+# off with SMOKE_SKIP_STACKSIZE=1.
+if [ "${SMOKE_SKIP_STACKSIZE:-0}" != "1" ] \
+    && [ -x "$CLANG" ] && [ -x "$CADIUS" ] && [ -f "$SYSDISK" ] \
+    && command -v mame >/dev/null 2>&1; then
+    log "check: omfEmit --stack-size grows DP/Stack chunk under real GS/OS Loader"
+    cStkFile="$(mktemp --suffix=.c)"
+    oStkFile="$(mktemp --suffix=.o)"
+    binStk="$(mktemp --suffix=.bin)"
+    mapStk="$(mktemp --suffix=.map)"
+    relStk="$(mktemp --suffix=.reloc)"
+    omfStkWith="$(mktemp --suffix=.omf)"
+    omfStkWithout="$(mktemp --suffix=.omf)"
+    cat > "$cStkFile" <<'EOF'
+// Stack-size end-to-end probe: capture SP at entry to main() and
+// store its high byte at $71 so the harness can verify Loader honored
+// --stack-size.  $70 = 0x99 marker = program ran.
+int main(void) {
+    __asm__ volatile (
+        "rep #0x30\n"
+        "tsc\n"
+        "xba\n"
+        "sep #0x20\n"
+        "sta 0x71\n"
+        "rep #0x20\n"
+    );
+    *(volatile unsigned char *)0x70 = 0x99;
+    for (volatile unsigned long s = 0; s < 600000UL; s++) { }
+    return 0;
+}
+EOF
+    "$CLANG" --target=w65816 -I"$PROJECT_ROOT/runtime/include" -O2 -ffunction-sections -c \
+        "$cStkFile" -o "$oStkFile"
+    "$PROJECT_ROOT/tools/link816" -o "$binStk" --text-base 0x1000 \
+        --map "$mapStk" --reloc-out "$relStk" \
+        "$PROJECT_ROOT/runtime/crt0Gsos.o" "$oStkFile" \
+        "$PROJECT_ROOT/runtime/libc.o" \
+        "$PROJECT_ROOT/runtime/snprintf.o" \
+        "$PROJECT_ROOT/runtime/extras.o" \
+        "$PROJECT_ROOT/runtime/softFloat.o" \
+        "$PROJECT_ROOT/runtime/softDouble.o" \
+        "$PROJECT_ROOT/runtime/iigsGsos.o" \
+        "$PROJECT_ROOT/runtime/iigsToolbox.o" \
+        "$PROJECT_ROOT/runtime/libgcc.o" 2>/tmp/stkprobe-link.err >/dev/null \
+        || die "stack-size smoke: link failed: $(cat /tmp/stkprobe-link.err)"
+    # WITH --stack-size 0x4000 (16 KB chunk; Loader places at $0800,
+    # SP lands at $47FF → high byte $47).
+    "$PROJECT_ROOT/tools/omfEmit" --input "$binStk" --map "$mapStk" \
+        --base 0x1000 --entry __start --output "$omfStkWith" \
+        --name STKPROBE --stack-size 0x4000 --relocs "$relStk" >/dev/null 2>&1
+    if [ ! -s "$omfStkWith" ]; then
+        die "stack-size smoke: omfEmit (with stack-size) produced empty OMF"
+    fi
+    if ! bash "$PROJECT_ROOT/scripts/runViaFinder.sh" "$omfStkWith" \
+              --check 0x70=0x99 0x71=0x47 >/dev/null 2>&1; then
+        bash "$PROJECT_ROOT/scripts/runViaFinder.sh" "$omfStkWith" \
+              --check 0x70=0x99 0x71=0x47 2>&1 | tail -5 >&2
+        die "stack-size smoke FAILED: SP high byte != 0x47 with --stack-size 0x4000 (Loader silently dropped the seg?)"
+    fi
+    # WITHOUT --stack-size: Loader default 4 KB chunk → SP=$17FF →
+    # high byte $17.  This second run guards against a spurious pass
+    # of the first (e.g. if every program by coincidence got SP=$47FF
+    # without our seg).
+    "$PROJECT_ROOT/tools/omfEmit" --input "$binStk" --map "$mapStk" \
+        --base 0x1000 --entry __start --output "$omfStkWithout" \
+        --name STKPROBE --expressload --relocs "$relStk" >/dev/null 2>&1
+    if [ ! -s "$omfStkWithout" ]; then
+        die "stack-size smoke: omfEmit (no stack-size) produced empty OMF"
+    fi
+    if ! bash "$PROJECT_ROOT/scripts/runViaFinder.sh" "$omfStkWithout" \
+              --check 0x70=0x99 0x71=0x17 >/dev/null 2>&1; then
+        bash "$PROJECT_ROOT/scripts/runViaFinder.sh" "$omfStkWithout" \
+              --check 0x70=0x99 0x71=0x17 2>&1 | tail -5 >&2
+        die "stack-size smoke FAILED: baseline SP high byte != 0x17 (Loader default-allocation shifted?)"
+    fi
+    rm -f "$cStkFile" "$oStkFile" "$binStk" "$mapStk" "$relStk" \
+          "$omfStkWith" "$omfStkWithout"
+fi
+
 # W65816 codegen-shape regression pins.  Tiny FileCheck assertions on
 # specific lowering behaviors that have broken before; runs in well
 # under a second.  See scripts/runFileCheckTests.sh.
@@ -6535,23 +6661,25 @@ else
     log "OK: cursorProbe Push/Pop arrow+busy returned cleanly + marker set"
 fi
 
-# Phase 3.4 resourcemgr STUB-ONLY landing.  Verifies:
+# Phase 3.4 resourcemgr REAL implementation.  Verifies:
 #   - resource.o links into a normal GS/OS demo,
-#   - resourceProbeInit() / iigsLoadResource() / iigsGetResourceSize()
-#     all return RES_ERR_BLOCKED in stub mode (mark 0x71/0x72 = 0xff),
-#   - resourceRuntimeEnabled() returns 0 in stub mode (mark 0x73 = 0x01),
-#   - demos/build.sh's rsrcBundle post-step produces an AppleSingle blob
-#     and the cadius _ResourceFork.bin sidecar when demos/rsrcProbe.rsrc/
-#     is present (verified by file existence).
-# The live resource-fork pathway in MAME is NOT exercised here - the
-# whole point of the stub-only landing is that Phase 1.1 (GS/OS fopen
-# hang) blocks the live path on GS/OS 6.0.2.
+#   - the demo stages an in-memory .rsrc fixture via mfsRegister,
+#     opens it through openResourceFile (real parser), loads an rText
+#     resource by (type, id), verifies the payload bytes match
+#     "HELLO" and the size is 5,
+#   - second loadResource() call returns the SAME handle (cache hit),
+#   - closeResourceFile() returns RES_OK,
+#   - demos/build.sh's rsrcBundle post-step still produces an AppleSingle
+#     blob + cadius sidecar when demos/rsrcProbe.rsrc/ is present.
+# The fixture also doubles as a bundler-output verification: the on-disk
+# sidecar bytes from rsrcBundle.py match the in-memory fixture byte-for-
+# byte, so passing this check confirms parser + bundler agree on format.
 if [ "${SMOKE_SKIP_RSRC:-0}" = 1 ]; then
     warn "SMOKE_SKIP_RSRC=1; skipping Phase 3.4 rsrcProbe stage"
 elif [ ! -f "$SYSDISK_DR" ] || [ ! -x "$CADIUS_DR" ] || ! command -v mame >/dev/null 2>&1; then
     warn "Phase 3.4 rsrcProbe prerequisites missing; skipping"
 else
-    log "check: rsrcProbe stub Resource Manager facade runs under GS/OS"
+    log "check: rsrcProbe real Resource Manager (open/load/release/close) under GS/OS"
     bash "$PROJECT_ROOT/demos/build.sh" rsrcProbe >/tmp/rsrcBuildOut 2>&1 || {
         cat /tmp/rsrcBuildOut >&2
         die "demos/build.sh rsrcProbe failed"
@@ -6565,11 +6693,11 @@ else
     fi
     bash "$PROJECT_ROOT/scripts/runViaFinder.sh" \
         "$PROJECT_ROOT/demos/rsrcProbe.omf" \
-        --check 0x70=0x99 0x71=0xff 0x72=0xff 0x73=0x01 >/tmp/rsrcRunOut 2>&1 || {
+        --check 0x70=0x99 0x71=0x01 0x72=0x01 0x73=0x01 >/tmp/rsrcRunOut 2>&1 || {
         cat /tmp/rsrcRunOut >&2
-        die "rsrcProbe did not set expected stub-mode markers"
+        die "rsrcProbe did not set expected real-impl markers"
     }
-    log "OK: rsrcProbe (stub-mode RES_ERR_BLOCKED markers all green)"
+    log "OK: rsrcProbe (real Resource Manager open/load/cache/close all green)"
 fi
 
 # Phase 4.2 sprite engine: standalone SHR 320 init + 16x16 4bpp packed
@@ -6621,15 +6749,23 @@ fi
 
 # Phase 6.2 UBSan-min smoke probe: build a tiny program with
 # `-fsanitize=undefined -fsanitize-minimal-runtime`, link against the
-# new runtime/ubsan.o, and verify three representative UB kinds
-# (add-overflow / shift-out-of-bounds / divrem-overflow) instrument
-# cleanly + recover.  Bare-metal (no GS/OS), so we only require `mame`.
+# new runtime/ubsan.o, and verify nine recoverable UB kinds
+# (add-overflow / shift-out-of-bounds / divrem-overflow / sub-overflow /
+# mul-overflow / negate-overflow / pointer-overflow / load-invalid-value /
+# out-of-bounds) instrument cleanly + recover.  Bare-metal (no GS/OS),
+# so we only require `mame`.
 #
 # What this probe pins:
 #   $025000 = 0xC0DE   add-overflow handler fired and recovered
 #   $025002 = 0xC0DF   shift-out-of-bounds handler fired and recovered
 #   $025004 = 0xC0E0   divrem-overflow handler fired and recovered
-#   $025006 = 0xC0DA   main reached its tail past all three UBs
+#   $025006 = 0xC0E1   sub-overflow handler fired and recovered
+#   $025008 = 0xC0E2   mul-overflow handler fired and recovered
+#   $02500A = 0xC0E3   negate-overflow handler fired and recovered
+#   $02500C = 0xC0E4   pointer-overflow handler fired and recovered
+#   $02500E = 0xC0E5   load-invalid-value handler fired and recovered
+#   $025010 = 0xC0E6   out-of-bounds handler fired and recovered
+#   $025012 = 0xC0DA   main reached its tail past all nine UBs
 #
 # Gated on `mame`.  Override with SMOKE_SKIP_UBSAN=1.
 if [ "${SMOKE_SKIP_UBSAN:-0}" = 1 ]; then
@@ -6637,12 +6773,12 @@ if [ "${SMOKE_SKIP_UBSAN:-0}" = 1 ]; then
 elif ! command -v mame >/dev/null 2>&1 || [ ! -d "$PROJECT_ROOT/tools/mame/roms" ]; then
     warn "Phase 6.2 ubsan prerequisites missing (mame); skipping"
 else
-    log "check: ubsanProbe (UBSan-min: add-overflow + shift-OOB + div-by-zero) in MAME"
+    log "check: ubsanProbe (UBSan-min: 9 UB kinds) in MAME"
     bash "$PROJECT_ROOT/tests/ubsan/runUbsanProbe.sh" >/tmp/ubsanRunOut 2>&1 || {
         cat /tmp/ubsanRunOut >&2
         die "ubsanProbe did not set expected handler-fired markers"
     }
-    log "OK: ubsanProbe (3 UB kinds instrumented + recovered + tail reached)"
+    log "OK: ubsanProbe (9 UB kinds instrumented + recovered + tail reached)"
 fi
 
 log "all smoke checks passed"

@@ -1,149 +1,479 @@
-// resource.c - iigs/resource.h implementation.  Phase 3.4 STUB-ONLY
-// landing.
+// resource.c - Apple IIgs Resource Manager - real implementation.
 //
-// Phase 1.1 (GS/OS fopen hang on 6.0.2) blocks the live runtime path.
-// ResourceStartUp + OpenResourceFile reaches the same blocking code,
-// so all three entry points (init, load, size) return RES_ERR_BLOCKED
-// unless the build defines IIGS_RESOURCE_RUNTIME_ENABLED=1.  When that
-// flips on (Phase 1.1 lands), the toolbox calls below activate and the
-// typed wrappers route through the real Resource Manager.
+// Replaces the Phase 3.4 stub.  Reads .rsrc resource forks via the
+// stdio surface (fopen/fread/fseek/fclose) and caches loaded payloads
+// by (type, id) so repeated loadResource() calls return the same
+// handle.  Read-only - no AddResource / DetachResource / partial-load.
 //
-// HLock semantics:
-//   LoadResource (toolbox 0x0E1E) returns a HANDLE - a pointer to a
-//   master pointer in Memory-Manager-relocatable storage.  Until you
-//   call HLock(handle), any subsequent toolbox call can compact the
-//   heap and move the underlying bytes.  The typed wrappers DO NOT
-//   call HLock for the caller; that is the caller's responsibility
-//   per the contract in iigs/resource.h.
+// File format (Apple IIgs Toolbox Reference Vol 3, ch.42):
+//   bytes 0..23 : ResourceMapHeaderT (little-endian fields)
+//   bytes ...   : payload blobs at offsets recorded in the index
+//   bytes at rmToIndex : rmIndexUsed * ResourceIndexEntryT entries
 //
-// Why we stub instead of returning best-effort answers:
-//   A real LoadResource that silently returned NULL would be ambiguous
-//   with "resource not found".  RES_ERR_BLOCKED lets the demo + smoke
-//   harness distinguish "Phase 1.1 hasn't landed" from "your TYPECODE_ID
-//   bundle was missing a resource".  Once Phase 1.1 lands, callers see
-//   the real error codes (RES_ERR_NOT_FOUND, RES_ERR_TOOLBOX) instead.
+// Handle convention: we return a `void **` whose dereference yields the
+// resource bytes.  The handle storage lives in this file's static
+// table; the bytes themselves are malloc'd at first load and freed at
+// releaseResource(verb=1) or closeResourceFile().
 
 #include "iigs/resource.h"
-#include "iigs/toolbox.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 
-// Set to non-zero by a successful resourceProbeInit() call.  Read by
-// resourceRuntimeEnabled() to report status without re-running init.
-// In the stub-only landing this never reaches 1 because the runtime
-// path is compiled out.
-static int gResourceReady = 0;
+// --- Prototypes ---
+static int               freeHandleSlot(int slot);
+static int               findHandleByPtr(void **handle);
+static int               findHandleByTypeId(IigsResTypeT type, IigsResIdT id);
+static int               findHandleSlot(void);
+static int               findOpenFileSlot(void);
+static int               loadIndex(int fileSlot);
+static void             *readPayload(int fileSlot, uint32_t offset, uint32_t size);
+static int               readU16(FILE *f, uint16_t *out);
+static int               readU32(FILE *f, uint32_t *out);
+static int               readMapHeader(FILE *f, ResourceMapHeaderT *hdr);
 
 
-// Cached refNum from OpenResourceFile.  Populated only when the
-// runtime path is enabled.  unsigned short to match the toolbox
-// signature (refNum is a 16-bit GS/OS fileID).
-static unsigned short gResourceRefNum = 0;
+// --- Internal types ---
+typedef struct {
+    int                  inUse;
+    FILE                *fp;
+    ResourceMapHeaderT   hdr;
+    ResourceIndexEntryT *index;          // malloc'd; rmIndexUsed entries
+    uint16_t             refNum;         // 1..N, matches slot+1
+} ResourceFileT;
 
 
-// Stub flag to keep the unused-static-warning quiet when the runtime
-// path is compiled out.  The compiler folds the function bodies below
-// to constant returns under -O2 anyway; this just keeps -Wunused happy
-// across both build modes.
-static void touchUnused(void) {
-    (void)gResourceRefNum;
-}
+typedef struct {
+    int                  inUse;
+    int                  fileSlot;       // which ResourceFileT owns it
+    IigsResTypeT         type;
+    IigsResIdT           id;
+    void                *data;           // payload bytes
+    uint32_t             size;
+    void                *masterPtr;      // master ptr cell -> &data
+} HandleSlotT;
 
 
-#if IIGS_RESOURCE_RUNTIME_ENABLED
-// Path passed to OpenResourceFile.  When the runtime path is live the
-// expectation is that this is the application's own pathname (the OMF
-// the Loader launched), so OpenResourceFile attaches to the file's
-// resource fork.  GS/OS holds the boot pathname in a known low-memory
-// vector; we resolve it at init time and cache here.
-//
-// The exact pathname-resolution sequence is intentionally NOT implemented
-// in this stub-only landing - it is part of the Phase 1.1 unblock work
-// (the same code that fixes fopen will plumb the pathname through).
-static char gOwnPathName[256] = { 0 };
-#endif
+// --- State ---
+// Declared volatile to defeat the GlobalOpt i1-narrowing pass that
+// otherwise produces an `i1, zext` load the W65816 backend can't select.
+// (See MEMORY.md: feedback_i1_load_custom.md.)
+static volatile int  gResourceReady = 0;
+static ResourceFileT gFiles[IIGS_RES_MAX_FILES];
+static HandleSlotT   gHandles[IIGS_RES_MAX_HANDLES];
 
 
-int resourceProbeInit(void) {
-    touchUnused();
-#if IIGS_RESOURCE_RUNTIME_ENABLED
-    // Live path - placeholder until Phase 1.1 lands.  We deliberately
-    // do not call ResourceStartUp here in the stub-only landing because
-    // (a) it requires MMStartUp to have run already and (b) calling
-    // ResourceStartUp on a userId we don't own would corrupt the
-    // toolbox's per-app state.  Phase 1.1's actual implementation will
-    // look like:
-    //   MMStartUp();
-    //   TLStartUp();
-    //   ResourceStartUp(myUserId);
-    //   gResourceRefNum = OpenResourceFile(0x0001, NULL, gOwnPathName);
-    //   gResourceReady = (gResourceRefNum != 0) ? 1 : 0;
-    return RES_ERR_BLOCKED;
-#else
-    return RES_ERR_BLOCKED;
-#endif
-}
-
-
-int resourceRuntimeEnabled(void) {
-    return gResourceReady;
-}
-
-
-void **iigsLoadResource(IigsResTypeT resType, IigsResIdT resId, int *err) {
-    (void)resType;
-    (void)resId;
-#if IIGS_RESOURCE_RUNTIME_ENABLED
-    if (!gResourceReady) {
-        if (err) {
-            *err = RES_ERR_NOT_STARTED;
+int closeResourceFile(ResourceRefNumT refNum) {
+    if (refNum == 0 || refNum > IIGS_RES_MAX_FILES) {
+        return RES_ERR_BAD_HANDLE;
+    }
+    int slot = (int)refNum - 1;
+    if (!gFiles[slot].inUse) {
+        return RES_ERR_BAD_HANDLE;
+    }
+    // Free every cached handle owned by this file.
+    for (int i = 0; i < IIGS_RES_MAX_HANDLES; i++) {
+        if (gHandles[i].inUse && gHandles[i].fileSlot == slot) {
+            freeHandleSlot(i);
         }
-        return (void **)0;
     }
-    // Phase 1.1 will plug LoadResource(resType, resId) here.  Toolbox
-    // pushes 4-byte ID as a long, returns handle in PHA slot.  Caller
-    // must HLock() before dereferencing (see header notes).
-    void **h = (void **)LoadResource((unsigned short)resType, (long)resId);
-    if (!h) {
-        if (err) {
-            *err = RES_ERR_NOT_FOUND;
-        }
-        return (void **)0;
+    if (gFiles[slot].index) {
+        free(gFiles[slot].index);
+        gFiles[slot].index = (ResourceIndexEntryT *)0;
     }
-    if (err) {
-        *err = RES_OK;
+    if (gFiles[slot].fp) {
+        fclose(gFiles[slot].fp);
+        gFiles[slot].fp = (FILE *)0;
     }
-    return h;
-#else
-    if (err) {
-        *err = RES_ERR_BLOCKED;
-    }
-    return (void **)0;
-#endif
+    gFiles[slot].inUse = 0;
+    return RES_OK;
 }
 
 
-uint32_t iigsGetResourceSize(IigsResTypeT resType, IigsResIdT resId,
-                             int *err) {
-    (void)resType;
-    (void)resId;
-#if IIGS_RESOURCE_RUNTIME_ENABLED
+static int findHandleByPtr(void **handle) {
+    if (!handle) {
+        return -1;
+    }
+    for (int i = 0; i < IIGS_RES_MAX_HANDLES; i++) {
+        if (gHandles[i].inUse && (void **)&gHandles[i].data == handle) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+
+static int findHandleByTypeId(IigsResTypeT type, IigsResIdT id) {
+    for (int i = 0; i < IIGS_RES_MAX_HANDLES; i++) {
+        if (gHandles[i].inUse && gHandles[i].type == type && gHandles[i].id == id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+
+static int findHandleSlot(void) {
+    for (int i = 0; i < IIGS_RES_MAX_HANDLES; i++) {
+        if (!gHandles[i].inUse) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+
+static int findOpenFileSlot(void) {
+    for (int i = 0; i < IIGS_RES_MAX_FILES; i++) {
+        if (!gFiles[i].inUse) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+
+static int freeHandleSlot(int slot) {
+    if (slot < 0 || slot >= IIGS_RES_MAX_HANDLES) {
+        return RES_ERR_BAD_HANDLE;
+    }
+    if (!gHandles[slot].inUse) {
+        return RES_ERR_BAD_HANDLE;
+    }
+    if (gHandles[slot].data) {
+        free(gHandles[slot].data);
+        gHandles[slot].data = (void *)0;
+    }
+    gHandles[slot].inUse    = 0;
+    gHandles[slot].fileSlot = -1;
+    gHandles[slot].type     = 0;
+    gHandles[slot].id       = 0;
+    gHandles[slot].size     = 0;
+    return RES_OK;
+}
+
+
+uint32_t getResourceSize(void **handle) {
+    int slot = findHandleByPtr(handle);
+    if (slot < 0) {
+        return 0;
+    }
+    return gHandles[slot].size;
+}
+
+
+// Convenience wrapper kept for backwards compat with the old probe.
+// Scans the cache + open files for (type, id) and reports the size.
+uint32_t iigsGetResourceSize(IigsResTypeT resType, IigsResIdT resId, int *err) {
     if (!gResourceReady) {
         if (err) {
             *err = RES_ERR_NOT_STARTED;
         }
         return 0;
     }
-    // GetResourceSize returns a 32-bit byte count via the toolbox.
-    uint32_t sz = (uint32_t)GetResourceSize((unsigned short)resType,
-                                            (long)resId);
-    if (err) {
-        *err = (sz == 0) ? RES_ERR_NOT_FOUND : RES_OK;
+    int hSlot = findHandleByTypeId(resType, resId);
+    if (hSlot >= 0) {
+        if (err) {
+            *err = RES_OK;
+        }
+        return gHandles[hSlot].size;
     }
-    return sz;
-#else
+    // Not cached - scan every open file's index for the entry.
+    for (int f = 0; f < IIGS_RES_MAX_FILES; f++) {
+        if (!gFiles[f].inUse || !gFiles[f].index) {
+            continue;
+        }
+        uint32_t n = gFiles[f].hdr.rmIndexUsed;
+        for (uint32_t i = 0; i < n; i++) {
+            ResourceIndexEntryT *e = &gFiles[f].index[i];
+            if (e->rType == resType && e->rID == resId) {
+                if (err) {
+                    *err = RES_OK;
+                }
+                return e->rSize;
+            }
+        }
+    }
     if (err) {
-        *err = RES_ERR_BLOCKED;
+        *err = RES_ERR_NOT_FOUND;
     }
     return 0;
-#endif
+}
+
+
+// Convenience wrapper kept for backwards compat with the old probe.
+void **iigsLoadResource(IigsResTypeT resType, IigsResIdT resId, int *err) {
+    return loadResource(resType, resId, err);
+}
+
+
+// Reads the 20-byte rIndex table for a freshly-opened file.  Returns
+// RES_OK or an RES_ERR_* code.  Caller has populated gFiles[slot].hdr.
+static int loadIndex(int fileSlot) {
+    ResourceFileT *rf = &gFiles[fileSlot];
+    uint32_t n        = rf->hdr.rmIndexUsed;
+    if (n == 0) {
+        rf->index = (ResourceIndexEntryT *)0;
+        return RES_OK;
+    }
+    // Sanity-check against malloc'ing absurd amounts.
+    if (n > 1024) {
+        return RES_ERR_TOOLBOX;
+    }
+    ResourceIndexEntryT *idx = (ResourceIndexEntryT *)malloc(sizeof(ResourceIndexEntryT) * n);
+    if (!idx) {
+        return RES_ERR_NO_MEM;
+    }
+    if (fseek(rf->fp, (long)rf->hdr.rmToIndex, 0) != 0) {
+        free(idx);
+        return RES_ERR_TOOLBOX;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        uint16_t t;
+        uint32_t id;
+        uint32_t off;
+        uint16_t attr;
+        uint32_t sz;
+        uint32_t h;
+        if (readU16(rf->fp, &t) != 0 ||
+            readU32(rf->fp, &id) != 0 ||
+            readU32(rf->fp, &off) != 0 ||
+            readU16(rf->fp, &attr) != 0 ||
+            readU32(rf->fp, &sz) != 0 ||
+            readU32(rf->fp, &h) != 0) {
+            free(idx);
+            return RES_ERR_TOOLBOX;
+        }
+        idx[i].rType   = t;
+        idx[i].rID     = id;
+        idx[i].rOffset = off;
+        idx[i].rAttr   = attr;
+        idx[i].rSize   = sz;
+        idx[i].rHandle = h;
+    }
+    rf->index = idx;
+    return RES_OK;
+}
+
+
+void **loadResource(IigsResTypeT type, IigsResIdT id, int *err) {
+    if (!gResourceReady) {
+        if (err) {
+            *err = RES_ERR_NOT_STARTED;
+        }
+        return (void **)0;
+    }
+    // Cache hit?
+    int hSlot = findHandleByTypeId(type, id);
+    if (hSlot >= 0) {
+        if (err) {
+            *err = RES_OK;
+        }
+        return (void **)&gHandles[hSlot].data;
+    }
+    // Cache miss - find the resource in any open file.
+    for (int f = 0; f < IIGS_RES_MAX_FILES; f++) {
+        if (!gFiles[f].inUse || !gFiles[f].index) {
+            continue;
+        }
+        uint32_t n = gFiles[f].hdr.rmIndexUsed;
+        for (uint32_t i = 0; i < n; i++) {
+            ResourceIndexEntryT *e = &gFiles[f].index[i];
+            if (e->rType != type || e->rID != id) {
+                continue;
+            }
+            int slot = findHandleSlot();
+            if (slot < 0) {
+                if (err) {
+                    *err = RES_ERR_NO_MEM;
+                }
+                return (void **)0;
+            }
+            void *bytes = readPayload(f, e->rOffset, e->rSize);
+            if (!bytes) {
+                if (err) {
+                    *err = RES_ERR_TOOLBOX;
+                }
+                return (void **)0;
+            }
+            gHandles[slot].inUse    = 1;
+            gHandles[slot].fileSlot = f;
+            gHandles[slot].type     = type;
+            gHandles[slot].id       = id;
+            gHandles[slot].data     = bytes;
+            gHandles[slot].size     = e->rSize;
+            if (err) {
+                *err = RES_OK;
+            }
+            return (void **)&gHandles[slot].data;
+        }
+    }
+    if (err) {
+        *err = RES_ERR_NOT_FOUND;
+    }
+    return (void **)0;
+}
+
+
+ResourceRefNumT openResourceFile(const char *path, uint8_t accessByte, uint16_t fileType, int *err) {
+    (void)accessByte;
+    (void)fileType;
+    if (!path) {
+        if (err) {
+            *err = RES_ERR_NOT_FOUND;
+        }
+        return 0;
+    }
+    int slot = findOpenFileSlot();
+    if (slot < 0) {
+        if (err) {
+            *err = RES_ERR_NO_MEM;
+        }
+        return 0;
+    }
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        if (err) {
+            *err = RES_ERR_NOT_FOUND;
+        }
+        return 0;
+    }
+    ResourceFileT *rf = &gFiles[slot];
+    if (readMapHeader(fp, &rf->hdr) != 0) {
+        fclose(fp);
+        if (err) {
+            *err = RES_ERR_TOOLBOX;
+        }
+        return 0;
+    }
+    rf->fp     = fp;
+    rf->inUse  = 1;
+    rf->refNum = (uint16_t)(slot + 1);
+    rf->index  = (ResourceIndexEntryT *)0;
+    int rc = loadIndex(slot);
+    if (rc != RES_OK) {
+        fclose(fp);
+        rf->fp    = (FILE *)0;
+        rf->inUse = 0;
+        if (err) {
+            *err = rc;
+        }
+        return 0;
+    }
+    gResourceReady = 1;
+    if (err) {
+        *err = RES_OK;
+    }
+    return rf->refNum;
+}
+
+
+// Allocates and reads `size` bytes at `offset` from the file at
+// `fileSlot`.  Returns NULL on any error.
+static void *readPayload(int fileSlot, uint32_t offset, uint32_t size) {
+    if (size == 0) {
+        return (void *)0;
+    }
+    void *buf = malloc(size);
+    if (!buf) {
+        return (void *)0;
+    }
+    FILE *fp = gFiles[fileSlot].fp;
+    if (fseek(fp, (long)offset, 0) != 0) {
+        free(buf);
+        return (void *)0;
+    }
+    size_t got = fread(buf, 1, size, fp);
+    if (got != size) {
+        free(buf);
+        return (void *)0;
+    }
+    return buf;
+}
+
+
+// Reads a little-endian uint16 from `f`.  Returns 0 on success.
+static int readU16(FILE *f, uint16_t *out) {
+    uint8_t b[2];
+    if (fread(b, 1, 2, f) != 2) {
+        return -1;
+    }
+    *out = (uint16_t)(b[0] | ((uint16_t)b[1] << 8));
+    return 0;
+}
+
+
+// Reads a little-endian uint32 from `f`.  Returns 0 on success.
+static int readU32(FILE *f, uint32_t *out) {
+    uint8_t b[4];
+    if (fread(b, 1, 4, f) != 4) {
+        return -1;
+    }
+    *out = (uint32_t)b[0] |
+           ((uint32_t)b[1] << 8) |
+           ((uint32_t)b[2] << 16) |
+           ((uint32_t)b[3] << 24);
+    return 0;
+}
+
+
+// Reads the 24-byte rResourceMap header at offset 0.
+static int readMapHeader(FILE *f, ResourceMapHeaderT *hdr) {
+    if (fseek(f, 0L, 0) != 0) {
+        return -1;
+    }
+    if (readU16(f, &hdr->rmVersion) != 0)      return -1;
+    if (readU32(f, &hdr->rmToIndex) != 0)      return -1;
+    if (readU16(f, &hdr->rmFileNum) != 0)      return -1;
+    if (readU16(f, &hdr->rmID) != 0)           return -1;
+    if (readU32(f, &hdr->rmIndexSize) != 0)    return -1;
+    if (readU32(f, &hdr->rmIndexUsed) != 0)    return -1;
+    if (readU16(f, &hdr->rmFreeListSize) != 0) return -1;
+    if (readU16(f, &hdr->rmFreeListUsed) != 0) return -1;
+    if (readU16(f, &hdr->rmPad) != 0)          return -1;
+    return 0;
+}
+
+
+int releaseResource(int verb, void **handle) {
+    int slot = findHandleByPtr(handle);
+    if (slot < 0) {
+        return RES_ERR_BAD_HANDLE;
+    }
+    if (verb == 0) {
+        // Soft release: keep cached payload.  Real toolbox would decrement
+        // a use-count; we just succeed.
+        return RES_OK;
+    }
+    return freeHandleSlot(slot);
+}
+
+
+int resourceProbeInit(void) {
+    // Zero the tables.  Safe to call repeatedly - subsequent calls do
+    // not touch already-open files.
+    if (!gResourceReady) {
+        for (int i = 0; i < IIGS_RES_MAX_FILES; i++) {
+            gFiles[i].inUse  = 0;
+            gFiles[i].fp     = (FILE *)0;
+            gFiles[i].index  = (ResourceIndexEntryT *)0;
+            gFiles[i].refNum = 0;
+        }
+        for (int i = 0; i < IIGS_RES_MAX_HANDLES; i++) {
+            gHandles[i].inUse    = 0;
+            gHandles[i].fileSlot = -1;
+            gHandles[i].data     = (void *)0;
+            gHandles[i].size     = 0;
+        }
+        gResourceReady = 1;
+    }
+    return RES_OK;
+}
+
+
+int resourceRuntimeEnabled(void) {
+    return gResourceReady;
 }

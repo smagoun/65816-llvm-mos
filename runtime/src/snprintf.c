@@ -40,6 +40,13 @@ typedef __builtin_va_list  va_list;
 #define va_arg(ap, ty)     __builtin_va_arg(ap, ty)
 #define va_end(ap)         __builtin_va_end(ap)
 
+// Unbounded sink sentinel used by sprintf/vsprintf.  Setting gEnd to
+// `buf + 0xFFFE` looks innocuous but clang lowers the +0xFFFE to a
+// `dec a; dec a` peephole (0xFFFE is -2 in 16-bit), giving gEnd =
+// buf - 2 -- the `cur < end` bounds test then always fails.  Use the
+// absolute top-of-bank sentinel instead.
+#define SPRINTF_END_SENTINEL ((char *)0xFFFF)
+
 
 static char   *gCur;
 static char   *gEnd;
@@ -757,12 +764,9 @@ int snprintf(char *buf, size_t n, const char *fmt, ...) {
 
 int sprintf(char *buf, const char *fmt, ...) {
     gCur   = buf;
-    // sprintf is unbounded.  Setting gEnd = buf + 0xFFFE looks innocuous
-    // but clang lowers the +0xFFFE to a `dec a; dec a` peephole (since
-    // 0xFFFE is -2 in 16-bit), giving gEnd = buf - 2 — and then the
-    // emit() bounds test `cur < end` is always false, so nothing gets
-    // written.  Use the absolute top-of-bank sentinel instead.
-    gEnd   = (char *)0xFFFF;
+    // sprintf is unbounded; see SPRINTF_END_SENTINEL above for the
+    // reason we don't use buf + 0xFFFE.
+    gEnd   = SPRINTF_END_SENTINEL;
     gTotal = 0;
     va_list ap;
     va_start(ap, fmt);
@@ -782,7 +786,7 @@ int vsnprintf(char *buf, size_t n, const char *fmt, va_list ap) {
 
 int vsprintf(char *buf, const char *fmt, va_list ap) {
     gCur   = buf;
-    gEnd   = (char *)0xFFFF;
+    gEnd   = SPRINTF_END_SENTINEL;
     gTotal = 0;
     return format(fmt, ap);
 }

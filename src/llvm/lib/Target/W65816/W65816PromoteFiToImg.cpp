@@ -99,64 +99,29 @@ FunctionPass *llvm::createW65816PromoteFiToImg() {
 }
 
 
-// Returns the operand index of the FrameIndex for the given FI pseudo
-// opcode, or -1 if this opcode isn't a promotable FI carrier.
-static int getFiOperandIdx(unsigned Opc) {
-  switch (Opc) {
-  case W65816::LDAfi:                                   return 1;
-  case W65816::STAfi:                                   return 1;
-  case W65816::CMPfi:                                   return 1;
-  case W65816::ADCfi:
-  case W65816::SBCfi:
-  case W65816::ANDfi:
-  case W65816::ORAfi:
-  case W65816::EORfi:                                   return 2;
-  default:                                              return -1;
-  }
-}
-
-
-// Map a promotable FI pseudo to the corresponding DP MC opcode.
-static unsigned getDpOpcode(unsigned Opc) {
-  switch (Opc) {
-  case W65816::LDAfi: return W65816::LDA_DP;
-  case W65816::STAfi: return W65816::STA_DP;
-  case W65816::CMPfi: return W65816::CMP_DP;
-  case W65816::ADCfi: return W65816::ADC_DP;
-  case W65816::SBCfi: return W65816::SBC_DP;
-  case W65816::ANDfi: return W65816::AND_DP;
-  case W65816::ORAfi: return W65816::ORA_DP;
-  case W65816::EORfi: return W65816::EOR_DP;
-  default: return 0;
-  }
-}
-
-
-// IMG8..IMG15 sit at DP addresses 0xC0, 0xC2, ..., 0xCE.  IMG0..IMG7
-// are at 0xD0..0xDE.  Returns the DP byte for IMGn.
-static uint8_t dpAddrForImg(unsigned ImgIdx) {
-  assert(ImgIdx < 16 && "IMG index out of range");
-  if (ImgIdx < 8) return 0xD0 + 2 * ImgIdx;
-  return 0xC0 + 2 * (ImgIdx - 8);
-}
-
-
 bool W65816PromoteFiToImg::runOnMachineFunction(MachineFunction &MF) {
-  // DISABLED again 2026-05-13 (3rd-attempt write-up).  Two new findings:
+  // DISABLED 2026-05-13 (3rd-attempt write-up).  Two findings blocked
+  // re-enable:
   //   1. With kMaxPromote=2 and IMG0..7 (caller-save, skip ImgCalleeSave),
-  //      sumSquares regressed 56 → 72 inst because the FIs picked by
-  //      access-count (fi#2, fi#3) are intermediate spill temps, not
-  //      the i32-accumulator's halves (which are different FIs).  The
-  //      loop body ends up using BOTH IMG and stack slots for related
-  //      values.
-  //   2. To pick the RIGHT FIs (those corresponding to PHI-cycled
-  //      values like the i32 accumulator), we need either:
-  //      (a) IR-level analysis BEFORE FI assignment, or
-  //      (b) Post-RA dataflow analysis to identify "long-lived" FIs
-  //          (active across the loop back-edge with no def/use boundary).
-  //   This is the next blocker.  Disabled until either (a) or (b) is
-  //   implemented.
+  //      sumSquares regressed 56 -> 72 inst because the FIs picked by
+  //      access-count are intermediate spill temps, not the i32-accumulator
+  //      halves (which are different FIs).  Loop body ends up using BOTH
+  //      IMG and stack slots for related values.
+  //   2. To pick the RIGHT FIs (those corresponding to PHI-cycled values
+  //      like the i32 accumulator), we need either IR-level analysis
+  //      BEFORE FI assignment, or post-RA dataflow analysis to identify
+  //      long-lived FIs (active across the loop back-edge with no def/use
+  //      boundary).
+  // The pass framework is retained so the pipeline slot stays documented;
+  // see git history for the disabled prototype body.
+  (void)MF;
   return false;
+}
+
+
+#if 0
+// Disabled prototype body retained for reference; see comment above.
+bool W65816PromoteFiToImg::runOnMachineFunctionDisabled(MachineFunction &MF) {
   if (skipFunction(MF.getFunction())) return false;
   const W65816Subtarget &STI = MF.getSubtarget<W65816Subtarget>();
   const W65816InstrInfo *TII = STI.getInstrInfo();
@@ -396,3 +361,4 @@ bool W65816PromoteFiToImg::runOnMachineFunction(MachineFunction &MF) {
   }
   return Changed;
 }
+#endif

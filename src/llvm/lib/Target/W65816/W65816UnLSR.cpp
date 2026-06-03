@@ -59,10 +59,6 @@ using namespace llvm;
 
 #define DEBUG_TYPE "w65816-un-lsr"
 
-namespace llvm {
-void initializeW65816UnLSRPass(PassRegistry &);
-}
-
 namespace {
 
 class W65816UnLSR : public FunctionPass {
@@ -84,7 +80,6 @@ public:
 private:
   bool processLoop(Loop *L);
   bool processCounterToPtrPHIs(Loop *L);
-  bool processReturnedCounter(Loop *L);
 };
 
 } // namespace
@@ -107,7 +102,6 @@ bool W65816UnLSR::runOnFunction(Function &F) {
   for (Loop *L : LI) {
     Changed |= processLoop(L);
     Changed |= processCounterToPtrPHIs(L);
-    // processReturnedCounter remains disabled — see note above.
     SmallVector<Loop *, 4> Worklist(L->begin(), L->end());
     while (!Worklist.empty()) {
       Loop *Sub = Worklist.pop_back_val();
@@ -117,241 +111,6 @@ bool W65816UnLSR::runOnFunction(Function &F) {
     }
   }
   return Changed;
-}
-
-
-// strLen-style undo: LSR converts `return p - s` into a counter PHI
-// `%lsr.iv` that increments per iter and is returned directly:
-//   %lsr.iv = phi i16 [-1, %entry], [%lsr.iv.next, %latch]
-//   %p.0    = phi ptr [%s, %entry], [%incdec.ptr, %latch]
-//   %incdec.ptr = getelementptr i8, %p.0, i32 1
-//   %lsr.iv.next = add i16 %lsr.iv, 1
-//   br ..., %exit, %loop
-// %exit:
-//   ret i16 %lsr.iv.next
-//
-// LSR's reasoning: cheaper to maintain a counter than compute (p - s)
-// at exit.  On W65816 the opposite is true: counter inc per iter costs
-// 5 cyc/iter * N iters; one-time sub at exit costs ~10 cyc total.
-//
-// This undo finds the counter PHI, verifies its only out-of-loop use
-// is via LCSSA → return, finds the sibling pointer PHI with the same
-// stride, and replaces the return value with
-// `(i16)(p_lcssa - base) + (K_init + 1)`.  Erases the counter PHI.
-//
-// Saves ~5 cyc/iter on strLen-shape loops with a returned counter.
-bool W65816UnLSR::processReturnedCounter(Loop *L) {
-  BasicBlock *Header = L->getHeader();
-  BasicBlock *Latch = L->getLoopLatch();
-  BasicBlock *Preheader = L->getLoopPreheader();
-  if (!Latch || !Preheader) return false;
-
-  // Single-exit loop.
-  SmallVector<BasicBlock *, 2> ExitBlocks;
-  L->getExitBlocks(ExitBlocks);
-  if (ExitBlocks.size() != 1) return false;
-  BasicBlock *Exit = ExitBlocks[0];
-
-  // Find a candidate counter PHI: integer, init=ConstantInt, step=+1.
-  PHINode *CounterPHI = nullptr;
-  ConstantInt *KInit = nullptr;
-  BinaryOperator *CounterStep = nullptr;
-  for (PHINode &PN : Header->phis()) {
-    if (!PN.getType()->isIntegerTy()) continue;
-    if (PN.getNumIncomingValues() != 2) continue;
-    Value *Init = nullptr, *Step = nullptr;
-    for (unsigned i = 0; i < PN.getNumIncomingValues(); ++i) {
-      BasicBlock *Pred = PN.getIncomingBlock(i);
-      if (L->contains(Pred)) Step = PN.getIncomingValue(i);
-      else                    Init = PN.getIncomingValue(i);
-    }
-    if (!Init || !Step) continue;
-    auto *InitC = dyn_cast<ConstantInt>(Init);
-    if (!InitC) continue;
-    auto *StepBO = dyn_cast<BinaryOperator>(Step);
-    if (!StepBO || StepBO->getOpcode() != Instruction::Add) continue;
-    Value *Other = nullptr;
-    if (StepBO->getOperand(0) == &PN) Other = StepBO->getOperand(1);
-    else if (StepBO->getOperand(1) == &PN) Other = StepBO->getOperand(0);
-    if (!Other) continue;
-    auto *StepCI = dyn_cast<ConstantInt>(Other);
-    if (!StepCI || !StepCI->isOne()) continue;
-    CounterPHI = &PN;
-    KInit = InitC;
-    CounterStep = StepBO;
-    break;
-  }
-  if (!CounterPHI) return false;
-
-  // The counter PHI must be used INSIDE the loop only by its increment
-  // and OUTSIDE the loop only via an LCSSA PHI in the exit block that
-  // feeds a return.  Same for the increment.
-  auto isOnlyInLoopUseTheStep = [&](Value *V) {
-    for (User *U : V->users()) {
-      auto *UI = dyn_cast<Instruction>(U);
-      if (!UI) return false;
-      if (!L->contains(UI)) continue;  // out-of-loop is handled separately
-      if (UI == CounterStep) continue;
-      // The PHI itself is allowed (V might be CounterStep, used by
-      // CounterPHI's back-edge incoming).
-      if (UI == CounterPHI) continue;
-      return false;
-    }
-    return true;
-  };
-  if (!isOnlyInLoopUseTheStep(CounterPHI)) return false;
-  if (!isOnlyInLoopUseTheStep(CounterStep)) return false;
-
-  // Find a use of CounterPHI or CounterStep that's a ReturnInst.
-  // The use might be DIRECT (no LCSSA — common after LCSSA cleanup)
-  // or via an LCSSA PHI in the exit block.
-  ReturnInst *Ret = nullptr;
-  Value *RetSource = nullptr;          // the value the ret reads
-  PHINode *ExitLCSSA = nullptr;        // optional LCSSA PHI to erase
-  bool fromNext = false;                // true if return source is CounterStep
-  auto findRet = [&](Value *V, bool isNext) -> bool {
-    for (User *U : V->users()) {
-      auto *UI = dyn_cast<Instruction>(U);
-      if (!UI) continue;
-      // Skip in-loop uses (those are the counter increment chain).
-      if (L->contains(UI->getParent())) continue;
-      if (auto *R = dyn_cast<ReturnInst>(UI)) {
-        if (R->getReturnValue() != V) continue;
-        Ret = R; RetSource = V; fromNext = isNext; return true;
-      }
-      // LCSSA PHI in the exit block?
-      if (auto *PN = dyn_cast<PHINode>(UI)) {
-        if (PN->getParent() != Exit) continue;
-        if (PN->getNumIncomingValues() != 1) continue;
-        if (PN->getIncomingValue(0) != V) continue;
-        if (!PN->hasOneUse()) continue;
-        auto *R = dyn_cast<ReturnInst>(PN->user_back());
-        if (!R || R->getReturnValue() != PN) continue;
-        Ret = R; RetSource = V; fromNext = isNext; ExitLCSSA = PN;
-        return true;
-      }
-    }
-    return false;
-  };
-  if (!findRet(CounterStep, true) && !findRet(CounterPHI, false))
-    return false;
-
-  // Find a sibling pointer PHI: init=Base, latch incoming is a
-  // `getelementptr i8, %ptr, 1` of itself.
-  PHINode *PtrPHI = nullptr;
-  Value *Base = nullptr;
-  GetElementPtrInst *PtrStep = nullptr;
-  for (PHINode &PN : Header->phis()) {
-    if (!PN.getType()->isPointerTy()) continue;
-    if (PN.getNumIncomingValues() != 2) continue;
-    Value *Init = nullptr, *Step = nullptr;
-    for (unsigned i = 0; i < PN.getNumIncomingValues(); ++i) {
-      BasicBlock *Pred = PN.getIncomingBlock(i);
-      if (L->contains(Pred)) Step = PN.getIncomingValue(i);
-      else                    Init = PN.getIncomingValue(i);
-    }
-    if (!Init || !Step) continue;
-    auto *StepGEP = dyn_cast<GetElementPtrInst>(Step);
-    if (!StepGEP) continue;
-    if (StepGEP->getPointerOperand() != &PN) continue;
-    if (StepGEP->getNumIndices() != 1) continue;
-    if (!StepGEP->getSourceElementType()->isIntegerTy(8)) continue;
-    auto *StrideCI = dyn_cast<ConstantInt>(StepGEP->getOperand(1));
-    if (!StrideCI || !StrideCI->isOne()) continue;
-    PtrPHI = &PN;
-    Base = Init;
-    PtrStep = StepGEP;
-    break;
-  }
-  if (!PtrPHI) return false;
-
-  // The pointer-PHI must have an LCSSA in the exit (so we can compute
-  // p_lcssa - base).  Find it or create one.
-  PHINode *PtrLCSSA = nullptr;
-  for (PHINode &EPN : Exit->phis()) {
-    if (EPN.getNumIncomingValues() != 1) continue;
-    if (EPN.getIncomingValue(0) == PtrPHI) {
-      PtrLCSSA = &EPN; break;
-    }
-  }
-  if (!PtrLCSSA) {
-    // Create LCSSA for PtrPHI.
-    IRBuilder<> B(&Exit->front());
-    PtrLCSSA = B.CreatePHI(PtrPHI->getType(), 1, "unlsr.p.lcssa");
-    PtrLCSSA->addIncoming(PtrPHI, Latch);
-  }
-
-  // Build replacement value: (i16)(p_lcssa - base) + (K_init + (fromNext ? 1 : 0))
-  // For fromNext=true (returning %counter.next): value = K_init + iters
-  //   p_lcssa - base = iters (in bytes, stride 1) → value = K_init + (p_lcssa - base)
-  //   But we want: counter.next at exit = K_init + iters; and p_lcssa - base = iters.
-  //   So replacement = (i16)(p_lcssa - base) + K_init.
-  //   For strLen: K_init = -1; iters at exit = K (where ret = K - 1 + 1 = K)
-  //     Wait let me re-derive. counter init = -1. iter 1 entry: counter = -1.
-  //     iter 1 exit: counter.next = 0. Suppose exit-iter is iter K. Then at
-  //     iter K's icmp-true, counter.next = -1 + K.
-  //   And p_lcssa = base + (K - 1) (since iter K had p.0 = base + K-1).
-  //   So p_lcssa - base = K - 1.
-  //   We want counter.next = K - 1 (because exit-iter is iter K, but counter.next
-  //     was computed before icmp tested 0 - so it's K - 1 (with K iters = K decisions))
-  //   Hmm, off-by-one is tricky.  Let me just test empirically.
-
-  // The "return value type" we'll cast to.
-  Type *RetTy = Ret->getReturnValue()->getType();
-  if (!RetTy->isIntegerTy()) return false;
-  Instruction *InsertPt = ExitLCSSA ? ExitLCSSA->getNextNode() : Ret;
-  IRBuilder<> B(InsertPt);
-  // (p_lcssa - base) as integer.
-  Value *PLcssaInt = B.CreatePtrToInt(PtrLCSSA, Type::getInt32Ty(Header->getContext()), "unlsr.plcssa.i");
-  Value *BaseInt = B.CreatePtrToInt(Base, Type::getInt32Ty(Header->getContext()), "unlsr.base.i");
-  Value *Diff = B.CreateSub(PLcssaInt, BaseInt, "unlsr.diff");
-  // Truncate to counter type.
-  Value *DiffI = B.CreateTrunc(Diff, CounterPHI->getType(), "unlsr.diff.trunc");
-  // For fromNext (returning %counter.next): replacement = diff + (K_init + 1).
-  //   At exit, counter.next = K_init + iters.
-  //   p_lcssa - base = iters (in bytes; stride 1).  Wait but iters is the iter count.
-  //   Let me re-check with concrete example.
-  //   strLen("a\0"): iter 1: p.0 = s, *p='a'!=0, p++, counter=-1, counter.next=0.
-  //     iter 2: p.0 = s+1, *p=0, exit. counter=0, counter.next=1.
-  //   At exit: counter.next = 1. iters before exit-iter's icmp-true = 2.
-  //   p_lcssa = s+1 (the iter-2 entry value).  p_lcssa - base = 1.
-  //   counter.next = 1 = K_init + 2 = -1 + 2 = 1. ✓
-  //   p_lcssa - base = 1.  So counter.next = p_lcssa - base + 0.
-  //   (K_init + iters - (iters - (p_lcssa - base))) = K_init + (p_lcssa - base) = K_init + 1.
-  //   Wait: counter.next = K_init + iters; p_lcssa - base = iters - 1.
-  //   So counter.next = K_init + (p_lcssa - base) + 1.
-  //   For K_init = -1: counter.next = -1 + 1 + 1 = 1 if iters=2. ✓
-  //   So replacement = diff + (K_init + 1).
-  int64_t Adjust = KInit->getSExtValue() + (fromNext ? 1 : 0);
-  Value *Result = DiffI;
-  if (Adjust != 0) {
-    Result = B.CreateAdd(DiffI,
-                          ConstantInt::get(CounterPHI->getType(), Adjust),
-                          "unlsr.result");
-  }
-  // Cast to return type if different.
-  if (Result->getType() != RetTy) {
-    if (CounterPHI->getType()->getIntegerBitWidth() <
-        RetTy->getIntegerBitWidth())
-      Result = B.CreateZExt(Result, RetTy);
-    else
-      Result = B.CreateTrunc(Result, RetTy);
-  }
-  // Replace the return.  If there's an LCSSA PHI, replace it.  Otherwise
-  // replace the direct use in `ret`.
-  if (ExitLCSSA) {
-    ExitLCSSA->replaceAllUsesWith(Result);
-    ExitLCSSA->eraseFromParent();
-  } else {
-    Ret->setOperand(0, Result);
-  }
-
-  // Erase the counter PHI and its increment.
-  CounterStep->replaceAllUsesWith(UndefValue::get(CounterPHI->getType()));
-  CounterPHI->replaceAllUsesWith(UndefValue::get(CounterPHI->getType()));
-  CounterStep->eraseFromParent();
-  CounterPHI->eraseFromParent();
-  return true;
 }
 
 

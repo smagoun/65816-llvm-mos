@@ -215,14 +215,10 @@ namespace llvm {
 class W65816Layer2StampPass : public PassInfoMixin<W65816Layer2StampPass> {
 public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM) {
-    bool Changed = false;
     for (Function &F : M) {
-      Changed |= stampFunction(F);
+      stampFunction(F);
     }
-    if (!Changed) {
-      return PreservedAnalyses::all();
-    }
-    // We only added a function attribute, no IR-level effects.  Preserve
+    // We only add a function attribute, no IR-level effects.  Preserve
     // everything; the inliner et al. will copy the attribute on inline.
     return PreservedAnalyses::all();
   }

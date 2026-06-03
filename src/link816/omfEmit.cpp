@@ -32,6 +32,24 @@
 
 namespace {
 
+// OMF v2.1 protocol constants -- single source of truth for the header
+// layout and opcode set.  See Apple IIgs Tech Note #17 and the FTN
+// reference.  Don't renumber; values are shared with the loader.
+static constexpr uint8_t  OMF_OP_LCONST              = 0xF2;
+static constexpr uint8_t  OMF_OP_CRELOC              = 0xF5;
+static constexpr uint8_t  OMF_OP_END                 = 0x00;
+[[maybe_unused]] static constexpr uint8_t  OMF_NUMLEN          = 4;
+[[maybe_unused]] static constexpr uint8_t  OMF_VERSION_V21     = 0x02;
+[[maybe_unused]] static constexpr uint32_t OMF_HDR_SIZE        = 44;
+[[maybe_unused]] static constexpr uint32_t OMF_LABLEN_FIXED    = 10;
+static constexpr uint16_t OMF_KIND_CODE_PRIV         = 0x1000;
+static constexpr uint16_t OMF_KIND_DPSTACK           = 0x4012;  // DP/Stack | RELOAD; matches real-world GNO/ME ~_STACK format
+static constexpr uint16_t OMF_KIND_DATA_STATIC       = 0x8001;
+static constexpr uint16_t OMF_KIND_CODE_STATIC_ABSBANK = 0x8800;
+// cRELOC opcode wire size: opcode + ByteCnt + BitShift + OffsetPatch +
+// OffsetReference = 1 + 1 + 1 + 2 + 2 = 7 bytes per site.
+static constexpr uint32_t OMF_CRELOC_BYTES_PER_SITE  = 7;
+
 [[noreturn]] static void die(const std::string &msg) {
     std::fprintf(stderr, "omfEmit: %s\n", msg.c_str());
     std::exit(1);
@@ -48,9 +66,7 @@ struct RelocSite {
     uint8_t  byteCnt;
     uint8_t  bitShift;   // 0 for offset relocs, 16 for BANK16
 };
-} // close namespace
 std::vector<RelocSite> gReloc24Sites;
-namespace {
 
 static std::vector<uint8_t> readFile(const std::string &path) {
     std::ifstream f(path, std::ios::binary);
@@ -135,7 +151,7 @@ static std::vector<uint8_t> emitOneSeg(const std::vector<uint8_t> &image,
         // literal bytes. With NUMLEN=4 (standard for v2.1), the count
         // field is 4 bytes. Verified empirically against real /SYSTEM/
         // START on GS/OS 6.0.2: every segment uses 0xF2 + 4-byte count.
-        body.push_back(0xF2);                       // LCONST opcode
+        body.push_back(OMF_OP_LCONST);              // LCONST opcode
         put32(body, static_cast<uint32_t>(combined.size()));
         body.insert(body.end(), combined.begin(), combined.end());
     }
@@ -150,14 +166,14 @@ static std::vector<uint8_t> emitOneSeg(const std::vector<uint8_t> &image,
     // (segPlacedBase + OffsetReference) at load time. This is what
     // makes JSL/JML/STAlong/etc. with intra-segment targets work when
     // the Loader places us at non-zero bank.
-    for (const auto &s : ::gReloc24Sites) {
-        body.push_back(0xF5);
+    for (const auto &s : gReloc24Sites) {
+        body.push_back(OMF_OP_CRELOC);
         body.push_back(s.byteCnt);                  // ByteCnt (2 or 3)
         body.push_back(s.bitShift);                 // BitShift (0 or 16)
         put16(body, s.patchOff);                    // OffsetPatch
         put16(body, s.offsetRef);                   // OffsetReference
     }
-    body.push_back(0x00);                           // END opcode
+    body.push_back(OMF_OP_END);                     // END opcode
 
     // Real OMF format (Merlin32 convention, verified GS/OS Loader-launchable):
     //  - LABLEN = 10: both LOAD_NAME and SEG_NAME are 10 bytes wide,
@@ -247,13 +263,21 @@ static std::vector<uint8_t> emitOneSeg(const std::vector<uint8_t> &image,
 //    allocate a page-aligned, locked memory block of that size in
 //    bank $00."
 //
-// The body is just an END opcode (no LCONST data — RESSPC alone tells
-// the Loader how big to make the allocation, and the bytes don't need
-// to come from the file).  KIND = 0x1012 = DP/Stack | PRIVATE — the
-// PRIVATE attribute matches Apple's `makedirect` reference utility
-// (ksherlock/omfutils).
+// The body is an LCONST opcode followed by `length` zero bytes plus an
+// END opcode — matching the real-world format used by every GNO/ME
+// command (e.g. /GNO.BOOT/bin/echo's ~_STACK seg).  Empirically a body
+// of just END (no LCONST, relying on RESSPC for allocation) makes the
+// GS/OS Loader's ExpressLoad fast path silently drop the seg and fall
+// back to its default 4 KB DP/Stack — hence this code emits real
+// content so the Loader has something to copy.  KIND = 0x4012 (RELOAD
+// | DP/Stack) also matches the working GNO format; the earlier 0x1012
+// (PRIVATE | DP/Stack) is what `makedirect` ships but doesn't survive
+// ExpressLoad fast-path processing.
 static std::vector<uint8_t> emitDpStackSeg(uint32_t length, uint16_t segNum) {
     std::vector<uint8_t> body;
+    body.push_back(0xF2);                           // LCONST opcode
+    put32(body, length);                            // 4-byte literal length
+    body.insert(body.end(), length, 0);             // `length` zero bytes
     body.push_back(0x00);                           // END opcode
     constexpr uint8_t LABLEN_VAL = 10;
     const std::string segNameTxt = "~Direct";
@@ -267,10 +291,13 @@ static std::vector<uint8_t> emitDpStackSeg(uint32_t length, uint16_t segNum) {
         DISPNAME + loadName.size() + segName.size());
     const uint32_t LENGTH   = length;               // memory size requested
     const uint32_t BYTECNT  = DISPDATA + static_cast<uint32_t>(body.size());
-    const uint32_t RESSPC   = length;               // bytes to zero-allocate
+    // RESSPC = 0 because the bytes are carried in LCONST (matches the
+    // bss-as-zeros approach used for the user CODE seg — the Loader's
+    // ExpressLoad fast path can't be trusted to honor RESSPC).
+    const uint32_t RESSPC   = 0;
     const uint32_t BANKSIZE = 0;                    // DP/Stack lives in bank 0
     const uint32_t ALIGN    = 0x100;                // page-aligned per spec
-    const uint16_t KIND     = 0x1012;               // DP/Stack | PRIVATE
+    const uint16_t KIND     = OMF_KIND_DPSTACK;     // DP/Stack | RELOAD
 
     std::vector<uint8_t> hdr;
     put32(hdr, BYTECNT);
@@ -324,7 +351,7 @@ static std::vector<uint8_t> emitOMF(const std::vector<uint8_t> &image,
                                      uint32_t bssGap = 0) {
     if (stackSize == 0) {
         return emitOneSeg(image, entryOffset, /*org*/0, /*segNum*/1,
-                          /*kind*/0x1000, name, bssSize, bssGap);
+                          /*kind*/OMF_KIND_CODE_PRIV, name, bssSize, bssGap);
     }
     // DP/Stack segment ordering: Apple's `makedirect` reference utility
     // assigns the DP/Stack as SEGNUM 1 (its own object); when linked
@@ -334,7 +361,7 @@ static std::vector<uint8_t> emitOMF(const std::vector<uint8_t> &image,
     // sets DP and SP appropriately when entering our code.
     auto dpSeg   = emitDpStackSeg(stackSize, /*segNum*/1);
     auto codeSeg = emitOneSeg(image, entryOffset, /*org*/0, /*segNum*/2,
-                              /*kind*/0x1000, name, bssSize, bssGap);
+                              /*kind*/OMF_KIND_CODE_PRIV, name, bssSize, bssGap);
     std::vector<uint8_t> out;
     out.insert(out.end(), dpSeg.begin(), dpSeg.end());
     out.insert(out.end(), codeSeg.begin(), codeSeg.end());
@@ -391,6 +418,17 @@ static std::vector<uint8_t> emitOmfExpressLoad(
     auto userSeg = emitOneSeg(image, entryOffset, /*org*/0, /*segNum*/2,
                               /*kind*/0x1000, userSegName, bssSize, bssGap);
 
+    // Optionally build the DP/Stack segment.  If present it lives in the
+    // file AFTER the user seg and gets its own ExpressLoad segtable +
+    // remap + header_info entries — otherwise the Loader's ExpressLoad
+    // fast path never sees the KIND=0x4012 record and reverts to its
+    // default 4KB DP/Stack allocation (silent --stack-size no-op).
+    const bool haveDpStack = (stackSize != 0);
+    std::vector<uint8_t> dpStackSeg;
+    if (haveDpStack) {
+        dpStackSeg = emitDpStackSeg(stackSize, /*segNum*/3);
+    }
+
     // Step 2: figure out the file offsets we'll need to bake into the
     // load script. We don't know the ExpressLoad segment's total size
     // yet — but we can compute it because each component is a fixed
@@ -399,11 +437,10 @@ static std::vector<uint8_t> emitOmfExpressLoad(
     // ExpressLoad LCONST data layout (matches Merlin32 source — see
     // BuildExpressLoadSegment in Merlin32's a65816_OMF.c):
     //   6 bytes header (4-byte reserved DWORD + 2-byte count WORD)
-    //   8 bytes segment list (1 entry per non-ExpressLoad segment)
-    //   2 bytes remap list (1 entry per non-ExpressLoad segment)
-    //  16 bytes header info offsets (data_off, data_len, reloc_off, reloc_len)
-    //   + header_xpress: bytes [12..43] of user header (32 bytes) + LOAD_NAME (10) + SEG_NAME (1+N)
-    //   = 6 + 8 + 2 + 16 + 32 + 10 + 1 + N = 75 + N bytes
+    //   8 bytes/seg segment list   (1 entry per non-ExpressLoad segment)
+    //   2 bytes/seg remap list     (1 entry per non-ExpressLoad segment)
+    //  68 bytes/seg header_info    (16B offsets + 32B hdr copy + 10B LOAD_NAME + 10B SEG_NAME)
+    //   total: 6 + 78*N bytes for N non-ExpressLoad segs
     //
     // KEY FIX from earlier emitter version: header is 6 bytes, NOT 8.
     // I had written 8 bytes (file_ref WORD + reserved WORD + extra WORD +
@@ -415,7 +452,10 @@ static std::vector<uint8_t> emitOmfExpressLoad(
     constexpr uint32_t HDR_SIZE = 44;
     constexpr uint32_t LOAD_NAME_SIZE = 10;
     constexpr uint32_t SEG_NAME_SIZE = 10;  // LABLEN=10 → fixed-width SEG_NAME
-    const uint32_t userNameLen = (uint32_t)userSegName.size();
+    constexpr uint32_t SEGTAB_ENTRY = 8;
+    constexpr uint32_t REMAP_ENTRY = 2;
+    constexpr uint32_t HDR_INFO_ENTRY = 16 + 32 + LOAD_NAME_SIZE + SEG_NAME_SIZE;  // 68
+    constexpr uint32_t HEADER_BYTES = 6;
     const uint32_t userNameAreaSize = LOAD_NAME_SIZE + SEG_NAME_SIZE;
 
     // ExpressLoad's own segment metrics. The name "~ExpressLoad" is 12
@@ -423,12 +463,8 @@ static std::vector<uint8_t> emitOmfExpressLoad(
     // uses LABLEN=0 (length-prefixed name): 1 length byte + 12 chars.
     const std::string elName = "~ExpressLoad";
     const uint32_t elNameAreaSize = LOAD_NAME_SIZE + 1 + (uint32_t)elName.size();
-    // header_xpress_length = (header bytes 12..43) + LOAD_NAME + SEG_NAME
-    //                     = 32 + 10 + 10 = 52 bytes
-    // Per-segment ExpressLoad data: 8 (table) + 2 (remap) + 16 (offsets) + 52 = 78 bytes
-    // Header (6 bytes) + per-segment data: 6 + 78 = 84
-    const uint32_t elDataSize = 84;
-    (void)userNameLen;  // truncated in user seg name; LABLEN=10 fixed
+    const uint32_t nSegs = haveDpStack ? 2 : 1;     // non-ExpressLoad segs
+    const uint32_t elDataSize = HEADER_BYTES + (SEGTAB_ENTRY + REMAP_ENTRY + HDR_INFO_ENTRY) * nSegs;
     // Body size = 1 byte LCONST opcode + 4 byte length + data + 1 byte END
     const uint32_t elBodySize = 1 + 4 + elDataSize + 1;
     const uint32_t elSegSize = HDR_SIZE + elNameAreaSize + elBodySize;
@@ -438,24 +474,47 @@ static std::vector<uint8_t> emitOmfExpressLoad(
     const uint32_t userBodyOpOff = userSegStart + HDR_SIZE + userNameAreaSize;
     const uint32_t userDataOff = userBodyOpOff + 5;  // 1 op + 4 length
 
+    // DP/Stack segment file offsets (after user seg).  The DP/Stack body
+    // mirrors the real GNO/ME ~_STACK seg format: an LCONST opcode + 4
+    // byte length + `stackSize` zero bytes + END.  ExpressLoad's
+    // hdr_info entry has to point at the LCONST data so the Loader
+    // copies the right number of zeros into the allocated chunk — a
+    // body of just END (RESSPC-only) silently no-ops on the
+    // ExpressLoad fast path, which is the bug this whole section fixes.
+    const uint32_t dpStackSegStart = userSegStart + (uint32_t)userSeg.size();
+    const uint32_t dpStackBodyOff = dpStackSegStart + HDR_SIZE + (LOAD_NAME_SIZE + SEG_NAME_SIZE);
+    const uint32_t dpStackDataOff = dpStackBodyOff + 5;  // 1 op + 4 length
+
     // Step 3: build the ExpressLoad LCONST data.
     std::vector<uint8_t> elData;
-    // Header (6 bytes): reserved DWORD + count WORD
+    // Header (6 bytes): reserved DWORD + count WORD.  count = N-2 where
+    // N = total segments in the file (including ExpressLoad).  With a
+    // DP/Stack seg N=3 so count=1; without it N=2 so count=0.
     put32(elData, 0);                              // reserved
-    put16(elData, 0);                              // count = N-2 = 0 (for 2 segs)
+    put16(elData, (uint16_t)(haveDpStack ? 1 : 0)); // count = N-2
 
-    // Segment list (1 × 8 bytes)
-    // Self-rel offset = (header info offset within elData) - (this entry pos)
-    //                 = 16 - 6 = 10
-    constexpr uint32_t segListEntryOff = 6;
-    const uint32_t headerInfoOff = 6 + 8 + 2;       // header + segtable + remap
-    put16(elData, (uint16_t)(headerInfoOff - segListEntryOff));
-    put16(elData, 0);                              // flags
-    put32(elData, 0);                              // handle
+    // Segment list: one 8-byte entry per non-ExpressLoad segment.  Each
+    // entry's first WORD is the SELF-RELATIVE offset (from this entry's
+    // own start) to the segment's header_info record.
+    const uint32_t segTableOff = HEADER_BYTES;
+    const uint32_t remapOff    = segTableOff + SEGTAB_ENTRY * nSegs;
+    const uint32_t hdrInfoOff  = remapOff + REMAP_ENTRY * nSegs;
+    for (uint32_t i = 0; i < nSegs; i++) {
+        const uint32_t thisEntryOff = segTableOff + SEGTAB_ENTRY * i;
+        const uint32_t thisHdrInfoOff = hdrInfoOff + HDR_INFO_ENTRY * i;
+        put16(elData, (uint16_t)(thisHdrInfoOff - thisEntryOff));  // self-rel
+        put16(elData, 0);                          // flags
+        put32(elData, 0);                          // handle
+    }
 
-    // Remap list: old seg 1 (which would be our user seg without
-    // ExpressLoad) maps to new seg 2 (since ExpressLoad takes seg 1).
+    // Remap list: 1 WORD per non-ExpressLoad seg, giving the new
+    // segment number for each old segment position.  Old seg 1 (user
+    // code, would-be sole seg without ExpressLoad) → new seg 2.
+    // Old seg 2 (DP/Stack, only present when --stack-size) → new seg 3.
     put16(elData, 2);
+    if (haveDpStack) {
+        put16(elData, 3);
+    }
 
     // Header info entry for the user segment.
     // data length = LCONST data size in the file.  emitOneSeg embeds
@@ -473,11 +532,10 @@ static std::vector<uint8_t> emitOmfExpressLoad(
         put32(elData, 0);                          // reloc offset
         put32(elData, 0);                          // reloc length
     } else {
-        const uint32_t crelocBytesPerSite = 7;     // 0xF5 + 1+1+2+2
         const uint32_t crelocOff =
             userDataOff + (uint32_t)image.size() + bssGap + bssSize;
         const uint32_t crelocLen =
-            crelocBytesPerSite * (uint32_t)gReloc24Sites.size();
+            OMF_CRELOC_BYTES_PER_SITE * (uint32_t)gReloc24Sites.size();
         put32(elData, crelocOff);
         put32(elData, crelocLen);
     }
@@ -498,6 +556,34 @@ static std::vector<uint8_t> emitOmfExpressLoad(
         elData.push_back(i < truncated.size() ? (uint8_t)truncated[i] : 0x20);
     }
 
+    // Header info entry for the DP/Stack segment (when present).
+    // data_off / data_len point at the LCONST zero bytes carried in the
+    // DP/Stack seg's body, mirroring the working real-world layout
+    // (GNO/ME ~_STACK).  No cRELOC entries for a DP/Stack seg, so
+    // reloc fields are 0.
+    if (haveDpStack) {
+        if (dpStackSeg.size() < HDR_SIZE) die("internal: DP/Stack seg too small");
+        put32(elData, dpStackDataOff);             // data offset (LCONST data)
+        put32(elData, stackSize);                  // data length (= stack size)
+        put32(elData, 0);                          // reloc offset
+        put32(elData, 0);                          // reloc length
+        // Header copy: bytes [12..43] of DP/Stack segment header.
+        elData.insert(elData.end(), dpStackSeg.begin() + 12, dpStackSeg.begin() + HDR_SIZE);
+        elData[elData.size() - 32 + 30] = 0;       // DISPDATA hi → 0
+        elData[elData.size() - 32 + 31] = 0;
+        // LOAD_NAME (10 bytes, space-padded)
+        for (int i = 0; i < (int)LOAD_NAME_SIZE; i++) elData.push_back(0x20);
+        // SEG_NAME = "~Direct" padded to 10 bytes (must match the value
+        // stored by emitDpStackSeg, otherwise ExpressLoad's name match
+        // could fail; the seg-name area in the file uses 10 spaces base
+        // with "~Direct" overwriting the first 7).
+        const char *dpName = "~Direct";
+        const size_t dpNameLen = 7;
+        for (size_t i = 0; i < SEG_NAME_SIZE; i++) {
+            elData.push_back(i < dpNameLen ? (uint8_t)dpName[i] : 0x20);
+        }
+    }
+
     if (elData.size() != elDataSize)
         die("internal: ExpressLoad data size mismatch");
 
@@ -513,7 +599,7 @@ static std::vector<uint8_t> emitOmfExpressLoad(
     elHdr.push_back(4);                            // NUMLEN
     elHdr.push_back(2);                            // VERSION (0x02 = v2.1)
     put32(elHdr, 0);                               // BANKSIZE = 0 for DATA seg
-    put16(elHdr, 0x8001);                          // KIND = DATA|STATIC
+    put16(elHdr, OMF_KIND_DATA_STATIC);            // KIND = DATA|STATIC
     elHdr.push_back(0); elHdr.push_back(0);        // undef
     put32(elHdr, 0);                               // ORG
     put32(elHdr, 0);                               // ALIGN
@@ -542,16 +628,15 @@ static std::vector<uint8_t> emitOmfExpressLoad(
         die("internal: ExpressLoad segment size mismatch");
 
     // Step 6: concatenate ExpressLoad + user segment + optional DP/Stack.
-    // The DP/Stack seg sits AFTER the user seg; the Loader walks file-
-    // ordered segments after the ExpressLoad load step completes, and
-    // processes each segment by KIND.  The ExpressLoad load script only
-    // tracks code/data segs; the DP/Stack seg is found by KIND walk.
+    // The DP/Stack seg's presence is now also recorded in the
+    // ExpressLoad load script (segtable + remap + header_info entries
+    // above) so the Loader's fast path honors KIND=0x4012 instead of
+    // silently dropping it to its default 4 KB DP/Stack allocation.
     std::vector<uint8_t> result;
     result.insert(result.end(), elSeg.begin(), elSeg.end());
     result.insert(result.end(), userSeg.begin(), userSeg.end());
-    if (stackSize != 0) {
-        auto dpSeg = emitDpStackSeg(stackSize, /*segNum*/3);
-        result.insert(result.end(), dpSeg.begin(), dpSeg.end());
+    if (haveDpStack) {
+        result.insert(result.end(), dpStackSeg.begin(), dpStackSeg.end());
     }
     return result;
 }
@@ -674,7 +759,7 @@ static void usage(const char *argv0) {
         "                  sidecar; emit cRELOC (0xF5) opcodes after LCONST\n"
         "                  so the Loader patches intra-segment 24-bit refs\n"
         "                  (JSL/JML/STAlong/etc.) when placing the segment.\n"
-        "  --stack-size N  append a ~Direct DP/Stack segment (KIND=0x1012)\n"
+        "  --stack-size N  append a ~Direct DP/Stack segment (KIND=0x4012)\n"
         "                  of N bytes.  The Loader allocates a page-aligned\n"
         "                  block of this size in bank 0 for combined DP +\n"
         "                  stack use.  N must be page-multiple (>= 256).\n"
@@ -782,7 +867,7 @@ int main(int argc, char **argv) {
             // intra-segment relocations at link time and have no
             // INTERSEG / RELOC opcodes); ABSBANK + ORG=base pins it
             // to a specific bank.  CODE is the default (type 0).
-            uint16_t kind = (k == 0) ? 0x8800u : 0x8800u;
+            const uint16_t kind = OMF_KIND_CODE_STATIC_ABSBANK;
             uint32_t entryOff = (k == 0) ? s.entryOff : 0;
             auto seg = emitOneSeg(img, entryOff, s.base,
                                    static_cast<uint16_t>(s.num),
@@ -846,10 +931,15 @@ int main(int argc, char **argv) {
     if (!f) die("cannot open '" + output + "' for writing");
     f.write(reinterpret_cast<const char *>(blob.data()), blob.size());
 
+    // Segment count: 1 user CODE seg; +1 for ExpressLoad wrapper; +1
+    // when --stack-size adds a ~Direct DP/Stack seg.
+    int segCount = 1;
+    if (expressload) segCount++;
+    if (stackSize != 0) segCount++;
     std::fprintf(stderr,
         "OMF: %d segment%s%s, %zu bytes payload, entry='%s' at +0x%x -> %s "
         "(%zu bytes total)\n",
-        expressload ? 2 : 1, expressload ? "s" : "",
+        segCount, segCount == 1 ? "" : "s",
         expressload ? " (ExpressLoad)" : "",
         image.size(), entry.c_str(), entryOff,
         output.c_str(), blob.size());

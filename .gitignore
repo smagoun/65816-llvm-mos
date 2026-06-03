@@ -19,6 +19,13 @@ tools/
 *.map
 *.reloc
 
+# Exception: demo .rsrc/ fixture directories ship TYPECODE_ID.bin files
+# as source.  Each rsrcBundle test reads them at build time and emits
+# the AppleSingle + sidecar in the same dir; the .apl + sidecar are
+# build artifacts (caught by *.bin above for the sidecar; .apl is
+# tracked by name).  We carve out the source fixtures here.
+!demos/*.rsrc/*.bin
+
 # Per-target build directories.
 tests/coremark/build/
 tests/lua/build/

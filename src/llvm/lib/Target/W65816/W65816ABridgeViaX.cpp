@@ -8,23 +8,28 @@
 //
 // Pre-regalloc complement to W65816TiedDefSpill.  Where TiedDefSpill
 // preserves a multi-use Acc16 vreg by spilling it to a fresh stack
-// slot around the tied-def consumer, this pass tries to do the same
-// preservation via TAX/TXA: copy to an Idx16 vreg before the consumer
-// (regalloc puts it in X or Y, expansion lowers the COPY to TAX/TAY),
-// copy back to a fresh Acc16 vreg after.
+// slot around the tied-def consumer, this pass bridges via an Img16
+// (DP-backed) vreg: park SrcReg in a fresh Img16 vreg before the
+// consumer, restore to a fresh Acc16 vreg after.  Regalloc places the
+// Img16 in IMG0..IMG7 (DP $D0..$DE); copyPhysReg lowers the COPYs to
+// STA dp / LDA dp (4 cyc each) and no system-stack slot is allocated.
+//
+// (The pass name dates from an earlier prototype that bridged via X
+// using TAX/TXA.  Cross-MBB X-liveness analysis was unimplemented and
+// the X-bridge couldn't survive Idx16 clobbers between consumer and
+// last use, so the bridge moved to Img16.  The DP-backed form has the
+// same 4-cycle round-trip cost as TAX/TXA bridges with none of the
+// liveness restrictions.)
 //
 // Win per bridged pair:
 //   stack spill: STA dp,S (5 cyc) + LDA dp,S (5 cyc) + 1 frame slot
-//   X bridge   : TAX (2 cyc) + TXA (2 cyc) + no frame growth
-// Net 6 cycles + 2 bytes saved per bridge — and we avoid one PHA per
-// stack slot we didn't allocate.
+//   Img bridge : STA dp   (4 cyc) + LDA dp   (4 cyc) + no frame growth
+// Net 2 cycles + (1 byte per access) saved per bridge -- and one PHA
+// per avoided stack slot.
 //
-// Bail conditions (fall back to TiedDefSpill's stack route):
-//   - any MI between consumer and SrcReg's last use clobbers Idx16
-//     (LDX/LDY/INX/DEX/INY/DEY/TAX/TAY/TXY/TYX/PHX/PHY/PLX/PLY/etc.)
-//   - any call in the range (calls clobber X and Y per ABI)
-//   - SrcReg is used in a different MBB (cross-MBB liveness needs more
-//     analysis; deferred)
+// Bail conditions (fall back to TiedDefSpill's stack route): any MI
+// between consumer and SrcReg's last use that clobbers IMG slots,
+// callees that clobber IMG0..IMG7, cross-MBB uses of SrcReg.
 //
 // Runs before TiedDefSpill so the latter doesn't double-process the
 // same candidates.

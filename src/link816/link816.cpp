@@ -73,12 +73,12 @@ struct Elf32Shdr {
     uint32_t sh_entsize;
 };
 
-static constexpr uint32_t SHT_NULL     = 0;
-static constexpr uint32_t SHT_PROGBITS = 1;
+[[maybe_unused]] static constexpr uint32_t SHT_NULL     = 0;
+[[maybe_unused]] static constexpr uint32_t SHT_PROGBITS = 1;
 static constexpr uint32_t SHT_SYMTAB   = 2;
 static constexpr uint32_t SHT_STRTAB   = 3;
 static constexpr uint32_t SHT_RELA     = 4;
-static constexpr uint32_t SHT_NOBITS   = 8;
+[[maybe_unused]] static constexpr uint32_t SHT_NOBITS   = 8;
 
 struct Elf32Sym {
     uint32_t st_name;
@@ -104,12 +104,12 @@ static constexpr uint16_t EM_NONE   = 0;
 inline uint8_t  ELF32_ST_TYPE(uint8_t i) { return i & 0x0F; }
 inline uint8_t  ELF32_ST_BIND(uint8_t i) { return (i >> 4) & 0x0F; }
 static constexpr uint8_t STB_LOCAL  = 0;
-static constexpr uint8_t STB_GLOBAL = 1;
+[[maybe_unused]] static constexpr uint8_t STB_GLOBAL = 1;
 static constexpr uint8_t STB_WEAK   = 2;
 
-static constexpr uint8_t STT_NOTYPE  = 0;
-static constexpr uint8_t STT_OBJECT  = 1;
-static constexpr uint8_t STT_FUNC    = 2;
+[[maybe_unused]] static constexpr uint8_t STT_NOTYPE  = 0;
+[[maybe_unused]] static constexpr uint8_t STT_OBJECT  = 1;
+[[maybe_unused]] static constexpr uint8_t STT_FUNC    = 2;
 static constexpr uint8_t STT_SECTION = 3;
 
 struct Elf32Rela {
@@ -170,9 +170,10 @@ static std::string sectionKind(const std::string &name) {
     // .init_array entries are 16-bit function pointers; treat as
     // rodata so they end up in the read-only image and get a stable
     // address.  The linker emits __init_array_start/_end so crt0 can
-    // walk them.  Same for .fini_array (destructors).
+    // walk them.  (.fini_array is not yet wired up; ELF input is
+    // accepted but the sections are dropped — runtime has no
+    // destructor-walk path today.)
     if (name == ".init_array" || name.rfind(".init_array.", 0) == 0) return "init_array";
-    if (name == ".fini_array" || name.rfind(".fini_array.", 0) == 0) return "fini_array";
     // DWARF debug sections that are *targets* of intra-debug relocs
     // (e.g. .debug_info -> .debug_str via R_W65816_DATA32, or
     // .debug_str_offsets -> .debug_str via R_W65816_DATA32).  Treat
@@ -384,6 +385,26 @@ static std::vector<Imm24Site> gImm24Sites;
 static uint32_t gTextBaseForSites = 0;
 static bool    gRecordSites = false;
 
+
+// Record an intra-segment patch site for cRELOC emission.  A target
+// below the text base is never intra-segment (it is an undefined-weak
+// resolving to 0, or an absolute address) and is skipped — see the
+// commentary at the R_W65816_IMM16 callsite for why this matters.
+static void recordCRelocSite(uint32_t patchAddr, uint32_t target,
+                             uint8_t byteCnt, uint8_t bitShift) {
+    if (!gRecordSites) return;
+    uint32_t targetBank = target & 0xFF0000;
+    uint32_t baseBank   = gTextBaseForSites & 0xFF0000;
+    if (targetBank != baseBank) return;
+    if (target < gTextBaseForSites) return;
+    Imm24Site s;
+    s.patchOff  = patchAddr - gTextBaseForSites;
+    s.offsetRef = target    - gTextBaseForSites;
+    s.byteCnt   = byteCnt;
+    s.bitShift  = bitShift;
+    gImm24Sites.push_back(s);
+}
+
 // Number of bytes patched by a given reloc type.  Used by callers
 // that need to range-check a reloc offset against a buffer size
 // without re-deriving the width inline.  Returns 0 for unknown
@@ -411,7 +432,7 @@ static uint32_t relocWidth(uint8_t rtype) {
 static void applyReloc(std::vector<uint8_t> &buf, uint32_t off,
                        uint32_t patchAddr, uint32_t target,
                        uint8_t rtype, const std::string &symName) {
-    int64_t Signed;
+    int64_t pcrelDisp;
     switch (rtype) {
     case R_W65816_IMM8:
         if (target > 0xFF)
@@ -433,28 +454,16 @@ static void applyReloc(std::vector<uint8_t> &buf, uint32_t off,
         // time. Without this, `lda absConst` reads from the wrong
         // address when the segment doesn't land at link-time-base
         // (e.g., link-time-base=0x1000 but Loader places at bank:0).
-        if (gRecordSites) {
-            uint32_t targetBank = target & 0xFF0000;
-            uint32_t baseBank   = gTextBaseForSites & 0xFF0000;
-            // A target below the text base is never an intra-segment
-            // relocatable site: it is an undefined-weak symbol (resolveSym
-            // resolves those to 0) or an absolute address.  Recording a
-            // cRELOC for it would (a) underflow offsetRef = target - textBase
-            // (omfEmit rejects it as out-of-range) and (b) make the Loader
-            // rewrite a genuine null to segPlacedBase, breaking the
-            // `if (weakFn) weakFn()` null test that the null is meant to fail.
-            if (targetBank == baseBank && target >= gTextBaseForSites) {
-                Imm24Site s;
-                s.patchOff  = patchAddr - gTextBaseForSites;
-                s.offsetRef = target    - gTextBaseForSites;
-                // Use type field width = 2 to distinguish from IMM24
-                // (3). Imm24Site struct is reused — emitOmf will
-                // emit cRELOC ByteCnt=2 for this.
-                s.byteCnt   = 2;
-                s.bitShift  = 0;
-                gImm24Sites.push_back(s);
-            }
-        }
+        // A target below the text base is never an intra-segment
+        // relocatable site: it is an undefined-weak symbol (resolveSym
+        // resolves those to 0) or an absolute address.  Recording a
+        // cRELOC for it would (a) underflow offsetRef = target - textBase
+        // (omfEmit rejects it as out-of-range) and (b) make the Loader
+        // rewrite a genuine null to segPlacedBase, breaking the
+        // `if (weakFn) weakFn()` null test that the null is meant to fail.
+        // recordCRelocSite handles the gate; byteCnt=2 distinguishes
+        // from IMM24 (3) so omfEmit emits cRELOC ByteCnt=2 here.
+        recordCRelocSite(patchAddr, target, /*byteCnt=*/2, /*bitShift=*/0);
         break;
     case R_W65816_BANK16:
         // 2-byte patch: byte 0 = bank of target, byte 1 = 0 (pad).
@@ -463,20 +472,9 @@ static void applyReloc(std::vector<uint8_t> &buf, uint32_t off,
         // the value reflects the actually-placed bank.
         buf[off]     = static_cast<uint8_t>((target >> 16) & 0xFF);
         buf[off + 1] = 0;
-        if (gRecordSites) {
-            uint32_t targetBank = target & 0xFF0000;
-            uint32_t baseBank   = gTextBaseForSites & 0xFF0000;
-            // See R_W65816_IMM16: skip undefined-weak/absolute targets
-            // below the text base (no valid intra-segment cRELOC).
-            if (targetBank == baseBank && target >= gTextBaseForSites) {
-                Imm24Site s;
-                s.patchOff  = patchAddr - gTextBaseForSites;
-                s.offsetRef = target    - gTextBaseForSites;
-                s.byteCnt   = 2;
-                s.bitShift  = 16;
-                gImm24Sites.push_back(s);
-            }
-        }
+        // bitShift=16: cRELOC Loader patches the bank byte from
+        // (segPlacedBase + offsetRef) >> 16 at load time.
+        recordCRelocSite(patchAddr, target, /*byteCnt=*/2, /*bitShift=*/16);
         break;
     case R_W65816_IMM24:
         if (target > 0xFFFFFF)
@@ -485,46 +483,30 @@ static void applyReloc(std::vector<uint8_t> &buf, uint32_t off,
         buf[off]     = static_cast<uint8_t>(target & 0xFF);
         buf[off + 1] = static_cast<uint8_t>((target >> 8) & 0xFF);
         buf[off + 2] = static_cast<uint8_t>((target >> 16) & 0xFF);
-        // Record the site for OMF cRELOC emission (only if recording is
-        // enabled — gRecordSites is set by the CLI when --reloc-out is
-        // requested). The patch offset is within the segment image; the
-        // reference offset is the in-segment offset of the target.
-        if (gRecordSites) {
-            // Only intra-segment refs need cRELOC; cross-bank refs (to
-            // GS/OS dispatcher etc.) target absolute fixed addresses
-            // and shouldn't be relocated by the Loader.
-            uint32_t targetBank = target & 0xFF0000;
-            uint32_t baseBank   = gTextBaseForSites & 0xFF0000;
-            // See R_W65816_IMM16: skip undefined-weak/absolute targets
-            // below the text base (no valid intra-segment cRELOC).
-            if (targetBank == baseBank && target >= gTextBaseForSites) {
-                Imm24Site s;
-                s.patchOff  = patchAddr - gTextBaseForSites;
-                s.offsetRef = target    - gTextBaseForSites;
-                s.byteCnt   = 3;
-                s.bitShift  = 0;
-                gImm24Sites.push_back(s);
-            }
-        }
+        // Only intra-segment refs need cRELOC; cross-bank refs (to
+        // GS/OS dispatcher etc.) target absolute fixed addresses
+        // and shouldn't be relocated by the Loader.  recordCRelocSite
+        // applies the same gates as R_W65816_IMM16.
+        recordCRelocSite(patchAddr, target, /*byteCnt=*/3, /*bitShift=*/0);
         break;
     case R_W65816_PCREL8:
-        Signed = static_cast<int64_t>(target) - (static_cast<int64_t>(patchAddr) + 1);
-        if (Signed < -128 || Signed > 127) {
+        pcrelDisp = static_cast<int64_t>(target) - (static_cast<int64_t>(patchAddr) + 1);
+        if (pcrelDisp < -128 || pcrelDisp > 127) {
             char msg[256];
             std::snprintf(msg, sizeof(msg),
                 "R_W65816_PCREL8 to '%s' out of branch range (%lld bytes)",
-                symName.c_str(), (long long)Signed);
+                symName.c_str(), (long long)pcrelDisp);
             die(msg);
         }
-        buf[off] = static_cast<uint8_t>(Signed & 0xFF);
+        buf[off] = static_cast<uint8_t>(pcrelDisp & 0xFF);
         break;
     case R_W65816_PCREL16:
-        Signed = static_cast<int64_t>(target) - (static_cast<int64_t>(patchAddr) + 2);
-        if (Signed < -32768 || Signed > 32767)
+        pcrelDisp = static_cast<int64_t>(target) - (static_cast<int64_t>(patchAddr) + 2);
+        if (pcrelDisp < -32768 || pcrelDisp > 32767)
             die("R_W65816_PCREL16 to '" + symName +
                 "' out of BRL range");
-        buf[off]     = static_cast<uint8_t>(Signed & 0xFF);
-        buf[off + 1] = static_cast<uint8_t>((Signed >> 8) & 0xFF);
+        buf[off]     = static_cast<uint8_t>(pcrelDisp & 0xFF);
+        buf[off + 1] = static_cast<uint8_t>((pcrelDisp >> 8) & 0xFF);
         break;
     case R_W65816_DATA32:
         // 4-byte LE absolute.  Used in DWARF .debug_* sections
@@ -554,33 +536,22 @@ static void applyReloc(std::vector<uint8_t> &buf, uint32_t off,
         // patches the low 3 bytes of the 4-byte slot at load time,
         // leaving the high (pad) byte at 0 (writes the resolved
         // 24-bit value bank:offset with bitShift=0 == no shift).
-        if (gRecordSites) {
-            uint32_t targetBank = target & 0xFF0000;
-            uint32_t baseBank   = gTextBaseForSites & 0xFF0000;
-            if (targetBank == baseBank && target >= gTextBaseForSites) {
-                Imm24Site s;
-                s.patchOff  = patchAddr - gTextBaseForSites;
-                s.offsetRef = target    - gTextBaseForSites;
-                s.byteCnt   = 3;
-                s.bitShift  = 0;
-                gImm24Sites.push_back(s);
-            }
-        }
+        recordCRelocSite(patchAddr, target, /*byteCnt=*/3, /*bitShift=*/0);
         break;
     case R_W65816_PCREL32:
         // 4-byte signed PC-relative.  PCREL displacements have the
         // PC pointing past the slot — the convention used by every
         // other PCREL reloc in this file (PCREL8 adds 1, PCREL16
         // adds 2), so PCREL32 adds 4.
-        Signed = static_cast<int64_t>(target) - (static_cast<int64_t>(patchAddr) + 4);
+        pcrelDisp = static_cast<int64_t>(target) - (static_cast<int64_t>(patchAddr) + 4);
         // No range check: 32-bit signed displacement covers the
         // full address space.  In practice this fires for DWARF
         // intra-section diffs where target and patchAddr live in
-        // the same section, so Signed is small.
-        buf[off]     = static_cast<uint8_t>(Signed & 0xFF);
-        buf[off + 1] = static_cast<uint8_t>((Signed >> 8) & 0xFF);
-        buf[off + 2] = static_cast<uint8_t>((Signed >> 16) & 0xFF);
-        buf[off + 3] = static_cast<uint8_t>((Signed >> 24) & 0xFF);
+        // the same section, so pcrelDisp is small.
+        buf[off]     = static_cast<uint8_t>(pcrelDisp & 0xFF);
+        buf[off + 1] = static_cast<uint8_t>((pcrelDisp >> 8) & 0xFF);
+        buf[off + 2] = static_cast<uint8_t>((pcrelDisp >> 16) & 0xFF);
+        buf[off + 3] = static_cast<uint8_t>((pcrelDisp >> 24) & 0xFF);
         break;
     default: {
         char msg[128];
@@ -1106,11 +1077,6 @@ struct Linker {
                 curRem  -= seg;
                 if (curRem == 0) { segIdx++; break; }
                 curBase += seg;  // advance within bank or to next
-                if ((curBase & 0xFFFFu) == 0) {
-                    // Crossed bank boundary — already at start of next bank.
-                } else if ((curBase & 0xFF0000u) != ((curBase - 1) & 0xFF0000u)) {
-                    // Just crossed into next bank.
-                }
             }
             // Zero out any unused segment slots so crt0 sees size=0.
             for (uint32_t i = segIdx; i < 4; i++) {
@@ -1709,13 +1675,9 @@ int main(int argc, char **argv) {
             if (++i >= argc) usage(argv[0]);
             relocOutPath = argv[i++];
         } else if (a == "--gc-sections") {
-            // Drop sections not reachable from __start / main /
-            // init_array.  Requires `-ffunction-sections` (so each
-            // function is in its own section).  Significantly shrinks
-            // text for programs that link the whole runtime but only
-            // use a fraction of it.  ON by default; --no-gc-sections
-            // disables.
-            linker.gcSections = true;
+            // GC of unreachable sections is on by default; --gc-sections
+            // is accepted as a no-op alias for clarity.  Use
+            // --no-gc-sections to disable.
             i++;
         } else if (a == "--no-gc-sections") {
             linker.gcSections = false;

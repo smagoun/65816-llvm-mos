@@ -166,18 +166,24 @@ static bool semanticallyDefsA(const MachineInstr &MI) {
 
 // Walk backward from MI in its MBB looking for the most recent A-define.
 // Returns the MI that defines A, or nullptr if none in the same MBB.
-// Skips debug instructions.  Stops at MBB boundary, calls, branches,
-// inline asm.
-static MachineInstr *findPriorADef(MachineInstr *MI) {
+// Skips debug instructions.  When BailOnCall is true, also stops at
+// calls / inline asm (used by the Case (3) twin check where call effects
+// invalidate the value-equivalence reasoning).
+static MachineInstr *findADefBackward(MachineInstr *MI, bool BailOnCall) {
   MachineBasicBlock *MBB = MI->getParent();
   auto It = MI->getIterator();
   while (It != MBB->begin()) {
     --It;
     if (It->isDebugInstr()) continue;
-    if (It->isCall() || It->isInlineAsm()) return nullptr;
+    if (BailOnCall && (It->isCall() || It->isInlineAsm())) return nullptr;
     if (semanticallyDefsA(*It)) return &*It;
   }
   return nullptr;
+}
+
+// Convenience: Case (3) twin matcher (bails on calls/inline asm).
+static MachineInstr *findPriorADef(MachineInstr *MI) {
+  return findADefBackward(MI, /*BailOnCall=*/true);
 }
 
 
@@ -252,17 +258,9 @@ static bool usesFlagsP(const MachineInstr &MI) {
 }
 
 
-// Returns the MOST RECENT A-defining MI strictly before MI in its MBB,
-// skipping debug instructions.  Returns nullptr if none in the same MBB.
+// Convenience: Case (2) twin matcher (does NOT bail on calls/inline asm).
 static MachineInstr *findMostRecentADef(MachineInstr *MI) {
-  MachineBasicBlock *MBB = MI->getParent();
-  auto It = MI->getIterator();
-  while (It != MBB->begin()) {
-    --It;
-    if (It->isDebugInstr()) continue;
-    if (semanticallyDefsA(*It)) return &*It;
-  }
-  return nullptr;
+  return findADefBackward(MI, /*BailOnCall=*/false);
 }
 
 
@@ -283,7 +281,6 @@ static MachineInstr *findMostRecentADef(MachineInstr *MI) {
 static MachineInstr *findTwin(MachineInstr *StaX,
                               ArrayRef<MachineInstr *> StasY) {
   MachineBasicBlock *MBBStaX = StaX->getParent();
-  int64_t XOff = StaX->getOperand(0).getImm();
   // Cases (1) + (2): same MBB.
   for (MachineInstr *StaY : StasY) {
     if (StaY->getParent() != MBBStaX) continue;
@@ -342,7 +339,6 @@ static MachineInstr *findTwin(MachineInstr *StaX,
     }
     if (XConst == YConst) return StaY;
   }
-  (void)XOff;
   return nullptr;
 }
 

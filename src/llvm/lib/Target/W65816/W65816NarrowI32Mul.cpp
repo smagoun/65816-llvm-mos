@@ -189,7 +189,6 @@ bool W65816NarrowI32Mul::runOnFunction(Function &F) {
   // low-16 bits as the original i32 add at every observable point
   // (the back-edge value can wrap on the exit iteration but is
   // never observed — exit takes the trip-end branch first).
-  bool NarrowedAny = false;
   SmallVector<PHINode *, 4> PhiWorklist;
   for (BasicBlock &BB : F) {
     for (PHINode &PN : BB.phis()) {
@@ -282,7 +281,6 @@ bool W65816NarrowI32Mul::runOnFunction(Function &F) {
     Incr->replaceAllUsesWith(UndefValue::get(Incr->getType()));
     Incr->eraseFromParent();
     PN->eraseFromParent();
-    NarrowedAny = true;
   }
   return true;
 }

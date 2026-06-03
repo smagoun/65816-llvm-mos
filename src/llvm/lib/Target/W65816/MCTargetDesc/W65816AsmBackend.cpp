@@ -6,9 +6,10 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Skeleton assembler backend.  Fixup resolution, relaxation and nop
-// generation are left unimplemented; they will be filled in once the
-// instruction encodings are defined.
+// W65816 assembler backend.  Implements applyFixup for the
+// R_W65816_* relocation family, BRA -> BRL relaxation when the 8-bit
+// signed displacement won't fit, and writeNopData using 65816 NOP
+// ($EA) bytes.
 //
 //===----------------------------------------------------------------------===//
 
@@ -28,6 +29,13 @@
 
 // W65816::BRA / W65816::BRL opcodes are exported by W65816MCTargetDesc.h
 // (which already includes the generated header).
+
+// W65816 NOP machine encoding (single byte).
+static constexpr unsigned char kOpcodeNOP = 0xEA;
+
+// Signed 8-bit branch displacement range for Bxx / BRA fixups.
+static constexpr int kBranch8Min = -128;
+static constexpr int kBranch8Max =  127;
 
 using namespace llvm;
 
@@ -110,7 +118,7 @@ public:
     // instead of silently truncating.
     if (Fixup.getKind() == W65816::fixup_8_pcrel) {
       int64_t Signed = static_cast<int64_t>(Value);
-      if (Signed < -128 || Signed > 127) {
+      if (Signed < kBranch8Min || Signed > kBranch8Max) {
         getContext().reportError(
             Fixup.getLoc(),
             "branch target out of range for 8-bit PC-relative branch "
@@ -158,7 +166,7 @@ public:
                     const MCSubtargetInfo *STI) const override {
     // The 65816 NOP is a single 0xEA byte.
     for (uint64_t I = 0; I < Count; ++I)
-      OS << char(0xEA);
+      OS << static_cast<char>(kOpcodeNOP);
     return true;
   }
 
@@ -192,7 +200,7 @@ public:
     if (Fixup.getKind() != W65816::fixup_8_pcrel)
       return false;
     int64_t Signed = static_cast<int64_t>(Value);
-    return Signed < -128 || Signed > 127;
+    return Signed < kBranch8Min || Signed > kBranch8Max;
   }
 
   void relaxInstruction(MCInst &Inst,

@@ -8,10 +8,10 @@
 //
 // Pre-regalloc pass: when a tied-def Acc16 instruction (ADCfi, SBCfi,
 // ANDfi, ORAfi, EORfi, ADCi16imm, SBCi16imm, ANDi16imm, ORAi16imm,
-// EORi16imm, ADCabs, SBCabs, ANDabs, ORAabs, EORabs, INA_PSEUDO,
-// DEA_PSEUDO, ASLA16, LSRA16, NEGA16, SHL8A, SRL8A, SRA15A, etc.) has
-// a source vreg whose value is *also* needed past the consumer, fast
-// regalloc fails to insert the necessary save/restore on its own.
+// EORi16imm, ADCabs, SBCabs -- see isTiedAcc16Consumer below for the
+// authoritative list) has a source vreg whose value is *also* needed
+// past the consumer, fast regalloc fails to insert the necessary
+// save/restore on its own.
 // (Acc16 has exactly one physical register, so the consumer's
 // tied-def overwrites the source; with multiple consumers/post-uses
 // the source must be spilled and reloaded.)

@@ -384,102 +384,11 @@ typedef __builtin_va_list  va_list;
 #define va_arg(ap, ty)     __builtin_va_arg(ap, ty)
 #define va_end(ap)         __builtin_va_end(ap)
 
-static void writeUDec(unsigned int n) {
-    char buf[6];   // 16-bit: max 5 digits + null
-    int i = 0;
-    if (n == 0) { putchar('0'); return; }
-    while (n > 0) { buf[i++] = '0' + (n % 10); n /= 10; }
-    while (i > 0) putchar(buf[--i]);
-}
-
-static void writeDec(int n) {
-    // For INT_MIN, `-n` overflows signed int (UB).  Negate as unsigned
-    // — well-defined (two's-complement wrap), and the magnitude is
-    // identical for the print path.
-    if (n < 0) { putchar('-'); writeUDec((unsigned int)(0u - (unsigned int)n)); }
-    else        writeUDec((unsigned int)n);
-}
-
-static void writeULong(unsigned long n) {
-    char buf[11];  // 32-bit: max 10 digits + null
-    int i = 0;
-    if (n == 0) { putchar('0'); return; }
-    while (n > 0) { buf[i++] = '0' + (n % 10); n /= 10; }
-    while (i > 0) putchar(buf[--i]);
-}
-
-static void writeHex(unsigned int n, int width) {
-    static const char digits[] = "0123456789abcdef";
-    // unsigned int is 16-bit on this target -> at most 4 hex digits.
-    // Cap width to that; without it `printf("%08x", ...)` blew past
-    // the buf[] tail and corrupted the stack.
-    char buf[4];
-    if (width > 4) width = 4;
-    int i = 0;
-    if (n == 0) { buf[i++] = '0'; }
-    while (n > 0 && i < 4) { buf[i++] = digits[n & 0xF]; n >>= 4; }
-    while (i < width) buf[i++] = '0';
-    while (i > 0) putchar(buf[--i]);
-}
-
-static void writeStr(const char *s) {
-    if (!s) s = "(null)";
-    while (*s) { putchar(*s); s++; }
-}
-
-// Format-spec handlers used to be marked noinline to keep vprintf's
-// main loop small for the long-branch limitation; now W65816BranchExpand
-// reliably promotes Bxx to BRL when needed, so the inliner is free to
-// merge them when it wants.
-static void writeSignedLong(long n) {
-    // See writeDec: avoid the signed-overflow UB on LONG_MIN.
-    if (n < 0) { putchar('-'); writeULong(0ul - (unsigned long)n); }
-    else        writeULong((unsigned long)n);
-}
-
-// Minimal %f / %g support.  Uses double soft-float; precision capped
-// at 6 fractional digits (the C default).  Doesn't handle Inf/NaN
-// specially — prints the integer extraction, which will be 0 for
-// non-finite values.  Not IEEE-precise (intermediate truncation in
-// the soft-double mul/div), but good enough for typical formatted
-// numeric output.
-static void writeDouble(double v, int prec) {
-    if (prec < 0) prec = 6;
-    if (prec > 9) prec = 9;
-    // Test the IEEE-754 sign bit (so -0.0 prints with the sign per
-    // C99) and avoid the soft-float __ltdf2 comparison, which has
-    // historically miscompiled for negative inputs (see snprintf.c
-    // banner for the same workaround).
-    unsigned long long vbits;
-    __builtin_memcpy(&vbits, &v, 8);
-    if (vbits & ((unsigned long long)1 << 63)) {
-        putchar('-');
-        vbits &= ~((unsigned long long)1 << 63);
-        __builtin_memcpy(&v, &vbits, 8);
-    }
-    long ipart = (long)v;
-    writeULong((unsigned long)ipart);
-    if (prec == 0) return;
-    putchar('.');
-    double frac = v - (double)ipart;
-    // Multiply fraction by 10^prec, then print as integer with leading zeros.
-    long mul = 1;
-    for (int i = 0; i < prec; i++) mul *= 10;
-    long fdigits = (long)(frac * (double)mul);
-    if (fdigits < 0) fdigits = -fdigits;
-    char buf[10];
-    int n = 0;
-    long scale = mul / 10;
-    while (n < prec) {
-        if (scale == 0) scale = 1;
-        long d = fdigits / scale;
-        buf[n++] = '0' + (char)(d % 10);
-        scale /= 10;
-        if (scale == 0) break;
-    }
-    while (n < prec) buf[n++] = '0';
-    for (int i = 0; i < n; i++) putchar(buf[i]);
-}
+// vprintf / printf used to dispatch through their own small format
+// helpers (writeUDec/writeDec/writeULong/writeHex/writeStr/writeSignedLong/
+// writeDouble).  Once vprintf was rewritten to route through vsnprintf
+// (so printf and snprintf share one format engine in snprintf.c), the
+// helpers became dead weight and were removed.
 
 extern int vsnprintf(char *buf, size_t n, const char *fmt, va_list ap);
 
@@ -724,10 +633,11 @@ void free(void *p) {
 }
 
 void *calloc(size_t nmemb, size_t size) {
-    // size_t is 16-bit on this target; nmemb*size can overflow and
-    // wrap to a small value (e.g. calloc(65536, 1) -> 0 -> 2-byte
-    // alloc), then the caller writes way past the returned region.
-    // Bail when the multiplication would overflow.
+    // size_t is 32-bit, so the multiply itself won't overflow for any
+    // realistic input.  The 0xFFFF cap is a "fits in one 64KB bank"
+    // sanity check: the heap lives in bank 0 below the IO window, so
+    // any single allocation must fit there.  calloc(65536, 1) returns
+    // null rather than silently truncating into the IO range.
     if (size != 0 && nmemb > (size_t)0xFFFF / size) return (void *)0;
     size_t total = nmemb * size;
     void *p = malloc(total);
@@ -757,6 +667,15 @@ void *realloc(void *ptr, size_t n) {
 typedef void (*AtexitFn)(void);
 static AtexitFn __atexitFn = (AtexitFn)0;
 
+// BRK $00 then spin -- halts a 65816 in BRK so MAME's debugger catches
+// it; the spin loop guards against the (rare) case where BRK returns.
+static void __halt(void) __attribute__((noreturn));
+static void __halt(void) {
+    __asm__ volatile (".byte 0x00, 0x00");
+    while (1) {}
+}
+
+
 void exit(int code) {
     (void)code;
     // C99 7.20.4.3: exit() must invoke registered atexit handlers in
@@ -766,9 +685,7 @@ void exit(int code) {
         __atexitFn = (AtexitFn)0;   // prevent re-entry if fn calls exit
         fn();
     }
-    // BRK $00 — halts a 65816 in BRK, MAME's debugger catches.
-    __asm__ volatile (".byte 0x00, 0x00");
-    while (1) {}  // unreachable
+    __halt();
 }
 
 // ---- errno ----
@@ -1128,9 +1045,9 @@ typedef struct __sFILE {
 static char __tmpNames[MFS_MAX_FILES][LIBC_L_TMPNAM];
 
 static FILE __mfs[MFS_MAX_FILES] = {
-    { FILE_KIND_STDIN,  0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0 },
-    { FILE_KIND_STDOUT, 1, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0 },
-    { FILE_KIND_STDERR, 1, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0 },
+    { .kind = FILE_KIND_STDIN,                .unget = -1 },
+    { .kind = FILE_KIND_STDOUT, .writable = 1, .unget = -1 },
+    { .kind = FILE_KIND_STDERR, .writable = 1, .unget = -1 },
 };
 
 FILE *stdin  = &__mfs[0];
@@ -1278,9 +1195,6 @@ int fclose(FILE *stream) {
     return 0;
 }
 
-// Forward decls for routines that live in snprintf.c.
-extern int vsnprintf(char *buf, size_t n, const char *fmt, va_list ap);
-
 // Forward decl for vfprintf so fprintf can call it.
 int vfprintf(FILE *stream, const char *fmt, va_list ap);
 size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream);
@@ -1377,8 +1291,7 @@ static AtexitFn __quickFn = (AtexitFn)0;
 
 void _Exit(int code) {
     (void)code;
-    __asm__ volatile (".byte 0x00, 0x00");
-    while (1) {}  // unreachable
+    __halt();
 }
 
 void quick_exit(int code) {
@@ -1388,8 +1301,7 @@ void quick_exit(int code) {
         __quickFn = (AtexitFn)0;
         fn();
     }
-    __asm__ volatile (".byte 0x00, 0x00");
-    while (1) {}  // unreachable
+    __halt();
 }
 
 int at_quick_exit(AtexitFn fn) {
@@ -1438,18 +1350,24 @@ static void initFileMem(FILE *f, const MfsEntry *reg, int wantWrite) {
 // LIBC_PATH_MAX (kept in sync with limits.h's PATH_MAX) so user code
 // that bounds-checks against PATH_MAX stays consistent with what fopen
 // will accept.
-static struct {
+typedef struct __GsosPathBufT {
     u16  length;
     char text[LIBC_PATH_MAX];
-} __gsosPathBuf;
+} __GsosPathBufT;
 
-static int __buildGSString(const char *path) {
+static __GsosPathBufT __gsosPathBuf;
+
+static int __fillGSString(__GsosPathBufT *buf, const char *path) {
     size_t n = 0;
     while (path[n] && n < LIBC_PATH_MAX) n++;
     if (path[n]) return -1;  // path > PATH_MAX chars
-    __gsosPathBuf.length = (u16)n;
-    for (size_t i = 0; i < n; i++) __gsosPathBuf.text[i] = path[i];
+    buf->length = (u16)n;
+    for (size_t i = 0; i < n; i++) buf->text[i] = path[i];
     return 0;
+}
+
+static int __buildGSString(const char *path) {
+    return __fillGSString(&__gsosPathBuf, path);
 }
 
 FILE *fopen(const char *path, const char *mode) {
@@ -1486,7 +1404,6 @@ FILE *fopen(const char *path, const char *mode) {
 
     if (reg) {
         initFileMem(f, reg, wantWrite);
-        (void)wantRead;
         if (truncate) f->size = 0;
         if (append)   f->pos  = f->size;
         return f;
@@ -1547,15 +1464,16 @@ FILE *fopen(const char *path, const char *mode) {
             gsosSetMark(&m);
         }
     }
-    (void)wantRead;
     return f;
 }
 
 size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
     if (!stream) return 0;
     if (size == 0 || nmemb == 0) return 0;
-    // Avoid 32-bit overflow on size * nmemb: cap nmemb so each item
-    // (size bytes) fits in remaining 16-bit address space.
+    // size_t is u32 here, so the multiply itself can't overflow.  The
+    // 0xFFFE cap is a "single 64KB bank" limit -- the underlying
+    // mem/GSOS backends address by 16-bit offset, so any single fread
+    // must fit in one bank.
     if (nmemb > (size_t)0xFFFE / size) nmemb = (size_t)0xFFFE / size;
     if (stream->kind == FILE_KIND_GSOS) {
         // Drain unget byte first if present.
@@ -1605,8 +1523,10 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
 size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
     if (!stream) return 0;
     if (size == 0 || nmemb == 0) return 0;
-    // Cap nmemb so each item (size bytes) fits in the address space
-    // — avoids 32-bit `size * nmemb` that the i32 multiply path triggers.
+    // size_t is u32 here, so the multiply itself can't overflow.  The
+    // 0xFFFE cap is a "single 64KB bank" limit -- the underlying
+    // mem/GSOS backends address by 16-bit offset, so any single fwrite
+    // must fit in one bank.
     if (nmemb > (size_t)0xFFFE / size) nmemb = (size_t)0xFFFE / size;
     const char *in = (const char *)ptr;
     if (stream->kind == FILE_KIND_STDOUT || stream->kind == FILE_KIND_STDERR) {
@@ -1814,7 +1734,6 @@ void setbuf(FILE *stream, char *buf) {
 // GS/OS.  This matches both ProDOS `/VOL/FILE` and HFS `:Vol:File:`
 // conventions without forcing the caller to declare which.
 
-int mfsUnregister(const char *path);
 extern int rand(void);
 
 // True when `path` looks like a GS/OS volume path (contains `/` or
@@ -1863,18 +1782,10 @@ static int __sameParentDir(const char *a, const char *b) {
 // simultaneously (old+new for ChangePath), and Destroy of the source
 // at the end of the cross-dir fallback can reuse __gsosPathBuf for the
 // source name.  Keeps the destination name alive across all calls.
-static struct {
-    u16  length;
-    char text[LIBC_PATH_MAX];
-} __gsosPathBuf2;
+static __GsosPathBufT __gsosPathBuf2;
 
 static int __buildGSString2(const char *path) {
-    size_t n = 0;
-    while (path[n] && n < LIBC_PATH_MAX) n++;
-    if (path[n]) return -1;
-    __gsosPathBuf2.length = (u16)n;
-    for (size_t i = 0; i < n; i++) __gsosPathBuf2.text[i] = path[i];
-    return 0;
+    return __fillGSString(&__gsosPathBuf2, path);
 }
 
 int remove(const char *path) {

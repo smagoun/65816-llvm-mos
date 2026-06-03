@@ -24,6 +24,23 @@
 
 using namespace llvm;
 
+// R_W65816_* relocation numbers.  These are protocol constants shared
+// with link816 / omfEmit / llvm-objdump; do not renumber.  If new types
+// are added, mirror them in src/link816/link816.cpp's relocWidth() and
+// the cRELOC pipeline.
+namespace R_W65816 {
+enum : unsigned {
+  R_IMM8     = 1,
+  R_IMM16    = 2,
+  R_IMM24    = 3,
+  R_PCREL8   = 4,
+  R_PCREL16  = 5,
+  R_BANK16   = 6,
+  R_DATA32   = 7,
+  R_PCREL32  = 8,
+};
+}  // namespace R_W65816
+
 namespace {
 
 class W65816ELFObjectWriter : public MCELFObjectTargetWriter {
@@ -56,16 +73,16 @@ protected:
     // type — observed as type 249 — and broke link816.py.
     auto Kind = Fixup.getKind();
     switch (Kind) {
-    case W65816::fixup_8:         return 1;  // R_W65816_IMM8
-    case W65816::fixup_16:        return 2;  // R_W65816_IMM16
-    case W65816::fixup_24:        return 3;  // R_W65816_IMM24
-    case W65816::fixup_8_pcrel:   return 4;  // R_W65816_PCREL8
-    case W65816::fixup_16_pcrel:  return 5;  // R_W65816_PCREL16
-    case W65816::fixup_bank16:    return 6;  // R_W65816_BANK16
-    case W65816::fixup_32:        return 7;  // R_W65816_DATA32
-    case W65816::fixup_32_pcrel:  return 8;  // R_W65816_PCREL32
-    case FK_Data_1:               return IsPCRel ? 4 : 1;
-    case FK_Data_2:               return IsPCRel ? 5 : 2;
+    case W65816::fixup_8:         return R_W65816::R_IMM8;
+    case W65816::fixup_16:        return R_W65816::R_IMM16;
+    case W65816::fixup_24:        return R_W65816::R_IMM24;
+    case W65816::fixup_8_pcrel:   return R_W65816::R_PCREL8;
+    case W65816::fixup_16_pcrel:  return R_W65816::R_PCREL16;
+    case W65816::fixup_bank16:    return R_W65816::R_BANK16;
+    case W65816::fixup_32:        return R_W65816::R_DATA32;
+    case W65816::fixup_32_pcrel:  return R_W65816::R_PCREL32;
+    case FK_Data_1:               return IsPCRel ? R_W65816::R_PCREL8  : R_W65816::R_IMM8;
+    case FK_Data_2:               return IsPCRel ? R_W65816::R_PCREL16 : R_W65816::R_IMM16;
     // FK_Data_4 is emitted by DWARF (.debug_info / .debug_line /
     // .debug_frame section-relative addresses), .eh_frame,
     // .debug_loclists, and user `.long` directives.  Dispatch by
@@ -78,7 +95,7 @@ protected:
     // .debug_line decoder because the 4th byte of the slot landed
     // on whatever followed it (most often the size byte of the
     // next line-program header → unit_length = 0).
-    case FK_Data_4:               return IsPCRel ? 8 : 7;
+    case FK_Data_4:               return IsPCRel ? R_W65816::R_PCREL32 : R_W65816::R_DATA32;
     default:
       llvm_unreachable("W65816: unknown fixup kind");
     }
