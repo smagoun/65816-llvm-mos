@@ -18,9 +18,13 @@
 //   length        hh, h, l, ll, j, z, t
 //
 // Floats are soft-double (double + float promote-to-double via va_arg);
-// precision capped at 9 fractional digits.  Hex-float (%a / %A) is NOT
-// implemented (niche).  Multibyte / wide-char specifiers (%lc, %ls)
-// fall through and emit `%lc` literally.
+// precision capped at 9 fractional digits.  Hex-float (%a / %A) is
+// fully supported: IEEE-754 double bits decoded into 4 u16 words (no
+// i64 shift libcalls), emitted as `0x1.{13-hex}p{signed-decimal}` with
+// glibc-style trailing-zero stripping when precision is unspecified.
+// Subnormals canonicalize as `0x0.{mantissa}p-1022`.  Inf/NaN parity
+// across %f / %F / %g / %G / %e / %E / %a / %A.  Multibyte / wide-char
+// specifiers (%lc, %ls) fall through and emit `%lc` literally.
 //
 // Return value: number of characters that would have been written had
 // the buffer been unbounded (C99 vsnprintf semantics), not just the
@@ -210,12 +214,272 @@ static void emitStrField(const char *p, const Spec *s) {
 }
 
 
-static void emitDouble(double v, int prec, char spec) {
+// IEEE-754 double decoded into a sign bit + 11-bit exponent + four
+// 16-bit mantissa words.  Mantissa is laid out LSB-first: m[0] is
+// bits[15:0], m[1] bits[31:16], m[2] bits[47:32], m[3] bits[51:48]
+// (only the low 4 bits of m[3] are used).  Reading the bits as 4 u16
+// words avoids the >>52 / 12-bit-mask paths that drag i64 libcalls in.
+#ifndef LLVM816_NO_FLOAT_PRINTF
+typedef struct {
+    unsigned short m[4];       // mantissa: low-to-high, m[3] only 4 LSBs
+    unsigned short exp;        // 11-bit biased exponent (0..0x7FF)
+    unsigned char  sign;       // 0 / 1
+} DblBits;
+
+
+static void decodeDouble(double v, DblBits *d) {
+    unsigned short w[4];
+    __builtin_memcpy(w, &v, 8);
+    // Little-endian byte order: w[0] = bytes 0-1 (mantissa LSB),
+    // w[3] = bytes 6-7 (sign + exp + mantissa MSB-nibble).
+    d->m[0] = w[0];
+    d->m[1] = w[1];
+    d->m[2] = w[2];
+    d->m[3] = (unsigned short)(w[3] & 0x000F);
+    d->exp  = (unsigned short)((w[3] >> 4) & 0x07FF);
+    d->sign = (unsigned char)((w[3] >> 15) & 1);
+}
+
+
+// If v is +/-Inf or NaN, emit the canonical glibc-style spelling and
+// return 1.  Otherwise return 0 (caller continues with finite path).
+// `upper` selects "INF"/"NAN" vs "inf"/"nan".  Width/left-align/space/
+// '+' flags are honored exactly like glibc.
+static int emitInfNan(const DblBits *d, int upper, const Spec *s) {
+    if (d->exp != 0x7FF) {
+        return 0;
+    }
+    int isNan = (d->m[0] | d->m[1] | d->m[2] | d->m[3]) != 0;
+    const char *body = isNan ? (upper ? "NAN" : "nan")
+                             : (upper ? "INF" : "inf");
+    char prefix = 0;
+    if (!isNan) {
+        if (d->sign)          prefix = '-';
+        else if (s->signPlus) prefix = '+';
+        else if (s->signSpace)prefix = ' ';
+    }
+    int bodyLen   = 3;
+    int total     = bodyLen + (prefix ? 1 : 0);
+    int fieldPad  = s->width > total ? s->width - total : 0;
+    // C99: zero-padding is undefined / ignored for Inf/NaN; glibc uses
+    // spaces.  We follow glibc.
+    if (!s->leftAlign) {
+        emitPad(fieldPad, ' ');
+    }
+    if (prefix) {
+        emit(prefix);
+    }
+    emitStr(body);
+    if (s->leftAlign) {
+        emitPad(fieldPad, ' ');
+    }
+    return 1;
+}
+
+
+// Emit %a / %A hex-float.  Local width/leftAlign/zeroPad handling --
+// emitNumber's monolithic numeric body can only honor one prefix at a
+// time, and hex-float needs prefix = sign + "0x" + content.  We do use
+// emitNumber for the exponent tail (sign + decimal digits, no prefix).
+//
+// Format: [-]0x{H}.{F}p{SE} where H is 0 or 1, F is up to 13 hex digits
+// (52 mantissa bits / 4), SE is signed decimal exponent.  Subnormals
+// canonicalize as 0x0.{F}p-1022 (matching glibc).  Trailing-zero
+// stripping for the fractional part fires when precision is unspecified.
+static void emitHexFloat(double v, char spec, const Spec *s) {
+    DblBits d;
+    decodeDouble(v, &d);
+    int upper = (spec == 'A');
+    if (emitInfNan(&d, upper, s)) {
+        return;
+    }
+    // Pull the 13 fractional hex nibbles of the mantissa (high-to-low).
+    // The 52-bit mantissa = 13 hex digits.  All of n[0..12] are
+    // FRACTIONAL nibbles; the integral digit (0 or 1) is implicit
+    // (set by the exp == 0 subnormal-vs-zero split below).
+    // n[0] is the most significant nibble (m[3] LSBs); n[12] is the
+    // least significant nibble (m[0] LSBs).
+    unsigned char n[13];
+    n[0]  = (unsigned char)(d.m[3] & 0x0F);
+    n[1]  = (unsigned char)((d.m[2] >> 12) & 0x0F);
+    n[2]  = (unsigned char)((d.m[2] >>  8) & 0x0F);
+    n[3]  = (unsigned char)((d.m[2] >>  4) & 0x0F);
+    n[4]  = (unsigned char)( d.m[2]        & 0x0F);
+    n[5]  = (unsigned char)((d.m[1] >> 12) & 0x0F);
+    n[6]  = (unsigned char)((d.m[1] >>  8) & 0x0F);
+    n[7]  = (unsigned char)((d.m[1] >>  4) & 0x0F);
+    n[8]  = (unsigned char)( d.m[1]        & 0x0F);
+    n[9]  = (unsigned char)((d.m[0] >> 12) & 0x0F);
+    n[10] = (unsigned char)((d.m[0] >>  8) & 0x0F);
+    n[11] = (unsigned char)((d.m[0] >>  4) & 0x0F);
+    n[12] = (unsigned char)( d.m[0]        & 0x0F);
+    // Determine integral hex digit + biased-to-unbiased exponent.
+    // C99 canonical: normal -> 1.fp{e-1023}, subnormal -> 0.fp-1022,
+    // zero -> 0x0p+0 (glibc prints with prec digits if requested).
+    char  integral;            // '0' or '1'
+    int   expVal;              // exponent of 2 (already accounting for the
+                               // implicit-1 / subnormal split)
+    int   zero = (d.exp == 0)
+              && (d.m[0] | d.m[1] | d.m[2] | d.m[3]) == 0;
+    if (d.exp == 0) {
+        integral = '0';
+        expVal   = zero ? 0 : -1022;   // subnormals all share -1022
+    } else {
+        integral = '1';
+        expVal   = (int)d.exp - 1023;
+    }
+    // Decide how many fractional hex digits to emit.  fracLen is the
+    // count of nibbles to emit from n[0..fracLen-1].  When prec is
+    // unspecified (s->prec < 0): emit exact representation, strip
+    // trailing zeros (glibc style).  Otherwise: emit `prec` digits
+    // (zero-pad or round if needed).
+    int fracLen;
+    if (s->prec < 0) {
+        // Trailing-zero strip: find the largest index < 13 with a
+        // non-zero nibble; fracLen = (idx + 1).  If all zero,
+        // fracLen = 0.
+        fracLen = 13;
+        while (fracLen > 0 && n[fracLen - 1] == 0) {
+            fracLen--;
+        }
+    } else if (s->prec > 13) {
+        fracLen = 13;  // We have at most 13 nibbles of real data;
+                       // pad below with '0' up to s->prec.
+    } else {
+        fracLen = s->prec;
+        // Round-half-even at fracLen.  When fracLen < 13, the first
+        // discarded nibble is n[fracLen].  Half = 8.  Round up if >8;
+        // round to even on exactly 8 with no remainder; round down if <8.
+        if (fracLen < 13) {
+            int round = 0;
+            unsigned char first = n[fracLen];
+            if (first > 8) {
+                round = 1;
+            } else if (first == 8) {
+                // Any remaining non-zero nibble after first -> round up.
+                int sticky = 0;
+                for (int i = fracLen + 1; i < 13; i++) {
+                    if (n[i] != 0) { sticky = 1; break; }
+                }
+                if (sticky) {
+                    round = 1;
+                } else {
+                    // Half: round to even (last kept nibble even -> down).
+                    unsigned char last = (fracLen > 0) ? n[fracLen - 1]
+                                                      : (unsigned char)(integral - '0');
+                    round = (last & 1);
+                }
+            }
+            if (round) {
+                int i = fracLen - 1;
+                while (i >= 0) {
+                    n[i] = (unsigned char)((n[i] + 1) & 0x0F);
+                    if (n[i] != 0) break;
+                    i--;
+                }
+                if (i < 0) {
+                    // Carry propagated into the integral digit.  glibc
+                    // does NOT re-normalize on overflow here: `%.0a` of
+                    // 1.5 (0x1.8p+0) emits `0x2p+0`, not `0x1p+1`.  We
+                    // match that.  Subnormal rounding up to 0x1 keeps
+                    // the -1022 exponent (subnormal-to-smallest-normal).
+                    unsigned char ih = (unsigned char)(integral - '0');
+                    ih = (unsigned char)(ih + 1);
+                    integral = (char)('0' + ih);
+                }
+            }
+        }
+    }
+    // Build the body in a local buffer so we can apply width padding
+    // without reusing emitNumber's prefix logic.  Body layout:
+    //   [sign] 0x H . F p SE
+    // Worst case: sign(1) + "0x"(2) + integral(1) + "."(1) +
+    //             13 hex digits + "p"(1) + sign(1) + 5 decimal = 25.
+    // We allow up to 32 to give the prec>13 padding case headroom.
+    char body[40];
+    int  bi = 0;
+    if      (d.sign)        body[bi++] = '-';
+    else if (s->signPlus)   body[bi++] = '+';
+    else if (s->signSpace)  body[bi++] = ' ';
+    body[bi++] = '0';
+    body[bi++] = upper ? 'X' : 'x';
+    body[bi++] = integral;
+    // The '.' is emitted IFF we will emit at least one fractional digit
+    // OR alt-form is set (# forces the radix point).
+    int emitDot = (fracLen > 0) || (s->prec > 0) || s->altForm;
+    if (emitDot) {
+        body[bi++] = '.';
+    }
+    {
+        const char *digits = upper ? "0123456789ABCDEF"
+                                   : "0123456789abcdef";
+        int written = 0;
+        for (int i = 0; i < fracLen && i < 13; i++) {
+            body[bi++] = digits[n[i]];
+            written++;
+        }
+        // Zero-pad up to s->prec when prec exceeds available nibbles.
+        if (s->prec > written) {
+            int pad = s->prec - written;
+            while (pad-- > 0) {
+                body[bi++] = '0';
+            }
+        }
+    }
+    body[bi++] = upper ? 'P' : 'p';
+    // Exponent: ALWAYS prints a sign ('+' or '-') and at least one digit.
+    int  eAbs = expVal < 0 ? -expVal : expVal;
+    char ebuf[8];                                  // up to 4-5 digits
+    int  elen = u64ToDec((unsigned long long)eAbs, ebuf);
+    body[bi++] = (expVal < 0) ? '-' : '+';
+    while (elen-- > 0) {
+        body[bi++] = ebuf[elen];
+    }
+    // Field-width + zero-pad logic (local, NOT via emitNumber).
+    int contentLen = bi;
+    int fieldPad   = s->width > contentLen ? s->width - contentLen : 0;
+    if (s->zeroPad && !s->leftAlign) {
+        // Zero pad goes BETWEEN the "0x" prefix (incl. any sign) and
+        // the integral digit, matching glibc / C99 for %a.
+        int prefixEnd = 0;
+        if (body[0] == '-' || body[0] == '+' || body[0] == ' ') {
+            prefixEnd = 3;  // sign + 0x
+        } else {
+            prefixEnd = 2;  // 0x
+        }
+        // Emit the leading prefix, then the zeros, then the rest.
+        for (int i = 0; i < prefixEnd; i++) emit(body[i]);
+        emitPad(fieldPad, '0');
+        for (int i = prefixEnd; i < bi; i++) emit(body[i]);
+        return;
+    }
+    if (!s->leftAlign) {
+        emitPad(fieldPad, ' ');
+    }
+    for (int i = 0; i < bi; i++) emit(body[i]);
+    if (s->leftAlign) {
+        emitPad(fieldPad, ' ');
+    }
+}
+
+
+static void emitDouble(double v, int prec, char spec, const Spec *s) {
     // For %g / %G, "precision" is total significant digits.  Real glibc
     // would compute exponent and choose between %e and %f styles, but
     // we keep things simple and just emit `X.YYY` with trailing zeros
     // stripped at the end.  For %f / %e, prec is decimal places.
     int isG = (spec == 'g' || spec == 'G');
+    // Inf/NaN parity with %a (must precede prec clamp and sign strip
+    // since those don't make sense on non-finite values).  `upper` for
+    // %F/%E/%G follows the same caps convention as %A.
+    {
+        DblBits d;
+        decodeDouble(v, &d);
+        int upper = (spec == 'F' || spec == 'E' || spec == 'G');
+        if (emitInfNan(&d, upper, s)) {
+            return;
+        }
+    }
     if (prec < 0) {
         prec = 6;
     }
@@ -289,6 +553,7 @@ static void emitDouble(double v, int prec, char spec) {
         emit(buf[i]);
     }
 }
+#endif // LLVM816_NO_FLOAT_PRINTF
 
 
 // Length modifiers — encoded as small ints to keep the dispatch flat.
@@ -416,11 +681,16 @@ static int format(const char *fmt, va_list ap) {
         else if (spec == 's') {
             emitStrField(va_arg(ap, const char *), &s);
         }
+#ifndef LLVM816_NO_FLOAT_PRINTF
         else if (spec == 'f' || spec == 'F' ||
                  spec == 'g' || spec == 'G' ||
                  spec == 'e' || spec == 'E') {
-            emitDouble(va_arg(ap, double), s.prec, spec);
+            emitDouble(va_arg(ap, double), s.prec, spec, &s);
         }
+        else if (spec == 'a' || spec == 'A') {
+            emitHexFloat(va_arg(ap, double), spec, &s);
+        }
+#endif
         else if (spec == 'p') {
             // ptr32 — print as "0xBBBBOOOO" (8 hex digits, bank + offset).
             unsigned long pp = (unsigned long)(unsigned long)va_arg(ap, void *);

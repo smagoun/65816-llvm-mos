@@ -57,19 +57,18 @@ __start:
 	              ; LDAi16imm_bank expansion)
 	rep #0x20
 
-	; BSS zero-init.  With DBR=our bank, `stz abs,X` writes to
-	; ourBank:X — correct as long as __bss_start/__bss_end fit in the
-	; segment's bank.  M held at 8 across the loop (X stays 16-bit) so
-	; we don't flip SEP/REP per byte.
-	rep #0x30                ; M=16, X=16
-	sep #0x20                ; M=8 for the byte stores; X remains 16-bit
-	ldx #__bss_start
-.Lbss_loop:
-	cpx #__bss_end
-	bcs .Lbss_done
-	stz 0x0000, x            ; 1-byte store (M=8)
-	inx
-	bra .Lbss_loop
+	; BSS zero-init: NOT NEEDED under GS/OS.  omfEmit embeds the BSS
+	; region as zeros inside the LCONST data, so the GS/OS Loader
+	; allocates+fills our BSS during segment load — by the time __start
+	; runs, BSS is already zero.  A redundant `stz` loop here was found
+	; to HANG fopen / gsosOpen (Phase 1.1 root cause, 2026-06-02): when
+	; BSS extends past runtime offset ~$9E00 in the placed bank,
+	; re-zeroing that region corrupts GS/OS Memory-Manager / dispatcher
+	; state that lives in our allocated chunk between the Loader's
+	; LCONST-fill and our __start entry.  Skipping the redundant zero
+	; eliminates the corruption; semantics are preserved because the
+	; Loader already did it.
+	; See feedback_gsos_fopen_partial_diagnosis (root-caused this session).
 .Lbss_done:
 	rep #0x20                ; restore M=16
 
@@ -105,6 +104,17 @@ __start:
 	; zero init code).  Per-process tool init (MM/QD/EM/WM) is the
 	; program's responsibility; the desktop demos use startdesk(640)
 	; from runtime/include/iigs/desktop.h.
+
+	; Seed rand() from the IIgs RTC via ReadTimeHex ($0D03).  Without
+	; this, srand defaults to seed=1 and every run produces an identical
+	; PRNG sequence -- a correctness bug for mkstemp / tmpnam and any
+	; user code relying on Monte-Carlo-style uniqueness.  TL is up
+	; (Loader brought it up), so the JSL inside __srandInitFromTime is
+	; safe.  Linker drops the symbol when no rand-consuming code is in
+	; the link, so this costs ~0 bytes for non-PRNG programs (the
+	; reference is one weak-resolved JSL).
+	rep #0x30
+	jsl __srandInitFromTime
 
 	; Call main. Standard W65816 C ABI: arg0 in A; we pass none.
 	rep #0x30

@@ -61,18 +61,38 @@ int    fsetpos(FILE *stream, const fpos_t *pos);
 int    setvbuf(FILE *stream, char *buf, int mode, size_t size);
 void   setbuf (FILE *stream, char *buf);
 
-// File-system operations — stubs that route to mfsUnregister and
-// hand-rolled rename.  Return 0 on success, -1 on failure.
+// File-system operations.  Return 0 on success, -1 on failure.
+//
+//   remove():  Tries mfsUnregister first; if the path doesn't match
+//              an mfs registration AND it looks like a GS/OS path
+//              (contains `/` or `:`) AND a real GS/OS dispatcher is
+//              linked, dispatches Destroy ($2002).  Otherwise -1.
+//   rename():  Pure-name → pure-name swaps the mfs registration in
+//              place.  Two GS/OS-path inputs go through ChangePath
+//              ($2004) when same-directory, or a copy+delete
+//              fallback (Open + Create + Read/Write loop + Destroy)
+//              when cross-directory.  Mixed mfs-name vs GS/OS-path
+//              yields EXDEV.
 int    remove(const char *path);
 int    rename(const char *old, const char *neu);
 
-// Temporary-file helpers — stubs returning NULL / (char *)0.  Real
-// temp-file support requires writable storage on disk which the IIgs
-// runtime doesn't provide by default.
+// Temporary-file helpers.
+//
+//   tmpnam(s):  Returns a unique-per-invocation GS/OS-shape path
+//               "/RAM5/Txxxxxxxx.TMP" (19 chars + NUL).  Uses rand()
+//               which crt0 seeds from ReadTimeHex, so names differ
+//               across program runs.  If s is non-NULL it must
+//               point to a buffer of at least L_tmpnam bytes; the
+//               same buffer is returned.  If s is NULL the name
+//               lives in a static buffer overwritten on each call.
+//   tmpfile():  Generates a fresh name via tmpnam, fopens it "w+",
+//               marks the FILE for auto-delete-on-fclose.  Returns
+//               NULL if no FILE slot is free or the GS/OS path
+//               cannot be created.
 FILE  *tmpfile(void);
 char  *tmpnam(char *s);
-#define L_tmpnam 16
-#define TMP_MAX  1   // we can only produce 1 unique name (always fail)
+#define L_tmpnam 24
+#define TMP_MAX  0xFFFF
 
 #define SEEK_SET 0
 #define SEEK_CUR 1

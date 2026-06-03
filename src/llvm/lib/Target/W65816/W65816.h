@@ -47,6 +47,7 @@ enum CondCode {
 namespace llvm {
 
 class FunctionPass;
+class ModulePass;
 class W65816TargetMachine;
 class PassRegistry;
 
@@ -180,6 +181,21 @@ FunctionPass *createW65816I32IncFold();
 // tests).  See W65816ImgCalleeSave.cpp.
 FunctionPass *createW65816ImgCalleeSave();
 
+// Early IR pass: stamp the "w65816-layer2"="true"|"false" function
+// attribute on every Function based on the per-TU cl::opt value of
+// -mllvm -w65816-dbr-safe-ptrs.  Stamps EVERY function on every TU
+// compile, so that under LTO the per-TU provenance survives bitcode
+// merge.  Phase 1.12 of GAP_CLOSURE_PLAN.md.  See W65816Layer2Gate.cpp.
+FunctionPass *createW65816Layer2Stamp();
+
+// LTO-time gate ModulePass.  Walks every function in the post-link
+// module and hard-fails if any two functions disagree on the
+// "w65816-layer2" attribute -- catches Layer 2 / non-Layer 2 mixing
+// before it produces silent miscompiles.  Invoke first in any LTO
+// pipeline (planned: scripts/ltoLink.sh under Phase 5.2).  See
+// W65816Layer2Gate.cpp.
+ModulePass *createW65816Layer2Gate();
+
 void initializeW65816AsmPrinterPass(PassRegistry &);
 void initializeW65816DAGToDAGISelLegacyPass(PassRegistry &);
 void initializeW65816StackSlotCleanupPass(PassRegistry &);
@@ -199,6 +215,8 @@ void initializeW65816NarrowI32MulPass(PassRegistry &);
 void initializeW65816PromoteFiToImgPass(PassRegistry &);
 void initializeW65816StackSlotMergePass(PassRegistry &);
 void initializeW65816StackRelToImgPass(PassRegistry &);
+void initializeW65816Layer2StampPass(PassRegistry &);
+void initializeW65816Layer2GatePass(PassRegistry &);
 
 } // namespace llvm
 

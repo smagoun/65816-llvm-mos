@@ -28,17 +28,21 @@ typedef struct { uint16_t pCount; uint16_t refNum; } GnoRefNumRec;
 typedef struct { uint16_t pCount; uint16_t refNum; unsigned long val; } GnoEOFRec;
 typedef struct { uint16_t pCount; uint16_t refNum; unsigned long val; } GnoMarkRec;
 typedef struct { uint16_t pCount; void *pathname; uint16_t access; uint16_t fileType; unsigned long auxType; uint16_t storageType; } GnoCreateParm;
+typedef struct { uint16_t pCount; void *pathname; } GnoDestroyParm;
+typedef struct { uint16_t pCount; void *oldPathname; void *newPathname; } GnoChangePathParm;
 
 // GS/OS class-1 call numbers.
-#define GSOS_CREATE  0x2001
-#define GSOS_OPEN    0x2010
-#define GSOS_READ    0x2012
-#define GSOS_WRITE   0x2013
-#define GSOS_CLOSE   0x2014
-#define GSOS_SETMARK 0x2016
-#define GSOS_GETMARK 0x2017
-#define GSOS_SETEOF  0x2018
-#define GSOS_GETEOF  0x2019
+#define GSOS_CREATE      0x2001
+#define GSOS_DESTROY     0x2002
+#define GSOS_CHANGEPATH  0x2004
+#define GSOS_OPEN        0x2010
+#define GSOS_READ        0x2012
+#define GSOS_WRITE       0x2013
+#define GSOS_CLOSE       0x2014
+#define GSOS_SETMARK     0x2016
+#define GSOS_GETMARK     0x2017
+#define GSOS_SETEOF      0x2018
+#define GSOS_GETEOF      0x2019
 
 // Generic inline-form GS/OS dispatch (asm helper, runtime/src/gnoGsos.s).
 // GNO's $E100A8 interceptor reads callNum + pBlock from the inline bytes
@@ -51,15 +55,31 @@ extern uint16_t __gnoGsosCall(void *pBlock, unsigned short callNum);
 // libc.c's FILE* layer (fopen with FILE_KIND_GSOS, fread/fwrite/fgetc/
 // fputc/fclose) calls these.  Routing them through GNO's inline dispatch
 // makes the whole buffered-stdio surface work for real GS/OS files.
-uint16_t gsosCreate(GnoCreateParm *p){ return __gnoGsosCall(p, GSOS_CREATE); }
-uint16_t gsosOpen(GnoOpenParm *p)    { return __gnoGsosCall(p, GSOS_OPEN); }
-uint16_t gsosRead(GnoIORec *p)       { return __gnoGsosCall(p, GSOS_READ); }
-uint16_t gsosWrite(GnoIORec *p)      { return __gnoGsosCall(p, GSOS_WRITE); }
-uint16_t gsosClose(GnoRefNumRec *p)  { return __gnoGsosCall(p, GSOS_CLOSE); }
-uint16_t gsosGetEOF(GnoEOFRec *p)    { return __gnoGsosCall(p, GSOS_GETEOF); }
-uint16_t gsosSetEOF(GnoEOFRec *p)    { return __gnoGsosCall(p, GSOS_SETEOF); }
-uint16_t gsosSetMark(GnoMarkRec *p)  { return __gnoGsosCall(p, GSOS_SETMARK); }
-uint16_t gsosGetMark(GnoMarkRec *p)  { return __gnoGsosCall(p, GSOS_GETMARK); }
+//
+// `retain` + `used` is the LTO survival policy (Phase 1.11): libc.c
+// references these via undefined-weak extern, so without retain the
+// LTO inliner can prove they're unreferenced from any non-weak root
+// in libcGno.o itself and DCE the bodies — leaving the weak refs in
+// libc.o to resolve to NULL.  `retain` keeps the symbol past linker
+// GC; `used` keeps it past compiler DCE.  No-op in non-LTO builds.
+#define KEEP __attribute__((retain, used))
+KEEP uint16_t gsosCreate(GnoCreateParm *p){ return __gnoGsosCall(p, GSOS_CREATE); }
+KEEP uint16_t gsosOpen(GnoOpenParm *p)    { return __gnoGsosCall(p, GSOS_OPEN); }
+KEEP uint16_t gsosRead(GnoIORec *p)       { return __gnoGsosCall(p, GSOS_READ); }
+KEEP uint16_t gsosWrite(GnoIORec *p)      { return __gnoGsosCall(p, GSOS_WRITE); }
+KEEP uint16_t gsosClose(GnoRefNumRec *p)  { return __gnoGsosCall(p, GSOS_CLOSE); }
+KEEP uint16_t gsosGetEOF(GnoEOFRec *p)    { return __gnoGsosCall(p, GSOS_GETEOF); }
+KEEP uint16_t gsosSetEOF(GnoEOFRec *p)    { return __gnoGsosCall(p, GSOS_SETEOF); }
+KEEP uint16_t gsosSetMark(GnoMarkRec *p)  { return __gnoGsosCall(p, GSOS_SETMARK); }
+KEEP uint16_t gsosGetMark(GnoMarkRec *p)  { return __gnoGsosCall(p, GSOS_GETMARK); }
+KEEP uint16_t gsosDestroy(GnoDestroyParm *p)      { return __gnoGsosCall(p, GSOS_DESTROY); }
+KEEP uint16_t gsosChangePath(GnoChangePathParm *p){ return __gnoGsosCall(p, GSOS_CHANGEPATH); }
+
+// Stub-mode sentinel.  GNO's gsosCreate/Open/Read/... above are real
+// GS/OS dispatchers (through __gnoGsosCall), so when libcGno.o is in
+// the link the dispatch surface is real and __gsosAvailable() must
+// return 1.  Mirrors the value in iigsGsos.s for the bare-metal path.
+KEEP int __gsosIsRealImpl = 1;
 
 
 // ---- console hooks (override libc.c's weak __putByte/__getByte) ------
@@ -83,7 +103,7 @@ uint16_t gsosGetMark(GnoMarkRec *p)  { return __gnoGsosCall(p, GSOS_GETMARK); }
 // (syscall.c:765; texttool.asm:2250).
 #define GSOS_ERR_EOF  0x4C
 
-void __putByte(char c) {
+KEEP void __putByte(char c) {
     if (c == '\n') c = '\r';   // GNO console (Apple II TTY) wants CR
     GnoIORec r = { 4, GNO_FD_STDOUT, &c, 1, 0 };
     __gnoGsosCall(&r, GSOS_WRITE);
@@ -91,13 +111,13 @@ void __putByte(char c) {
 
 // Strong override for stderr (libc.c routes FILE_KIND_STDERR here).
 // stderr is fd 3 -- distinct from stdout so '2>file' redirection works.
-void __putByteErr(char c) {
+KEEP void __putByteErr(char c) {
     if (c == '\n') c = '\r';
     GnoIORec r = { 4, GNO_FD_STDERR, &c, 1, 0 };
     __gnoGsosCall(&r, GSOS_WRITE);
 }
 
-int __getByte(void) {
+KEEP int __getByte(void) {
     unsigned char c;
     GnoIORec r = { 4, GNO_FD_STDIN, &c, 1, 0 };
     uint16_t err = __gnoGsosCall(&r, GSOS_READ);

@@ -339,7 +339,13 @@ int abiCxaAtexit(void (*fn)(void *), void *arg, void *dso) {
 // abiAtexitCount and drop the count BEFORE calling, so a dtor's
 // __cxa_atexit() lands at the slot we just freed and the outer loop
 // picks it up on the next iteration.
-void abiRunCxaAtexit(void) __asm__("__run_cxa_atexit");
+// `retain` + `used` is the LTO survival policy (Phase 1.11): the only
+// callers of __run_cxa_atexit live in crt0*.s (asm `jsl __run_cxa_atexit`
+// after main() returns).  LTO's IR view doesn't see those references —
+// so without retain/used the body looks dead and LTO can strip it,
+// leaving crt0 to JSL into the weak-no-op fallback in libgcc.s and
+// global C++ dtors never run.  No-op in non-LTO builds.
+void abiRunCxaAtexit(void) __asm__("__run_cxa_atexit") __attribute__((retain, used));
 void abiRunCxaAtexit(void) {
     while (abiAtexitCount > 0) {
         abiAtexitCount--;

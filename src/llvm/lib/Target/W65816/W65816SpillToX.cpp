@@ -261,6 +261,17 @@ bool W65816SpillToX::runOnMachineFunction(MachineFunction &MF) {
       if (externalUse) continue;
 
       // Replace STAfi with TAX, LDAfi with TXA.
+      //
+      // DBG_VALUE preservation: STAfi/LDAfi are MC-level memory ops
+      // with no vreg defs that a DBG_VALUE could reference — at this
+      // post-PEI stage, debug operands have already been resolved to
+      // <frame-reg, offset> expressions baked into DIExpression.  The
+      // frame slot itself is reclaimed below (MFI.RemoveStackObject),
+      // and DBG_VALUEs that pointed at it now refer to a slot that's
+      // no longer written but the value flows through X.  Tracking
+      // value-through-register-transfers is beyond Phase 1.5 scope;
+      // worst case the user sees the variable as <optimized out> at
+      // the affected PC range rather than a wrong value.
       DebugLoc StaDL = StaMI->getDebugLoc();
       DebugLoc LdaDL = LdaMI->getDebugLoc();
       MachineBasicBlock *MBB2 = StaMI->getParent();

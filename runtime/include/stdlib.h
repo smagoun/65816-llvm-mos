@@ -74,6 +74,14 @@ int    system(const char *cmd);
 int    rand(void);
 void   srand(unsigned int seed);
 
+// POSIX file helpers (Phase 3.3 of docs/GAP_CLOSURE_PLAN.md).  These
+// route through the GS/OS dispatcher when `__gsosAvailable()` is 1;
+// without a real dispatcher mkstemp() degrades gracefully (mfs paths
+// keep working) and realpath() can still canonicalize already-absolute
+// strings.
+char *realpath(const char *path, char *resolved);
+int   mkstemp(char *templateStr);
+
 #ifdef __cplusplus
 }
 #endif

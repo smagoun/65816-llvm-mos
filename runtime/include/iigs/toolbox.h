@@ -15,6 +15,14 @@
 extern "C" {
 #endif
 
+// IigsCursorT - opaque handle for the QD CursorRecord layout.
+// Apple/ORCA `Cursor` is variable-length (cursorData[] and
+// cursorMask[] sized by cursorHeight/cursorWidth), so we expose
+// it as an opaque blob.  Use iigs/cursor.h helpers to push/pop
+// stock ROM shapes (arrow, busy) without poking the fields by
+// hand.  Pointer-sized; pass to SetCursor() / GetCursorAdr().
+typedef struct IigsCursorT IigsCursorT;
+
 // tool 0x011D  set 0x1D  (ACETools)
 static inline void ACEBootInit(void) {
     __asm__ volatile (

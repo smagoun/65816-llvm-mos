@@ -74,6 +74,19 @@ size_t strftime(char *buf, size_t n, const char *fmt, const struct tm *tm);
 // are no-ops.  clock() works regardless of whether this is called.
 void    iigsToolboxInit(void);
 
+// ETL chrono clock hooks (Phase 5.3 cxxchrono).  Each returns a
+// 32-bit millisecond count derived from the VBL counter (60 Hz, so
+// each VBL tick = 50/3 ms).  All three are backed by the SAME monotonic
+// source: the IIgs has no hardware tick faster than VBL and no
+// monotonic-vs-realtime distinction.  Steady is therefore literally
+// steady (never decreases, no wall-clock adjustment).  The chrono
+// rep is forced to int32_t (==long on this target) by clock-duration
+// overrides in runtime/include/c++/etl_profile.h to keep i64 libcalls
+// out of every now() comparison.  Wraps after ~24.8 days at 60 Hz.
+long    etl_get_steady_clock(void);
+long    etl_get_high_resolution_clock(void);
+long    etl_get_system_clock(void);
+
 #ifdef __cplusplus
 }
 #endif

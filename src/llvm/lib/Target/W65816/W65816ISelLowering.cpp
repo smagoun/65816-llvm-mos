@@ -55,7 +55,12 @@ static cl::opt<bool> LoaderBankDeref(
 // deref.  Correct only for code that touches memory inside DBR's bank
 // — malloc'd Lua state + globals + BSS qualify; cross-bank pointers
 // (rare) do not.  Caller's responsibility.  Tested by hand on lapi.c.
-static cl::opt<bool> DbrSafePtrs(
+//
+// NOTE: not static -- W65816Layer2Gate.cpp reads this to stamp the
+// "w65816-layer2" function attribute on every function compiled with
+// Layer 2 on, so the LTO-time gate can detect mismatched TUs.  Phase
+// 1.12 of GAP_CLOSURE_PLAN.md.
+cl::opt<bool> DbrSafePtrs(
     "w65816-dbr-safe-ptrs",
     cl::desc("ptr32 derefs use 16-bit stack-rel-indirect-Y, assuming "
              "the pointer's bank byte matches DBR.  Significantly "
@@ -94,6 +99,18 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::BR_CC,    MVT::i8,  Custom);
   setOperationAction(ISD::BRCOND,   MVT::Other, Expand);
   setOperationAction(ISD::BR_JT,    MVT::Other, Expand);
+  // BRIND (computed-goto `goto *p`, indirectbr IR) has no direct
+  // 65816 instruction — JMP (abs) / JMP [abs] read the target pointer
+  // from MEMORY, not a register.  Custom-lower to: store the pointer's
+  // 16-bit low half (offset within the program's PBR-pinned code bank)
+  // to $00B8 (the __indirTarget DP slot already reserved for indirect
+  // calls — see libgcc.s), then emit a `JMP ($00B8)` via the BRIND
+  // pseudo.  Single-bank assumption on the target's code: same as
+  // every other JMP/BRA in our codegen.
+  //
+  // The ptr is i32 under p:32:16 (current default) — extract sub_lo.
+  // Under p:16 (legacy ptr16), it's already i16.
+  setOperationAction(ISD::BRIND, MVT::Other, Custom);
 
   // SETCC and SELECT_CC: custom-lowered to a CMP + W65816ISD::SELECT_CC
   // pseudo (with usesCustomInserter=1) that EmitInstrWithCustomInserter
@@ -208,8 +225,25 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
   // FRAMEADDR is set Custom above for SJLJ; don't set it Expand here
   // (the second setOperationAction would override the first).
   setOperationAction(ISD::RETURNADDR,             MVT::i16,   Expand);
+  // W65816 pointers are i32; legalizer queries the action for the pointer
+  // type, so register Expand for i32 too. Without this,
+  // __builtin_return_address(0) ICEs in LowerOperation (no Custom handler
+  // for RETURNADDR).
+  setOperationAction(ISD::RETURNADDR,             MVT::i32,   Expand);
   setOperationAction(ISD::FRAME_TO_ARGS_OFFSET,   MVT::i16,   Expand);
   setOperationAction(ISD::EH_DWARF_CFA,           MVT::i16,   Expand);
+
+  // ISD::TRAP — __builtin_trap(), -fsanitize-trap=undefined.  Default
+  // expansion is a libcall to abort(); UBSan-min wants a BRK with a
+  // pickup sentinel instead so the trap site is identifiable from a
+  // memory dump without a working stdio path.  Custom-lower to a
+  // W65816ISD::TRAP target node; the InstrInfo.td pattern routes it
+  // to BRK_pseudo, whose AsmPrinter expansion writes 0xBE to $70 and
+  // then issues BRK + a self-loop (headless MAME mis-vectors BRK, so
+  // the spin is what actually halts).
+  setOperationAction(ISD::TRAP,                   MVT::Other, Custom);
+  // DEBUGTRAP follows the same shape — same node, same expansion.
+  setOperationAction(ISD::DEBUGTRAP,              MVT::Other, Custom);
 
   // The 65816 has no hardware multiplier or divider.  Multiply by a
   // power-of-two constant is auto-rewritten to shifts by the DAG
@@ -770,6 +804,67 @@ SDValue W65816TargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   SDValue CCOp = DAG.getTargetConstant(TCC, DL, MVT::i8);
   return DAG.getNode(W65816ISD::BR_CC, DL, MVT::Other, Chain, Dest, CCOp,
                      Glue);
+}
+
+// LowerBRIND — `brind (chain, target_ptr)`.  Computed-goto / IR
+// `indirectbr` lowers to BRIND with a pointer-typed target.  Under
+// p:32:16 (default datalayout) that pointer is i32, so the generic
+// legalizer's "Cannot select brind" path fires unless we step in.
+//
+// Lowering strategy (mirrors __jsl_indir's mechanism):
+//   1. If target is i32 (Wide32), extract sub_lo — only the 16-bit
+//      offset within PBR matters because JMP (abs) keeps current PBR.
+//   2. Store that i16 to constant address $00B8 — the shared
+//      __indirTarget DP slot.  Pinned at $00B8 so JMP (abs)'s bank-0
+//      vector fetch reads it regardless of DBR / segment placement
+//      (see libgcc.s for the full rationale).
+//   3. Emit W65816ISD::BRIND with the chained store — the BRINDpseudo
+//      tablegen pattern selects to JMP_AbsInd $00B8.
+SDValue W65816TargetLowering::LowerBRIND(SDValue Op,
+                                         SelectionDAG &DAG) const {
+  SDValue Chain  = Op.getOperand(0);
+  SDValue Target = Op.getOperand(1);
+  SDLoc DL(Op);
+
+  // Reduce the target to i16 — the low half of the (i32) pointer
+  // holds the in-bank offset that JMP indirect dispatches through.
+  SDValue Off16;
+  if (Target.getValueType() == MVT::i32) {
+    Off16 = extractWide32Lo(DAG, DL, Target);
+  } else if (Target.getValueType() == MVT::i16) {
+    Off16 = Target;
+  } else {
+    // Defensive: shouldn't happen with our current type-legalization,
+    // but if it does, defer to the legalizer.
+    return SDValue();
+  }
+
+  // Store the 16-bit target to $00B8.  The (store Acc16, (iPTR timm))
+  // tablegen pattern lowers this to STAabs ($00B8) — the AsmPrinter
+  // routes bank-0 const-int stores to STA_Abs (3 bytes, DBR-relative).
+  // Since DP=0 at runtime, `sta $00B8` lands at $00:00B8 == DP slot
+  // $B8, which is exactly where __jsl_indir reads via `jmp ($00B8)`.
+  //
+  // CRITICAL: use TargetConstant (not Constant) so the i32 Constant is
+  // NOT Custom-lowered through LowerI32Constant — which would split
+  // 0x00B8 into a REG_SEQUENCE(0xB8, 0).  LowerStore then can't see
+  // a clean ConstantSDNode at Ptr, mis-routes the i16 store to the
+  // generic ST_PTR slow path ([E0],Y indirect-long with full Wide32
+  // address staging), and creates significant Wide32 register pressure
+  // — multi-cgoto VM interpreters with several BRINDs in one function
+  // then over-pressure the regalloc and abort with "ran out of
+  // registers".  With TargetConstant the tablegen pattern at
+  // InstrInfo.td:433 fires directly: `sta $b8` — one instruction, no
+  // Wide32 vreg, no DPF0/DPF1 staging.
+  EVT PtrVT = getPointerTy(DAG.getDataLayout());
+  SDValue Addr = DAG.getTargetConstant(0x00B8, DL, PtrVT);
+  SDValue Store = DAG.getStore(Chain, DL, Off16, Addr,
+                               MachinePointerInfo());
+
+  // Emit the indirect JMP.  W65816ISD::BR_IND has chain-only semantics
+  // (no operand beyond chain) — the target is implicit ($00B8).  The
+  // store above sequences before the JMP via the chain dependency.
+  return DAG.getNode(W65816ISD::BR_IND, DL, MVT::Other, Store);
 }
 
 SDValue W65816TargetLowering::LowerSETCC(SDValue Op, SelectionDAG &DAG) const {
@@ -1491,6 +1586,7 @@ SDValue W65816TargetLowering::LowerOperation(SDValue Op,
   case ISD::GlobalAddress:  return LowerGlobalAddress(Op, DAG);
   case ISD::ExternalSymbol: return LowerExternalSymbol(Op, DAG);
   case ISD::BR_CC:          return LowerBR_CC(Op, DAG);
+  case ISD::BRIND:          return LowerBRIND(Op, DAG);
   case ISD::SETCC:          return LowerSETCC(Op, DAG);
   case ISD::SELECT_CC:      return LowerSELECT_CC(Op, DAG);
   case ISD::SELECT: {
@@ -1539,6 +1635,17 @@ SDValue W65816TargetLowering::LowerOperation(SDValue Op,
   // doesn't need to emit any code; just thread the chain through.
   case ISD::EH_SJLJ_SETUP_DISPATCH:
     return Op.getOperand(0);
+  case ISD::TRAP:
+  case ISD::DEBUGTRAP: {
+    // Wrap the incoming chain in a W65816ISD::TRAP node; the InstrInfo.td
+    // pattern (W65816trap) selects BRK_pseudo, which the AsmPrinter
+    // expands to sentinel-store + BRK + self-loop.  Threading the chain
+    // through keeps memory-ordering side effects honest (the trap is
+    // observed after any prior store).
+    SDLoc DL(Op);
+    SDValue Chain = Op.getOperand(0);
+    return DAG.getNode(W65816ISD::TRAP, DL, MVT::Other, Chain);
+  }
   case ISD::DYNAMIC_STACKALLOC: return LowerDynamicStackalloc(Op, DAG);
   case ISD::STACKSAVE: {
     // Return Constant 0 — SJLJ stores this into the function context

@@ -6,9 +6,13 @@
 #       Read one 16-bit value at addr, compare to expected.
 #   runInMame.sh <binary> --check <addr1>=<exp1> [<addr2>=<exp2> ...]
 #       Read multiple 16-bit values, all must match.
+#   runInMame.sh <binary> --check-u8 <addr1>=<exp1> [<addr2>=<exp2> ...]
+#       Read multiple 8-bit (byte) values, all must match.  Required by
+#       SHR pixel probes (sprite/desktop work) where the unit of truth is
+#       a single $E1:9D00..$E1:9FFF byte, not a 16-bit word.
 #
 # Addresses can be 24-bit (e.g., "0x025000" for bank 2 offset $5000).
-# Expected values are 4-hex (no 0x prefix).
+# Expected values are 4-hex (--check) or 2-hex (--check-u8), no 0x prefix.
 #
 # Code loads at $00:1000 in bank 0 RAM.  Code can switch DBR to bank
 # 2+ for safe data writes (bank 0 zero page is scribbled by IIgs ROM
@@ -31,18 +35,31 @@ CHECK_FRAME=${MAME_CHECK_FRAME:-300}
 # to comfortably exceed CHECK_FRAME (300 frames = 5 sec at 60Hz).
 SECS=${MAME_SECS:-6}
 
-# Build address list as Lua table entries.
+# Build address list as Lua table entries.  Two width modes: 16-bit
+# (default --check) and 8-bit (--check-u8).  The width determines both
+# the Lua read function (read_u16 vs read_u8) and the printf format
+# (%04x vs %02x) so the post-run parser sees consistent widths.
 LUA_CHECKS=""
 EXPECT_LIST=()
 ADDR_LIST=()
-if [ "$1" = "--check" ]; then
+EXPECT_WIDTH=4   # hex digits per expected value
+if [ "$1" = "--check" ] || [ "$1" = "--check-u8" ]; then
+    MODE="$1"
     shift
+    if [ "$MODE" = "--check-u8" ]; then
+        LUA_READ="mem:read_u8"
+        LUA_FMT="%02x"
+        EXPECT_WIDTH=2
+    else
+        LUA_READ="mem:read_u16"
+        LUA_FMT="%04x"
+    fi
     for pair in "$@"; do
         ADDR="${pair%=*}"
         EXP="${pair#*=}"
         ADDR_LIST+=("$ADDR")
         EXPECT_LIST+=("$EXP")
-        LUA_CHECKS="$LUA_CHECKS print(string.format('MAME-READ addr=0x%06x val=0x%04x', $ADDR, mem:read_u16($ADDR)))"$'\n'
+        LUA_CHECKS="$LUA_CHECKS print(string.format('MAME-READ addr=0x%06x val=0x$LUA_FMT', $ADDR, $LUA_READ($ADDR)))"$'\n'
     done
 else
     ADDR="$1"
@@ -107,12 +124,16 @@ OUT=$(SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 30 mame apple2gs \
     -video none -sound none -nothrottle -seconds_to_run "$SECS" 2>&1 | grep "^MAME-")
 
 echo "$OUT"
-# Parse all val=... and compare to expected list.
+# Parse all val=... and compare to expected list.  MAME's Lua prints
+# zero-padded lowercase hex (%02x for u8, %04x for u16); normalize the
+# user-supplied expected to the same width so callers can write "5"
+# instead of "05" for u8 probes.
 mapfile -t GOT_LIST < <(printf '%s\n' "$OUT" | grep -oE 'val=0x[0-9a-f]+' | sed 's/val=0x//')
 ok=1
 for i in "${!EXPECT_LIST[@]}"; do
-    if [ "${GOT_LIST[$i]:-}" != "${EXPECT_LIST[$i]}" ]; then
-        warn "MAME mismatch at ${ADDR_LIST[$i]}: got 0x${GOT_LIST[$i]:-MISSING} expected 0x${EXPECT_LIST[$i]}"
+    want=$(printf "%0${EXPECT_WIDTH}x" "0x${EXPECT_LIST[$i]}" 2>/dev/null || printf '%s' "${EXPECT_LIST[$i]}")
+    if [ "${GOT_LIST[$i]:-}" != "$want" ]; then
+        warn "MAME mismatch at ${ADDR_LIST[$i]}: got 0x${GOT_LIST[$i]:-MISSING} expected 0x$want"
         ok=0
     fi
 done

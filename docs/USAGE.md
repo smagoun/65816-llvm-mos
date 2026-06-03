@@ -994,6 +994,37 @@ Useful pass names to filter on:
 ./tools/llvm-mos-build/bin/llvm-objdump --triple=w65816 -d hello.o
 ```
 
+### ELF `e_machine` value
+
+W65816 `.o` files use **`EM_W65816 = 0xFF16`** in the ELF header.
+
+The value sits in the `0xFF00`-`0xFFFF` range reserved by the ELF spec for
+vendor-private / experimental targets — no IANA registration required.
+The `16` suffix is a mnemonic for "65816".  (The natural choice, `65816`
+itself = `0x10118`, does not fit the 16-bit `Elf32_Half` `e_machine`
+field.)
+
+Why this matters:
+
+- `llvm-dwarfdump`, `readelf`, and other generic ELF consumers used to
+  warn on every invocation because the file claimed `EM_NONE` (= no
+  machine).  Setting a real `EM_` value silences the warning while still
+  preventing a host-architecture `.o` from being accidentally linked.
+- `link816` validates `e_machine` and rejects anything that isn't
+  `EM_W65816` (with `EM_NONE` still accepted for backwards compatibility
+  with any pre-Phase-1.13 object files lingering in a build tree).
+- The relocation numbers `R_W65816_*` are unique under `EM_W65816`, so
+  they're free to stay at the small stable integers `1`-`8` (see
+  `src/llvm/lib/Target/W65816/MCTargetDesc/W65816ELFObjectWriter.cpp`).
+
+Touchpoints if you ever need to change the value:
+
+| File | What it does |
+|---|---|
+| `tools/llvm-mos/llvm/include/llvm/BinaryFormat/ELF.h` | Defines `EM_W65816` enumerator |
+| `src/llvm/lib/Target/W65816/MCTargetDesc/W65816ELFObjectWriter.cpp` | Passes value to `MCELFObjectTargetWriter` |
+| `src/link816/link816.cpp` | Validates value on input |
+
 ---
 
 ## Cycle-count benchmarks
@@ -1039,6 +1070,77 @@ Calypsi 5.16 for sumSquares, evalAt, and mul16to32.  Rerun with:
 ```bash
 bash compare/regen.sh
 ```
+
+---
+
+## UndefinedBehaviorSanitizer (UBSan, minimal runtime)
+
+The W65816 target ships a hand-rolled minimal UBSan runtime
+(`runtime/ubsan.o`).  No driver-side magic: pass the flags and link
+the runtime object explicitly.
+
+```bash
+# Compile with UBSan-min instrumentation.
+./tools/llvm-mos-build/bin/clang --target=w65816 -O2 \
+    -fsanitize=undefined -fsanitize-minimal-runtime \
+    -ffunction-sections -I runtime/include \
+    -c prog.c -o prog.o
+
+# Link, including runtime/ubsan.o so the 25 __ubsan_handle_*_minimal
+# symbols clang emits calls to resolve cleanly.  libgcc.o is needed
+# whenever you exercise i16 div / i32 multiply / shift-by-N.
+./tools/link816 -o prog.bin --text-base 0x1000 --bss-base 0xA000 \
+    runtime/crt0.o prog.o runtime/ubsan.o runtime/libgcc.o
+```
+
+What's covered (25 of the 25 handlers upstream's minimal runtime
+emits):
+
+```
+type-mismatch            shift-out-of-bounds      invalid-objc-cast
+alignment-assumption     out-of-bounds            function-type-mismatch
+add-overflow             local-out-of-bounds      implicit-conversion
+sub-overflow             builtin-unreachable (*)  nonnull-arg
+mul-overflow             missing-return (*)       nonnull-return
+negate-overflow          vla-bound-not-positive   nullability-arg
+divrem-overflow          float-cast-overflow      nullability-return
+                         load-invalid-value       pointer-overflow
+                         invalid-builtin          cfi-check-fail
+```
+
+(*) recovering-only — no `_abort` variant emitted upstream.
+
+When a UB site fires, the runtime calls a per-kind handler that:
+
+1. Looks up the caller PC in a 20-entry dedup table (single-threaded,
+   no atomics).
+2. If first-seen, emits one line via the existing `__putByteErr` hook
+   (GNO fd 3 / stderr) in the format `ubsan: <kind> by 0x<8-hex>\n`.
+3. The recover variant returns; the `_abort` variant calls
+   `__builtin_trap()` which lowers to `BRK_pseudo` + sentinel `0xBE @ $70`
+   + tight-loop spin.
+
+**ASan is out of scope** — the 8:1 shadow-memory model would need
+~2 MB of shadow for the 16 MB 65816 address space, while most IIgs
+programs run in one or two banks.
+
+End-to-end smoke probe:
+
+```bash
+bash tests/ubsan/runUbsanProbe.sh
+```
+
+Exercises add-overflow + shift-out-of-bounds + divide-by-zero,
+verifies each handler fires and execution recovers past the UB site
+(sentinels at `$025000..$025006`).  Wired into `scripts/smokeTest.sh`
+as the Phase 6.2 stage; override with `SMOKE_SKIP_UBSAN=1`.
+
+The probe deliberately overrides three handlers with strong defs that
+record their firing in a state byte rather than printing — that lets
+the test verify the *call edge* without pulling `libc.o` (and the
+attached `snprintf.o`) into a smoke probe that doesn't need console
+I/O.  A diagnostic-format smoke (asserting on the `ubsan: ...\n` line)
+is a follow-up under the `cxxsmoke` GNO MAME harness.
 
 ---
 

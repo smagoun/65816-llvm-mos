@@ -230,6 +230,32 @@ static bool foldImmAdcToInaDea(MachineBasicBlock &MBB,
   return Changed;
 }
 
+// DBG_VALUE preservation in this pass:
+//
+// Every instruction this pass erases falls into one of these classes:
+//   * SEP/REP — MCInst-level mode-flag toggles, no value flow.
+//   * TAX/TXA/TAY/TYA — register transfers; the source value still
+//     exists in A and is followed by an A-redefining instruction that
+//     was the reason we identified the transfer as dead.
+//   * Redundant LDY_Imm16 — Y already holds the constant.
+//   * Redundant ADCi16imm/SBCi16imm rewritten to INA/DEA — same value,
+//     fewer cycles.
+//   * Lagged-ptr PHI-copy sink — relocates a `STA dst` from end-of-MBB
+//     to immediately after the iter-load.  The destination slot is
+//     written earlier but with the same value at every read point
+//     because the iter's OLD value is what flowed through the
+//     PHP/PLP-wrapped tail copy.
+//   * i32-add store-bypass — reorders 10 instructions to 6 that
+//     compute the same lo/hi result into the same destination slots
+//     in the same order from the user's point of view.
+//
+// None of these change the user-visible value of a named variable at
+// any PC where a DBG_VALUE could observe it.  Hoisted/moved
+// instructions write the same data at slightly earlier PCs in their
+// MBB; a DBG_VALUE between the OLD and NEW write positions could read
+// a slightly-fresher value (the next-iteration's prefetch instead of
+// the current iteration's tail), but never a wrong value — the loop
+// invariant guarantees both values agree at the moved boundary.
 bool W65816SepRepCleanup::runOnMachineFunction(MachineFunction &MF) {
   bool Changed = false;
   const auto &STI = MF.getSubtarget<W65816Subtarget>();
@@ -458,8 +484,8 @@ bool W65816SepRepCleanup::runOnMachineFunction(MachineFunction &MF) {
         // Walk forward: collect LDA/STA pairs, stop at PLP.
         auto Walker = std::next(Php);
         SmallVector<MachineInstr *, 8> Block;
-        SmallSet<int64_t, 8> ReadSlots;
-        SmallSet<int64_t, 8> WriteSlots;
+        SmallSet<int64_t, 8> ReadSlots;       // post-unbump slots (effective)
+        SmallSet<int64_t, 8> WriteSlots;      // post-unbump slots (effective)
         bool ok = true;
         while (Walker != MBB.end()) {
           if (Walker->isDebugInstr()) { ++Walker; continue; }
@@ -467,19 +493,37 @@ bool W65816SepRepCleanup::runOnMachineFunction(MachineFunction &MF) {
           if (!isFlagPreservingMem(*Walker)) { ok = false; break; }
           // Track stack-rel slots so we can check the gap below.
           // Immediate loads have no stack-rel addr — skip.
+          // In-wrap LDA_StackRel / STA_StackRel slots are BUMPED by +1
+          // to compensate for PHP's S-decrement; on hoist out of the
+          // wrap we un-bump them.  Record the POST-UNBUMP (effective)
+          // slot here so the gap conflict-check uses the addresses
+          // these ops will actually access in their new position.
+          // Without this, an outside-wrap LDA at slot N would not
+          // conflict with an in-wrap STA at slot N+1 even though the
+          // un-bumped STA writes the SAME memory address as the LDA
+          // reads — corrupting flag-test data flow.  (bsearch's i32
+          // `lo < hi` termination compare under TTI-driven less-
+          // aggressive inlining: hoisting STA 6 -> STA 5 above LDA 5
+          // re-reads the just-overwritten value.)
+          unsigned WOpc = Walker->getOpcode();
+          bool isBumpedSR = (WOpc == W65816::LDA_StackRel ||
+                             WOpc == W65816::STA_StackRel);
           if (!isImmLoad(*Walker) &&
               Walker->getNumOperands() >= 1 &&
               Walker->getOperand(0).isImm()) {
             int64_t off = Walker->getOperand(0).getImm();
-            if (isLdaSR(*Walker)) ReadSlots.insert(off);
-            else WriteSlots.insert(off);
+            int64_t effOff = isBumpedSR ? off - 1 : off;
+            if (isLdaSR(*Walker)) ReadSlots.insert(effOff);
+            else WriteSlots.insert(effOff);
           }
           Block.push_back(&*Walker);
           ++Walker;
         }
         if (!ok || Walker == MBB.end()) { ++It; continue; }
         auto Plp = Walker;
-        // Trailing flag-preservers after PLP (STA/STZ only).
+        // Trailing flag-preservers after PLP (STA/STZ only).  These
+        // already live OUTSIDE the wrap so their slot operand is the
+        // effective (unbumped) value — no -1 adjustment.
         auto Tail = std::next(Plp);
         SmallVector<MachineInstr *, 4> Trailing;
         while (Tail != MBB.end()) {

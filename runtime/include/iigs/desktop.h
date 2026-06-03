@@ -45,8 +45,10 @@ unsigned short desktopDpBase(void);
 void paintDesktopBackdrop(void);
 
 // Paint menu bar titles via QD's DrawString.  Each entry is a
-// pascal-string pointer (byte length + chars).  Use as a manual
-// substitute for DrawMenuBar(), which hangs in our environment.
+// pascal-string pointer (byte length + chars).  Fallback for demos
+// running a stripped-down toolset chain - DrawMenuBar() works in
+// the standard startdesk() environment as of the post-InitCursor
+// landing; prefer iigs/uiBuilder.h's uiBuilderInstallMenuBar.
 void paintMenuBarTitles(const unsigned char *const *pascalTitles, unsigned short count);
 
 #ifdef __cplusplus

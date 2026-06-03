@@ -3,10 +3,11 @@
 // Brings up the toolset chain a full desktop app needs:
 //   Memory + DP allocation, MiscTools, QD, EM, Scheduler, Sound, ADB,
 //   SANE, IntMath, Text, Window, Font, Control, LineEdit, Dialog,
-//   Scrap.  Menu Manager startup is omitted — MenuStartUp hangs in
-//   the current environment (likely a tool-init-order dependency we
-//   haven't pinned down).  Demos that need a visible menu bar paint
-//   it manually into SHR rows 0..12.
+//   Scrap, Menu Manager.  All 16-tool chain is started; the
+//   DrawMenuBar / MenuSelect path works post-InitCursor (the prior
+//   "hang" was iUndrawCursor walking NULL because no cursor save
+//   buffer existed).  paintMenuBarTitles still ships as a fallback
+//   for demos that explicitly want a hand-painted bar.
 //
 // Palette: all 16 palettes set to (black, white, black, white).  In
 // 640 mode that maps to clean Finder-style B/W instead of NTSC chroma
@@ -97,9 +98,10 @@ unsigned short startdesk(unsigned short screenWidth) {
 // Paint menu bar text via QD's DrawString.  Each title is a
 // pascal-counted string (length-prefixed); titles are placed
 // left-to-right at y=10, starting at x=4 with kSpacing between
-// titles.  Use this in place of DrawMenuBar() (which hangs in our
-// current toolset env).  Caller is responsible for filling the bar
-// background first (paintDesktopBackdrop does this).
+// titles.  Kept as a fallback for demos that want hand-painted
+// menu titles (e.g. when running with a stripped-down toolset
+// chain).  DrawMenuBar() now works in the standard startdesk()
+// environment - prefer that.
 void paintMenuBarTitles(const unsigned char *const *pascalTitles, unsigned short count) {
     SetForeColor(0);
     SetBackColor(15);

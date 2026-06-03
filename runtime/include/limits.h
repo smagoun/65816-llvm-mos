@@ -36,4 +36,15 @@
 #define LLONG_MAX  9223372036854775807LL
 #define ULLONG_MAX 18446744073709551615ULL
 
+// Path limits.  PATH_MAX is bounded by GS/OS GSString.length being u16
+// (theoretical max 65535), but the practical convention on the IIgs is
+// "a NUL-terminated path that fits in a 256-byte buffer".  We pick 256
+// here so the GSString.text[] body + a trailing NUL fits exactly in a
+// single 256-byte block — matching the existing __gsosPathBuf storage
+// in libc.c.  NAME_MAX is the ProDOS component limit (15 chars in
+// classic, 32 in ProDOS 16/GS/OS — but the GS/OS file-system manager
+// caps it at 64 across all FSTs, which is the value we expose).
+#define PATH_MAX   256
+#define NAME_MAX   64
+
 #endif

@@ -1,36 +1,49 @@
-; iigsGsos.s — GS/OS class-1 dispatch wrappers.
+; iigsGsos.s — INLINE-form GS/OS class-1 wrappers for bare-metal apps.
 ;
-; PUSH ORDER MATTERS.  Earlier versions used PHA-then-PEA-0, which put
-; the bank byte at offset position in the stack layout - broken under
-; real GS/OS 6.0.2 (observed as a JSL $E100A8 hang).  The correct order
-; matches ORCA-C's PushLong macro: PEA high FIRST, then PHA low.  After
-; PEA 0 + PHA, the 4 bytes at (S+1..S+4) are (off_lo, off_hi, bank, pad)
-; in little-endian order, which is what the dispatcher reads as a LONG.
+; Real GS/OS 6.0.2 / 6.0.4 at $E100A8 expects the INLINE form:
+;   jsl  $E100A8
+;   dc.w callNum
+;   dc.l pBlockPtr        ; 4 bytes (offset16 + bank8 + pad8)
+;   <-- dispatcher returns here (A=error; RTL return PC bumped by +6
+;       so it skips the inline operands and lands on the caller's
+;       RTL below)
 ;
-; Each wrapper takes a 16-bit pointer to a class-1 parm block in A
-; (the C ABI).  The GS/OS convention is:
-;   PHA  / PEA 0                  ; push 32-bit parm-block pointer
-;                                 ; (low 16 = caller's bank-0 ptr,
-;                                 ; high 16 = 0 since parm blocks live
-;                                 ; in bank 0)
-;   LDX #<call-number>            ; class-1 call number ($20xx)
-;   JSL $E100A8                   ; dispatcher
-;   <pop the 4 pushed bytes>      ; caller-cleans (CALLER's responsibility)
-; The dispatcher returns the call status in A (0 = success, non-zero
-; = error code).  The dispatcher clobbers X, Y, P; A holds the status.
+; The stack-based form documented at $E100B0 hangs on real hardware
+; (and on MAME's GS/OS 6.0.2 boot disk); the inline form is the
+; canonical surface ORCA-C / Apple sample code / gnoGsos.s all use.
 ;
-; CRITICAL: GS/OS does NOT pop the parm-block pointer.  The caller
-; must clean up the 4 pushed bytes BEFORE its own RTL — otherwise
-; the RTL pops parm-pointer bytes as a return address and the CPU
-; jumps into garbage (typically $00:0000 = BRK loop).  See the bug
-; that motivated this comment.
+; C ABI: arg0 is a 32-bit pointer to the parm block.  Under the
+; W65816 ptr32 ABI that means A holds the low 16 bits (offset) and
+; X holds the high 16 bits (bank in the low byte, pad in the high
+; byte — always 0).  We forward both into the inline pBlock LONG.
 ;
-; Each wrapper:
-;   1. PHA + PEA 0   (push 4-byte parm-block long ptr)
-;   2. LDX #call#
-;   3. JSL $E100A8
-;   4. Stash A (status) at DP $E4, slide SP up 4 bytes, restore A
-;   5. RTL
+; Two parm-block residency cases the wrapper must handle correctly:
+;   - .data (static) parm blocks live in the caller's LOAD bank.
+;   - Auto (stack) parm blocks live in BANK 0 (the stack is in $00).
+; Using X = caller-supplied bank from the ptr32 ABI handles both:
+; the C compiler emits `&op` for a stack `op` as ptr32 = (offset16:0,
+; bank8=0), and `&staticParm` as (offset16:LoadBank, pad8=0).  Either
+; way the wrapper's TXA picks up the right bank.  See gnoGsos.s for
+; the equivalent pattern under GNO's interceptor.
+;
+; The Phase 1.1 fix that paired with this wrapper rewrite was a
+; link816 cRELOC-on-DATA32 path (W65816 .long path in .data/.rodata
+; now generates a 24-bit Loader-time bank fixup) -- without it the
+; static-init pattern (parm.pathname = &staticGSString;) leaves the
+; pathname pointer's bank=0 at runtime, GS/OS Open dereferences
+; bank0:offset, hits junk, and returns $40 (invalidAccess).  Both
+; halves are required for Phase 1.1 fopen-via-GS/OS to land.
+;
+; STRUCTURE per wrapper:
+;   1. STA <pbPatch>         ; offset (low 16, from A)
+;   2. SEP #$20              ; M=8 for byte-level bank store
+;   3. TXA / STA <pbPatch>+2 ; bank (from X.low; X.high=0=pad stays 0)
+;   4. REP #$20              ; M=16 again
+;   5. JSL $E100A8
+;   6. .word callNum         ; 2-byte inline operand
+;   7. .long 0               ; 4-byte inline pBlock ptr (patched per call)
+;     <-- dispatcher returns here
+;   8. RTL                   ; return to C caller with A = GS/OS err
 
 	.text
 	.globl gsosOpen
@@ -41,107 +54,78 @@
 	.globl gsosSetEOF
 	.globl gsosSetMark
 	.globl gsosGetMark
+	.globl gsosDestroy
+	.globl gsosChangePath
+	.globl gsosGetPrefix
+	.globl gsosGetFileInfo
+	.globl gsosGetDirEntry
+	.globl gsosCreate
+
+; __gsosIsRealImpl — sentinel that distinguishes a REAL GS/OS dispatch
+; surface from the universal-success stub in iigsGsosStub.s.  Both
+; files define the symbol so the C-side accessor (__gsosAvailable in
+; libc.c) can branch honestly: 1 = real wrappers linked, 0 = stub
+; bytes only.  Lets newly-added GS/OS wrappers refuse to lie about
+; succeeding when the dispatcher is the stub.
+	.globl __gsosIsRealImpl
+__gsosIsRealImpl:
+	.word 1
+
+; Macro: emit a uniform inline-form dispatch shim for one class-1 call.
+; Caller passes the ptr32 to the parm block in A:X (A=offset, X=bank).
+; The macro generates a unique pbLabel-suffixed `.long 0` slot whose
+; low 24 bits get patched by the prologue, leaving the pad byte at 0.
+	.macro gsosDispatch callNum, pbLabel
+	sta \pbLabel
+	sep #0x20
+	txa
+	sta \pbLabel+2
+	rep #0x20
+	jsl 0xe100a8
+	.word \callNum
+\pbLabel:
+	.long 0
+	rtl
+	.endm
+
+gsosCreate:
+	gsosDispatch 0x2001, __gsosCreatePb
 
 gsosOpen:
-	pea 0
-	pha
-	ldx #0x2010
-	jsl 0xe100a8
-	sta 0xe4         ; stash status (A) in DP scratch
-	tsc
-	clc
-	adc #4
-	tcs              ; SP += 4 (pop the long ptr)
-	lda 0xe4         ; restore status to A
-	rtl
+	gsosDispatch 0x2010, __gsosOpenPb
 
 gsosRead:
-	pea 0
-	pha
-	ldx #0x2012
-	jsl 0xe100a8
-	sta 0xe4
-	tsc
-	clc
-	adc #4
-	tcs
-	lda 0xe4
-	rtl
+	gsosDispatch 0x2012, __gsosReadPb
 
 gsosWrite:
-	pea 0
-	pha
-	ldx #0x2013
-	jsl 0xe100a8
-	sta 0xe4
-	tsc
-	clc
-	adc #4
-	tcs
-	lda 0xe4
-	rtl
+	gsosDispatch 0x2013, __gsosWritePb
 
 gsosClose:
-	pea 0
-	pha
-	ldx #0x2014
-	jsl 0xe100a8
-	sta 0xe4
-	tsc
-	clc
-	adc #4
-	tcs
-	lda 0xe4
-	rtl
+	gsosDispatch 0x2014, __gsosClosePb
 
 gsosGetEOF:
-	pea 0
-	pha
-	ldx #0x2019
-	jsl 0xe100a8
-	sta 0xe4
-	tsc
-	clc
-	adc #4
-	tcs
-	lda 0xe4
-	rtl
+	gsosDispatch 0x2019, __gsosGetEofPb
 
 gsosSetEOF:
-	pea 0
-	pha
-	ldx #0x2018
-	jsl 0xe100a8
-	sta 0xe4
-	tsc
-	clc
-	adc #4
-	tcs
-	lda 0xe4
-	rtl
+	gsosDispatch 0x2018, __gsosSetEofPb
 
 gsosSetMark:
-	pea 0
-	pha
-	ldx #0x2016
-	jsl 0xe100a8
-	sta 0xe4
-	tsc
-	clc
-	adc #4
-	tcs
-	lda 0xe4
-	rtl
+	gsosDispatch 0x2016, __gsosSetMarkPb
 
 gsosGetMark:
-	pea 0
-	pha
-	ldx #0x2017
-	jsl 0xe100a8
-	sta 0xe4
-	tsc
-	clc
-	adc #4
-	tcs
-	lda 0xe4
-	rtl
+	gsosDispatch 0x2017, __gsosGetMarkPb
+
+gsosDestroy:
+	gsosDispatch 0x2002, __gsosDestroyPb
+
+gsosChangePath:
+	gsosDispatch 0x2004, __gsosChangePathPb
+
+gsosGetPrefix:
+	gsosDispatch 0x200a, __gsosGetPrefixPb
+
+gsosGetFileInfo:
+	gsosDispatch 0x2006, __gsosGetFileInfoPb
+
+gsosGetDirEntry:
+	gsosDispatch 0x201c, __gsosGetDirEntryPb

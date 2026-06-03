@@ -45,11 +45,17 @@ which runs correctly under MAME (apple2gs).
   arbitrary opcode bytes (used for the `pha;plb` bank-switch idiom).
 - C++ minimal: clang++ compiles a class with virtual + non-trivial
   ctor (vtable + RTTI omitted; no exceptions).
-- printf with `%d %x %s %c %p` and width/precision specifiers.
+- printf with `%d %x %s %c %p %a %A` and width/precision specifiers.
 - sprintf / snprintf / vsprintf / vsnprintf with the same format
-  coverage as printf (`%d %u %x %ld %lu %s %c %f %p %%` + width).
-  C99 truncation semantics for snprintf.  `%.Nf` produces the
-  correct fractional digits with round-half-up.
+  coverage as printf (`%d %u %x %o %ld %lu %s %c %f %F %e %E %g %G
+  %a %A %p %n %%` + flags `- + (space) # 0` + width + precision +
+  length modifiers `hh h l ll j z t`).  C99 truncation semantics
+  for snprintf.  `%.Nf` produces the correct fractional digits with
+  round-half-up.  Hex-float `%a` / `%A` decodes IEEE-754 bits via
+  4 u16 words (no i64 shifts), emits `0x1.{hex}p{signed-dec}` with
+  glibc-style trailing-zero stripping when precision is unspecified;
+  subnormals canonicalize as `0x0.{hex}p-1022`.  Inf/NaN parity
+  across all FP conversions (`%f %F %g %G %e %E %a %A`).
 - scanf family: `sscanf` / `vsscanf` parse a C string; `fscanf` /
   `vfscanf` bridge to vsscanf via a per-call line buffer (caps at
   255 bytes / line; a longer line silently truncates).  `scanf`
@@ -142,14 +148,50 @@ which runs correctly under MAME (apple2gs).
   they would each need a polynomial-expansion implementation
   with limited IIgs value.
 - `<iigs/sound.h>`: thin convenience wrappers around the SoundManager
-  toolset (`iigsBeep`, `iigsPlayDocSample`, `iigsSoundStop`,
-  `iigsSoundWait`).  Sample staging into DOC RAM is intentionally NOT
-  wrapped — use the raw `iigs/toolbox.h` calls for that.
+  toolset (`iigsBeep`, `iigsLoadDocSample`, `iigsPlayDocSample`,
+  `iigsSoundStop`, `iigsSoundWait`, plus `iigsSoundProbeInit` /
+  `iigsSoundProbeShutdown` for CLI-style demos that don't want the
+  full `startdesk()` tool chain).  As of Phase 1.6 (2026-06-01) the
+  `IigsSoundParmT` layout matches ORCA's authoritative
+  `SoundParamBlock` exactly (18 bytes); the prior 6-byte struct was
+  silently wrong.  Channel/genNum is now `FFStartSound`'s arg0, not a
+  struct field.  Phase 2.4 (2026-06-01) landed `iigsLoadDocSample`
+  (wraps `WriteRamBlock` for caller-RAM-to-DOC-RAM staging) - see
+  `demos/helloSample.c` for an end-to-end sine-wave probe.
 - `<iigs/eventLoop.h>`: callback-based TaskMaster event loop
   (`iigsEventLoop(callbacks)` + `iigsEventLoopQuit()`).  Dispatches
   close-box clicks, menu picks, key events, mouse clicks, idle.
   Saves the typical 30-line dispatch switch every desktop app
   otherwise carries.
+- `<iigs/resource.h>`: typed-C facade over the IIgs Resource
+  Manager — `resourceProbeInit()`, `iigsLoadResource(type, id)`,
+  `iigsGetResourceSize(type, id)`, `resourceRuntimeEnabled()`.
+  **Phase 3.4 STUB-ONLY landing:** the toolset surface compiles
+  and links cleanly into any demo, but all three runtime entry
+  points return `RES_ERR_BLOCKED` today because the live path
+  (MMStartUp + TLStartUp + ResourceStartUp + OpenResourceFile-on-
+  own-pathname) reaches the same blocking code as `fopen` on
+  GS/OS 6.0.2 — that is Phase 1.1 of the gap-closure plan, still
+  open.  Flip `IIGS_RESOURCE_RUNTIME_ENABLED=1` after Phase 1.1
+  lands and the existing typed wrappers route through to the real
+  toolbox.
+  - **Bundler:** `tools/rsrcBundle/rsrcBundle.py` reads a flat dir
+    of `TYPECODE_ID.bin` files (e.g. `8014_0001.bin` = rText id 1),
+    builds `rResourceMap` + `rIndex` per Apple IIgs Toolbox Reference
+    Vol 3, stitches with the OMF data fork, emits an AppleSingle
+    blob (Phase 0.7 decision) plus an optional `--sidecar`
+    `_ResourceFork.bin` for cadius ingestion (cadius v1.4.6's
+    AppleSingle parser drops resource_fork entries; the sidecar is
+    what `ADDFILE` actually picks up).
+  - **Inspector:** `tools/rsrcBundle/dumpFork.py` decodes the
+    rResourceMap header + rIndex table for diff/debug.  Supports
+    both raw forks and AppleSingle blobs (`--applesingle`).
+  - **Integration:** `demos/build.sh` runs `rsrcBundle` as a
+    post-step when `demos/<name>.rsrc/` exists; output goes to
+    `demos/<name>.apl` + `demos/<name>.apl_ResourceFork.bin`.
+  - **Demo:** `demos/rsrcProbe.c` exercises the stub surface end
+    to end + verifies the bundler post-step under MAME (markers at
+    `$70..$73`).
 - `<assert.h>`: adds C11 `static_assert` as a macro alias for
   the `_Static_assert` keyword.
 - `<errno.h>`: full C standard error codes (EDOM, ERANGE,

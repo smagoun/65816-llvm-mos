@@ -141,6 +141,27 @@ def W65816stPtrOff  : SDNode<"W65816ISD::ST_PTR_OFF",  SDT_W65816StPtrOff,
 def W65816stbPtrOff : SDNode<"W65816ISD::STB_PTR_OFF", SDT_W65816StPtrOff,
                               [SDNPHasChain, SDNPMayStore, SDNPMemOperand]>;
 
+// Trap: produced by LowerTRAP for ISD::TRAP (__builtin_trap,
+// -fsanitize-trap=undefined).  Pure side-effect node, takes the
+// chain in and threads it out — selected from the (W65816trap)
+// pattern below into BRK_pseudo, which the AsmPrinter expands to
+// "sta $70 ; brk #$00 ; bra .self" with $70 pre-loaded to a 0xBE
+// sentinel.  The BRA self-loop is the actual halt because headless
+// MAME mis-vectors BRK to $0000 and wild-jumps (see crt0.s halt
+// comment); on emulators that honour BRK the instruction still
+// dispatches but our sentinel write has already landed.
+def W65816trap : SDNode<"W65816ISD::TRAP", SDTNone,
+                        [SDNPHasChain, SDNPSideEffect, SDNPMayStore]>;
+
+// BR_IND — chain-in / chain-out indirect-branch terminator.  Lowered
+// from ISD::BRIND (`indirectbr` / computed-goto) in W65816TargetLowering::
+// LowerBRIND.  The dynamic target's 16-bit offset is pre-stored to
+// $00B8 (DP slot, the same __indirTarget slot __jsl_indir uses); this
+// node only emits the JMP itself.  Marked isBarrier+isTerminator so
+// block-placement / branch-folding treat it as a final terminator.
+def W65816brind : SDNode<"W65816ISD::BR_IND", SDTNone,
+                         [SDNPHasChain, SDNPSideEffect, SDNPMayLoad]>;
+
 //===----------------------------------------------------------------------===//
 // Pseudo Instructions
 //===----------------------------------------------------------------------===//
@@ -1387,6 +1408,34 @@ def STP : InstImplied<0xDB, "stp">;
 // they exist purely so hand-written runtime/inline asm can use them.
 def BRK : InstImm8<0x00, "brk">;
 def COP : InstImm8<0x02, "cop">;
+
+// BRK_pseudo — ISD::TRAP lowering target.  Selected from W65816trap.
+// AsmPrinter expands to:
+//     lda #$00BE       ; sentinel value (low byte of A, hi part don't-care)
+//     sta $70          ; DP store — sanitizer/probe pickup point
+//     brk #$00         ; software interrupt (signature byte 0)
+//   .Ltrap_halt$:
+//     bra .Ltrap_halt$ ; bare-metal spin (BRK vector is unreliable in
+//                      ; headless MAME; spin guarantees a deterministic
+//                      ; halt regardless of the BRK handler state)
+// Clobbers A (we materialise the sentinel into A first) and writes to
+// memory.  No outputs; pure side-effect.  isTerminator=1 marks it as
+// a CFG terminator so the block ends at the trap, mirroring abort().
+let hasSideEffects = 1, mayStore = 1, mayLoad = 0,
+    isTerminator = 1, isBarrier = 1, Defs = [A, P] in
+def BRK_pseudo : W65816Pseudo<(outs), (ins), "# BRK_pseudo",
+                              [(W65816trap)]>;
+
+// BRINDpseudo — `JMP ($00B8)` indirect branch.  Selected from
+// W65816brind (W65816ISD::BR_IND, emitted by LowerBRIND).  AsmPrinter
+// expands to a single `jmp ($00B8)` (opcode 0x6C) — the target's
+// in-bank offset was pre-stored to $B8 by the chained store in
+// LowerBRIND.  isBranch/isTerminator/isBarrier so the verifier accepts
+// it as a block terminator (mirrors any other unconditional branch).
+let isBranch = 1, isTerminator = 1, isBarrier = 1,
+    hasSideEffects = 1, mayLoad = 1, mayStore = 0 in
+def BRINDpseudo : W65816Pseudo<(outs), (ins), "# BRINDpseudo",
+                               [(W65816brind)]>;
 
 // WDM (William D Mensch) — reserved 2-byte NOP-equivalent.  Useful as
 // a debugger / emulator hook: MAME's apple2gs CPU traps on WDM and a

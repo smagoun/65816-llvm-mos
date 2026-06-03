@@ -170,6 +170,13 @@ static std::pair<int, DpAccess> classifyDpImmAsImg(const MachineInstr &MI) {
   return {-1, DpAccess::None};
 }
 
+// DBG_VALUE preservation in this pass:
+//
+// This pass only ADDS instructions (PHA/LDA_DP/STAfi at function entry,
+// PHA/LDAfi/STA_DP/PLA at each return-block exit).  It never erases,
+// moves, or modifies user-emitted instructions, and it doesn't
+// substitute one register/operand for another.  No DBG_VALUE updates
+// are needed.
 bool W65816ImgCalleeSave::runOnMachineFunction(MachineFunction &MF) {
   // Step 1: scan for IMG8..IMG15 WRITES.  Reads alone don't need saving
   // — if we never write IMGn, the caller's value survives untouched

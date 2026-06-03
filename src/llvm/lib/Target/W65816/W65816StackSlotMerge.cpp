@@ -71,6 +71,7 @@
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Support/Debug.h"
 
@@ -546,8 +547,41 @@ bool W65816StackSlotMerge::runOnMachineFunction(MachineFunction &MF) {
   if (Renames.empty()) return false;
 
   // Phase 4: apply rename.
+  //
+  // DBG_VALUE preservation: post-PEI, DBG_VALUEs reference stack slots
+  // via a <frame-reg, offset-expression> form where the offset is baked
+  // into the DIExpression by PEI's prependOffsetExpression.  When we
+  // rename slot X -> Y in the MIR, slot-X memory is no longer written;
+  // a DBG_VALUE that still points at slot-X reads stale data.
+  //
+  // For DBG_VALUEs whose DIExpression has a leading constant offset that
+  // matches a renamed slot, we mark them as undef.  This loses debug
+  // info at the affected PC range but never reports a wrong variable
+  // value.  A future enhancement could rewrite the offset to point at
+  // the merged slot Y (the merge proves they hold equivalent values
+  // function-wide), but that requires DIExpression rewriting and
+  // re-uniquing which is non-trivial in this position.
   bool Changed = false;
   for (MachineBasicBlock &MBB : MF) {
+    for (MachineInstr &MI : MBB) {
+      if (!MI.isDebugValue()) continue;
+      const DIExpression *Expr = MI.getDebugExpression();
+      if (!Expr) continue;
+      int64_t LeadingOff = 0;
+      SmallVector<uint64_t, 4> Remaining;
+      if (!Expr->extractLeadingOffset(LeadingOff, Remaining))
+        continue;
+      if (!Renames.count(LeadingOff)) continue;
+      // Match: this DBG_VALUE points at slot X (now renamed).  Undef
+      // every register debug operand to drop the location at this PC.
+      for (MachineOperand &Op : MI.debug_operands()) {
+        if (Op.isReg()) {
+          Op.setReg(0);
+          Op.setSubReg(0);
+        }
+      }
+      Changed = true;
+    }
     SmallVector<MachineInstr *, 4> ToErase;
     for (MachineInstr &MI : MBB) {
       int64_t Off;

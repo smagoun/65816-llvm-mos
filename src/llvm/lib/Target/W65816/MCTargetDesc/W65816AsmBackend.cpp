@@ -51,31 +51,56 @@ public:
       return;
     }
 
-    unsigned Offset = Fixup.getOffset();
+    // Per MCAsmBackend's `applyFixup` contract (MCAsmBackend.h),
+    // Data already points to the first byte of the fixup site —
+    // MCAssembler::layout passes us
+    // `Contents.data() + Fixup.getOffset()` (see MCAssembler.cpp
+    // ~line 748).  So we index from Data[0], NOT Data[Offset + i].
+    //
+    // Earlier versions of this code mistakenly indexed
+    // `Data[Offset + i]`, which silently OOB-wrote past the fixup
+    // site by `Fixup.getOffset()` bytes.  It went unnoticed because
+    // most W65816 fixups hit the early-return path above
+    // (IsResolved=false → deferred to link816), so the patch loop
+    // rarely ran.  When DWARF FK_Data_4 fixups at non-zero
+    // section offsets (unit_length=0, header_length=8, etc.) hit
+    // this code with IsResolved=true (in-section diff resolved at
+    // layout time), the OOB writes scribbled MC allocator state
+    // and crashed the layout pass.
     unsigned Width;
     switch (Fixup.getKind()) {
     case W65816::fixup_8:
     case W65816::fixup_8_pcrel:
+    case FK_Data_1:
       Width = 1;
       break;
     case W65816::fixup_16:
     case W65816::fixup_16_pcrel:
+    case FK_Data_2:
       Width = 2;
       break;
     case W65816::fixup_24:
       Width = 3;
+      break;
+    case W65816::fixup_32:
+    case W65816::fixup_32_pcrel:
+    case FK_Data_4:
+      Width = 4;
+      break;
+    case FK_Data_8:
+      Width = 8;
       break;
     case W65816::fixup_bank16:
       // Patch 2 bytes with (bank, 0) where bank = (Value >> 16) & 0xFF.
       // The OMF cRELOC at load time supersedes this static patch with
       // the actual placed bank; this branch is the in-static-link
       // value when target and patch are in the same segment.
-      Data[Offset]     = static_cast<uint8_t>((Value >> 16) & 0xff);
-      Data[Offset + 1] = 0;
+      Data[0] = static_cast<uint8_t>((Value >> 16) & 0xff);
+      Data[1] = 0;
       return;
     default:
-      // Generic FK_Data_* kinds are already handled by the generic code
-      // in the object writer; nothing to patch here.
+      // Unknown fixup kind — leave bytes alone.  Any reloc still
+      // needed has already been recorded via maybeAddReloc above.
       return;
     }
 
@@ -97,7 +122,7 @@ public:
 
     // Little-endian patch.
     for (unsigned i = 0; i < Width; ++i) {
-      Data[Offset + i] = static_cast<uint8_t>((Value >> (8 * i)) & 0xff);
+      Data[i] = static_cast<uint8_t>((Value >> (8 * i)) & 0xff);
     }
   }
 
@@ -116,6 +141,8 @@ public:
       {"fixup_8_pcrel",       0,  8, 0},
       {"fixup_16_pcrel",      0, 16, 0},
       {"fixup_bank16",        0, 16, 0},
+      {"fixup_32",            0, 32, 0},
+      {"fixup_32_pcrel",      0, 32, 0},
     };
     // clang-format on
     static_assert(std::size(Infos) == W65816::NumTargetFixupKinds,

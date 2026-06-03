@@ -3,13 +3,21 @@
 # Lua keyboard automation to launch a user OMF, sample memory at
 # specific frames to verify the program executed.
 #
-# Usage: runViaFinder.sh <omf-file> [--data /DATA/NAME=local_file]...
+# Usage: runViaFinder.sh <omf-file> [--data /VOL/PATH/NAME=local_file]...
 #                                   --check <addr>=<value>...
 # The OMF file is injected as /DATA/HELLO on a separate 800K data
 # disk; Lua drives Finder to open the Data volume and launch HELLO.
 # Each --data option also injects an arbitrary file (raw bytes) onto
-# the same disk under the given path — used for stdio smoke tests
-# that need a known file present at runtime.
+# the disk at the requested ProDOS path — used for stdio smoke tests
+# that need a known file present at runtime (`tmpfile`, `posixfile`
+# GS/OS path, `cxxstdlib::filesystem`).
+#
+# /VOL is one of /DATA (the injected data disk, default) or /SYS (the
+# boot disk).  Sub-directories are auto-created via cadius CREATEFOLDER.
+# The on-disk basename is the trailing component of the path; the file
+# is dropped as a ProDOS type=$06 (BIN) so GS/OS treats it as a plain
+# readable file via gsosOpen.  Pass multiple `--data` options to inject
+# more than one file.
 #
 # Memory checks happen at frame 5400 (~90s emulated, well after the
 # launch path completes) and exit 0 / 1 depending on whether each
@@ -29,11 +37,11 @@ shift
 # Collect optional --data injections before --check.
 DATA_INJECTS=()
 while [ $# -gt 0 ] && [ "$1" = "--data" ]; do
-    [ $# -ge 2 ] || { echo "usage: $0 <omf> [--data /DATA/NAME=path]... --check <addr>=<val>..." >&2; exit 2; }
+    [ $# -ge 2 ] || { echo "usage: $0 <omf> [--data /VOL/PATH/NAME=path]... --check <addr>=<val>..." >&2; exit 2; }
     DATA_INJECTS+=("$2")
     shift 2
 done
-[ "${1:-}" = "--check" ] || { echo "usage: $0 <omf> [--data /DATA/NAME=path]... --check <addr>=<val>..." >&2; exit 2; }
+[ "${1:-}" = "--check" ] || { echo "usage: $0 <omf> [--data /VOL/PATH/NAME=path]... --check <addr>=<val>..." >&2; exit 2; }
 shift
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -54,19 +62,50 @@ cp "$SYSDISK" "$WORK/disk.po"
 cp "$OMF" "$WORK/HELLO#B30000"
 "$CADIUS" ADDFILE "$WORK/data.po" /DATA "$WORK/HELLO#B30000" >/dev/null
 
-# Inject extra data files.  Path syntax: /DATA/NAME=local_file.
+# Inject extra data files.  Path syntax: /VOL/[sub/dirs/]NAME=local_file.
 # Each gets type=$06 (BIN, generic data) so GS/OS treats it as a
-# plain file readable via gsosOpen.
+# plain file readable via gsosOpen.  Sub-directories are CREATEFOLDER'd
+# as needed (cadius is idempotent — a CREATEFOLDER on an existing path
+# is a no-op).
 for inj in "${DATA_INJECTS[@]}"; do
     targetPath="${inj%=*}"
     srcPath="${inj#*=}"
     [ -f "$srcPath" ] || { echo "missing data injection source: $srcPath" >&2; exit 2; }
-    # cadius ADDFILE uses the basename of the source as the on-disk name,
-    # with #TTAAAAAA suffix selecting type+aux.  Strip the leading
-    # /VOL/ from targetPath to get the in-volume name.
-    inVolName="${targetPath##*/}"
+    # Map the user-facing volume prefix (/SYS or /DATA) to (a) the .po
+    # file cadius mutates and (b) the volume name as known to the disk
+    # image itself (which differs — sys602.po is `/System.Disk`).
+    case "$targetPath" in
+        /SYS/*)
+            targetDisk="$WORK/disk.po"
+            volPrefix="/System.Disk"
+            relPath="${targetPath#/SYS/}";;
+        /DATA/*)
+            targetDisk="$WORK/data.po"
+            volPrefix="/DATA"
+            relPath="${targetPath#/DATA/}";;
+        *)
+            echo "--data path must start with /SYS/ or /DATA/: $targetPath" >&2
+            exit 2;;
+    esac
+    inVolName="${relPath##*/}"            # trailing component = filename
+    subDirs="${relPath%"$inVolName"}"     # leading dirs (with trailing /)
+    subDirs="${subDirs%/}"                # strip trailing /
+    # Walk sub-dirs and CREATEFOLDER each one progressively.  cadius
+    # is idempotent on CREATEFOLDER for an already-existing path, so
+    # callers can re-inject without manually pruning.
+    if [ -n "$subDirs" ]; then
+        accum="$volPrefix"
+        IFS='/' read -r -a dirParts <<<"$subDirs"
+        for part in "${dirParts[@]}"; do
+            accum="$accum/$part"
+            "$CADIUS" CREATEFOLDER "$targetDisk" "$accum" >/dev/null 2>&1 || true
+        done
+        parentDir="$volPrefix/$subDirs"
+    else
+        parentDir="$volPrefix"
+    fi
     cp "$srcPath" "$WORK/${inVolName}#060000"
-    "$CADIUS" ADDFILE "$WORK/data.po" /DATA "$WORK/${inVolName}#060000" >/dev/null
+    "$CADIUS" ADDFILE "$targetDisk" "$parentDir" "$WORK/${inVolName}#060000" >/dev/null
 done
 
 LUA_CHECKS=""

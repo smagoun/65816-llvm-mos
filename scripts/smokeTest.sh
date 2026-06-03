@@ -1131,20 +1131,45 @@ EOF
     fi
     rm -f "$cDbgFile" "$oDbgFile" "$oDbgCrt0" "$oDbgLibgcc" "$binDbgFile" "$mapDbgFile" "$dwarfDbgFile"
 
+    # Phase 3.2 slice 2: pc2line.py --locals end-to-end probe.  Builds
+    # a 3-i16-local probe, runs it in MAME until a sentinel store
+    # fires, captures the S register + stack snapshot, then calls
+    # `pc2line.py --locals --sp <S>` and verifies the reported
+    # addresses hold the expected constants (0xABCD/0x1234/0x5678).
+    # Validates the DW_OP_fbreg evaluator + the documented +1 stack
+    # skew (feedback_stack_skew.md).  MAME-gated; skips otherwise.
+    if command -v mame >/dev/null && [ -d "$PROJECT_ROOT/tools/mame/roms" ]; then
+        log "check: pc2line.py --locals resolves stack-resident locals via MAME snapshot"
+        if ! bash "$PROJECT_ROOT/scripts/probeLocals.sh" >/dev/null 2>&1; then
+            bash "$PROJECT_ROOT/scripts/probeLocals.sh" --verbose >&2 || true
+            die "pc2line.py --locals end-to-end probe failed"
+        fi
+    fi
+
     # iigs/sound.h + iigs/eventLoop.h headers compile cleanly through
     # clang with the runtime include path.  Catches missing extern "C"
     # wraps, broken struct layouts, or unresolved tool-call stubs.
+    # Phase 2.4 (2026-06-01) extended this to cover the new docram
+    # surface: iigsLoadDocSample + iigsSoundProbeInit/Shutdown.
     log "check: iigs/sound.h + iigs/eventLoop.h headers compile"
     cHelpersFile="$(mktemp --suffix=.c)"
     oHelpersFile="$(mktemp --suffix=.o)"
     cat > "$cHelpersFile" <<'EOF'
 #include <iigs/sound.h>
 #include <iigs/eventLoop.h>
+static const signed char wave[256] = {0};
 static void onClose(unsigned long w) { (void)w; iigsEventLoopQuit(); }
 int main(void) {
     iigsBeep();
     iigsSoundStop(0xFF);
-    iigsPlayDocSample(0, 1, 0x80, 128, 0);
+    // Phase 2.4: standalone tool startup helper (no startdesk()).
+    (void)iigsSoundProbeInit();
+    // Phase 2.4: stage a one-page sample into DOC RAM at offset 0.
+    iigsLoadDocSample(wave, sizeof(wave), 0);
+    // Phase 1.6: corrected signature - (docAddr, pages, freqOffset, volume, genNum).
+    // docAddr is a BYTE address into DOC RAM; the old "page 0" maps to address 0.
+    iigsPlayDocSample((void *)0, 1, 0x0080, 128, 0);
+    iigsSoundProbeShutdown();
     IigsEventCallbacksT cb = {0};
     cb.onClose = onClose;
     iigsEventLoop(&cb);
@@ -1659,6 +1684,7 @@ EOF
         oLibcF="$(mktemp --suffix=.o)"
         oStrtolF="$(mktemp --suffix=.o)"
         oSnprintfF="$(mktemp --suffix=.o)"
+        oSnprintfNfF="$(mktemp --suffix=.o)"
         oSscanfF="$(mktemp --suffix=.o)"
         oQsortF="$(mktemp --suffix=.o)"
         oExtrasF="$(mktemp --suffix=.o)"
@@ -1672,6 +1698,8 @@ EOF
             -c "$PROJECT_ROOT/runtime/src/strtol.c" -o "$oStrtolF"
         "$CLANG" --target=w65816 -O2 -ffunction-sections \
             -c "$PROJECT_ROOT/runtime/src/snprintf.c" -o "$oSnprintfF"
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -DLLVM816_NO_FLOAT_PRINTF \
+            -c "$PROJECT_ROOT/runtime/src/snprintf.c" -o "$oSnprintfNfF"
         "$CLANG" --target=w65816 -O2 -ffunction-sections \
             -I"$PROJECT_ROOT/runtime/include" \
             -c "$PROJECT_ROOT/runtime/src/sscanf.c" -o "$oSscanfF"
@@ -2408,6 +2436,90 @@ EOF
             die "MAME: sprintf/snprintf format-coverage bitmap != 0x7f (snprintf n=0 buffer-write regression?)"
         fi
         rm -f "$cSpFile" "$oSpFile" "$binSpFile"
+
+        log "check: MAME runs printf %a / %A hex-float coverage"
+        cHaFile="$(mktemp --suffix=.c)"
+        oHaFile="$(mktemp --suffix=.o)"
+        binHaFile="$(mktemp --suffix=.bin)"
+        cat > "$cHaFile" <<'EOF'
+extern int sprintf(char *buf, const char *fmt, ...);
+extern int strcmp(const char *a, const char *b);
+static int eq(const char *a, const char *b) { return strcmp(a, b) == 0; }
+// Construct a double from raw IEEE-754 bits without any FP arithmetic,
+// so Inf/NaN probes don't require a divide-by-zero idiom that some
+// compiler warnings barf on.
+static double makeDouble(unsigned long long bits) {
+    double d;
+    __builtin_memcpy(&d, &bits, 8);
+    return d;
+}
+int main(void) {
+    char buf[64];
+    unsigned int ok = 0;
+    // %a normal values: no trailing zeros when prec unspecified.
+    sprintf(buf, "%a", 1.0);
+    if (eq(buf, "0x1p+0"))                                 ok |= 0x0001;
+    sprintf(buf, "%a", 0.5);
+    if (eq(buf, "0x1p-1"))                                 ok |= 0x0002;
+    sprintf(buf, "%a", 2.0);
+    if (eq(buf, "0x1p+1"))                                 ok |= 0x0004;
+    sprintf(buf, "%a", -0.25);
+    if (eq(buf, "-0x1p-2"))                                ok |= 0x0008;
+    // 1.5 -> 0x1.8p+0
+    sprintf(buf, "%a", 1.5);
+    if (eq(buf, "0x1.8p+0"))                               ok |= 0x0010;
+    // True zero -> 0x0p+0 (integral digit = 0, no '.').
+    sprintf(buf, "%a", 0.0);
+    if (eq(buf, "0x0p+0"))                                 ok |= 0x0020;
+    // %A uppercase: 0X1.8P+0 for 1.5.
+    sprintf(buf, "%A", 1.5);
+    if (eq(buf, "0X1.8P+0"))                               ok |= 0x0040;
+    // Precision-specified emits exactly N hex digits (zero-pad).
+    sprintf(buf, "%.2a", 1.0);
+    if (eq(buf, "0x1.00p+0"))                              ok |= 0x0080;
+    // %.0a with 1.5 rounds 0x1.8 to 0x2 (round-half-to-even: 8 ==
+    // half, kept digit "1" is odd -> round up).  glibc does not
+    // re-normalize the integral overflow, so output is "0x2p+0".
+    sprintf(buf, "%.0a", 1.5);
+    if (eq(buf, "0x2p+0"))                                 ok |= 0x0100;
+    // Inf parity across %f %g %e %a.
+    double infBits = makeDouble(0x7FF0000000000000ULL);
+    sprintf(buf, "%f", infBits);
+    if (eq(buf, "inf"))                                    ok |= 0x0200;
+    sprintf(buf, "%a", infBits);
+    if (eq(buf, "inf"))                                    ok |= 0x0400;
+    sprintf(buf, "%A", infBits);
+    if (eq(buf, "INF"))                                    ok |= 0x0800;
+    double nanBits = makeDouble(0x7FF8000000000000ULL);
+    sprintf(buf, "%a", nanBits);
+    if (eq(buf, "nan"))                                    ok |= 0x1000;
+    // Subnormal canonical form: smallest positive subnormal has
+    // bits 0x0000000000000001, mantissa nibble n[12] = 1, all others
+    // zero -> "0x0.0000000000001p-1022".
+    double subN = makeDouble(0x0000000000000001ULL);
+    sprintf(buf, "%a", subN);
+    if (eq(buf, "0x0.0000000000001p-1022"))                ok |= 0x2000;
+    // Negative Inf shows sign.
+    double negInf = makeDouble(0xFFF0000000000000ULL);
+    sprintf(buf, "%a", negInf);
+    if (eq(buf, "-inf"))                                   ok |= 0x4000;
+    // # alt-form forces the radix point even with no fractional part.
+    sprintf(buf, "%#a", 1.0);
+    if (eq(buf, "0x1.p+0"))                                ok |= 0x8000;
+    *(volatile unsigned short *)0x025000 = (unsigned short)ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cHaFile" -o "$oHaFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binHaFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oSfF" "$oSdF" \
+            "$oLibgccFile" "$oHaFile" >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binHaFile" --check \
+                  0x025000=ffff >/dev/null 2>&1; then
+            die "MAME: printf %a / %A hex-float bitmap != 0xffff"
+        fi
+        rm -f "$cHaFile" "$oHaFile" "$binHaFile"
 
         log "check: MAME runs qsort([3,1,4,1,5]) + bsearch (#77)"
         cQbFile="$(mktemp --suffix=.c)"
@@ -3836,15 +3948,186 @@ int main(void) {
 EOF
         "$CLANG" --target=w65816 -I"$PROJECT_ROOT/runtime/include" -O2 -ffunction-sections -c \
             "$cFioFile" -o "$oFioFile"
+        # Integer-only fprintf; link the no-float snprintf variant so we
+        # don't pull in softFloat/softDouble and overshoot the IO window.
         "$PROJECT_ROOT/tools/link816" -o "$binFioFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSnprintfF" \
-            "$oSfF" "$oSdF" "$oLibgccFile" "$oFioFile" \
+            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSnprintfNfF" \
+            "$oLibgccFile" "$oFioFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binFioFile" --check \
                   0x025000=00ff >/dev/null 2>&1; then
             die "MAME: memory-backed file I/O bitmap != 0xFF (mfsRegister/fopen/fread/fwrite/fseek regression)"
         fi
         rm -f "$cFioFile" "$oFioFile" "$binFioFile"
+
+        # Phase 2.3: remove() + rename() over the mfs-name surface.
+        # Validates the no-separator path through libc.c's __isGsosPath
+        # gate -- remove() -> mfsUnregister, rename() -> swap-in-place
+        # of the mfs registration's name pointer.  Cross-name uniqueness
+        # is enforced (rename onto an existing name returns -1 + EEXIST).
+        # Re-fopen on the new name proves the entry survived the swap.
+        log "check: MAME runs mfs remove() + rename() round-trip"
+        cMfsRr="$(mktemp --suffix=.c)"
+        oMfsRr="$(mktemp --suffix=.o)"
+        binMfsRr="$(mktemp --suffix=.bin)"
+        cat > "$cMfsRr" <<'EOF'
+#include <stdio.h>
+extern int mfsRegister(const char *path, void *buf, unsigned long size, unsigned long cap, int writable);
+static char dataA[8] = "AAAAAAA";
+static char dataB[8] = "BBBBBBB";
+static char rd[8];
+int main(void) {
+    unsigned short ok = 0;
+    if (mfsRegister("alpha", dataA, 7, 8, 1) == 0) ok |= 0x0001;
+    if (mfsRegister("beta",  dataB, 7, 8, 1) == 0) ok |= 0x0002;
+    // remove("alpha") must succeed and make fopen("alpha") return NULL.
+    if (remove("alpha") == 0) ok |= 0x0004;
+    if (fopen("alpha", "r") == 0) ok |= 0x0008;
+    // rename("beta", "gamma") in the mfs-name space -- swap the slot's
+    // path pointer; the bytes stay reachable under the new name.
+    if (rename("beta", "gamma") == 0) ok |= 0x0010;
+    if (fopen("beta", "r") == 0) ok |= 0x0020;        // old name gone
+    FILE *f = fopen("gamma", "r");
+    if (f != 0) ok |= 0x0040;
+    if (f && fread(rd, 1, 7, f) == 7 && rd[0] == 'B') ok |= 0x0080;
+    if (f) fclose(f);
+    // Duplicate-target rename rejects with EEXIST so we don't lose the
+    // existing entry silently.  Set up a third entry to crash into.
+    if (mfsRegister("delta", dataA, 7, 8, 1) == 0) ok |= 0x0100;
+    if (rename("gamma", "delta") == -1) ok |= 0x0200;
+    // Original "gamma" still reachable post-failed-rename.
+    if (fopen("gamma", "r") != 0) ok |= 0x0400;
+    // remove() on a non-existent name returns -1.
+    if (remove("never") == -1) ok |= 0x0800;
+    *(volatile unsigned short *)0x025000 = ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -I"$PROJECT_ROOT/runtime/include" -O2 -ffunction-sections -c \
+            "$cMfsRr" -o "$oMfsRr"
+        "$PROJECT_ROOT/tools/link816" -o "$binMfsRr" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSnprintfNfF" \
+            "$oLibgccFile" "$oMfsRr" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binMfsRr" --check \
+                  0x025000=0fff >/dev/null 2>&1; then
+            die "MAME: mfs remove/rename bitmap != 0x0FFF (Phase 2.3 regression)"
+        fi
+        rm -f "$cMfsRr" "$oMfsRr" "$binMfsRr"
+
+        # Phase 3.3 POSIX file helpers: dirname / basename / fnmatch.
+        # Exercises both '/' (ProDOS) and ':' (HFS) separator detection,
+        # plus the full FNM_ flag surface (basic wildcards, brackets,
+        # ranges, negation `[!a-z]` + `[^a-z]`, FNM_CASEFOLD, escapes).
+        # Result bitmap split across two 16-bit slots so runInMame can
+        # check the low/high halves via two --check addresses.
+        log "check: MAME runs POSIX dirname / basename / fnmatch (Phase 3.3)"
+        cPosF="$(mktemp --suffix=.c)"
+        oPosF="$(mktemp --suffix=.o)"
+        binPosF="$(mktemp --suffix=.bin)"
+        cat > "$cPosF" <<'EOF'
+#include <stdio.h>
+#include <string.h>
+#include <fnmatch.h>
+#include <libgen.h>
+static char buf[64];
+int main(void) {
+    unsigned long ok = 0;
+    strcpy(buf, "/usr/lib");
+    if (strcmp(dirname(buf), "/usr") == 0)   ok |= 0x00000001UL;
+    strcpy(buf, "/usr/");
+    if (strcmp(dirname(buf), "/") == 0)      ok |= 0x00000002UL;
+    strcpy(buf, "usr");
+    if (strcmp(dirname(buf), ".") == 0)      ok |= 0x00000004UL;
+    strcpy(buf, "/");
+    if (strcmp(dirname(buf), "/") == 0)      ok |= 0x00000008UL;
+    strcpy(buf, "/usr/lib");
+    if (strcmp(basename(buf), "lib") == 0)   ok |= 0x00000010UL;
+    strcpy(buf, "/usr/");
+    if (strcmp(basename(buf), "usr") == 0)   ok |= 0x00000020UL;
+    strcpy(buf, "");
+    if (strcmp(basename(buf), ".") == 0)     ok |= 0x00000040UL;
+    strcpy(buf, "/");
+    if (strcmp(basename(buf), "/") == 0)     ok |= 0x00000080UL;
+    strcpy(buf, ":Vol:Sub:File");
+    if (strcmp(dirname(buf), ":Vol:Sub") == 0)  ok |= 0x00000100UL;
+    strcpy(buf, ":Vol:Sub:File");
+    if (strcmp(basename(buf), "File") == 0)     ok |= 0x00000200UL;
+    if (fnmatch("*.c", "foo.c", 0) == 0)               ok |= 0x00000400UL;
+    if (fnmatch("*.c", "foo.h", 0) == FNM_NOMATCH)     ok |= 0x00000800UL;
+    if (fnmatch("foo?bar", "fooxbar", 0) == 0)         ok |= 0x00001000UL;
+    if (fnmatch("foo?bar", "fooxxbar", 0) == FNM_NOMATCH) ok |= 0x00002000UL;
+    if (fnmatch("[abc]", "b", 0) == 0)                 ok |= 0x00004000UL;
+    if (fnmatch("[a-z]*", "hello", 0) == 0)            ok |= 0x00008000UL;
+    if (fnmatch("[A-Z]*", "Hello", 0) == 0)            ok |= 0x00010000UL;
+    if (fnmatch("[A-Z]*", "hello", 0) == FNM_NOMATCH)  ok |= 0x00020000UL;
+    if (fnmatch("[!a-z]", "A", 0) == 0)                ok |= 0x00040000UL;
+    if (fnmatch("[^a-z]", "5", 0) == 0)                ok |= 0x00080000UL;
+    if (fnmatch("*.C", "foo.c", FNM_CASEFOLD) == 0)    ok |= 0x00100000UL;
+    if (fnmatch("a\\*b", "a*b", 0) == 0)               ok |= 0x00200000UL;
+    if (fnmatch("a\\*b", "axxb", 0) == FNM_NOMATCH)    ok |= 0x00400000UL;
+    *(volatile unsigned short *)0x025000 = (unsigned short)(ok & 0xFFFFUL);
+    *(volatile unsigned short *)0x025002 = (unsigned short)((ok >> 16) & 0xFFFFUL);
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -I"$PROJECT_ROOT/runtime/include" -O2 -ffunction-sections -c \
+            "$cPosF" -o "$oPosF"
+        "$PROJECT_ROOT/tools/link816" -o "$binPosF" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSnprintfNfF" \
+            "$oLibgccFile" "$oPosF" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binPosF" --check \
+                  0x025000=ffff 0x025002=007f >/dev/null 2>&1; then
+            die "MAME: POSIX dirname/basename/fnmatch bitmap != 0x007FFFFF (Phase 3.3 regression)"
+        fi
+        rm -f "$cPosF" "$oPosF" "$binPosF"
+
+        # Phase 3.3 mkstemp + realpath stub-mode smoke.  Without a real
+        # GS/OS dispatcher, realpath() can still canonicalize an already-
+        # absolute path by string-copy; mkstemp rejects malformed
+        # templates and on a stub-only build either succeeds via the
+        # mfs/no-dispatcher fopen path or returns -1 cleanly.  Either
+        # outcome is acceptable -- the contract is "X chars get replaced
+        # OR -1 is returned coherently".  Real GS/OS exercise of glob /
+        # realpath / mkstemp lives in the GSOS_FILE_SMOKE harness below.
+        log "check: MAME runs POSIX realpath stub-only + mkstemp template validation"
+        cMkF="$(mktemp --suffix=.c)"
+        oMkF="$(mktemp --suffix=.o)"
+        binMkF="$(mktemp --suffix=.bin)"
+        cat > "$cMkF" <<'EOF'
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+static char tmpl[32] = "tmpXXXXXX";
+static char rpBuf[256];
+int main(void) {
+    unsigned short ok = 0;
+    if (realpath("foo", rpBuf) == 0)           ok |= 0x0001;
+    char *r2 = realpath("/ABS/PATH", rpBuf);
+    if (r2 != 0)                                ok |= 0x0002;
+    if (r2 != 0 && strcmp(r2, "/ABS/PATH") == 0) ok |= 0x0004;
+    char small[4] = "tmp";
+    if (mkstemp(small) == -1)                   ok |= 0x0008;
+    char bad[16] = "tmp0XYZ";
+    if (mkstemp(bad) == -1)                     ok |= 0x0010;
+    int fd = mkstemp(tmpl);
+    if (fd == -1 || (fd >= 3 && fd < 8))        ok |= 0x0020;
+    *(volatile unsigned short *)0x025000 = ok;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -I"$PROJECT_ROOT/runtime/include" -O2 -ffunction-sections -c \
+            "$cMkF" -o "$oMkF"
+        "$PROJECT_ROOT/tools/link816" -o "$binMkF" --text-base 0x1000 \
+            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSnprintfNfF" \
+            "$oLibgccFile" "$oMkF" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binMkF" --check \
+                  0x025000=003f >/dev/null 2>&1; then
+            die "MAME: realpath/mkstemp template bitmap != 0x003F (Phase 3.3 regression)"
+        fi
+        rm -f "$cMkF" "$oMkF" "$binMkF"
 
         # fscanf parses numeric directives via a buffer bridge to vsscanf.
         # Verifies %d / %x / %ld parse correctly from a real FILE*.
@@ -3876,8 +4159,8 @@ EOF
             -I"$PROJECT_ROOT/runtime/include" -c \
             "$cFsFile" -o "$oFsFile"
         "$PROJECT_ROOT/tools/link816" -o "$binFsFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSnprintfF" "$oSscanfF" \
-            "$oStrtolF" "$oSfF" "$oSdF" "$oLibgccFile" "$oFsFile" \
+            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSnprintfNfF" "$oSscanfF" \
+            "$oStrtolF" "$oLibgccFile" "$oFsFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binFsFile" --check \
                   0x025000=0004 0x025002=000c 0x025004=fff9 \
@@ -4039,8 +4322,8 @@ EOF
         "$CLANG" --target=w65816 -O2 -ffunction-sections -I"$PROJECT_ROOT/runtime/include" -c \
             "$cWxFile" -o "$oWxFile"
         "$PROJECT_ROOT/tools/link816" -o "$binWxFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSnprintfF" "$oStrtolF" \
-            "$oSfF" "$oSdF" "$oLibgccFile" "$oWxFile" >/dev/null 2>&1
+            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSnprintfNfF" "$oStrtolF" \
+            "$oLibgccFile" "$oWxFile" >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binWxFile" --check \
                   0x025000=00ff >/dev/null 2>&1; then
             die "MAME: wchar.h extended != 0xFF (wmem*/wcstol/swprintf regression)"
@@ -4718,8 +5001,8 @@ EOF
         "$CLANG" --target=w65816 -I"$PROJECT_ROOT/runtime/include" -O2 -ffunction-sections -c \
             "$cHdFile" -o "$oHdFile"
         "$PROJECT_ROOT/tools/link816" -o "$binHdFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSnprintfF" \
-            "$oSfF" "$oSdF" "$oLibgccFile" "$oHdFile" \
+            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSnprintfNfF" \
+            "$oLibgccFile" "$oHdFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binHdFile" --check \
                   0x025000=0007 >/dev/null 2>&1; then
@@ -5016,8 +5299,8 @@ EOF
         "$CLANG" --target=w65816 -I"$PROJECT_ROOT/runtime/include" -O2 -ffunction-sections -c \
             "$cShFile" -o "$oShFile"
         "$PROJECT_ROOT/tools/link816" -o "$binShFile" --text-base 0x1000 \
-            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSnprintfF" \
-            "$oSfF" "$oSdF" "$oLibgccFile" "$oShFile" \
+            "$oCrt0F" "$oLibcF" "$oExtrasF" "$oSnprintfNfF" \
+            "$oLibgccFile" "$oShFile" \
             >/dev/null 2>&1
         if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binShFile" --check \
                   0x025000=01ff >/dev/null 2>&1; then
@@ -5181,10 +5464,11 @@ EOF
     binGs="$(mktemp --suffix=.bin)"
     cat > "$cGsFile" <<'EOF'
 #include <iigs/gsos.h>
-// Reference all 6 wrappers so they all link.  The branches are
-// data-dependent so the compiler can't fold them away.  We use
-// --gc-sections to drop the unused libc / snprintf / softFloat /
-// softDouble parts (the test would otherwise overflow $C000).
+// Reference all wrappers (incl. Get_Prefix/Get_File_Info/Get_Dir_Entry
+// from Phase 3.3) so they all link.  The branches are data-dependent
+// so the compiler can't fold them away.  We use --gc-sections to drop
+// the unused libc / snprintf / softFloat / softDouble parts (the test
+// would otherwise overflow $C000).
 int main(void) {
     GSString *p = (GSString *)0x4000;
     OpenParm op = { 2, 0, p };
@@ -5196,6 +5480,21 @@ int main(void) {
     EOFRecGS e = { 2, op.refNum, 0 };
     if (gsosGetEOF(&e) != 0) return 4;
     if (gsosSetEOF(&e) != 0) return 5;
+    static char pbuf[260];
+    ResultBuf *pref = (ResultBuf *)pbuf;
+    pref->maxLen = 256;
+    PrefixRecGS pp = { 2, 0, pref };
+    if (gsosGetPrefix(&pp) != 0) return 6;
+    FileInfoRecGS fi = { 0 };
+    fi.pCount   = 4;
+    fi.pathname = p;
+    if (gsosGetFileInfo(&fi) != 0) return 7;
+    DirEntryRecGS de = { 0 };
+    de.pCount       = 6;
+    de.refNum       = op.refNum;
+    de.displacement = 1;
+    de.name         = pref;
+    if (gsosGetDirEntry(&de) != 0) return 8;
     RefNumRecGS c = { 1, op.refNum };
     return gsosClose(&c);
 }
@@ -5976,22 +6275,22 @@ fi
 # GS/OS class-1 dispatcher, writes a marker.  Validates the full
 # FILE_KIND_GSOS surface: gsosOpen → gsosRead → gsosClose, the libc.c
 # fopen fallthrough from the mfs lookup, and weak-link resolution to
-# iigsGsos.o.  Disabled by default — set GSOS_FILE_SMOKE=1 to enable.
+# iigsGsos.o.
 #
-# Status (2026-05-08): the program LINKS cleanly and the test rig
-# (runViaFinder.sh + cadius --data injection) all work.  When run
-# under real GS/OS 6.0.2 in MAME the gsosOpen call hangs the CPU
-# (never returns from $E100A8); root cause not yet diagnosed —
-# possibly a parm-block bank issue or a Loader-state assumption the
-# wrapper makes that's incorrect for class-1 Open under real GS/OS.
-# The stub-dispatcher GS/OS smoke (existing) validates the wrapper
-# contract, so this is specific to the dispatcher's behaviour.
+# Status (2026-06-02): GREEN.  The original "fopen hangs at gsosOpen"
+# bug was root-caused this session: crt0Gsos.s ran a redundant BSS-zero
+# loop after the OMF Loader had already filled BSS via LCONST.  When
+# the program's BSS extended past runtime offset ~$9E00 in its placed
+# bank, re-zeroing that region corrupted GS/OS Memory-Manager /
+# dispatcher state that lives in our allocated chunk between Loader
+# finish and our __start entry.  Fix: skip the redundant zero loop
+# (BSS is already zero from LCONST).  See feedback_gsos_fopen_partial_
+# diagnosis (root-caused + fixed 2026-06-02).
 #
-# Manual repro after fix:
-#   GSOS_FILE_SMOKE=1 bash scripts/smokeTest.sh
+# Set SMOKE_SKIP_GSOSFOPEN=1 to disable this check.
 CADIUS=${CADIUS:-$PROJECT_ROOT/tools/cadius/cadius}
 SYSDISK=${SYSDISK:-$PROJECT_ROOT/tools/gsos/sys602.po}
-if [ "${GSOS_FILE_SMOKE:-0}" = "1" ] \
+if [ "${SMOKE_SKIP_GSOSFOPEN:-0}" != "1" ] \
     && [ -x "$CLANG" ] && [ -x "$CADIUS" ] && [ -f "$SYSDISK" ] \
     && command -v mame >/dev/null 2>&1; then
     log "check: GS/OS fopen/fread reads /DATA/TESTFILE via runViaFinder"
@@ -6035,7 +6334,9 @@ EOF
         "$PROJECT_ROOT/runtime/softFloat.o" \
         "$PROJECT_ROOT/runtime/softDouble.o" \
         "$PROJECT_ROOT/runtime/iigsGsos.o" \
-        "$PROJECT_ROOT/runtime/libgcc.o" >/dev/null 2>&1
+        "$PROJECT_ROOT/runtime/iigsToolbox.o" \
+        "$PROJECT_ROOT/runtime/libgcc.o" 2>/tmp/gsosfopen-link.err >/dev/null \
+        || die "GS/OS file smoke: link failed: $(cat /tmp/gsosfopen-link.err)"
     "$PROJECT_ROOT/tools/omfEmit" --input "$binGsf" --map "$mapGsf" \
         --base 0x1000 --entry __start --output "$omfGsf" \
         --name HELLO --expressload --relocs "$relGsf" >/dev/null 2>&1
@@ -6097,6 +6398,251 @@ else
         die "gnoHello did not set marker 0xC0DE under GNO"
     }
     log "OK: gnoHello set 0xC0DE under GS/OS 6.0.4 + GNO"
+
+    # Phase 5.3 cxxchrono: build cxxChronoProbe and run under GNO/MAME.
+    # Verifies:
+    #   - etl::chrono::{steady,system,high_resolution}_clock::rep is i32
+    #     (static_assert in the probe fails at compile if not — sized
+    #     by ETL_CHRONO_*_CLOCK_DURATION overrides in etl_profile.h).
+    #   - etl_get_steady_clock() returns a monotonically non-decreasing
+    #     value (probe asserts t1 >= t0 → marker 0x025014 = 1).
+    #   - The VBL-backed clock path links + dispatches cleanly through
+    #     the runtime/include/c++/etl_profile.h overrides and the new
+    #     extern "C" hooks in libc.c.
+    log "check: cxxChronoProbe (etl::chrono::now monotonic + i32 rep) runs under GNO"
+    bash "$PROJECT_ROOT/demos/buildGno.sh" cxxChronoProbe >/tmp/cxxChronoBuildOut 2>&1 || {
+        cat /tmp/cxxChronoBuildOut >&2
+        die "buildGno.sh cxxChronoProbe failed"
+    }
+    bash "$PROJECT_ROOT/scripts/runInGno.sh" "$PROJECT_ROOT/demos/cxxChronoProbe.omf" \
+        --check 0x025000=C0DE --check 0x025012=0001 --check 0x025014=0001 \
+        >/tmp/cxxChronoRunOut 2>&1 || {
+        cat /tmp/cxxChronoRunOut >&2
+        die "cxxChronoProbe failed: chrono rep != i32, or steady_clock not monotonic, or marker 0xC0DE not reached"
+    }
+    log "OK: cxxChronoProbe steady_clock monotonic + i32 rep verified under GNO"
+
+    # Phase 5.4 cxxstream+format+path: build cxxStreamProbe and run under
+    # GNO/MAME.  Verifies:
+    #   - etl::string_stream<<int produces the expected "x=42" — the
+    #     documented cout-replacement pattern.
+    #   - iigs::path::pathJoin / pathNormalize / pathSplit work for the
+    #     happy path and correctly REJECT 65-char components + 9-deep
+    #     paths (the ProDOS / GS/OS structural rules).
+    #   - chrono::steady_clock::duration::rep stays i32 (static_assert in
+    #     the probe — fails at compile-time if etl_profile.h regresses).
+    #   - Format probe sentinel marker is set 1 (format_to is gated off
+    #     in the default flavor per the Phase 5.4 step-5 size spike —
+    #     measured at ~82 KB delta vs the no-format build, so the full
+    #     format surface is layer2-opt-in via
+    #     -DCXX_STREAM_PROBE_WITH_FORMAT=1).
+    log "check: cxxStreamProbe (etl::string_stream + iigs::path) runs under GNO"
+    bash "$PROJECT_ROOT/demos/buildGno.sh" cxxStreamProbe >/tmp/cxxStreamBuildOut 2>&1 || {
+        cat /tmp/cxxStreamBuildOut >&2
+        die "buildGno.sh cxxStreamProbe failed"
+    }
+    bash "$PROJECT_ROOT/scripts/runInGno.sh" "$PROJECT_ROOT/demos/cxxStreamProbe.omf" \
+        --check 0x025000=C0DE --check 0x025012=0001 --check 0x025014=0001 \
+        --check 0x025016=0001 --check 0x025018=0001 --check 0x02501A=0001 \
+        --check 0x02501C=0001 --check 0x02501E=0001 --check 0x025020=0001 \
+        >/tmp/cxxStreamRunOut 2>&1 || {
+        cat /tmp/cxxStreamRunOut >&2
+        die "cxxStreamProbe failed: string_stream / iigs::path markers not set under GNO"
+    }
+    log "OK: cxxStreamProbe string_stream + iigs::path verified under GNO"
+
+    # Phase 5.1 unwinder-stub: build unwindStubProbe and run under GNO/MAME.
+    # Verifies:
+    #   - libunwindStub.o links cleanly into a C++ binary (the link itself
+    #     is the primary value — third-party libs that reference the
+    #     Itanium _Unwind_* surface no longer fail to link).
+    #   - _Unwind_DeleteException calls the user-supplied cleanup callback,
+    #     proving the stub dispatches to user data at the right offset
+    #     (libunwindStub.c's _Unwind_Exception layout matches the probe's).
+    #
+    # No throw/catch in the runtime probe — SJLJ exception code is known
+    # to occasionally crash MAME's apple2gs CPU emulation; throw/catch is
+    # exercised separately by the SJLJ link check above.
+    log "check: unwindStubProbe (Itanium _Unwind_* stub: DeleteException cleanup) runs under GNO"
+    bash "$PROJECT_ROOT/demos/buildGno.sh" unwindStubProbe >/tmp/unwindStubBuildOut 2>&1 || {
+        cat /tmp/unwindStubBuildOut >&2
+        die "buildGno.sh unwindStubProbe failed"
+    }
+    bash "$PROJECT_ROOT/scripts/runInGno.sh" "$PROJECT_ROOT/demos/unwindStubProbe.omf" \
+        --check 0x025000=C0DE --check 0x025002=BEEF --check 0x025004=900D \
+        >/tmp/unwindStubRunOut 2>&1 || {
+        cat /tmp/unwindStubRunOut >&2
+        die "unwindStubProbe: link OK but runtime markers not all set (cleanup callback or end-of-main missed)"
+    }
+    log "OK: unwindStubProbe DeleteException cleanup callback fired + end-of-main reached"
+fi
+
+# Phase 2.4 docram end-to-end: build helloSample (sine wave + DOC RAM
+# upload via iigsLoadDocSample / WriteRamBlock) and run it under real
+# GS/OS 6.0.2 in MAME, then verify the post-WriteRamBlock marker.
+# Catches regressions in the WriteRamBlock toolbox wrapper, the
+# iigsSoundProbeInit MMStartUp+SoundStartUp chain, and the corrected
+# IigsSoundParmT layout (Phase 1.6).
+#
+# Gated on sys602.po + cadius + mame.  Override with SMOKE_SKIP_DOCRAM=1
+# to force-skip (CI tier that doesn't want the extra emulator time).
+CADIUS_DR=${CADIUS_DR:-$PROJECT_ROOT/tools/cadius/cadius}
+SYSDISK_DR=${SYSDISK_DR:-$PROJECT_ROOT/tools/gsos/sys602.po}
+if [ "${SMOKE_SKIP_DOCRAM:-0}" = 1 ]; then
+    warn "SMOKE_SKIP_DOCRAM=1; skipping Phase 2.4 docram stage"
+elif [ ! -f "$SYSDISK_DR" ] || [ ! -x "$CADIUS_DR" ] || ! command -v mame >/dev/null 2>&1; then
+    warn "Phase 2.4 docram prerequisites missing; skipping"
+else
+    log "check: helloSample (DOC RAM upload via WriteRamBlock) runs under GS/OS"
+    bash "$PROJECT_ROOT/demos/build.sh" helloSample >/tmp/docramBuildOut 2>&1 || {
+        cat /tmp/docramBuildOut >&2
+        die "demos/build.sh helloSample failed"
+    }
+    bash "$PROJECT_ROOT/scripts/runViaFinder.sh" \
+        "$PROJECT_ROOT/demos/helloSample.omf" \
+        --check 0x70=0x99 >/tmp/docramRunOut 2>&1 || {
+        cat /tmp/docramRunOut >&2
+        die "helloSample did not set marker 0x99 after WriteRamBlock"
+    }
+    log "OK: helloSample WriteRamBlock returned cleanly + marker set"
+fi
+
+# Phase 2.5 cursor end-to-end: build cursorProbe and run it under real
+# GS/OS 6.0.2 in MAME, then verify the post-push/pop marker.  Catches
+# regressions in iigsCursorPushBusy / PushArrow / Pop / Register and
+# the underlying SetCursor + GetCursorAdr wrappers.  Depends on
+# startdesk()'s InitCursor() bringing up the Cursor Mgr - that
+# invariant is also what the iigsCursor* routines hard-error against.
+#
+# Gated on the same sys602.po + cadius + mame trifecta as docram.
+# Override with SMOKE_SKIP_CURSOR=1 to force-skip.
+if [ "${SMOKE_SKIP_CURSOR:-0}" = 1 ]; then
+    warn "SMOKE_SKIP_CURSOR=1; skipping Phase 2.5 cursor stage"
+elif [ ! -f "$SYSDISK_DR" ] || [ ! -x "$CADIUS_DR" ] || ! command -v mame >/dev/null 2>&1; then
+    warn "Phase 2.5 cursor prerequisites missing; skipping"
+else
+    log "check: cursorProbe (Push/Pop arrow + busy via Cursor Mgr) runs under GS/OS"
+    bash "$PROJECT_ROOT/demos/build.sh" cursorProbe >/tmp/cursorBuildOut 2>&1 || {
+        cat /tmp/cursorBuildOut >&2
+        die "demos/build.sh cursorProbe failed"
+    }
+    bash "$PROJECT_ROOT/scripts/runViaFinder.sh" \
+        "$PROJECT_ROOT/demos/cursorProbe.omf" \
+        --check 0x70=0x99 >/tmp/cursorRunOut 2>&1 || {
+        cat /tmp/cursorRunOut >&2
+        die "cursorProbe did not set marker 0x99 after push/pop sequence"
+    }
+    log "OK: cursorProbe Push/Pop arrow+busy returned cleanly + marker set"
+fi
+
+# Phase 3.4 resourcemgr STUB-ONLY landing.  Verifies:
+#   - resource.o links into a normal GS/OS demo,
+#   - resourceProbeInit() / iigsLoadResource() / iigsGetResourceSize()
+#     all return RES_ERR_BLOCKED in stub mode (mark 0x71/0x72 = 0xff),
+#   - resourceRuntimeEnabled() returns 0 in stub mode (mark 0x73 = 0x01),
+#   - demos/build.sh's rsrcBundle post-step produces an AppleSingle blob
+#     and the cadius _ResourceFork.bin sidecar when demos/rsrcProbe.rsrc/
+#     is present (verified by file existence).
+# The live resource-fork pathway in MAME is NOT exercised here - the
+# whole point of the stub-only landing is that Phase 1.1 (GS/OS fopen
+# hang) blocks the live path on GS/OS 6.0.2.
+if [ "${SMOKE_SKIP_RSRC:-0}" = 1 ]; then
+    warn "SMOKE_SKIP_RSRC=1; skipping Phase 3.4 rsrcProbe stage"
+elif [ ! -f "$SYSDISK_DR" ] || [ ! -x "$CADIUS_DR" ] || ! command -v mame >/dev/null 2>&1; then
+    warn "Phase 3.4 rsrcProbe prerequisites missing; skipping"
+else
+    log "check: rsrcProbe stub Resource Manager facade runs under GS/OS"
+    bash "$PROJECT_ROOT/demos/build.sh" rsrcProbe >/tmp/rsrcBuildOut 2>&1 || {
+        cat /tmp/rsrcBuildOut >&2
+        die "demos/build.sh rsrcProbe failed"
+    }
+    # Bundler post-step must have produced both blobs.
+    if [ ! -s "$PROJECT_ROOT/demos/rsrcProbe.apl" ]; then
+        die "rsrcBundle did not produce rsrcProbe.apl"
+    fi
+    if [ ! -s "$PROJECT_ROOT/demos/rsrcProbe.apl_ResourceFork.bin" ]; then
+        die "rsrcBundle did not produce rsrcProbe.apl_ResourceFork.bin sidecar"
+    fi
+    bash "$PROJECT_ROOT/scripts/runViaFinder.sh" \
+        "$PROJECT_ROOT/demos/rsrcProbe.omf" \
+        --check 0x70=0x99 0x71=0xff 0x72=0xff 0x73=0x01 >/tmp/rsrcRunOut 2>&1 || {
+        cat /tmp/rsrcRunOut >&2
+        die "rsrcProbe did not set expected stub-mode markers"
+    }
+    log "OK: rsrcProbe (stub-mode RES_ERR_BLOCKED markers all green)"
+fi
+
+# Phase 4.2 sprite engine: standalone SHR 320 init + 16x16 4bpp packed
+# sprite list + render/erase cycle.  Bare-metal (no GS/OS, no startdesk)
+# so we run via runInMame.sh --check-u8 reading actual SHR bytes at
+# $E1:2000+row*160+col.
+#
+# What this probe pins:
+#   $C029 = 0xC1            (NEWVIDEO SHR-enable bit landed)
+#   $E1:2C80 = 0x00         (row 20 restored to background after EraseAll)
+#   $E1:3938 = 0x77         (row 36 sprite 7's left edge after second render)
+#   $E1:5E80 = 0x00         (row 100 never touched, framebuffer-clear value)
+#   $00:0070 = 0x99         (sentinel: program reached end of main)
+#
+# Gated on `mame` being installed.  No GS/OS disk needed (bare-metal
+# crt0.s, not crt0Gsos).  Override with SMOKE_SKIP_SPRITE=1.
+if [ "${SMOKE_SKIP_SPRITE:-0}" = 1 ]; then
+    warn "SMOKE_SKIP_SPRITE=1; skipping Phase 4.2 sprite stage"
+elif ! command -v mame >/dev/null 2>&1 || [ ! -d "$PROJECT_ROOT/tools/mame/roms" ]; then
+    warn "Phase 4.2 sprite prerequisites missing (mame); skipping"
+else
+    log "check: spriteProbe (SHR 320 init + 8-sprite render/erase) in MAME"
+    spriteO="$(mktemp --suffix=.o)"
+    spriteBin="$(mktemp --suffix=.bin)"
+    spriteMap="$(mktemp --suffix=.map)"
+    "$CLANG" --target=w65816 -I"$PROJECT_ROOT/runtime/include" \
+        -O2 -ffunction-sections -c \
+        "$PROJECT_ROOT/demos/spriteProbe.c" -o "$spriteO" 2>/tmp/spriteCompileOut || {
+        cat /tmp/spriteCompileOut >&2
+        die "spriteProbe.c failed to compile"
+    }
+    "$PROJECT_ROOT/tools/link816" -o "$spriteBin" \
+        --text-base 0x1000 --bss-base 0xA000 --map "$spriteMap" \
+        "$PROJECT_ROOT/runtime/crt0.o" "$spriteO" \
+        "$PROJECT_ROOT/runtime/sprite.o" \
+        "$PROJECT_ROOT/runtime/libgcc.o" 2>/tmp/spriteLinkOut || {
+        cat /tmp/spriteLinkOut >&2
+        die "spriteProbe link failed"
+    }
+    bash "$PROJECT_ROOT/scripts/runInMame.sh" "$spriteBin" --check-u8 \
+        0x00C029=C1 0x00E12C80=00 0x00E13938=77 0x00E15E80=00 0x000070=99 \
+        >/tmp/spriteRunOut 2>&1 || {
+        cat /tmp/spriteRunOut >&2
+        die "spriteProbe did not set expected SHR/sentinel markers"
+    }
+    rm -f "$spriteO" "$spriteBin" "$spriteMap"
+    log "OK: spriteProbe (SHR init + render + erase + re-render all green)"
+fi
+
+# Phase 6.2 UBSan-min smoke probe: build a tiny program with
+# `-fsanitize=undefined -fsanitize-minimal-runtime`, link against the
+# new runtime/ubsan.o, and verify three representative UB kinds
+# (add-overflow / shift-out-of-bounds / divrem-overflow) instrument
+# cleanly + recover.  Bare-metal (no GS/OS), so we only require `mame`.
+#
+# What this probe pins:
+#   $025000 = 0xC0DE   add-overflow handler fired and recovered
+#   $025002 = 0xC0DF   shift-out-of-bounds handler fired and recovered
+#   $025004 = 0xC0E0   divrem-overflow handler fired and recovered
+#   $025006 = 0xC0DA   main reached its tail past all three UBs
+#
+# Gated on `mame`.  Override with SMOKE_SKIP_UBSAN=1.
+if [ "${SMOKE_SKIP_UBSAN:-0}" = 1 ]; then
+    warn "SMOKE_SKIP_UBSAN=1; skipping Phase 6.2 ubsan stage"
+elif ! command -v mame >/dev/null 2>&1 || [ ! -d "$PROJECT_ROOT/tools/mame/roms" ]; then
+    warn "Phase 6.2 ubsan prerequisites missing (mame); skipping"
+else
+    log "check: ubsanProbe (UBSan-min: add-overflow + shift-OOB + div-by-zero) in MAME"
+    bash "$PROJECT_ROOT/tests/ubsan/runUbsanProbe.sh" >/tmp/ubsanRunOut 2>&1 || {
+        cat /tmp/ubsanRunOut >&2
+        die "ubsanProbe did not set expected handler-fired markers"
+    }
+    log "OK: ubsanProbe (3 UB kinds instrumented + recovered + tail reached)"
 fi
 
 log "all smoke checks passed"

@@ -13,12 +13,14 @@
 #include "W65816TargetMachine.h"
 #include "W65816.h"
 #include "W65816MachineFunctionInfo.h"
+#include "W65816TargetTransformInfo.h"
 #include "TargetInfo/W65816TargetInfo.h"
 #include "llvm/CodeGen/MachineCSE.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Compiler.h"
 #include <optional>
@@ -59,6 +61,8 @@ LLVMInitializeW65816Target() {
   initializeW65816PromoteFiToImgPass(PR);
   initializeW65816StackSlotMergePass(PR);
   initializeW65816StackRelToImgPass(PR);
+  initializeW65816Layer2StampPass(PR);
+  initializeW65816Layer2GatePass(PR);
 
   // Default IndVarSimplify's exit-value rewriter to "never".  The
   // closed-form replacement frequently widens an i16 induction var
@@ -166,6 +170,14 @@ TargetPassConfig *W65816TargetMachine::createPassConfig(PassManagerBase &PM) {
 }
 
 void W65816PassConfig::addIRPasses() {
+  // Stamp every Function with the per-TU "w65816-layer2" attribute
+  // BEFORE any IR optimization runs.  We need the stamp to be present
+  // on the bitcode that gets written out for LTO, and the attribute
+  // must survive all subsequent IR transforms (inliner, GVN, etc.)
+  // -- function attributes are first-class IR and are preserved by
+  // default.  See W65816Layer2Gate.cpp for the per-TU stamp + the
+  // post-link consistency gate.  Phase 1.12 of GAP_CLOSURE_PLAN.md.
+  addPass(createW65816Layer2Stamp());
   TargetPassConfig::addIRPasses();
   // After LSR: undo LSR's pointer-walking transform for global-array
   // loops, where the W65816's `lda <global>, X` indexed addressing is
@@ -329,4 +341,21 @@ MachineFunctionInfo *W65816TargetMachine::createMachineFunctionInfo(
 bool W65816PassConfig::addInstSelector() {
   addPass(createW65816ISelDag(getW65816TargetMachine(), getOptLevel()));
   return false;
+}
+
+void W65816TargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
+  // Hand control to W65816Layer2Gate.cpp which knows the details of
+  // when / where in the optimization pipeline the Layer 2 stamp + gate
+  // passes need to fire.  Phase 1.12 of GAP_CLOSURE_PLAN.md.
+  registerW65816Layer2GatePasses(PB);
+}
+
+
+// Phase 5.2 of GAP_CLOSURE_PLAN.md: hand the inliner / cost-driven
+// transforms a W65816-aware cost model so soft-float and i32 ops are
+// not mis-priced as 1-cycle native ops.  See W65816TargetTransformInfo.h
+// for the multipliers + history of the previous Phase 1.4c revert.
+TargetTransformInfo
+W65816TargetMachine::getTargetTransformInfo(const Function &F) const {
+  return TargetTransformInfo(std::make_unique<W65816TTIImpl>(this, F));
 }

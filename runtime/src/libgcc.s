@@ -71,6 +71,18 @@ __run_cxa_atexit:
 	rtl
 
 ; --------------------------------------------------------------------
+; __srandInitFromTime — weak no-op fallback.
+;
+; crt0Gsos / crt0Gno call `jsl __srandInitFromTime` after .init_array to
+; seed rand() from ReadTimeHex.  Programs that don't link extras.o (smoke
+; harness link-tests) must still resolve the symbol; the no-op fallback
+; leaves rand() at its deterministic seed-1 starting state.
+; --------------------------------------------------------------------
+	.weak __srandInitFromTime
+__srandInitFromTime:
+	rtl
+
+; --------------------------------------------------------------------
 ; __mulhi3 — 16-bit multiply.  A * (4,S) -> A.
 ; Signed and unsigned share an implementation: only the low 16 bits of
 ; the product are returned, which is identical for both.  Uses

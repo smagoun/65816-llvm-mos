@@ -45,6 +45,44 @@
 // in to_string.h / format.h.
 #define ETL_NO_STD_OSTREAM
 
+// FP-format off by default (Phase 5.4).  ETL's format.h pulls in <cmath>
+// when FP formatting is enabled; we have the shim (runtime/include/c++/
+// cmath) but the soft-double surface (sqrt/pow/exp/log + sprintf %g)
+// blows past the single-bank text budget on most demos.  Per Phase 0.5
+// of the gap-closure plan the FP-enabled build is a separate `--layer2`
+// target opted in at the TU level with `-UETL_FORMAT_NO_FLOATING_POINT`.
+//
+// ETL's platform.h derives ETL_USING_FORMAT_FLOATING_POINT from this
+// switch (see platform.h L159-165): defined => 0/off, undefined => 1/on.
+// Once you flip the gate ETL_USING_FORMAT_FLOATING_POINT becomes 1 and
+// `format_to(buf, "{:.3f}", 3.14)` works at the cost of pulling in
+// __mulsi3 / __divdf3 / __addsf3 / sqrt etc - measured at ~10-12 KB
+// (Phase 5.4 step 5 size spike, demos/cxxStreamProbe).
+#ifndef ETL_FORMAT_NO_FLOATING_POINT
+#define ETL_FORMAT_NO_FLOATING_POINT
+#endif
+
+// ---- chrono clock duration overrides -------------------------------
+//
+// ETL's clocks.h defaults the three clock duration types to
+// `etl::chrono::nanoseconds` when int is >= 32-bit, otherwise to
+// `etl::chrono::milliseconds`.  On the W65816 `int` is 16-bit, so we
+// land on the milliseconds branch — but `etl::chrono::milliseconds`
+// itself is `duration<int64_t, milli>` whenever ETL_USING_64BIT_TYPES
+// is on (the default; turning it off would suppress i64 stdint types
+// project-wide, which we don't want).
+//
+// i64 arithmetic on the W65816 is a string of libcalls (__addsi3 et al
+// stitched into 64-bit add/sub/mul), so forcing the chrono rep to
+// int32_t cuts every chrono::now() comparison/duration_cast down to a
+// pair of 32-bit ops.  Override the three documented config knobs to
+// `duration<int32_t, etl::milli>` directly; this also makes
+// `etl_get_*_clock()` return int32_t (the extern "C" hook signatures
+// in clocks.h are derived from `<duration>::rep`).
+#define ETL_CHRONO_SYSTEM_CLOCK_DURATION          etl::chrono::duration<int32_t, etl::milli>
+#define ETL_CHRONO_HIGH_RESOLUTION_CLOCK_DURATION etl::chrono::duration<int32_t, etl::milli>
+#define ETL_CHRONO_STEADY_CLOCK_DURATION          etl::chrono::duration<int32_t, etl::milli>
+
 // ---- std:: forward declarations ETL needs to specialize ------------
 //
 // etl/tuple.h emits `template <typename...> struct std::tuple_size<...>`

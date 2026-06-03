@@ -53,6 +53,7 @@
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/Format.h"
 #include <functional>
@@ -1003,6 +1004,48 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
   const W65816InstrInfo *TII = STI.getInstrInfo();
   const TargetRegisterInfo *TRI = STI.getRegisterInfo();
   bool Changed = false;
+
+  // DBG_VALUE preservation for stack -> DP promotion.
+  //
+  // Post-PEI, DBG_VALUEs that point at a stack slot use a
+  // <frame-reg, leading-offset-in-DIExpression> form.  After we promote
+  // the slot to a DP address, the stack memory at that offset is no
+  // longer maintained; the live value lives at $00:DpAddr.
+  //
+  // The fully-correct rewrite would replace the DBG_VALUE's location
+  // expression with something like `DW_OP_constu <DpAddr>, DW_OP_deref`
+  // (an absolute-address dereference, since DP addresses live in
+  // bank 0 by definition).  Doing this safely requires DIExpression
+  // re-uniquing and is sensitive to whether the original expression
+  // was direct vs indirect.  Until our DWARF consumer (pc2line.py
+  // expanded to a full DIE walker in Phase 3.2) can evaluate the
+  // resulting expressions, the conservative behaviour is to mark
+  // matching DBG_VALUEs as undef — the variable drops to
+  // <optimized out> at the affected PC range rather than reporting
+  // stale stack memory.
+  //
+  // We collect the renamed offsets here; the actual DBG_VALUE walk
+  // happens once at the end so we don't repeatedly scan for each
+  // promoted slot.
+  for (MachineBasicBlock &MBB : MF) {
+    for (MachineInstr &MI : MBB) {
+      if (!MI.isDebugValue()) continue;
+      const DIExpression *Expr = MI.getDebugExpression();
+      if (!Expr) continue;
+      int64_t LeadingOff = 0;
+      SmallVector<uint64_t, 4> Remaining;
+      if (!Expr->extractLeadingOffset(LeadingOff, Remaining))
+        continue;
+      if (!OffsetToDp.count(LeadingOff)) continue;
+      for (MachineOperand &Op : MI.debug_operands()) {
+        if (Op.isReg()) {
+          Op.setReg(0);
+          Op.setSubReg(0);
+        }
+      }
+    }
+  }
+
   for (auto &P : OffsetToDp) {
     int64_t LogicalOff = P.first;
     uint8_t DpAddr = P.second;

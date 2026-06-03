@@ -72,10 +72,17 @@ bash "$(dirname "$0")/applyBackend.sh"
 # for backward compat.
 needCmd cmake
 needCmd ninja
+# Existence check covers the full LTO toolchain.  llvm-link / llvm-as /
+# llvm-dis / opt are required by scripts/ltoLink.sh (Phase 5.2 of
+# GAP_CLOSURE_PLAN.md); clang and llc are the always-required core.
 if [ -x "$LLVM_BUILD/bin/clang" ] && \
    [ -x "$LLVM_BUILD/bin/llc" ] && \
+   [ -x "$LLVM_BUILD/bin/llvm-link" ] && \
+   [ -x "$LLVM_BUILD/bin/llvm-as" ] && \
+   [ -x "$LLVM_BUILD/bin/llvm-dis" ] && \
+   [ -x "$LLVM_BUILD/bin/opt" ] && \
    "$LLVM_BUILD/bin/llc" --version 2>/dev/null | grep -q "^[[:space:]]*w65816[[:space:]]"; then
-    log "llvm-mos-build/bin/clang already exists and supports w65816"
+    log "llvm-mos-build/bin/clang already exists and supports w65816 (LTO tools present)"
 else
     log "configuring llvm-mos build (LLVM + clang + lld; ~5 min after the first cmake)"
     install -d "$LLVM_BUILD"
@@ -90,7 +97,11 @@ else
         -DLLVM_INCLUDE_EXAMPLES=OFF \
         -DLLVM_INCLUDE_BENCHMARKS=OFF
     log "building clang, llc, llvm-mc, llvm-objdump (the tools we actually use)"
-    ninja -C "$LLVM_BUILD" clang llc llvm-mc llvm-objdump llvm-readobj
+    # LTO chain: llvm-link merges bitcode, opt runs IR-level optimizations
+    # (including the Layer 2 gate from Phase 1.12), llvm-as / llvm-dis
+    # are the .bc <-> .ll round-trip for debugging.  Phase 5.2.
+    ninja -C "$LLVM_BUILD" clang llc llvm-mc llvm-objdump llvm-readobj \
+                          llvm-link llvm-as llvm-dis opt
     log "llvm build done: $LLVM_BUILD/bin/clang"
 fi
 # Sanity check: llc must list w65816 as a registered target.

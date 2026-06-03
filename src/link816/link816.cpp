@@ -16,6 +16,9 @@
 //   3  R_W65816_IMM24      — 3-byte LE absolute  (JSL targets)
 //   4  R_W65816_PCREL8     — 1-byte signed PC-relative
 //   5  R_W65816_PCREL16    — 2-byte signed PC-relative
+//   6  R_W65816_BANK16     — 2-byte, high byte = bank of target, low = 0
+//   7  R_W65816_DATA32     — 4-byte LE absolute  (DWARF, .long)
+//   8  R_W65816_PCREL32    — 4-byte signed PC-relative (DWARF diffs)
 //
 // CLI mirrors the Python tool exactly:
 //   link816 -o out.bin --text-base 0x8000 --bss-base 0x2000 a.o b.o ...
@@ -90,6 +93,14 @@ static constexpr uint16_t SHN_UNDEF  = 0;
 static constexpr uint16_t SHN_ABS    = 0xFFF1;
 static constexpr uint16_t SHN_COMMON = 0xFFF2;
 
+// W65816 ELF e_machine value.  Vendor-private slot in the 0xFF00-0xFFFF
+// experimental range reserved by the ELF spec.  Must match the value used
+// by W65816ELFObjectWriter and the EM_W65816 enumerator in
+// llvm/include/llvm/BinaryFormat/ELF.h.  See docs/USAGE.md "ELF
+// e_machine value" section.
+static constexpr uint16_t EM_W65816 = 0xFF16;
+static constexpr uint16_t EM_NONE   = 0;
+
 inline uint8_t  ELF32_ST_TYPE(uint8_t i) { return i & 0x0F; }
 inline uint8_t  ELF32_ST_BIND(uint8_t i) { return (i >> 4) & 0x0F; }
 static constexpr uint8_t STB_LOCAL  = 0;
@@ -123,6 +134,18 @@ static constexpr uint8_t R_W65816_PCREL16  = 5;
 // ByteCnt=2 BitShift=16 so the Loader patches with
 // (segPlacedBase + offsetRef) >> 16.
 static constexpr uint8_t R_W65816_BANK16   = 6;
+// 4-byte LE absolute fixup.  Generated for FK_Data_4 (non-PCRel) —
+// DWARF .debug_* section-relative addresses, .long directives.
+// The 65816 has a 24-bit address space, so the high byte is always
+// zero; we still write all 4 bytes so the slot width matches the
+// DWARF reader's expectation (every 4-byte address field decodes
+// as a clean 32-bit value, not 3 bytes + neighbour byte).
+static constexpr uint8_t R_W65816_DATA32   = 7;
+// 4-byte signed PC-relative fixup.  Generated for FK_Data_4 (PCRel) —
+// section-relative DWARF diffs that the assembler can't resolve
+// in-section come through as PC-relative per
+// ELFObjectWriter::recordRelocation.
+static constexpr uint8_t R_W65816_PCREL32  = 8;
 
 // ---------------------------------------------------------------- Helpers
 
@@ -150,6 +173,21 @@ static std::string sectionKind(const std::string &name) {
     // walk them.  Same for .fini_array (destructors).
     if (name == ".init_array" || name.rfind(".init_array.", 0) == 0) return "init_array";
     if (name == ".fini_array" || name.rfind(".fini_array.", 0) == 0) return "fini_array";
+    // DWARF debug sections that are *targets* of intra-debug relocs
+    // (e.g. .debug_info -> .debug_str via R_W65816_DATA32, or
+    // .debug_str_offsets -> .debug_str via R_W65816_DATA32).  Treat
+    // them as a separate "debug" kind so resolveSym() can patch
+    // intra-debug references with section-relative offsets (the
+    // sidecar concatenates section data per object, preserving the
+    // original object-local offset semantics).  Without this, the
+    // .debug_str_offsets entries stay zeroed and llvm-dwarfdump
+    // can't resolve strx-form DW_AT_name attributes — every variable
+    // name comes through as @strxN.
+    if (name == ".debug_str"         ||
+        name == ".debug_line_str"    ||
+        name == ".debug_str_offsets" ||
+        name == ".debug_addr")
+        return "debug";
     return "";
 }
 
@@ -199,6 +237,17 @@ struct InputObject {
 
         Elf32Ehdr hdr;
         std::memcpy(&hdr, raw.data(), sizeof(hdr));
+        // e_machine: accept EM_W65816 (canonical, set by our object writer)
+        // and EM_NONE (pre-Phase-1.13 objects, in case anyone still has stale
+        // .o files in a build tree).  Reject anything else — a host-arch .o
+        // accidentally fed in here would silently link otherwise.
+        if (hdr.e_machine != EM_W65816 && hdr.e_machine != EM_NONE) {
+            char msg[256];
+            std::snprintf(msg, sizeof(msg),
+                "'%s': wrong e_machine (got 0x%04X, expected EM_W65816=0xFF16)",
+                path.c_str(), hdr.e_machine);
+            die(msg);
+        }
         if (hdr.e_shoff == 0 || hdr.e_shnum == 0)
             die("'" + path + "': no section table");
         if (hdr.e_shentsize != sizeof(Elf32Shdr))
@@ -335,6 +384,30 @@ static std::vector<Imm24Site> gImm24Sites;
 static uint32_t gTextBaseForSites = 0;
 static bool    gRecordSites = false;
 
+// Number of bytes patched by a given reloc type.  Used by callers
+// that need to range-check a reloc offset against a buffer size
+// without re-deriving the width inline.  Returns 0 for unknown
+// types (the caller should reject the reloc).
+static uint32_t relocWidth(uint8_t rtype) {
+    switch (rtype) {
+    case R_W65816_IMM8:
+    case R_W65816_PCREL8:
+        return 1;
+    case R_W65816_IMM16:
+    case R_W65816_PCREL16:
+    case R_W65816_BANK16:
+        return 2;
+    case R_W65816_IMM24:
+        return 3;
+    case R_W65816_DATA32:
+    case R_W65816_PCREL32:
+        return 4;
+    default:
+        return 0;
+    }
+}
+
+
 static void applyReloc(std::vector<uint8_t> &buf, uint32_t off,
                        uint32_t patchAddr, uint32_t target,
                        uint8_t rtype, const std::string &symName) {
@@ -453,6 +526,62 @@ static void applyReloc(std::vector<uint8_t> &buf, uint32_t off,
         buf[off]     = static_cast<uint8_t>(Signed & 0xFF);
         buf[off + 1] = static_cast<uint8_t>((Signed >> 8) & 0xFF);
         break;
+    case R_W65816_DATA32:
+        // 4-byte LE absolute.  Used in DWARF .debug_* sections
+        // (sectionBase + addend) and user `.long` directives.  The
+        // 65816 has only a 24-bit address space, so the high byte
+        // is always zero — but we MUST write all 4 bytes because
+        // DWARF readers expect a clean 32-bit slot.  Writing only 3
+        // bytes corrupts the next field (often a length / opcode in
+        // .debug_line, leading to unit_length = 0 footgun this
+        // patch series exists to fix).
+        buf[off]     = static_cast<uint8_t>(target & 0xFF);
+        buf[off + 1] = static_cast<uint8_t>((target >> 8) & 0xFF);
+        buf[off + 2] = static_cast<uint8_t>((target >> 16) & 0xFF);
+        buf[off + 3] = 0;
+        // Record a cRELOC site for intra-segment DATA32 references so
+        // the OMF Loader patches the 24-bit address (low/mid/bank)
+        // when the segment is placed at a non-zero bank.  This is the
+        // C-ABI-critical path: a `void *` field in a static parm
+        // block (e.g. `__GsosOpenParm.pathname`) gets emitted by the
+        // compiler as `.long path`, which we lower as DATA32.  Without
+        // a cRELOC the slot stays at link-time bank=0, GS/OS reads
+        // the parm block's pathname pointer as $00:offset, and Open
+        // fails with $40 (invalidAccess on a garbage path).  The
+        // DWARF .debug_* path is excluded by the target-in-segment
+        // check (debug sections live in the sidecar, addresses below
+        // textBase) -- same guard as IMM16/BANK16/IMM24.  ByteCnt=3
+        // patches the low 3 bytes of the 4-byte slot at load time,
+        // leaving the high (pad) byte at 0 (writes the resolved
+        // 24-bit value bank:offset with bitShift=0 == no shift).
+        if (gRecordSites) {
+            uint32_t targetBank = target & 0xFF0000;
+            uint32_t baseBank   = gTextBaseForSites & 0xFF0000;
+            if (targetBank == baseBank && target >= gTextBaseForSites) {
+                Imm24Site s;
+                s.patchOff  = patchAddr - gTextBaseForSites;
+                s.offsetRef = target    - gTextBaseForSites;
+                s.byteCnt   = 3;
+                s.bitShift  = 0;
+                gImm24Sites.push_back(s);
+            }
+        }
+        break;
+    case R_W65816_PCREL32:
+        // 4-byte signed PC-relative.  PCREL displacements have the
+        // PC pointing past the slot — the convention used by every
+        // other PCREL reloc in this file (PCREL8 adds 1, PCREL16
+        // adds 2), so PCREL32 adds 4.
+        Signed = static_cast<int64_t>(target) - (static_cast<int64_t>(patchAddr) + 4);
+        // No range check: 32-bit signed displacement covers the
+        // full address space.  In practice this fires for DWARF
+        // intra-section diffs where target and patchAddr live in
+        // the same section, so Signed is small.
+        buf[off]     = static_cast<uint8_t>(Signed & 0xFF);
+        buf[off + 1] = static_cast<uint8_t>((Signed >> 8) & 0xFF);
+        buf[off + 2] = static_cast<uint8_t>((Signed >> 16) & 0xFF);
+        buf[off + 3] = static_cast<uint8_t>((Signed >> 24) & 0xFF);
+        break;
     default: {
         char msg[128];
         std::snprintf(msg, sizeof(msg),
@@ -484,6 +613,13 @@ struct Linker {
     // -1 sentinel = "not set" (caller hasn't asked for a sidecar).
     int32_t  fileType = -1;
     int32_t  auxType  = -1;
+    // When true, writeMap() also dumps STB_LOCAL symbols (function-
+    // internal labels like __udivmod_core, file-static C objects, etc).
+    // Required by the function-attribution profiler so PC samples that
+    // fall inside libgcc helpers / file-static functions get attributed
+    // to a meaningful name instead of '?'.  OFF by default to keep
+    // smoke greps that depend on global-only map output stable.
+    bool     mapLocals = false;
 
     // Per-section identity: (object index, section index within obj).
     using SecID = std::pair<size_t, uint32_t>;
@@ -597,6 +733,12 @@ struct Linker {
     };
     std::vector<ObjOffsets>          objOff;
     std::map<std::string, uint32_t>  globalSyms;
+    // Local symbol map (STB_LOCAL).  Populated alongside globalSyms but
+    // kept separate so resolution never accidentally picks a name-collided
+    // local from another TU.  Emitted by writeMap when --map-locals is set.
+    // Key format: "name@objBasename" so two TUs each with a file-static
+    // helper of the same name don't collide on insertion.
+    std::map<std::string, uint32_t>  localSyms;
 
     void addObject(const std::string &path) {
         auto o = std::make_unique<InputObject>();
@@ -644,6 +786,14 @@ struct Linker {
                 auto wIt = oo.initWithin.find(sym.shndx);
                 base = lastLayout.initBase + oo.initBaseInMerged
                      + (wIt == oo.initWithin.end() ? 0 : wIt->second);
+            } else if (kind == "debug") {
+                // Intra-debug reference (e.g., .debug_info entry that
+                // refers to a string at offset N in .debug_str).  The
+                // sidecar emits each object's debug sections back-to-
+                // back without recompacting offsets, so a section-
+                // relative target IS the right value to patch — base
+                // is 0 and the addend carries the in-section offset.
+                base = 0;
             } else {
                 resolvedName = refSec.name;
                 return false;
@@ -1047,6 +1197,19 @@ struct Linker {
                 } else {
                     continue;
                 }
+                if (sym.bind == STB_LOCAL) {
+                    // Locals get tracked separately under a per-object
+                    // disambiguated key so writeMap() can list them
+                    // with their provenance when --map-locals is on.
+                    // The shared globalSyms path below still includes
+                    // the local under its bare name for backwards-
+                    // compat with smoke tests that grep the map for
+                    // file-static names (e.g. ctor1).
+                    std::string base = obj.path;
+                    size_t slash = base.find_last_of('/');
+                    if (slash != std::string::npos) base = base.substr(slash + 1);
+                    localSyms[sym.name + "@" + base] = addr;
+                }
                 bool thisStrong = (sym.bind != STB_WEAK);
                 auto sit = isStrong.find(sym.name);
                 if (sit == isStrong.end()) {
@@ -1272,14 +1435,23 @@ struct Linker {
                             skipped++;
                             continue;
                         }
-                        if (r.offset + 3 > sec.size) {
-                            // Out-of-range offset; defensively skip.
+                        uint32_t w = relocWidth(r.type);
+                        if (w == 0 || r.offset + w > sec.size) {
+                            // Unknown reloc type, or offset+width
+                            // would walk off the section end.
+                            // Defensively skip.
                             skipped++;
                             continue;
                         }
-                        // patchAddr is only meaningful for PCREL types,
-                        // which DWARF doesn't use.  Pass 0; applyReloc
-                        // ignores it for absolute types.
+                        // patchAddr is only meaningful for PCREL types.
+                        // DWARF .debug_* sections don't get a runtime
+                        // load address, so PCREL within debug is
+                        // structurally weird (the assembler converts
+                        // intra-section diffs to PCREL, but the
+                        // resulting displacement is sidecar-relative,
+                        // not runtime-relative).  Pass 0 — same as
+                        // the prior behaviour.  applyReloc ignores
+                        // patchAddr for absolute DATA32 / IMMNN.
                         applyReloc(data, r.offset, 0, target, r.type,
                                    resolvedName);
                         applied++;
@@ -1351,6 +1523,32 @@ struct Linker {
             std::snprintf(buf, sizeof(buf), "%s = 0x%06x\n",
                           kv.first.c_str(), kv.second);
             f.write(buf, std::strlen(buf));
+        }
+        // Optional STB_LOCAL section.  Gated by --map-locals because the
+        // pc2line.py funcAt() resolver matches "0x... name" lines anywhere
+        // in the file; adding locals unconditionally would change function
+        // attribution for any tool that reads the map without expecting
+        // local names.  When the flag is on, emit a `# local symbols`
+        // banner + the same `0x... name` line format used for globals,
+        // but with the @objfile suffix stripped (so pc2line sees the
+        // bare symbol name).  The profiler is the primary consumer.
+        if (mapLocals && !localSyms.empty()) {
+            std::snprintf(buf, sizeof(buf),
+                          "\n# local symbols (sorted by address)\n");
+            f.write(buf, std::strlen(buf));
+            std::vector<std::pair<uint32_t, std::string>> localsSorted;
+            for (const auto &kv : localSyms)
+                localsSorted.emplace_back(kv.second, kv.first);
+            std::sort(localsSorted.begin(), localsSorted.end());
+            for (const auto &p : localsSorted) {
+                // Strip "@objpath" disambiguation suffix for pc2line.
+                std::string nm = p.second;
+                size_t at = nm.find('@');
+                if (at != std::string::npos) nm = nm.substr(0, at);
+                std::snprintf(buf, sizeof(buf), "0x%06x  %s\n",
+                              p.first, nm.c_str());
+                f.write(buf, std::strlen(buf));
+            }
         }
     }
 
@@ -1451,9 +1649,9 @@ static uint32_t parseInt(const std::string &s) {
 static void usage(const char *argv0) {
     std::fprintf(stderr,
         "usage: %s -o <output> [--text-base ADDR] [--rodata-base ADDR]\n"
-        "           [--bss-base ADDR] [--map FILE] [--debug-out FILE]\n"
-        "           [--reloc-out FILE] [--no-gc-sections]\n"
-        "           [--filetype N] [--aux N]\n"
+        "           [--bss-base ADDR] [--map FILE] [--map-locals]\n"
+        "           [--debug-out FILE] [--reloc-out FILE]\n"
+        "           [--no-gc-sections] [--filetype N] [--aux N]\n"
         "           <input.o> ...\n"
         "\n"
         "  --reloc-out FILE   write IMM24 relocation site list (binary:\n"
@@ -1498,6 +1696,12 @@ int main(int argc, char **argv) {
         } else if (a == "--map") {
             if (++i >= argc) usage(argv[0]);
             mapPath = argv[i++];
+        } else if (a == "--map-locals") {
+            // Augment --map output with STB_LOCAL symbols.  Required for
+            // function-attribution profiling so PC samples that fall into
+            // libgcc helpers / file-static functions resolve to a name.
+            linker.mapLocals = true;
+            i++;
         } else if (a == "--debug-out") {
             if (++i >= argc) usage(argv[0]);
             debugOutPath = argv[i++];

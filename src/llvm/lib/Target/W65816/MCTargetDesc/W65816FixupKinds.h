@@ -34,6 +34,18 @@ enum Fixups {
   // 32-bit pointer constant: `ldx #@bank(symbol)` so &symbol's bank
   // byte tracks the OMF Loader's actual placement at runtime.
   fixup_bank16,
+  // 32-bit absolute fixup (4 little-endian bytes).  Generated for the
+  // generic FK_Data_4 kind when the caller is not PC-relative.  Used
+  // by DWARF .debug_* sections (section-relative absolute addresses)
+  // and by user .long directives.  link816 patches the low 24 bits
+  // of `target` into the first 3 bytes; the high byte is zero (the
+  // 65816 address space is only 24 bits wide).
+  fixup_32,
+  // 32-bit PC-relative fixup (4 little-endian bytes, signed).
+  // Generated for the generic FK_Data_4 kind when the caller is
+  // PC-relative.  DWARF section-relative diffs convert to PC-relative
+  // when the assembler can't resolve them in-section.
+  fixup_32_pcrel,
 
   // Marker
   LastTargetFixupKind,

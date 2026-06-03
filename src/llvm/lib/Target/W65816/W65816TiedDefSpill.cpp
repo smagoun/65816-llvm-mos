@@ -33,6 +33,7 @@
 #include "W65816.h"
 #include "W65816InstrInfo.h"
 #include "W65816Subtarget.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/CodeGen/MachineDominators.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -211,6 +212,14 @@ bool W65816TiedDefSpill::runOnMachineFunction(MachineFunction &MF) {
     // MBBs definitely come after; uses in MI's own MBB after the
     // LDAfi reload come after; uses before MI in its MBB are
     // pre-consumer and stay on SrcReg.
+    //
+    // DBG_VALUE preservation: after MI, SrcReg's original value is
+    // gone (tied-def overwrote it).  Debug operands referring to SrcReg
+    // AFTER MI must be redirected to NewReg so the variable continues
+    // to be observable post-spill-reload.  Debug operands BEFORE MI
+    // see SrcReg's pre-consumer value and stay put.  Without this, the
+    // variable's location vanishes for the rest of the function after
+    // any tied-def consumer.
     SmallVector<MachineOperand *, 4> ToRewrite;
     for (auto &U : MRI.use_nodbg_operands(SrcReg)) {
       if (U.getParent() == MI) continue;
@@ -241,6 +250,38 @@ bool W65816TiedDefSpill::runOnMachineFunction(MachineFunction &MF) {
     for (auto *MO : ToRewrite) {
       MO->setReg(NewReg);
       MO->setIsKill(false);
+    }
+
+    // Mirror the rewrite for debug operands that live after MI.  Walk
+    // every DBG_VALUE using SrcReg; if the DBG_VALUE is in a strictly-
+    // dominated MBB or after MI in MI's own MBB, point it at NewReg.
+    // Snapshot first since setReg invalidates the use-list iterator.
+    // Dedup because DBG_VALUE_LIST may show up multiple times in the
+    // use-list (one entry per debug operand referring to SrcReg).
+    SmallPtrSet<MachineInstr *, 4> DbgUserSet;
+    SmallVector<MachineInstr *, 4> DbgUsers;
+    for (MachineInstr &U : MRI.use_instructions(SrcReg)) {
+      if (U.isDebugValue() && DbgUserSet.insert(&U).second)
+        DbgUsers.push_back(&U);
+    }
+    for (MachineInstr *DbgMI : DbgUsers) {
+      MachineBasicBlock *DbgMBB = DbgMI->getParent();
+      bool After = false;
+      if (DbgMBB != MBB) {
+        if (MDT.dominates(MBB, DbgMBB))
+          After = true;
+      } else {
+        for (auto It = MachineBasicBlock::iterator(MI), E = MBB->end();
+             It != E; ++It) {
+          if (&*It == DbgMI) { After = true; break; }
+        }
+      }
+      if (!After) continue;
+      for (MachineOperand &Op : DbgMI->debug_operands()) {
+        if (Op.isReg() && Op.getReg() == SrcReg) {
+          Op.setReg(NewReg);
+        }
+      }
     }
 
     Changed = true;

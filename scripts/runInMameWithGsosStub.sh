@@ -25,13 +25,22 @@ shift
 CHECK_FRAME=${MAME_CHECK_FRAME:-300}
 SECS=${MAME_SECS:-6}
 
-# 23-byte stub bytes (see runtime/src/iigsGsosStub.s for source).
-# Hand-assembled to avoid relying on llvm-mc tracking M-flag state.
-# `lda 7,s` (a3 07) reads the parm-block offset from its position in
-# the new wrapper layout: PEA 0 + PHA leaves bytes at (S+1..S+4) as
-# (off_lo, off_hi, bank, pad).  After JSL (3 bytes) + stub PHP (1) +
-# stub PHA (2), offset sits at (S+7, S+8).
-STUB_HEX="0848 a307 85e4 a000 00e2 20a9 4291 e4c2 2068 28a9 0000 6b"
+# 57-byte stub bytes (see runtime/src/iigsGsosStub.s for source).
+# The new iigsGsos.s wrappers use INLINE form (callNum + pBlock LONG
+# follow the JSL as 6 inline bytes), and the dispatcher bumps the
+# return PC by +6 to skip them.  This stub mirrors that contract:
+#   1.  PHP / PHA / PHY (5 bytes pushed total)
+#   2.  Read return PC (16-bit) from S+6, PBR from S+8 into $E4..$E6
+#   3.  Long-indirect-Y read pBlock LONG from inline data:
+#         offset = [$E4+2], bank+pad = [$E4+4]  (callNum is at +0..+1)
+#   4.  *(pBlock) = $42 via [$E8],y long-indirect
+#   5.  Bump return PC by +6 so caller's RTL skips inline operands
+#   6.  Restore Y/A/P; return A=0 (success)
+# Regenerate on stub changes via:
+#   llvm-mc -arch=w65816 -filetype=obj runtime/src/iigsGsosStub.s -o /tmp/s.o
+#   llvm-objcopy --dump-section=.text=/tmp/s.bin /tmp/s.o
+#   xxd -p /tmp/s.bin | head -1   (then trim trailing __gsosIsRealImpl word)
+STUB_HEX="08c2 3048 5aa3 0685 e4e2 20a3 0885 e6c2 20a0 0300 b7e4 85e8 a005 00b7 e485 eaa0 0000 e220 a942 97e8 c220 a306 1869 0600 8306 7a68 28a9 0000 6b"
 
 LUA_CHECKS=""
 EXPECT_LIST=()

@@ -133,6 +133,43 @@ int rand(void) {
 }
 
 
+// crt0 hook: seed rand() from the IIgs RTC via ReadTimeHex (Misc
+// Tool $0D03).  Called from crt0Gsos.s / crt0Gno.s after .init_array
+// has run.  The Tool Locator is already up at that point (the GS/OS
+// Loader brings it up before transferring control to __start; GNO's
+// kernel does likewise), so JSL $E10000 X=$0D03 is safe.
+//
+// Without this hook randSeed stays at 1 and every run produces an
+// identical PRNG sequence -- a silent correctness bug for callers
+// like mkstemp that rely on rand() for uniqueness across invocations.
+//
+// Mixing strategy: fold the 8 TimeRec bytes into the seed via a
+// simple u16 rotate-XOR, then place into the high half of randSeed
+// (the LCG output is `(seed >> 16) & 0x7FFF`, so the first rand()
+// directly reflects the seed bits we just installed).  u16 arithmetic
+// keeps the helper small -- ~150 B vs ~860 B for the u32 form.
+extern void iigsReadTimeHex(unsigned char *buf8);
+
+void __srandInitFromTime(void) {
+    unsigned char b[8];
+    iigsReadTimeHex(b);
+    unsigned short s = 0;
+    for (int i = 0; i < 8; i++) {
+        s = (unsigned short)((s << 3) | (s >> 13));
+        s = (unsigned short)(s ^ (unsigned short)b[i]);
+    }
+    // Force non-zero (LCG with seed 0 still cycles, but at least one
+    // bit set keeps the early outputs out of the trivial-prefix range).
+    if (!s) {
+        s = 1;
+    }
+    // Place the time-derived bits in the high half so the first
+    // rand() output -- ((seed * K + C) >> 16) & 0x7FFF -- carries
+    // them.  Low half stays 0; the LCG mixes it into the next call.
+    randSeed = ((unsigned long)s) << 16;
+}
+
+
 // ----- additional string.h ----------------------------------------------
 
 static int inSet(char c, const char *set) {

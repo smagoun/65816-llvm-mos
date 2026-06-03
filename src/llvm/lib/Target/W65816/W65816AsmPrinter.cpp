@@ -890,6 +890,70 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     EmitToStreamer(*OutStreamer, Pha);
     return;
   }
+  case W65816::BRINDpseudo: {
+    // BRIND (computed-goto / indirect-branch terminator).  The target's
+    // 16-bit offset was pre-stored to $00B8 (the shared __indirTarget
+    // slot, see libgcc.s) by LowerBRIND's chained store.  Emit a single
+    // `jmp ($00B8)` (opcode 0x6C, JMP_AbsInd) — bank-0 vector fetch is
+    // unconditional on the 65816, so this dispatches correctly even
+    // when the program's segment is placed in a non-zero bank by the
+    // GS/OS Loader.
+    MCInst Jmp;
+    Jmp.setOpcode(W65816::JMP_AbsInd);
+    Jmp.addOperand(MCOperand::createImm(0x00B8));
+    EmitToStreamer(*OutStreamer, Jmp);
+    return;
+  }
+  case W65816::BRK_pseudo: {
+    // ISD::TRAP / __builtin_trap() / -fsanitize-trap=undefined.
+    // Three-part expansion:
+    //   1. Materialise the 0xBE sentinel into A (matches the existing
+    //      crt0 $BE-stash convention: high byte = bank pad, low byte =
+    //      trap marker).  We're in M=16 (default ABI) so the LDA is a
+    //      2-byte word write but only the low byte at $70 is the meaningful
+    //      sentinel — $71 lands in DP scratch and is harmless.  Sanitizers
+    //      that want byte-precise marking can SEP/REP-wrap if it ever
+    //      matters; today the $70-marker probe convention reads a single
+    //      byte so this is fine.
+    //   2. BRK #$00.  Some emulators (raw 65816 cores, e.g. snes9x debug)
+    //      vector cleanly through $00FFE6 and a host-side handler can
+    //      observe the trap.  Headless MAME's apple2gs mis-vectors BRK to
+    //      $0000 and wild-jumps — see crt0.s halt comment — so we cannot
+    //      rely on BRK alone to actually stop execution.
+    //   3. BRA .self — tight loop.  This is the actual halt for headless
+    //      MAME and the general bare-metal case.  Mirrors crt0.s's
+    //      `.Lhalt: bra .Lhalt` convention.  Under -debug, MAME's debugger
+    //      will see the spin and can step out; under no-debug it idles
+    //      forever (IRQs masked by crt0).
+    MCSymbol *HaltSym = OutContext.createTempSymbol("trap_halt");
+    {
+      MCInst Lda;
+      Lda.setOpcode(W65816::LDA_Imm16);
+      Lda.addOperand(MCOperand::createImm(0x00BE));
+      EmitToStreamer(*OutStreamer, Lda);
+    }
+    {
+      MCInst Sta;
+      Sta.setOpcode(W65816::STA_DP);
+      Sta.addOperand(MCOperand::createImm(0x70));
+      EmitToStreamer(*OutStreamer, Sta);
+    }
+    {
+      MCInst Brk;
+      Brk.setOpcode(W65816::BRK);
+      Brk.addOperand(MCOperand::createImm(0));
+      EmitToStreamer(*OutStreamer, Brk);
+    }
+    OutStreamer->emitLabel(HaltSym);
+    {
+      MCInst Bra;
+      Bra.setOpcode(W65816::BRA);
+      Bra.addOperand(MCOperand::createExpr(
+          MCSymbolRefExpr::create(HaltSym, OutContext)));
+      EmitToStreamer(*OutStreamer, Bra);
+    }
+    return;
+  }
   case W65816::ALLOCAfi: {
     // VLA / dynamic_stackalloc: A holds size on entry; on exit A holds
     // pointer to the allocated region.

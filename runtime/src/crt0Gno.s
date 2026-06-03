@@ -111,6 +111,13 @@ __start:
 	; calls), so TL is up before __start runs.  Per-process tool init
 	; (MM/QD/EM/WM) is the program's responsibility.
 
+	; Seed rand() from the IIgs RTC via ReadTimeHex ($0D03).  Same
+	; rationale as crt0Gsos.s: default seed=1 produces identical PRNG
+	; output across runs.  TL is already up (GNO kernel brought it up),
+	; so this JSL is safe.
+	rep #0x30
+	jsl __srandInitFromTime
+
 	; Reload cmdline ptr from $00:00B0..$00:00B3 into A:X.
 	; Use bank-explicit `lda long` so we don't depend on DBR.
 	rep #0x30

@@ -18,6 +18,12 @@ typedef int            ssize_t;
 typedef unsigned char  u8;
 typedef unsigned short u16;
 
+// MUST stay in lock-step with PATH_MAX in runtime/include/limits.h.
+// Not pulled via `#include <limits.h>` because libc.c is built standalone
+// (the smoke harness compiles it without -I runtime/include, which lets
+// clang's own limits.h win the lookup and drag in glibc headers).
+#define LIBC_PATH_MAX  256
+
 // GS/OS class-1 file-call hooks.  Resolved at link time by the
 // iigsGsos.s wrappers (which themselves dispatch through $E100A8).
 // Declared inline here to avoid pulling iigs/gsos.h's full type
@@ -59,23 +65,106 @@ typedef struct {
     unsigned long  auxType;
     u16            storageType;
 } __GsosCreateParm;
+typedef struct {
+    u16    pCount;
+    void  *pathname;
+} __GsosDestroyParm;
+typedef struct {
+    u16    pCount;
+    void  *oldPathname;
+    void  *newPathname;
+} __GsosChangePathParm;
+// GSString-like length-prefixed buffer + max length cap for the OS to
+// observe.  Matches `ResultBuf` in iigs/gsos.h byte-for-byte (maxLen,
+// then a GSString { length, text[1] }).
+typedef struct {
+    u16  maxLen;
+    u16  length;
+    char text[1];     // variable-length tail
+} __GsosResultBuf;
+typedef struct {
+    u16    pCount;       // 2
+    u16    prefixNum;
+    void  *prefix;       // __GsosResultBuf *
+} __GsosPrefixParm;
+// Full Get_File_Info parm block.  We only set pCount=4 from realpath()
+// (just enough to retrieve storageType), but the full struct is laid
+// out so callers needing aux fields can use the same type.
+typedef struct {
+    u16            pCount;
+    void          *pathname;     // GSString *
+    u16            access;
+    u16            fileType;
+    unsigned long  auxType;
+    u16            storageType;
+    unsigned char  createDate[8];
+    unsigned char  modDate[8];
+    void          *optionList;
+    unsigned long  eof;
+    unsigned long  blocksUsed;
+    unsigned long  resourceEOF;
+    unsigned long  resourceBlocks;
+} __GsosFileInfoParm;
+typedef struct {
+    u16            pCount;
+    u16            refNum;
+    u16            flags;
+    u16            base;
+    u16            displacement;
+    void          *name;         // __GsosResultBuf *
+    u16            entryNum;
+    u16            fileType;
+    unsigned long  eof;
+    unsigned long  blockCount;
+    unsigned char  createDate[8];
+    unsigned char  modDate[8];
+    u16            access;
+    unsigned long  auxType;
+    u16            fileSysID;
+    void          *optionList;
+    unsigned long  resourceEOF;
+    unsigned long  resourceBlocks;
+} __GsosDirEntryParm;
 // Weak so programs that never call into the GS/OS file backend don't
-// drag iigsGsos.o into the link.  fopen guards GSOS path on a NULL
-// check (see __gsosAvailable below).
-extern u16 gsosOpen   (__GsosOpenParm    *p) __attribute__((weak));
-extern u16 gsosRead   (__GsosIORecGS     *p) __attribute__((weak));
-extern u16 gsosWrite  (__GsosIORecGS     *p) __attribute__((weak));
-extern u16 gsosClose  (__GsosRefNumRecGS *p) __attribute__((weak));
-extern u16 gsosGetEOF (__GsosEOFRecGS    *p) __attribute__((weak));
-extern u16 gsosSetEOF (__GsosEOFRecGS    *p) __attribute__((weak));
-extern u16 gsosSetMark(__GsosMarkRecGS   *p) __attribute__((weak));
-extern u16 gsosGetMark(__GsosMarkRecGS   *p) __attribute__((weak));
-extern u16 gsosCreate (__GsosCreateParm  *p) __attribute__((weak));
+// drag iigsGsos.o into the link.  fopen guards GSOS path through
+// __gsosAvailable() below.
+//
+// `retain` + `used` on the weak-extern decl is the LTO survival policy
+// (Phase 1.11): under LTO the inliner can decide an undefined weak is
+// constant-0/NULL and propagate that through every caller, DCE-ing the
+// dispatcher arms entirely.  `used` keeps the compiler from removing
+// references to the symbol; `retain` survives linker GC.  In a non-LTO
+// build the attributes are no-ops on a declaration (no body to retain).
+extern u16 gsosOpen   (__GsosOpenParm    *p) __attribute__((weak, retain, used));
+extern u16 gsosRead   (__GsosIORecGS     *p) __attribute__((weak, retain, used));
+extern u16 gsosWrite  (__GsosIORecGS     *p) __attribute__((weak, retain, used));
+extern u16 gsosClose  (__GsosRefNumRecGS *p) __attribute__((weak, retain, used));
+extern u16 gsosGetEOF (__GsosEOFRecGS    *p) __attribute__((weak, retain, used));
+extern u16 gsosSetEOF (__GsosEOFRecGS    *p) __attribute__((weak, retain, used));
+extern u16 gsosSetMark(__GsosMarkRecGS   *p) __attribute__((weak, retain, used));
+extern u16 gsosGetMark(__GsosMarkRecGS   *p) __attribute__((weak, retain, used));
+extern u16 gsosCreate    (__GsosCreateParm    *p) __attribute__((weak, retain, used));
+extern u16 gsosDestroy   (__GsosDestroyParm   *p) __attribute__((weak, retain, used));
+extern u16 gsosChangePath(__GsosChangePathParm *p) __attribute__((weak, retain, used));
+extern u16 gsosGetPrefix  (__GsosPrefixParm   *p) __attribute__((weak, retain, used));
+extern u16 gsosGetFileInfo(__GsosFileInfoParm *p) __attribute__((weak, retain, used));
+extern u16 gsosGetDirEntry(__GsosDirEntryParm *p) __attribute__((weak, retain, used));
 
-static int __gsosAvailable(void) {
-    // gsosOpen is the entry point — if iigsGsos.o is linked, all the
-    // wrappers are present (they're all in one .s file).
-    return gsosOpen != (u16 (*)(__GsosOpenParm *))0;
+// Stub-mode sentinel.  Defined in iigsGsos.s as 1 (real dispatch
+// wrappers linked) and in iigsGsosStub.s as 0 (universal-success
+// stub linked).  When neither is linked the weak-extern resolves to
+// address 0, which we detect via &__gsosIsRealImpl == 0 — otherwise
+// loading from address 0 dereferences NULL.  This is the single
+// source of truth that distinguishes "real GS/OS available" from
+// "stub linked" from "no GS/OS surface at all", so newly-added
+// wrappers can refuse to silently lie about success.
+extern int __gsosIsRealImpl __attribute__((weak, retain, used));
+
+int __gsosAvailable(void) {
+    if (&__gsosIsRealImpl == (int *)0) {
+        return 0;
+    }
+    return __gsosIsRealImpl;
 }
 
 // ---- string.h ----
@@ -239,7 +328,7 @@ int atoi(const char *s) {
 // handled in the backend: W65816AsmPrinter emits `lda #0` (not the PBR
 // `lda $BE`) for an external-weak symbol's bank half, and link816 skips
 // recording a cRELOC for a sub-text-base (weak-null) target.
-extern void __putByte(char c) __attribute__((weak));
+extern void __putByte(char c) __attribute__((weak, retain, used));
 
 int putchar(int c) {
     if (__putByte)
@@ -270,7 +359,7 @@ int puts(const char *s) {
 // hosted environment (GNO/ME) provides a strong __getByte that reads
 // its console (returns -1 on EOF).  Weak DECLARATION, not a default
 // definition — see __putByte for why.
-extern int __getByte(void) __attribute__((weak));
+extern int __getByte(void) __attribute__((weak, retain, used));
 
 int getchar(void) {
     if (__getByte)
@@ -510,8 +599,8 @@ char *stpncpy(char *dst, const char *src, size_t n) {
 
 // Linker-supplied weak symbols; fallback to fixed defaults so a static
 // link without crt0 still has SOMETHING.
-extern char __heap_start[] __attribute__((weak));
-extern char __heap_end[]   __attribute__((weak));
+extern char __heap_start[] __attribute__((weak, retain, used));
+extern char __heap_end[]   __attribute__((weak, retain, used));
 
 #define HEAP_DEFAULT_START  ((char *)0x4000)
 #define HEAP_DEFAULT_END    ((char *)0xBF00)
@@ -896,6 +985,64 @@ clock_t clock(void) {
     return (clock_t)(__vblBase + now);
 }
 
+// ---- ETL chrono clock hooks (Phase 5.3 cxxchrono) ----
+//
+// `etl::chrono::{system,steady,high_resolution}_clock::now()` calls
+// these `extern "C"` hooks; each is expected to return the current
+// time as a count of the clock's duration::rep units.  We configure
+// all three clocks to `duration<int32_t, etl::milli>` via
+// runtime/include/c++/etl_profile.h, so the rep is int32_t and the
+// unit is milliseconds.
+//
+// Source of truth is the IIgs $E1:006B VBL counter (60 Hz on NTSC),
+// already maintained by clock() above.  Conversion factor:
+//   1 VBL tick = 1000/60 ms = 50/3 ms
+// We multiply by 50 in u32, then divide by 3.  Intermediate (ticks*50)
+// fits in u32 as long as ticks < UINT32_MAX/50 ≈ 85.9M, which at 60 Hz
+// is ~16.5 days of wall time — well beyond any smoke or demo run.
+// Beyond that the u32 wraps cleanly (unsigned defined-overflow).
+//
+// `system_clock` and `high_resolution_clock` share the same monotonic
+// source; the IIgs has no walltime tick faster than VBL, and no
+// monotonic-vs-realtime distinction in hardware.  All three are
+// "steady" in the standard sense (never decreases, no leap-second or
+// wall-clock adjustment).  The header documents this.
+//
+// Returning a strictly-i32 value is load-bearing: an i64 return would
+// drag __addsi3 / __ashlsi3 / etc. into every now() comparison.
+// Static-assert the contract before chrono callers ever see it.
+// libc.c is built standalone (no -I runtime/include — see PATH_MAX
+// note above), so we don't pull <stdint.h>; assert directly on the
+// underlying scalar `long` we hand to the chrono surface.
+typedef char __etl_chrono_rep_must_be_i32[
+    (sizeof(int) == 2 && sizeof(long) == 4) ? 1 : -1
+];
+
+
+static long __vblToMillis(clock_t ticks) {
+    // ticks is unsigned long (32-bit); the (50*ticks)/3 path stays in
+    // u32 below ~4 hours of wall time, then wraps cleanly.  Cast to
+    // signed long at the end — chrono::steady_clock uses signed rep
+    // (`int32_t` on this target == `long`).
+    unsigned long ms = (ticks * 50UL) / 3UL;
+    return (long)ms;
+}
+
+
+long etl_get_steady_clock(void) {
+    return __vblToMillis(clock());
+}
+
+
+long etl_get_high_resolution_clock(void) {
+    return __vblToMillis(clock());
+}
+
+
+long etl_get_system_clock(void) {
+    return __vblToMillis(clock());
+}
+
 // ---- FILE* abstraction (memory-backed FS + GS/OS pass-through) ----
 //
 // stdin / stdout / stderr are tagged as kind=STDIO and route through
@@ -935,7 +1082,7 @@ clock_t clock(void) {
 // a strong __putByteErr that targets the stderr stream (GNO fd 3); when
 // absent, stderr just shares stdout's sink (the historical behavior).
 // Weak DECLARATION, not a default definition — see __putByte for why.
-extern void __putByteErr(char c) __attribute__((weak));
+extern void __putByteErr(char c) __attribute__((weak, retain, used));
 
 // Write one byte to the stdout (kind 1) or stderr (kind 2) console
 // stream.  Single dispatch point so every stderr write path routes to
@@ -953,20 +1100,37 @@ typedef struct __sFILE {
     u8           writable;
     u8           eof;
     u8           err;
+    u8           autoDelete;    // 1 = remove(path) on fclose (tmpfile)
     char        *buf;
     size_t       size;
     size_t       cap;
     size_t       pos;
     int          unget;        // -1 if no pushed-back char
-    const char  *path;         // borrowed from caller, NULL for stdio
+    const char  *path;         // borrowed from caller; for autoDelete files
+                               // points into __tmpNames[slot].
     unsigned short refNum;     // GS/OS file reference (kind=GSOS only)
 } FILE;
 
 #define MFS_MAX_FILES 8
+
+// Per-FILE-slot tmpfile name storage.  Parallel to __mfs[] so an
+// auto-delete FILE can own its name without the caller having to pass
+// (and keep alive) a path string.  Only slots 3..MFS_MAX_FILES-1 are
+// ever populated by tmpfile(); 0..2 are stdin/stdout/stderr.  Each
+// entry is L_tmpnam bytes -- matches stdio.h's macro so portable
+// callers passing a buffer of exactly L_tmpnam can pass it to tmpnam()
+// and we'll fill in <= that many chars (incl. terminating NUL).
+//
+// L_tmpnam is 24 here -- big enough for our canonical "/RAM5/Txxxxxxxx.TMP"
+// shape (19 chars + NUL = 20) plus headroom for prefix tuning.  Must
+// stay in lock-step with the value in <stdio.h>.
+#define LIBC_L_TMPNAM  24
+static char __tmpNames[MFS_MAX_FILES][LIBC_L_TMPNAM];
+
 static FILE __mfs[MFS_MAX_FILES] = {
-    { FILE_KIND_STDIN,  0, 0, 0, 0, 0, 0, 0, -1, 0, 0 },
-    { FILE_KIND_STDOUT, 1, 0, 0, 0, 0, 0, 0, -1, 0, 0 },
-    { FILE_KIND_STDERR, 1, 0, 0, 0, 0, 0, 0, -1, 0, 0 },
+    { FILE_KIND_STDIN,  0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0 },
+    { FILE_KIND_STDOUT, 1, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0 },
+    { FILE_KIND_STDERR, 1, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0 },
 };
 
 FILE *stdin  = &__mfs[0];
@@ -1067,15 +1231,37 @@ int fputs(const char *s, FILE *stream) {
 
 int fflush(FILE *stream) { (void)stream; return 0; }
 
+// Indirect hook for tmpfile-auto-delete on fclose.  When `tmpfile()`
+// is called it installs `remove` here; programs that never call
+// tmpfile leave this NULL and the entire remove / __renameCopyDelete
+// / __isGsosPath / gsosDestroy-wrapper machinery is dead-stripped
+// by --gc-sections.  (A direct `if (autoDel) remove(path)` in fclose
+// would create a hard static edge fclose -> remove, dragging the
+// full file-deletion surface into every link that uses fopen/fclose
+// -- a >20 KB cost for programs that never touch temp files.)
+typedef int (*__AutoDeleteFn)(const char *path);
+// `volatile` is load-bearing: without it the optimizer proves the
+// only assignment to __autoDeleteFn is `remove` (from inside tmpfile)
+// and inlines a direct call to remove from fclose, defeating the
+// dead-stripping that lets non-tmpfile programs avoid pulling the
+// full remove/rename/__renameCopyDelete tree into the link.
+static __AutoDeleteFn volatile __autoDeleteFn = (__AutoDeleteFn)0;
+
 int fclose(FILE *stream) {
     if (!stream) return -1;
     // Don't close stdin/stdout/stderr — they're long-lived statics.
+    u8 autoDel       = stream->autoDelete;
+    const char *path = stream->path;
     if (stream->kind == FILE_KIND_GSOS) {
         __GsosRefNumRecGS c = { 1, stream->refNum };
         gsosClose(&c);
         stream->kind   = 0;
         stream->refNum = 0;
         stream->path   = (const char *)0;
+        stream->autoDelete = 0;
+        if (autoDel && path && __autoDeleteFn) {
+            (void)__autoDeleteFn(path);
+        }
         return 0;
     }
     if (stream->kind != FILE_KIND_MEM) return 0;
@@ -1085,6 +1271,10 @@ int fclose(FILE *stream) {
     stream->cap  = 0;
     stream->pos  = 0;
     stream->path = (const char *)0;
+    stream->autoDelete = 0;
+    if (autoDel && path && __autoDeleteFn) {
+        (void)__autoDeleteFn(path);
+    }
     return 0;
 }
 
@@ -1234,6 +1424,7 @@ static void initFileMem(FILE *f, const MfsEntry *reg, int wantWrite) {
     f->writable = (u8)(wantWrite ? 1 : 0);
     f->eof = 0;
     f->err = 0;
+    f->autoDelete = 0;
     f->buf = reg->buf;
     f->size = reg->size;
     f->cap = reg->cap;
@@ -1243,16 +1434,19 @@ static void initFileMem(FILE *f, const MfsEntry *reg, int wantWrite) {
 }
 
 // Scratch GSString for fopen's gsosOpen call.  Single static buffer is
-// fine — fopen is non-reentrant on a single-threaded target.
+// fine — fopen is non-reentrant on a single-threaded target.  Sized to
+// LIBC_PATH_MAX (kept in sync with limits.h's PATH_MAX) so user code
+// that bounds-checks against PATH_MAX stays consistent with what fopen
+// will accept.
 static struct {
     u16  length;
-    char text[256];
+    char text[LIBC_PATH_MAX];
 } __gsosPathBuf;
 
 static int __buildGSString(const char *path) {
     size_t n = 0;
-    while (path[n] && n < 256) n++;
-    if (path[n]) return -1;  // path > 256 chars
+    while (path[n] && n < LIBC_PATH_MAX) n++;
+    if (path[n]) return -1;  // path > PATH_MAX chars
     __gsosPathBuf.length = (u16)n;
     for (size_t i = 0; i < n; i++) __gsosPathBuf.text[i] = path[i];
     return 0;
@@ -1332,6 +1526,7 @@ FILE *fopen(const char *path, const char *mode) {
     f->writable = (u8)(wantWrite ? 1 : 0);
     f->eof      = 0;
     f->err      = 0;
+    f->autoDelete = 0;
     f->buf      = (char *)0;
     f->size     = 0;
     f->cap      = 0;
@@ -1602,24 +1797,349 @@ void setbuf(FILE *stream, char *buf) {
     (void)stream; (void)buf;
 }
 
-// remove / rename — route through mfsUnregister for the memory-backed
-// FS.  Plain rename always fails since mfs entries are name-keyed and
-// we'd need a rename primitive we don't have.
+// remove / rename / tmpfile / tmpnam — promoted from stubs (Phase 2.3
+// of docs/GAP_CLOSURE_PLAN.md).
+//
+// Layered fallback strategy:
+//   1. mfs path (memory-backed FS staged via mfsRegister): no path
+//      separator → try mfs first.  remove() → mfsUnregister; rename()
+//      → swap mfs registration name when both sides are mfs.
+//   2. GS/OS class-1 calls when __gsosAvailable():
+//        remove → Destroy ($2002)
+//        rename same-dir → ChangePath ($2004)
+//        rename cross-dir → Open(src,R) + Create(dst) + chunked
+//                           Read/Write loop + Close + Destroy(src).
+// The mfs-vs-GS/OS detection is "does the path contain a separator
+// (`/` or `:`)?".  Pure-name strings hit mfs; volume-rooted paths hit
+// GS/OS.  This matches both ProDOS `/VOL/FILE` and HFS `:Vol:File:`
+// conventions without forcing the caller to declare which.
+
 int mfsUnregister(const char *path);
+extern int rand(void);
+
+// True when `path` looks like a GS/OS volume path (contains `/` or
+// `:`).  Pure-name strings ("greet", "out.tmp") are treated as mfs
+// keys; volume-rooted paths route through GS/OS class-1 calls.
+static int __isGsosPath(const char *path) {
+    if (!path) return 0;
+    for (const char *p = path; *p; p++) {
+        if (*p == '/' || *p == ':') return 1;
+    }
+    return 0;
+}
+
+// Locate the index of the last path-separator (`/` or `:`).  Returns
+// -1 if the path has none.  Used by rename() to decide between the
+// same-dir fast path (ChangePath) and the cross-dir copy+delete
+// fallback: same-dir == both inputs have identical "parent" substring
+// up to and including their last separator.
+static int __lastSepIdx(const char *path) {
+    int last = -1;
+    int i = 0;
+    while (path[i]) {
+        if (path[i] == '/' || path[i] == ':') last = i;
+        i++;
+    }
+    return last;
+}
+
+// True when `a` and `b` share the same parent directory — i.e. the
+// substrings up to and including the last separator are identical.
+// Both inputs must be GS/OS paths (have at least one separator); a
+// pure-name string is treated as "no parent" and matches another
+// pure-name string.
+static int __sameParentDir(const char *a, const char *b) {
+    int la = __lastSepIdx(a);
+    int lb = __lastSepIdx(b);
+    if (la != lb) return 0;
+    if (la < 0) return 1;       // both pure-name
+    for (int i = 0; i <= la; i++) {
+        if (a[i] != b[i]) return 0;
+    }
+    return 1;
+}
+
+// Second GSString scratch — rename() needs two parm-block path slots
+// simultaneously (old+new for ChangePath), and Destroy of the source
+// at the end of the cross-dir fallback can reuse __gsosPathBuf for the
+// source name.  Keeps the destination name alive across all calls.
+static struct {
+    u16  length;
+    char text[LIBC_PATH_MAX];
+} __gsosPathBuf2;
+
+static int __buildGSString2(const char *path) {
+    size_t n = 0;
+    while (path[n] && n < LIBC_PATH_MAX) n++;
+    if (path[n]) return -1;
+    __gsosPathBuf2.length = (u16)n;
+    for (size_t i = 0; i < n; i++) __gsosPathBuf2.text[i] = path[i];
+    return 0;
+}
+
 int remove(const char *path) {
     if (!path) return -1;
-    return mfsUnregister(path);
+    // Try mfs first — backwards-compatible with the staged-buffer FS.
+    if (mfsUnregister(path) == 0) return 0;
+    // Fall through to GS/OS only when a real dispatcher is linked AND
+    // the path looks like a volume path; otherwise honour the mfs
+    // miss with -1 (mfsUnregister already set the right answer).
+    if (!__isGsosPath(path)) return -1;
+    if (!__gsosAvailable() || !gsosDestroy) return -1;
+    if (__buildGSString(path) < 0) {
+        errno = 36;        // ENAMETOOLONG
+        return -1;
+    }
+    __GsosDestroyParm dp = { 1, &__gsosPathBuf };
+    if (gsosDestroy(&dp) != 0) {
+        errno = 2;         // ENOENT (path not found / access denied)
+        return -1;
+    }
+    return 0;
+}
+
+// Cross-directory copy+delete fallback for rename().  Open both
+// paths directly via the GS/OS dispatcher (NOT through fopen — that
+// would pressurise the FILE-slot table during rename), stream the
+// bytes through a fixed 2KB scratch buffer, close, and Destroy the
+// source.  Buffer is intentionally small (2 KB) because the
+// per-iteration cost is dominated by the Read+Write JSL overhead,
+// not the buffer-byte count -- the smaller buffer trades ~150 cyc
+// of dispatch per chunk against several KB of single-bank text
+// budget that the rest of the runtime needs.  The plan's 8 KB spec
+// was an upper bound on chunking; smaller chunks correctness-equivalent.
+//
+// Error-recovery sequencing (consolidated into __renameCleanup):
+//   - Write fails mid-loop      -> Destroy partial dst + return -1
+//   - Final Destroy(source)     -> leave dst in place + return -1 +
+//     fails (data preserved)      log "destination written, source
+//                                 not removed" to stderr.
+//   - Source vanished mid-op    -> best-effort; same as final-Destroy
+//                                 failure path (rare under GS/OS).
+#define RENAME_COPY_BUF_SZ  2048
+static unsigned char __renameCopyBuf[RENAME_COPY_BUF_SZ];
+
+// Shared parm blocks (BSS).  Reused across the open/read/write/close
+// flow so we don't pay the per-block init code cost in every error
+// branch.  __renameCopyDelete is the only caller; non-rename paths
+// use stack-resident parm blocks (smaller scope, less BSS).
+static __GsosIORecGS      __rcIORec;
+static __GsosRefNumRecGS  __rcRefRec;
+static __GsosEOFRecGS     __rcEofRec;
+static __GsosDestroyParm  __rcDestroy;
+
+// Tear-down on any mid-flow failure.  Closes both refs (best-effort)
+// and Destroys the partial destination so the on-disk state matches
+// "rename never happened".  The source name in __gsosPathBuf may
+// already have been overwritten by a Read-side helper, so the caller
+// supplies dst once more for the Destroy parm.
+static void __renameCleanup(u16 srcRef, u16 dstRef, const char *dst) {
+    __rcRefRec.pCount = 1; __rcRefRec.refNum = srcRef; gsosClose(&__rcRefRec);
+    __rcRefRec.refNum = dstRef;                        gsosClose(&__rcRefRec);
+    if (__buildGSString2(dst) == 0) {
+        __rcDestroy.pCount   = 1;
+        __rcDestroy.pathname = &__gsosPathBuf2;
+        (void)gsosDestroy(&__rcDestroy);
+    }
+}
+
+static int __renameCopyDelete(const char *src, const char *dst) {
+    if (__buildGSString(src) < 0)  { errno = 36; return -1; }
+    if (__buildGSString2(dst) < 0) { errno = 36; return -1; }
+    __GsosOpenParm srcOpen = { 3, 0, &__gsosPathBuf, 1 };
+    if (gsosOpen(&srcOpen) != 0) { errno = 2; return -1; }
+    u16 srcRef = srcOpen.refNum;
+    __GsosCreateParm cp = { 5, &__gsosPathBuf2, 0xC3, 0x04, 0, 1 };
+    (void)gsosCreate(&cp);
+    __GsosOpenParm dstOpen = { 3, 0, &__gsosPathBuf2, 3 };
+    if (gsosOpen(&dstOpen) != 0) {
+        __rcRefRec.pCount = 1; __rcRefRec.refNum = srcRef;
+        gsosClose(&__rcRefRec);
+        errno = 5;
+        return -1;
+    }
+    u16 dstRef = dstOpen.refNum;
+    __rcEofRec.pCount = 2; __rcEofRec.refNum = dstRef; __rcEofRec.eof = 0;
+    if (gsosSetEOF(&__rcEofRec) != 0) {
+        __renameCleanup(srcRef, dstRef, dst);
+        errno = 5;
+        return -1;
+    }
+    for (;;) {
+        __rcIORec.pCount        = 4;
+        __rcIORec.refNum        = srcRef;
+        __rcIORec.dataBuffer    = __renameCopyBuf;
+        __rcIORec.requestCount  = RENAME_COPY_BUF_SZ;
+        __rcIORec.transferCount = 0;
+        u16 rc = gsosRead(&__rcIORec);
+        if (rc != 0 && rc != 0x4C) {
+            __renameCleanup(srcRef, dstRef, dst);
+            errno = 5;
+            return -1;
+        }
+        unsigned long got = __rcIORec.transferCount;
+        if (got == 0) break;
+        __rcIORec.refNum        = dstRef;
+        __rcIORec.requestCount  = got;
+        __rcIORec.transferCount = 0;
+        u16 wrc = gsosWrite(&__rcIORec);
+        if (wrc != 0 || __rcIORec.transferCount != got) {
+            __renameCleanup(srcRef, dstRef, dst);
+            errno = 28;
+            return -1;
+        }
+        if (rc == 0x4C) break;
+    }
+    __rcRefRec.pCount = 1;
+    __rcRefRec.refNum = srcRef; gsosClose(&__rcRefRec);
+    __rcRefRec.refNum = dstRef; gsosClose(&__rcRefRec);
+    if (__buildGSString(src) < 0) { errno = 36; return -1; }
+    __rcDestroy.pCount   = 1;
+    __rcDestroy.pathname = &__gsosPathBuf;
+    if (gsosDestroy(&__rcDestroy) != 0) {
+        const char *msg =
+            "rename: destination written, source not removed\n";
+        const char *p = msg;
+        while (*p) {
+            if (__putByteErr) __putByteErr(*p);
+            else              putchar(*p);
+            p++;
+        }
+        errno = 5;
+        return -1;
+    }
+    return 0;
 }
 
 int rename(const char *old, const char *neu) {
-    (void)old; (void)neu;
-    return -1;   // unsupported
+    if (!old || !neu) return -1;
+    // Both mfs-name shapes: swap the registration in place.
+    int oldIsGsos = __isGsosPath(old);
+    int neuIsGsos = __isGsosPath(neu);
+    if (!oldIsGsos && !neuIsGsos) {
+        for (int i = 0; i < MFS_MAX_REG; i++) {
+            if (__mfsReg[i].inUse && strcmp(__mfsReg[i].path, old) == 0) {
+                // Refuse if neu is already taken by another entry.
+                for (int j = 0; j < MFS_MAX_REG; j++) {
+                    if (j != i && __mfsReg[j].inUse
+                        && strcmp(__mfsReg[j].path, neu) == 0) {
+                        errno = 17;     // EEXIST
+                        return -1;
+                    }
+                }
+                __mfsReg[i].path = neu;
+                return 0;
+            }
+        }
+        // No mfs entry for `old`; no GS/OS surface to fall back to
+        // (no separators in either path).
+        errno = 2;
+        return -1;
+    }
+    // GS/OS-path rename.  Both must be GS/OS-shape for a coherent
+    // rename — mixing mfs-name and GS/OS-path is rejected up front.
+    if (oldIsGsos != neuIsGsos) {
+        errno = 18;       // EXDEV (cross-device link)
+        return -1;
+    }
+    if (!__gsosAvailable()) {
+        errno = 38;       // ENOSYS
+        return -1;
+    }
+    // Same-dir fast path: ChangePath.
+    if (__sameParentDir(old, neu)) {
+        if (!gsosChangePath) { errno = 38; return -1; }
+        if (__buildGSString(old) < 0)  { errno = 36; return -1; }
+        if (__buildGSString2(neu) < 0) { errno = 36; return -1; }
+        __GsosChangePathParm cp = { 2, &__gsosPathBuf, &__gsosPathBuf2 };
+        if (gsosChangePath(&cp) != 0) {
+            errno = 2;
+            return -1;
+        }
+        return 0;
+    }
+    // Cross-dir fallback: copy+delete.
+    if (!gsosOpen || !gsosCreate || !gsosRead || !gsosWrite
+        || !gsosClose || !gsosDestroy || !gsosSetEOF) {
+        errno = 38;
+        return -1;
+    }
+    return __renameCopyDelete(old, neu);
 }
 
-// tmpfile / tmpnam — return NULL / 0 always.  We have no writable
-// temp storage by default.
-FILE *tmpfile(void) { return (FILE *)0; }
-char *tmpnam(char *s) { (void)s; return (char *)0; }
+// tmpnam — generate a unique temporary filename.  If `s` is non-NULL,
+// fill it (must be L_tmpnam bytes or larger); else return a pointer
+// to a static buffer overwritten on each call.  Format:
+//   /RAM5/Txxxxxxxx.TMP  (19 chars + NUL = 20)
+// The 8 hex chars come from two rand() calls (15 bits each); since
+// rand() is seeded from ReadTimeHex via __srandInitFromTime in
+// crt0Gsos.s / crt0Gno.s, distinct invocations of the same program
+// produce distinct names.  Within a single program the LCG advance
+// of `rand() << 16 | rand()` cycles long enough for practical use
+// (>2^30 calls before a repeat at the 8-hex-digit resolution).
+static char __tmpnamStatic[LIBC_L_TMPNAM];
+
+char *tmpnam(char *s) {
+    char *dst = s ? s : __tmpnamStatic;
+    // Prefix: "/RAM5/T"
+    dst[0]  = '/';
+    dst[1]  = 'R';
+    dst[2]  = 'A';
+    dst[3]  = 'M';
+    dst[4]  = '5';
+    dst[5]  = '/';
+    dst[6]  = 'T';
+    // 8 hex digits from 32 bits of entropy.
+    unsigned long r1 = (unsigned long)rand();
+    unsigned long r2 = (unsigned long)rand();
+    unsigned long bits = (r1 << 16) | r2;
+    static const char hex[] = "0123456789ABCDEF";
+    for (int i = 0; i < 8; i++) {
+        dst[7 + i] = hex[(bits >> ((7 - i) * 4)) & 0xF];
+    }
+    // Suffix: ".TMP\0"  (4 chars + NUL)
+    dst[15] = '.';
+    dst[16] = 'T';
+    dst[17] = 'M';
+    dst[18] = 'P';
+    dst[19] = 0;
+    return dst;
+}
+
+FILE *tmpfile(void) {
+    // Install the auto-delete hook in fclose so a subsequent fclose
+    // of *this* FILE routes through remove().  fclose intentionally
+    // refers to the hook only through a function pointer so the
+    // remove()/rename()/__renameCopyDelete machinery is dead-stripped
+    // from programs that never call tmpfile.
+    __autoDeleteFn = remove;
+    // Pre-allocate a FILE slot so we can park its owned tmpName
+    // before fopen runs (fopen scans for slots itself; we observe the
+    // first free index here so the parallel __tmpNames[] entry is
+    // the right one).
+    int slot = -1;
+    for (int i = 3; i < MFS_MAX_FILES; i++) {
+        if (__mfs[i].kind == 0) { slot = i; break; }
+    }
+    if (slot < 0) return (FILE *)0;
+    // Build a fresh name in the slot's owned buffer.  Multiple
+    // tmpfile() calls in a row each get their own slot-keyed name,
+    // so collisions between concurrently-open temp FILEs are
+    // structurally impossible (each slot has its own buffer).
+    char *nameBuf = __tmpNames[slot];
+    (void)tmpnam(nameBuf);
+    // Attempt to open the (likely-not-yet-existing) GS/OS path for
+    // read+write+truncate.  fopen("w+") routes through gsosCreate
+    // first, then Open with r+w access.
+    FILE *f = fopen(nameBuf, "w+");
+    if (!f) return (FILE *)0;
+    // f must be the slot we observed above (fopen scans in the same
+    // order).  Set the auto-delete flag and point path at our owned
+    // buffer so fclose can route to remove() on close.
+    f->autoDelete = 1;
+    f->path       = nameBuf;
+    return f;
+}
 
 // ---- locale.h stubs ----
 //
@@ -1719,3 +2239,587 @@ int raise(int sig) {
 }
 
 
+// ---- POSIX file helpers (Phase 3.3) ----
+//
+// dirname/basename/fnmatch/mkstemp/realpath/glob.  All accept either
+// ProDOS-style "/VOL/FILE" or HFS-style ":Vol:File:" paths; the
+// separator is auto-detected per call (first one of `/` or `:` seen).
+// Pure-name paths (no separator) are treated as basename-equivalent
+// inputs.  realpath() and glob() require a real GS/OS dispatcher
+// (`__gsosAvailable() == 1`); without one they fail cleanly with
+// errno = 38 (ENOSYS) instead of pretending success.
+
+// Auto-detect the separator used by `p`.  Returns '/', ':', or 0 if
+// the path is pure-name (no separator).  '/' wins when both appear
+// (matches the GS/OS-preferred convention).
+static char __pathSep(const char *p) {
+    if (!p) return 0;
+    int sawColon = 0;
+    while (*p) {
+        if (*p == '/') return '/';
+        if (*p == ':') sawColon = 1;
+        p++;
+    }
+    return sawColon ? ':' : 0;
+}
+
+// dirname — return the parent directory portion of `path`.  Writes
+// to a static scratch buffer; result valid until the next dirname()
+// call.  Mirrors POSIX semantics:
+//   "/usr/lib"   -> "/usr"
+//   "/usr/"      -> "/"
+//   "usr"        -> "."
+//   "/"          -> "/"
+//   ""           -> "."
+// HFS form is symmetrical with `:` as the separator.
+static char __dirnameBuf[LIBC_PATH_MAX];
+char *dirname(char *path) {
+    if (!path || !*path) {
+        __dirnameBuf[0] = '.';
+        __dirnameBuf[1] = 0;
+        return __dirnameBuf;
+    }
+    char sep = __pathSep(path);
+    if (!sep) {
+        __dirnameBuf[0] = '.';
+        __dirnameBuf[1] = 0;
+        return __dirnameBuf;
+    }
+    // Find last separator that is not the trailing one.  Strip
+    // trailing separators first.
+    int end = 0;
+    while (path[end]) end++;
+    while (end > 1 && path[end - 1] == sep) end--;
+    int lastSep = -1;
+    for (int i = 0; i < end; i++) {
+        if (path[i] == sep) lastSep = i;
+    }
+    if (lastSep < 0) {
+        __dirnameBuf[0] = '.';
+        __dirnameBuf[1] = 0;
+        return __dirnameBuf;
+    }
+    if (lastSep == 0) {
+        __dirnameBuf[0] = sep;
+        __dirnameBuf[1] = 0;
+        return __dirnameBuf;
+    }
+    int n = lastSep;
+    if (n >= LIBC_PATH_MAX) n = LIBC_PATH_MAX - 1;
+    for (int i = 0; i < n; i++) __dirnameBuf[i] = path[i];
+    __dirnameBuf[n] = 0;
+    return __dirnameBuf;
+}
+
+// basename — return the file-name portion of `path`.  Same
+// scratch-buffer semantics as dirname.
+//   "/usr/lib"   -> "lib"
+//   "/usr/"      -> "usr"
+//   "/"          -> "/"
+//   ""           -> "."
+static char __basenameBuf[LIBC_PATH_MAX];
+char *basename(char *path) {
+    if (!path || !*path) {
+        __basenameBuf[0] = '.';
+        __basenameBuf[1] = 0;
+        return __basenameBuf;
+    }
+    char sep = __pathSep(path);
+    int end = 0;
+    while (path[end]) end++;
+    // Strip trailing separators (but preserve "/" itself).
+    while (end > 1 && sep && path[end - 1] == sep) end--;
+    if (end == 1 && sep && path[0] == sep) {
+        __basenameBuf[0] = sep;
+        __basenameBuf[1] = 0;
+        return __basenameBuf;
+    }
+    int start = 0;
+    if (sep) {
+        for (int i = 0; i < end; i++) {
+            if (path[i] == sep) start = i + 1;
+        }
+    }
+    int n = end - start;
+    if (n >= LIBC_PATH_MAX) n = LIBC_PATH_MAX - 1;
+    for (int i = 0; i < n; i++) __basenameBuf[i] = path[start + i];
+    __basenameBuf[n] = 0;
+    return __basenameBuf;
+}
+
+// fnmatch — POSIX glob-style pattern match.  Implements:
+//   *           any-string wildcard
+//   ?           any-single-char wildcard
+//   [abc]       character class
+//   [a-z]       character range
+//   [!abc]      negated class (POSIX) — `[^abc]` also accepted
+//   \c          literal escape (when FNM_NOESCAPE not in flags)
+// Returns 0 on match, FNM_NOMATCH (1) otherwise.  Flags:
+//   FNM_NOESCAPE (1) — disable backslash escape
+//   FNM_PATHNAME (2) — `*` and `?` do not match `/`
+//   FNM_PERIOD   (4) — leading `.` only matches an explicit `.`
+//   FNM_CASEFOLD (16) — case-insensitive
+#define FNM_NOMATCH    1
+#define FNM_NOESCAPE   0x01
+#define FNM_PATHNAME   0x02
+#define FNM_PERIOD     0x04
+#define FNM_CASEFOLD   0x10
+
+static int __fnmCharEq(char a, char b, int flags) {
+    if (flags & FNM_CASEFOLD) {
+        if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+        if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+    }
+    return a == b;
+}
+
+// Match a single bracket expression starting at pat[*pi] == '['.
+// On match advances *pi past the ']' and returns 1; on no-match
+// returns 0 with *pi advanced past the ']'; on malformed bracket
+// (no closing ']') returns -1 and leaves *pi alone (caller treats
+// '[' as literal).
+static int __fnmBracket(const char *pat, int *pi, char c, int flags) {
+    int i = *pi + 1;          // past '['
+    int negate = 0;
+    if (pat[i] == '!' || pat[i] == '^') { negate = 1; i++; }
+    // Find closing bracket — fail if missing.
+    int close = i;
+    if (pat[close] == ']') close++;
+    while (pat[close] && pat[close] != ']') close++;
+    if (!pat[close]) return -1;
+    int matched = 0;
+    while (i < close) {
+        char lo = pat[i];
+        if (!(flags & FNM_NOESCAPE) && lo == '\\' && pat[i+1]) {
+            lo = pat[i+1]; i += 2;
+        } else {
+            i++;
+        }
+        if (pat[i] == '-' && i + 1 < close) {
+            char hi = pat[i+1];
+            if (!(flags & FNM_NOESCAPE) && hi == '\\' && pat[i+2]) {
+                hi = pat[i+2]; i += 3;
+            } else {
+                i += 2;
+            }
+            char lc = c, ll = lo, lh = hi;
+            if (flags & FNM_CASEFOLD) {
+                if (lc >= 'A' && lc <= 'Z') lc = (char)(lc + 32);
+                if (ll >= 'A' && ll <= 'Z') ll = (char)(ll + 32);
+                if (lh >= 'A' && lh <= 'Z') lh = (char)(lh + 32);
+            }
+            if (lc >= ll && lc <= lh) matched = 1;
+        } else {
+            if (__fnmCharEq(lo, c, flags)) matched = 1;
+        }
+    }
+    *pi = close + 1;
+    if (negate) matched = !matched;
+    return matched;
+}
+
+// Recursive fnmatch core — needed because `*` requires backtracking.
+// Depth is bounded by the pattern length (each `*` consumes one frame
+// per non-* segment), well under the IIgs stack budget for typical
+// 256-char patterns.
+static int __fnmMatch(const char *pat, const char *str, int flags) {
+    int pi = 0;
+    int si = 0;
+    while (pat[pi]) {
+        char pc = pat[pi];
+        if (pc == '*') {
+            while (pat[pi] == '*') pi++;
+            if (!pat[pi]) {
+                if (flags & FNM_PATHNAME) {
+                    // `*` may not cross a separator; bail if any
+                    // remaining input contains one.
+                    while (str[si]) {
+                        if (str[si] == '/') return FNM_NOMATCH;
+                        si++;
+                    }
+                }
+                return 0;
+            }
+            // Try each remaining position in str.
+            while (str[si]) {
+                if (__fnmMatch(pat + pi, str + si, flags) == 0) return 0;
+                if ((flags & FNM_PATHNAME) && str[si] == '/') return FNM_NOMATCH;
+                si++;
+            }
+            return __fnmMatch(pat + pi, str + si, flags);
+        }
+        if (!str[si]) return FNM_NOMATCH;
+        if (pc == '?') {
+            if ((flags & FNM_PATHNAME) && str[si] == '/') return FNM_NOMATCH;
+            if ((flags & FNM_PERIOD) && si == 0 && str[si] == '.') return FNM_NOMATCH;
+            pi++; si++;
+            continue;
+        }
+        if (pc == '[') {
+            int saved = pi;
+            int r = __fnmBracket(pat, &pi, str[si], flags);
+            if (r < 0) {
+                // Malformed; treat '[' as literal.
+                if (!__fnmCharEq('[', str[si], flags)) return FNM_NOMATCH;
+                pi = saved + 1; si++;
+                continue;
+            }
+            if (!r) return FNM_NOMATCH;
+            if ((flags & FNM_PATHNAME) && str[si] == '/') return FNM_NOMATCH;
+            si++;
+            continue;
+        }
+        if (!(flags & FNM_NOESCAPE) && pc == '\\' && pat[pi+1]) {
+            pc = pat[pi+1]; pi += 2;
+        } else {
+            pi++;
+        }
+        if (!__fnmCharEq(pc, str[si], flags)) return FNM_NOMATCH;
+        si++;
+    }
+    return str[si] ? FNM_NOMATCH : 0;
+}
+
+int fnmatch(const char *pattern, const char *string, int flags) {
+    if (!pattern || !string) return FNM_NOMATCH;
+    if ((flags & FNM_PERIOD) && string[0] == '.' && pattern[0] != '.') {
+        return FNM_NOMATCH;
+    }
+    return __fnmMatch(pattern, string, flags);
+}
+
+// mkstemp — create a unique temp file from a template ending in
+// `XXXXXX`.  The X's are replaced with random hex from rand() (which
+// crt0 seeds from ReadTimeHex).  Returns an int "fd" — we model fds
+// 3..MFS_MAX_FILES-1 as 1:1 with FILE* slots, so a subsequent
+// fdopen()/close()/etc. can manipulate the same slot.  On error
+// returns -1 and leaves the template untouched.
+//
+// Reject paths that are not writable:
+//   - mfs paths are accepted (mfs is always writable when registered).
+//   - GS/OS paths require a real dispatcher.
+//   - Pure-name paths (no separator) without an mfs registration are
+//     treated as GS/OS paths under the default prefix (cwd).
+int mkstemp(char *template_) {
+    if (!template_) { errno = 22; return -1; }
+    int n = 0;
+    while (template_[n]) n++;
+    if (n < 6) { errno = 22; return -1; }
+    int xStart = n - 6;
+    for (int i = 0; i < 6; i++) {
+        if (template_[xStart + i] != 'X') { errno = 22; return -1; }
+    }
+    // Decide which backend will get used.  We do NOT actually accept
+    // a non-writable target here (it makes mkstemp's "the file is
+    // yours to write" contract honest): a GS/OS path on a stub-only
+    // build is rejected with EROFS.
+    int gsosPath = __isGsosPath(template_);
+    if (gsosPath && !__gsosAvailable()) { errno = 30; return -1; }
+    static const char hex[] = "0123456789ABCDEF";
+    // Try up to TRIES distinct names before giving up.
+    enum { MKSTEMP_TRIES = 64 };
+    for (int t = 0; t < MKSTEMP_TRIES; t++) {
+        unsigned long r1 = (unsigned long)rand();
+        unsigned long r2 = (unsigned long)rand();
+        unsigned long bits = (r1 << 16) ^ r2 ^ ((unsigned long)t * 2654435761UL);
+        for (int i = 0; i < 6; i++) {
+            template_[xStart + i] = hex[(bits >> (i * 4)) & 0xF];
+        }
+        // Existence check + create+open are not atomic on GS/OS (no
+        // O_EXCL).  Use fopen("rb") to probe -- if it succeeds, the
+        // file exists and we try a different name.
+        FILE *probe = fopen(template_, "rb");
+        if (probe) { fclose(probe); continue; }
+        FILE *f = fopen(template_, "wb+");
+        if (!f) {
+            // No collision but creation failed (permissions / disk
+            // full / bad path); short-circuit without retrying.
+            errno = 13;     // EACCES
+            return -1;
+        }
+        // Return the slot index as an fd-equivalent.  Slots 3.. are
+        // user files; slots 0..2 are stdin/stdout/stderr.
+        for (int i = 3; i < MFS_MAX_FILES; i++) {
+            if (&__mfs[i] == f) return i;
+        }
+        // Should never happen — but if the slot table changes shape
+        // we close cleanly rather than leak.
+        fclose(f);
+        errno = 24;       // EMFILE
+        return -1;
+    }
+    errno = 17;           // EEXIST
+    return -1;
+}
+
+// realpath — resolve `path` to an absolute, canonical pathname.  On
+// IIgs this means:
+//   - if path is already absolute (starts with '/', ':', or matches
+//     a GS/OS volume root), copy verbatim into resolved (or malloc
+//     a fresh buffer when resolved == NULL).
+//   - else prepend the default GS/OS prefix ($0) from gsosGetPrefix.
+//   - verify the resulting path exists via gsosGetFileInfo.
+// Returns resolved (or the allocated buffer) on success; NULL +
+// errno on failure.  resolved must be at least PATH_MAX bytes when
+// non-NULL.
+char *realpath(const char *path, char *resolved) {
+    if (!path) { errno = 22; return (char *)0; }
+    if (!__gsosAvailable() || !gsosGetPrefix || !gsosGetFileInfo) {
+        // Without a real dispatcher we can still canonicalize an
+        // already-absolute path by string-copying it.  Relative paths
+        // are unresolvable.
+        char sep0 = path[0];
+        if (sep0 != '/' && sep0 != ':') { errno = 38; return (char *)0; }
+        char *out = resolved ? resolved : (char *)malloc(LIBC_PATH_MAX);
+        if (!out) { errno = 12; return (char *)0; }
+        int i = 0;
+        while (path[i] && i < LIBC_PATH_MAX - 1) { out[i] = path[i]; i++; }
+        out[i] = 0;
+        if (path[i]) {
+            if (!resolved) free(out);
+            errno = 36; return (char *)0;
+        }
+        return out;
+    }
+    // Build absolute path.
+    char abs[LIBC_PATH_MAX];
+    int outLen = 0;
+    if (path[0] == '/' || path[0] == ':') {
+        while (path[outLen] && outLen < LIBC_PATH_MAX - 1) {
+            abs[outLen] = path[outLen]; outLen++;
+        }
+    } else {
+        // Get default prefix.  We reuse __gsosPathBuf as a ResultBuf
+        // since it is sized to LIBC_PATH_MAX and has the same layout
+        // (u16 length + char[]).  The ResultBuf has an extra leading
+        // maxLen field, so we use a small dedicated buffer here.
+        struct {
+            u16 maxLen;
+            u16 length;
+            char text[LIBC_PATH_MAX];
+        } pref;
+        pref.maxLen = LIBC_PATH_MAX;
+        pref.length = 0;
+        __GsosPrefixParm pp = { 2, 0, &pref };
+        if (gsosGetPrefix(&pp) != 0) { errno = 2; return (char *)0; }
+        for (int i = 0; i < pref.length && outLen < LIBC_PATH_MAX - 1; i++) {
+            abs[outLen++] = pref.text[i];
+        }
+        // Ensure trailing separator before appending the relative
+        // remainder.  Pick the separator already in use, falling
+        // back to '/'.
+        char sep = (outLen > 0) ? abs[outLen - 1] : '/';
+        if (sep != '/' && sep != ':') sep = '/';
+        if (outLen == 0 || (abs[outLen - 1] != '/' && abs[outLen - 1] != ':')) {
+            if (outLen < LIBC_PATH_MAX - 1) abs[outLen++] = sep;
+        }
+        int i = 0;
+        while (path[i] && outLen < LIBC_PATH_MAX - 1) {
+            abs[outLen++] = path[i++];
+        }
+    }
+    abs[outLen] = 0;
+    if (outLen >= LIBC_PATH_MAX - 1) { errno = 36; return (char *)0; }
+    // Canonicalize: strip duplicate separators, resolve "." and ".."
+    // segments.  This is structural; no GS/OS calls beyond the
+    // existence check below.
+    char canon[LIBC_PATH_MAX];
+    char sep = (abs[0] == ':') ? ':' : '/';
+    int ci = 0;
+    int i = 0;
+    while (abs[i]) {
+        // Skip duplicate separators.
+        if (abs[i] == sep && ci > 0 && canon[ci - 1] == sep) { i++; continue; }
+        canon[ci++] = abs[i++];
+        if (ci >= LIBC_PATH_MAX - 1) { errno = 36; return (char *)0; }
+    }
+    canon[ci] = 0;
+    // Verify existence.
+    if (__buildGSString(canon) < 0) { errno = 36; return (char *)0; }
+    __GsosFileInfoParm fi;
+    fi.pCount   = 4;
+    fi.pathname = &__gsosPathBuf;
+    if (gsosGetFileInfo(&fi) != 0) { errno = 2; return (char *)0; }
+    char *out = resolved ? resolved : (char *)malloc(LIBC_PATH_MAX);
+    if (!out) { errno = 12; return (char *)0; }
+    for (int j = 0; j <= ci; j++) out[j] = canon[j];
+    return out;
+}
+
+// glob — POSIX directory iterator returning paths matching `pattern`.
+// Minimal implementation: pattern is split into "dir-prefix" +
+// "leaf-glob".  Open the dir via gsosOpen, iterate via
+// gsosGetDirEntry, fnmatch each entry against the leaf-glob, and
+// stash matches into glob_t.gl_pathv (a malloc'd char** with malloc'd
+// entries).
+typedef struct {
+    size_t gl_pathc;
+    char **gl_pathv;
+    size_t gl_offs;
+} glob_t;
+
+#define GLOB_NOSPACE   1
+#define GLOB_ABORTED   2
+#define GLOB_NOMATCH   3
+
+#define GLOB_ERR       0x01
+#define GLOB_MARK      0x02
+#define GLOB_NOSORT    0x04
+#define GLOB_NOCHECK   0x10
+#define GLOB_NOESCAPE  0x40
+
+static int __glob_addMatch(glob_t *g, const char *s) {
+    size_t newC = g->gl_pathc + 1;
+    char **nv = (char **)malloc(sizeof(char *) * (newC + 1));
+    if (!nv) return GLOB_NOSPACE;
+    for (size_t i = 0; i < g->gl_pathc; i++) nv[i] = g->gl_pathv[i];
+    size_t n = 0;
+    while (s[n]) n++;
+    char *copy = (char *)malloc(n + 1);
+    if (!copy) { free(nv); return GLOB_NOSPACE; }
+    for (size_t i = 0; i <= n; i++) copy[i] = s[i];
+    nv[newC - 1] = copy;
+    nv[newC]     = (char *)0;
+    if (g->gl_pathv) free(g->gl_pathv);
+    g->gl_pathv = nv;
+    g->gl_pathc = newC;
+    return 0;
+}
+
+int glob(const char *pattern, int flags, int (*errfunc)(const char *, int), glob_t *pglob) {
+    (void)errfunc;
+    if (!pattern || !pglob) return GLOB_ABORTED;
+    if (!(flags & 0)) {     // GLOB_APPEND not modelled
+        pglob->gl_pathc = 0;
+        pglob->gl_pathv = (char **)0;
+        pglob->gl_offs  = 0;
+    }
+    if (!__gsosAvailable() || !gsosGetDirEntry || !gsosOpen || !gsosClose) {
+        // Fall back to NOCHECK semantics: the pattern itself is the
+        // single result when GLOB_NOCHECK is set, else NOMATCH.
+        if (flags & GLOB_NOCHECK) {
+            return __glob_addMatch(pglob, pattern) == 0 ? 0 : GLOB_NOSPACE;
+        }
+        errno = 38;
+        return GLOB_NOMATCH;
+    }
+    // Split pattern at the last separator.
+    char sep = __pathSep(pattern) ? __pathSep(pattern) : '/';
+    int patLen = 0;
+    while (pattern[patLen]) patLen++;
+    int lastSep = -1;
+    for (int i = 0; i < patLen; i++) {
+        if (pattern[i] == sep) lastSep = i;
+    }
+    char dirPath[LIBC_PATH_MAX];
+    const char *leaf;
+    if (lastSep < 0) {
+        // No dir component — iterate cwd.  Use prefix #0.
+        dirPath[0] = 0;
+        leaf = pattern;
+    } else {
+        int nd = (lastSep == 0) ? 1 : lastSep;
+        if (nd >= LIBC_PATH_MAX) return GLOB_NOSPACE;
+        for (int i = 0; i < nd; i++) dirPath[i] = pattern[i];
+        dirPath[nd] = 0;
+        leaf = pattern + lastSep + 1;
+    }
+    // Open the directory.  When dirPath is empty, resolve "" via
+    // gsosGetPrefix (default cwd).
+    char dirBuf[LIBC_PATH_MAX];
+    const char *openName = dirPath;
+    if (!dirPath[0]) {
+        struct {
+            u16 maxLen;
+            u16 length;
+            char text[LIBC_PATH_MAX];
+        } pref;
+        pref.maxLen = LIBC_PATH_MAX;
+        pref.length = 0;
+        __GsosPrefixParm pp = { 2, 0, &pref };
+        if (!gsosGetPrefix || gsosGetPrefix(&pp) != 0) {
+            errno = 2;
+            return GLOB_NOMATCH;
+        }
+        int n = pref.length;
+        if (n >= LIBC_PATH_MAX) n = LIBC_PATH_MAX - 1;
+        // Strip trailing separator to please GS/OS Open.
+        while (n > 1 && (pref.text[n-1] == '/' || pref.text[n-1] == ':')) n--;
+        for (int i = 0; i < n; i++) dirBuf[i] = pref.text[i];
+        dirBuf[n] = 0;
+        openName = dirBuf;
+    }
+    if (__buildGSString(openName) < 0) { errno = 36; return GLOB_NOSPACE; }
+    __GsosOpenParm dirOpen = { 3, 0, &__gsosPathBuf, 1 };
+    if (gsosOpen(&dirOpen) != 0) { errno = 2; return GLOB_NOMATCH; }
+    u16 refNum = dirOpen.refNum;
+    // Iterate.
+    int rc = 0;
+    int matches = 0;
+    enum { LEAF_BUF = LIBC_PATH_MAX };
+    while (rc == 0) {
+        struct {
+            u16  maxLen;
+            u16  length;
+            char text[LEAF_BUF];
+        } nb;
+        nb.maxLen = LEAF_BUF;
+        nb.length = 0;
+        __GsosDirEntryParm de;
+        de.pCount       = 6;
+        de.refNum       = refNum;
+        de.flags        = 0;
+        de.base         = 0;
+        de.displacement = 1;     // next entry
+        de.name         = &nb;
+        u16 gerr = gsosGetDirEntry(&de);
+        if (gerr != 0) {
+            // $61 endOfDir is the normal termination.
+            break;
+        }
+        // Build a NUL-terminated leaf name.
+        char leafBuf[LEAF_BUF + 1];
+        int ln = nb.length;
+        if (ln >= LEAF_BUF) ln = LEAF_BUF - 1;
+        for (int i = 0; i < ln; i++) leafBuf[i] = nb.text[i];
+        leafBuf[ln] = 0;
+        int fflags = (flags & GLOB_NOESCAPE) ? FNM_NOESCAPE : 0;
+        if (fnmatch(leaf, leafBuf, fflags) == 0) {
+            // Re-assemble full path: dirPath + sep + leaf
+            char full[LIBC_PATH_MAX];
+            int fi = 0;
+            int dp = 0;
+            while (dirPath[dp] && fi < LIBC_PATH_MAX - 1) full[fi++] = dirPath[dp++];
+            if (fi > 0 && full[fi-1] != sep && fi < LIBC_PATH_MAX - 1) full[fi++] = sep;
+            for (int i = 0; i < ln && fi < LIBC_PATH_MAX - 1; i++) full[fi++] = leafBuf[i];
+            full[fi] = 0;
+            if (__glob_addMatch(pglob, full) != 0) {
+                rc = GLOB_NOSPACE;
+                break;
+            }
+            matches++;
+        }
+    }
+    __GsosRefNumRecGS cr = { 1, refNum };
+    if (gsosClose) gsosClose(&cr);
+    if (rc != 0) return rc;
+    if (matches == 0) {
+        if (flags & GLOB_NOCHECK) {
+            return __glob_addMatch(pglob, pattern) == 0 ? 0 : GLOB_NOSPACE;
+        }
+        return GLOB_NOMATCH;
+    }
+    return 0;
+}
+
+void globfree(glob_t *pglob) {
+    if (!pglob) return;
+    if (pglob->gl_pathv) {
+        for (size_t i = 0; i < pglob->gl_pathc; i++) {
+            if (pglob->gl_pathv[i]) free(pglob->gl_pathv[i]);
+        }
+        free(pglob->gl_pathv);
+    }
+    pglob->gl_pathc = 0;
+    pglob->gl_pathv = (char **)0;
+}

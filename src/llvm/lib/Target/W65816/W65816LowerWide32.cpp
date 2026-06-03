@@ -36,6 +36,7 @@
 #include "W65816InstrInfo.h"
 #include "W65816Subtarget.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
@@ -43,7 +44,9 @@
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
+#include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/raw_ostream.h"
 
 using namespace llvm;
 
@@ -154,7 +157,12 @@ bool W65816LowerWide32::runOnMachineFunction(MachineFunction &MF) {
       if (DefMI && DefMI->isCopy()) {
         Register Src = DefMI->getOperand(1).getReg();
         if (Src.isVirtual() && wideMap.count(Src)) {
-          wideMap[W] = wideMap[Src];
+          // Copy the source mapping into a local before writing wideMap[W]:
+          // DenseMap may rehash when inserting W, invalidating any reference
+          // returned by operator[](Src).  Naive `wideMap[W] = wideMap[Src]`
+          // dangles after rehash and writes zeros into the new entry.
+          auto SrcPair = wideMap[Src];
+          wideMap[W] = SrcPair;
           toErase.push_back(DefMI);
           changed = true;
           continue;
@@ -332,6 +340,13 @@ bool W65816LowerWide32::runOnMachineFunction(MachineFunction &MF) {
 
   // Erase use-side instructions (EXTRACT_SUBREG, LDAptr32-family) first
   // so the Wide32 vreg becomes dead.
+  //
+  // DBG_VALUE preservation: MRI.replaceRegWith above already redirected
+  // any debug operands to the new half-vreg (replaceRegWith walks
+  // reg_operands which includes debug ops).  No further work needed for
+  // the EXTRACT_SUBREG / partial-COPY paths since the user-visible value
+  // is preserved in the half vreg.  For LDAptr32 rewrites we don't move
+  // a user-named value so DBG_VALUE attribution is unaffected.
   for (auto *MI : useToErase)
     MI->eraseFromParent();
 
@@ -363,6 +378,32 @@ bool W65816LowerWide32::runOnMachineFunction(MachineFunction &MF) {
       }
       Register Dst = MI->getOperand(0).getReg();
       if (!Dst.isVirtual() || MRI.use_nodbg_empty(Dst)) {
+        // DBG_VALUE preservation: use_nodbg_empty ignores debug uses, so
+        // erasing here can strand DBG_VALUEs referring to Dst.  The
+        // wide32 vreg has no surviving half mapping that's directly
+        // usable (a wide32-typed variable is implemented as two i16
+        // halves but DBG_VALUE expects a single location), so mark
+        // dependent DBG_VALUEs as undef rather than emit a wrong
+        // location.  A future pass could split the variable across
+        // DW_OP_piece(lo)+DW_OP_piece(hi); not in scope here.
+        if (Dst.isVirtual()) {
+          // Dedup: DBG_VALUE_LIST may appear multiple times in the
+          // use-list when several of its operands reference Dst.
+          SmallPtrSet<MachineInstr *, 4> DbgUserSet;
+          SmallVector<MachineInstr *, 4> DbgUsers;
+          for (MachineInstr &U : MRI.use_instructions(Dst)) {
+            if (U.isDebugValue() && DbgUserSet.insert(&U).second)
+              DbgUsers.push_back(&U);
+          }
+          for (MachineInstr *DbgMI : DbgUsers) {
+            for (MachineOperand &Op : DbgMI->debug_operands()) {
+              if (Op.isReg() && Op.getReg() == Dst) {
+                Op.setReg(0);
+                Op.setSubReg(0);
+              }
+            }
+          }
+        }
         MI->eraseFromParent();
         MI = nullptr;
         eraseAny = true;
