@@ -23,6 +23,44 @@ namespace llvm {
 
 class W65816Subtarget;
 
+// Shared codegen helpers used across multiple W65816 passes.  Defined in
+// W65816InstrInfo.cpp so all passes link against a single source-of-truth.
+namespace W65816Helpers {
+
+// Map a conditional Bxx opcode (BEQ/BNE/BCS/BCC/BMI/BPL/BVS/BVC) to its
+// inverse condition.  Returns 0 if not a recognised conditional branch.
+unsigned invertCondOpcode(unsigned Opc);
+
+// Map a *_StackRel MC opcode (LDA/STA/ADC/SBC/CMP/AND/ORA/EOR) to its
+// DP-immediate counterpart (LDA_DP, STA_DP, ...).  Returns 0 if the
+// opcode isn't one of the eight stack-rel MC ops.
+unsigned getDpOpcodeForStackRel(unsigned Opc);
+
+// True when Opc is one of the eight stack-rel MC ops above.  Defined in
+// terms of getDpOpcodeForStackRel so the two helpers can't drift apart.
+inline bool isStackRelOpcode(unsigned Opc) {
+  return getDpOpcodeForStackRel(Opc) != 0;
+}
+
+// Map a physical IMG register (IMG0..IMG15) to its DP address.  IMG0..7
+// live at $D0..$DE (caller-save); IMG8..15 live at $C0..$CE (callee-save
+// per W65816ImgCalleeSave).  Returns -1 if Reg isn't an IMG.
+int imgDPAddr(unsigned Reg);
+
+// Allowlist of tied-def Acc16 consumer pseudos: instructions that take
+// an Acc16 source operand which is tied to the same-named Acc16 def.
+// Shared between W65816TiedDefSpill (stack-route bridge) and
+// W65816ABridgeViaX (X/Y-route bridge); both passes target the same
+// consumers so they must observe the same set.
+bool isTiedAcc16Consumer(unsigned Opc);
+
+// True when MI is a tied-def Acc16 consumer AND at least one of its
+// operands is tied to a def.  Wraps isTiedAcc16Consumer with the
+// per-MI operand check the bridge passes perform on every candidate.
+bool hasTiedAcc16Src(const MachineInstr &MI);
+
+} // namespace W65816Helpers
+
 class W65816InstrInfo : public W65816GenInstrInfo {
   const W65816RegisterInfo RI;
   virtual void anchor();

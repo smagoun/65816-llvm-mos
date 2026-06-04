@@ -117,12 +117,10 @@ FunctionPass *llvm::createW65816StackSlotMerge() {
 
 
 // Stack-relative MC opcodes — the ops that survive eliminateFrameIndex
-// and reference a slot via an 8-bit SP-relative offset.
+// and reference a slot via an 8-bit SP-relative offset.  Defined in
+// W65816InstrInfo.cpp so every pass keeps the same set in sync.
 static bool isStackRelOp(unsigned Op) {
-  return Op == W65816::LDA_StackRel || Op == W65816::STA_StackRel ||
-         Op == W65816::ADC_StackRel || Op == W65816::SBC_StackRel ||
-         Op == W65816::AND_StackRel || Op == W65816::ORA_StackRel ||
-         Op == W65816::EOR_StackRel || Op == W65816::CMP_StackRel;
+  return W65816Helpers::isStackRelOpcode(Op);
 }
 
 
@@ -733,7 +731,6 @@ bool W65816StackSlotMerge::runOnMachineFunction(MachineFunction &MF) {
           // flag-use (unsafe).
           MachineBasicBlock *MBB = DominatedSta->getParent();
           bool flagsSafeP5 = false;
-          bool reachedMBBEnd = false;
           for (auto Fwd = std::next(DominatedSta->getIterator());
                Fwd != MBB->end(); ++Fwd) {
             if (Fwd->isDebugInstr()) continue;
@@ -749,12 +746,9 @@ bool W65816StackSlotMerge::runOnMachineFunction(MachineFunction &MF) {
           // with an LDA, a flag-clobberer).  Require ALL successors
           // to clobber flags before any flag-use.
           if (!flagsSafeP5) {
-            // Did the loop exit via fall-through (no break)?
-            // Check by walking the same loop again, simpler check.
-            auto It = std::next(DominatedSta->getIterator());
-            while (It != MBB->end() && It->isDebugInstr()) ++It;
-            // ... too brittle to track via prev loop; just recurse for
-            // every case where flagsSafeP5 is false.  Conservative.
+            // Fell through to MBB end without finding a flag clobber or
+            // unconditional terminator.  Recurse one level: require ALL
+            // successors to clobber flags before any flag-use.
             bool allSuccClobber = !MBB->succ_empty();
             for (MachineBasicBlock *Succ : MBB->successors()) {
               bool succClobbers = false;

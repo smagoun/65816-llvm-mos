@@ -170,6 +170,46 @@ void __srandInitFromTime(void) {
 }
 
 
+// ----- sys/time.h gettimeofday() ---------------------------------------
+//
+// Thin shim over libc.c's time() — same epoch-second source, packaged
+// in the POSIX struct timeval shape.  tv_usec is always 0 because the
+// IIgs has no sub-second wall clock (the VBL counter at $E1:006B is
+// monotonic but not aligned to wall-clock seconds).  The tz argument
+// is accepted for source compat and ignored; the IIgs has no
+// timezone database.
+//
+// Declared in <sys/time.h>; the struct timeval layout matches that
+// header byte-for-byte (time_t, then long).
+
+extern long time(long *t);  // matches signature in <time.h>
+
+struct __ggGtodTimeval {
+    long tv_sec;
+    long tv_usec;
+};
+
+
+int gettimeofday(struct __ggGtodTimeval *tv, void *tz) {
+    (void)tz;
+    if (!tv) {
+        return 0;
+    }
+    long s = time((long *)0);
+    if (s == 0) {
+        // time() returns 0 either at Unix epoch midnight (impossible on
+        // a real IIgs RTC) or when the Tool Locator isn't up.  Treat as
+        // failure -- matches the POSIX convention.
+        tv->tv_sec = 0;
+        tv->tv_usec = 0;
+        return -1;
+    }
+    tv->tv_sec = s;
+    tv->tv_usec = 0;
+    return 0;
+}
+
+
 // ----- additional string.h ----------------------------------------------
 
 static int inSet(char c, const char *set) {

@@ -48,7 +48,11 @@ LLVMInitializeW65816Target() {
   initializeW65816AsmPrinterPass(PR);
   initializeW65816DAGToDAGISelLegacyPass(PR);
   initializeW65816StackSlotCleanupPass(PR);
+  initializeW65816SepRepCleanupPass(PR);
+  initializeW65816BranchExpandPass(PR);
+  initializeW65816TiedDefSpillPass(PR);
   initializeW65816ABridgeViaXPass(PR);
+  initializeW65816UnLSRPass(PR);
   initializeW65816WidenAcc16Pass(PR);
   initializeW65816SpillToXPass(PR);
   initializeW65816NegYIndYPass(PR);

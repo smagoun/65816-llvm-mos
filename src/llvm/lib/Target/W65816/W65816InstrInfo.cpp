@@ -30,10 +30,13 @@ W65816InstrInfo::W65816InstrInfo(const W65816Subtarget &STI)
                          W65816::ADJCALLSTACKUP),
       RI() {}
 
-// Maps IMGn to its DP address (IMG0..IMG7 at $D0..$DE, IMG8..IMG15 at
-// $C0..$CE, both in steps of 2).  Returns -1 if the reg isn't an IMG.
-static int imgDPAddr(Register R) {
-  switch (R) {
+// Shared helpers exposed via W65816InstrInfo.h.  See the namespace
+// comment there for usage notes.
+namespace llvm {
+namespace W65816Helpers {
+
+int imgDPAddr(unsigned Reg) {
+  switch (Reg) {
   case W65816::IMG0:  return 0xD0;
   case W65816::IMG1:  return 0xD2;
   case W65816::IMG2:  return 0xD4;
@@ -53,6 +56,71 @@ static int imgDPAddr(Register R) {
   default: return -1;
   }
 }
+
+
+unsigned invertCondOpcode(unsigned Opc) {
+  switch (Opc) {
+  case W65816::BEQ: return W65816::BNE;
+  case W65816::BNE: return W65816::BEQ;
+  case W65816::BCS: return W65816::BCC;
+  case W65816::BCC: return W65816::BCS;
+  case W65816::BMI: return W65816::BPL;
+  case W65816::BPL: return W65816::BMI;
+  case W65816::BVS: return W65816::BVC;
+  case W65816::BVC: return W65816::BVS;
+  default: return 0;
+  }
+}
+
+
+unsigned getDpOpcodeForStackRel(unsigned Opc) {
+  switch (Opc) {
+  case W65816::LDA_StackRel: return W65816::LDA_DP;
+  case W65816::STA_StackRel: return W65816::STA_DP;
+  case W65816::ADC_StackRel: return W65816::ADC_DP;
+  case W65816::SBC_StackRel: return W65816::SBC_DP;
+  case W65816::CMP_StackRel: return W65816::CMP_DP;
+  case W65816::AND_StackRel: return W65816::AND_DP;
+  case W65816::ORA_StackRel: return W65816::ORA_DP;
+  case W65816::EOR_StackRel: return W65816::EOR_DP;
+  default: return 0;
+  }
+}
+
+
+bool isTiedAcc16Consumer(unsigned Opc) {
+  switch (Opc) {
+  case W65816::ADCfi:
+  case W65816::SBCfi:
+  case W65816::ANDfi:
+  case W65816::ORAfi:
+  case W65816::EORfi:
+  case W65816::ADCabs:
+  case W65816::SBCabs:
+  case W65816::ADCi16imm:
+  case W65816::SBCi16imm:
+  case W65816::ANDi16imm:
+  case W65816::ORAi16imm:
+  case W65816::EORi16imm:
+    return true;
+  default:
+    return false;
+  }
+}
+
+
+bool hasTiedAcc16Src(const MachineInstr &MI) {
+  if (!isTiedAcc16Consumer(MI.getOpcode())) return false;
+  for (unsigned i = 0; i < MI.getNumOperands(); ++i) {
+    const MachineOperand &MO = MI.getOperand(i);
+    if (!MO.isReg() || !MO.isUse()) continue;
+    if (MI.isRegTiedToDefOperand(i)) return true;
+  }
+  return false;
+}
+
+} // namespace W65816Helpers
+} // namespace llvm
 
 void W65816InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
                                   MachineBasicBlock::iterator I,
@@ -82,9 +150,9 @@ void W65816InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
     return;
   }
   // A → IMGn / IMGn → A: STA dp / LDA dp.  IMGn is DP-backed at fixed
-  // addresses $D0..$DE — see imgDPAddr above.
-  int srcImg = imgDPAddr(SrcReg);
-  int dstImg = imgDPAddr(DestReg);
+  // addresses $D0..$DE — see W65816Helpers::imgDPAddr above.
+  int srcImg = W65816Helpers::imgDPAddr(SrcReg);
+  int dstImg = W65816Helpers::imgDPAddr(DestReg);
   if (DestReg == W65816::A && srcImg >= 0) {
     BuildMI(MBB, I, DL, get(W65816::LDA_DP)).addImm(srcImg);
     return;
@@ -454,21 +522,10 @@ int W65816InstrInfo::getSPAdjust(const MachineInstr &MI) const {
   return TargetInstrInfo::getSPAdjust(MI);
 }
 
-// Conditional branch opcode predicate.
+// Conditional branch opcode predicate — derived from the shared
+// invertCondOpcode helper so the two stay in lockstep.
 static bool isCondBranch(unsigned Opc) {
-  switch (Opc) {
-  case W65816::BEQ:
-  case W65816::BNE:
-  case W65816::BCS:
-  case W65816::BCC:
-  case W65816::BMI:
-  case W65816::BPL:
-  case W65816::BVS:
-  case W65816::BVC:
-    return true;
-  default:
-    return false;
-  }
+  return W65816Helpers::invertCondOpcode(Opc) != 0;
 }
 
 // Unconditional direct-target branch predicate.  Excludes JMP_AbsInd
@@ -478,21 +535,7 @@ static bool isUncondDirectBranch(unsigned Opc) {
          Opc == W65816::JMP_Abs;
 }
 
-// Map a conditional Bxx to its inverse condition (BEQ↔BNE, etc.).
-// Returns 0 if not a recognised conditional.
-static unsigned invertCondOpcode(unsigned Opc) {
-  switch (Opc) {
-  case W65816::BEQ: return W65816::BNE;
-  case W65816::BNE: return W65816::BEQ;
-  case W65816::BCS: return W65816::BCC;
-  case W65816::BCC: return W65816::BCS;
-  case W65816::BMI: return W65816::BPL;
-  case W65816::BPL: return W65816::BMI;
-  case W65816::BVS: return W65816::BVC;
-  case W65816::BVC: return W65816::BVS;
-  default: return 0;
-  }
-}
+// invertCondOpcode lives in namespace W65816Helpers above.
 
 MachineBasicBlock *
 W65816InstrInfo::getBranchDestBlock(const MachineInstr &MI) const {
@@ -621,7 +664,7 @@ bool W65816InstrInfo::reverseBranchCondition(
     SmallVectorImpl<MachineOperand> &Cond) const {
   if (Cond.size() != 1)
     return true;
-  unsigned Inverted = invertCondOpcode(Cond[0].getImm());
+  unsigned Inverted = W65816Helpers::invertCondOpcode(Cond[0].getImm());
   if (!Inverted)
     return true;
   Cond[0].setImm(Inverted);

@@ -707,10 +707,16 @@ emu.register_periodic(function()
             local full_pc = (pc_bnk * 0x10000) + pc_lo
             print(string.format("MAMEDBG-SNAP S=0x%04X PC=0x%06X",
                                 s_val, full_pc))
-            -- Dump 64 bytes of the stack window above S (S+1 .. S+64).
-            -- That's where the topmost JSL return frame lives.
-            for ofs = 1, 64 do
-                local addr = s_val + ofs
+            -- Dump the entire bank-0 stack window from S+1 up to the
+            -- program-entry SP ($01FF).  Multi-frame `bt` walks several
+            -- parent frames upward, each consuming `frameSize + 3`
+            -- bytes; 64 bytes was enough for the topmost frame only.
+            -- Capping at $01FF keeps the dump bounded and avoids
+            -- reading past the user stack into bank-0 hardware
+            -- registers / soft switches that would surface as
+            -- $C000-page side-effects.
+            local stack_top = 0x01FF
+            for addr = s_val + 1, stack_top do
                 local v = mem:read_u8(addr)
                 print(string.format("MAMEDBG-STACK addr=0x%06X val=0x%02X",
                                     addr, v))
@@ -769,6 +775,12 @@ class ReplState:
         self.sectionPayloads = pc2line.loadSidecarSectionsAll(args.dwarf)
         self.cus             = pc2line.parseAllCus(self.sectionPayloads)
         self.lineTable       = pc2line.buildTable(args.dwarf)
+        # Per-function frame records (sorted) — used by `bt` to walk
+        # parent JSL frames.  Empty if the sidecar predates the
+        # W65816AsmPrinter frame-record emission (older builds /
+        # hand-written assembly objects); `bt` falls back to the
+        # single-frame walk in that case.
+        self.frameRecords = pc2line.loadFrameRecords(args.dwarf)
         # Breakpoints: list of (pc, label) - label is the original spec
         self.breakpoints = []
         # Watches: dict {symbol: (addr, length)}.  Length picked from
@@ -983,50 +995,130 @@ def replPrintWhere(state):
               f"S=0x{sp:04x}")
 
 
-def replPrintBacktrace(state):
-    """Walk the JSL return frame chain starting from the captured S.
+def _btPrintFrame(state, frame_no, pc, sp):
+    """Print one bt frame line.  Pure formatting — no state mutation."""
+    func = pc2line.funcAt(state.syms, pc)
+    row = pc2line.query(state.lineTable, pc)
+    if row is None:
+        print(f"  #{frame_no} PC=0x{pc:06x} FUNC={func} "
+              f"S=0x{sp:04x}")
+    else:
+        _, fname, ln = row
+        print(f"  #{frame_no} PC=0x{pc:06x} {fname}:{ln} FUNC={func} "
+              f"S=0x{sp:04x}")
 
-    The W65816 JSL pushes 3 bytes per call (PCL, PCH, PBR).  Our ABI is
-    empty-descending: S points to the next-free byte.  So the topmost
-    return-address triplet lives at S+1, S+2, S+3.  We read it from the
-    captured stack window.  We have no DW_AT_frame_base / DW_CFA_*
-    sidecar yet, so we can't walk past one frame — but we can show the
-    return address of the current function, which is what most debug
-    sessions need anyway.
+
+# Maximum unwinder depth.  Real recursion can exceed this on the IIgs's
+# tiny stack, but past 16 frames the user almost certainly wants the
+# truncation hint rather than a wall of identical-looking entries.
+BT_MAX_FRAMES = 16
+
+# Initial program-entry SP — crt0 sets up the user stack at $01FF
+# (empty-descending) and JSLs main().  Once `bt`'s walker sees S climb
+# past this value, we've reached the root and stop without printing
+# the bogus "frame above crt0" the rule would otherwise produce.
+BT_ROOT_SP = 0x01FF
+
+
+def replPrintBacktrace(state):
+    """Walk the JSL return frame chain using the .debug_frame_w65816
+    sidecar.  Each step decodes the caller's PC from the return-address
+    triplet pushed by JSL (PCL/PCH/PBR at S+frameSize+1..+3) and the
+    caller's S as `current_S + frameSize + rtlBytes`.
+
+    Falls back to the single-frame walk if no frame records were loaded
+    (e.g. the sidecar predates this section).  That matches the prior
+    behaviour exactly — the test in scripts/probeReplSmoke.sh remains
+    backward-compatible.
     """
     if state.lastSnap is None:
         print("  no snapshot yet — `run` first")
         return
     pc = state.lastSnap["pc"]
     sp = state.lastSnap["sp"]
-    func = pc2line.funcAt(state.syms, pc)
-    row = pc2line.query(state.lineTable, pc)
-    if row is None:
-        print(f"  #0 PC=0x{pc:06x} FUNC={func}")
-    else:
-        _, fname, ln = row
-        print(f"  #0 PC=0x{pc:06x} {fname}:{ln} FUNC={func}")
-    # Try to read S+1..S+3 from the captured stack window.
-    pcl_addr = (sp + 1) & 0xFFFF
-    pch_addr = (sp + 2) & 0xFFFF
-    pbr_addr = (sp + 3) & 0xFFFF
-    pcl = state.lastStackBytes.get(pcl_addr)
-    pch = state.lastStackBytes.get(pch_addr)
-    pbr = state.lastStackBytes.get(pbr_addr)
-    if pcl is None or pch is None or pbr is None:
-        print("  #1 <return address not in captured stack window>")
+    _btPrintFrame(state, 0, pc, sp)
+
+    if not state.frameRecords:
+        # Old sidecar — fall back to the single-frame return-address
+        # peek (caller of the current function only).  Preserves the
+        # behaviour shipped before the .debug_frame_w65816 section
+        # existed; pre-existing smoke probes that depend on the
+        # "frame #1 visible" invariant still pass against old DWARF.
+        pcl = state.lastStackBytes.get((sp + 1) & 0xFFFF)
+        pch = state.lastStackBytes.get((sp + 2) & 0xFFFF)
+        pbr = state.lastStackBytes.get((sp + 3) & 0xFFFF)
+        if pcl is None or pch is None or pbr is None:
+            print("  #1 <return address not in captured stack window>")
+            return
+        ret_pc = (((pbr << 16) | (pch << 8) | pcl) + 1) & 0xFFFFFF
+        ret_sp = (sp + 3) & 0xFFFF
+        _btPrintFrame(state, 1, ret_pc, ret_sp)
+        print("  (no .debug_frame_w65816 — only one frame available)")
         return
-    # JSL pushes the address of the LAST byte of the JSL instruction,
-    # so the actual return target is ret_addr + 1.
-    ret_pc = (pbr << 16) | (pch << 8) | pcl
-    ret_pc = (ret_pc + 1) & 0xFFFFFF
-    ret_func = pc2line.funcAt(state.syms, ret_pc)
-    ret_row = pc2line.query(state.lineTable, ret_pc)
-    if ret_row is None:
-        print(f"  #1 PC=0x{ret_pc:06x} FUNC={ret_func}")
-    else:
-        _, fname, ln = ret_row
-        print(f"  #1 PC=0x{ret_pc:06x} {fname}:{ln} FUNC={ret_func}")
+
+    # Modern path: walk up via per-function frame records.
+    cur_pc = pc
+    cur_sp = sp
+    # First-frame guard: when MAME breaks AT a function entry, the
+    # prologue hasn't executed yet, so S points just below the
+    # caller's JSL triplet (no frame allocated).  Pass the frame
+    # size as 0 for the first hop in that case.  Later hops always
+    # have a fully-set-up frame since we're looking at the caller
+    # which is mid-execution by definition.
+    first_hop_at_entry = False
+    rec0 = pc2line.frameAt(state.frameRecords, cur_pc)
+    if rec0 is not None and rec0[0] == cur_pc:
+        first_hop_at_entry = True
+    for frame_no in range(1, BT_MAX_FRAMES + 1):
+        rec = pc2line.frameAt(state.frameRecords, cur_pc)
+        if rec is None:
+            # PC outside any recorded function (e.g. hand-written
+            # assembly with no .debug_frame_w65816 record).  Without
+            # a frame size we can't safely climb past this point.
+            print(f"  (no frame record for PC=0x{cur_pc:06x} — "
+                  f"stopping)")
+            return
+        _pc_start, _pc_end, frame_sz, rtl = rec
+        # Return-address triplet lives at cur_sp + frame_sz + 1..+3
+        # *except* when we're stopped at the function's first byte
+        # (the prologue hasn't allocated the frame yet), in which
+        # case the triplet is at cur_sp + 1..+3.  See first_hop_at_entry.
+        effective_frame_sz = 0 if (frame_no == 1 and first_hop_at_entry) \
+                               else frame_sz
+        ret_base = (cur_sp + effective_frame_sz) & 0xFFFF
+        pcl = state.lastStackBytes.get((ret_base + 1) & 0xFFFF)
+        pch = state.lastStackBytes.get((ret_base + 2) & 0xFFFF)
+        pbr = state.lastStackBytes.get((ret_base + 3) & 0xFFFF)
+        if pcl is None or pch is None or pbr is None:
+            print(f"  (return triplet at 0x{ret_base+1:04x}.."
+                  f"0x{ret_base+3:04x} not in captured stack window — "
+                  f"stopping)")
+            return
+        ret_pc = (((pbr << 16) | (pch << 8) | pcl) + 1) & 0xFFFFFF
+        # New S after the popped JSL triplet: same arithmetic as the
+        # epilogue's RTL would do (S += 3).  rtl_bytes is reserved for
+        # future inline JSR/RTS subroutines (2 bytes) — for the
+        # current ABI all calls are JSL/RTL so rtl is always 3.
+        ret_sp = (ret_base + rtl) & 0xFFFF
+        # Stop once we've climbed past the initial program-entry SP —
+        # that means we've returned out of main() into crt0 / GS/OS
+        # Loader scaffolding, where the frame record doesn't apply.
+        if ret_sp > BT_ROOT_SP:
+            _btPrintFrame(state, frame_no, ret_pc, ret_sp)
+            print(f"  (reached crt0 / program-entry frame "
+                  f"S=0x{ret_sp:04x} > 0x{BT_ROOT_SP:04x})")
+            return
+        # Stop if the unwind made no progress (cycle or pathological
+        # rtl-byte mismatch).  Pure defensive check; the constants
+        # above keep the legitimate path monotonic.
+        if ret_sp <= cur_sp:
+            print(f"  (non-monotonic SP at frame #{frame_no} "
+                  f"cur=0x{cur_sp:04x} new=0x{ret_sp:04x} — stopping)")
+            return
+        _btPrintFrame(state, frame_no, ret_pc, ret_sp)
+        cur_pc = ret_pc
+        cur_sp = ret_sp
+    print(f"  (>{BT_MAX_FRAMES} frames — truncated)")
 
 
 def replPrintSymbol(state, spec):
@@ -1259,10 +1351,31 @@ def replLoop(state):
                 print("  no breakpoints set — nothing to break on")
                 continue
             bp_pcs = [pc for pc, _ in state.breakpoints]
-            # Decide start_pc: --from-start runs through crt0; default
-            # is to jump to the first bp (matches --trace behaviour).
+            # Decide start_pc.  Precedence (highest first):
+            #   --from-start  -> LOAD_AT (run through crt0)
+            #   --start-at    -> user-supplied entry point (FUNC or hex)
+            #                    — set this to an *outer* caller of the
+            #                    bp so the JSL frame chain is real and
+            #                    `bt` can walk multiple frames.
+            #   default       -> jump straight to the first bp (matches
+            #                    --trace behaviour; produces a single
+            #                    frame in `bt`).
             if state.args.from_start:
                 start_pc = state.args.load_at
+            elif state.args.start_at:
+                spec = state.args.start_at
+                try:
+                    start_pc = int(spec, 0)
+                except ValueError:
+                    start_pc = None
+                    for addr, sym in state.syms:
+                        if sym == spec:
+                            start_pc = addr
+                            break
+                    if start_pc is None:
+                        print(f"  --start-at '{spec}' not in map; "
+                              f"falling back to bp[0]")
+                        start_pc = bp_pcs[0]
             else:
                 start_pc = bp_pcs[0]
             watch_regions = list(state.watches.values())

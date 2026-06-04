@@ -72,7 +72,9 @@ EOF
 [ -s "$DWARF" ] || { echo "probeReplSmoke: empty DWARF sidecar"; exit 1; }
 [ -s "$MAP" ]   || { echo "probeReplSmoke: empty map"; exit 1; }
 
-# Pipe the canned REPL script.
+# Phase 1: existing single-frame `bp main` smoke (kept to ensure the
+# baseline path still works).  Then Phase 2: `bp add` + `--start-at
+# main` to exercise the multi-frame `bt` walker.
 printf 'break main\nrun\nwhere\nquit\n' \
     | timeout 60 python3 "$HERE/mameDebug.py" --repl \
         --bin "$BIN" --map "$MAP" --dwarf "$DWARF" \
@@ -123,5 +125,45 @@ if ! grep -qi "PC=$MAIN_PC_LC " "$OUT"; then
     exit 1
 fi
 
-echo "probeReplSmoke: OK (bp resolved, BP-HIT captured, where decoded)"
+# Phase 2: multi-frame `bt` test.  Breakpoint at `add` with --start-at
+# main: the JSL frame from main->add is live at the snapshot, so `bt`
+# should walk back up at least one parent (>= 2 total frames).  This
+# regression-checks both the .debug_frame_w65816 sidecar emit (link816)
+# and the walker in mameDebug.py.
+OUT2="$WORK/repl2.out"
+printf 'break add\nrun\nbt\nquit\n' \
+    | timeout 60 python3 "$HERE/mameDebug.py" --repl \
+        --bin "$BIN" --map "$MAP" --dwarf "$DWARF" \
+        --start-at main --seconds 4 > "$OUT2" 2>&1 || {
+    echo "probeReplSmoke: mameDebug.py --repl (bt) failed" >&2
+    cat "$OUT2" >&2
+    exit 1
+}
+
+if [ "$VERBOSE" -eq 1 ]; then
+    cat "$OUT2" >&2
+fi
+
+# Count frame lines (`  #N PC=0x...`) in the bt output.  Need >= 2 to
+# prove the .debug_frame_w65816 sidecar drove a real parent-frame walk.
+FRAME_LINES=$(grep -cE "^  #[0-9]+ PC=0x" "$OUT2" || true)
+if [ "$FRAME_LINES" -lt 2 ]; then
+    echo "probeReplSmoke: bt produced $FRAME_LINES frame lines (need >= 2)" >&2
+    cat "$OUT2" >&2
+    exit 1
+fi
+
+# Verify frame #0 is `add` and frame #1 is `main`.
+if ! grep -q "^  #0 PC=0x.* FUNC=add " "$OUT2"; then
+    echo "probeReplSmoke: bt frame #0 is not 'add'" >&2
+    cat "$OUT2" >&2
+    exit 1
+fi
+if ! grep -q "^  #1 PC=0x.* FUNC=main " "$OUT2"; then
+    echo "probeReplSmoke: bt frame #1 is not 'main'" >&2
+    cat "$OUT2" >&2
+    exit 1
+fi
+
+echo "probeReplSmoke: OK (single-frame where + multi-frame bt OK)"
 exit 0

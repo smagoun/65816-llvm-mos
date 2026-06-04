@@ -75,20 +75,10 @@ FunctionPass *llvm::createW65816BranchExpand() {
   return new W65816BranchExpand();
 }
 
-// Map a conditional branch opcode to its inverted form.  Returns 0 if
-// not a recognised conditional Bxx.
+// Map a conditional branch opcode to its inverted form via the shared
+// helper in W65816InstrInfo.h.  Returns 0 if not a recognised conditional Bxx.
 static unsigned invertedConditional(unsigned Opc) {
-  switch (Opc) {
-  case W65816::BEQ: return W65816::BNE;
-  case W65816::BNE: return W65816::BEQ;
-  case W65816::BCC: return W65816::BCS;
-  case W65816::BCS: return W65816::BCC;
-  case W65816::BMI: return W65816::BPL;
-  case W65816::BPL: return W65816::BMI;
-  case W65816::BVC: return W65816::BVS;
-  case W65816::BVS: return W65816::BVC;
-  default: return 0;
-  }
+  return W65816Helpers::invertCondOpcode(Opc);
 }
 
 // Byte-accurate distance estimate from a specific branch instruction

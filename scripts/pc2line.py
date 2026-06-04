@@ -1576,6 +1576,79 @@ def funcAt(syms, pc):
     return best or "?"
 
 
+# ---- Frame sidecar (.debug_frame_w65816) -----------------------------
+#
+# Each record is exactly 12 bytes:
+#   +0  uint32_t fnPcStart    (24-bit final-image address, zero-padded)
+#   +4  uint32_t fnPcEnd      (one past the last instruction)
+#   +8  uint16_t frameSize    (bytes that the prologue subtracts from S)
+#   +10 uint8_t  rtlBytes     (3 for JSL/RTL; reserved for inline RTS)
+#   +11 uint8_t  pad          (must be 0; reserved for future flags)
+#
+# Records are emitted in object-file order by W65816AsmPrinter and
+# concatenated unchanged by link816's `.debug_*` sidecar pipeline.
+FRAME_RECORD_SIZE = 12
+
+
+def loadFrameRecords(sidecar_path):
+    """Return a list of (pcStart, pcEnd, frameSize, rtlBytes) tuples
+    parsed from .debug_frame_w65816 in the link816 sidecar.  Empty
+    list if the section is absent (older sidecars / hand-written .s
+    objects with no frame records).
+    """
+    chunks = loadSidecarSection(sidecar_path, ".debug_frame_w65816")
+    out = []
+    for _name, payload in chunks:
+        if len(payload) % FRAME_RECORD_SIZE != 0:
+            # Truncated / corrupt — stop parsing the bad chunk but
+            # keep any prior good ones (one bad input object shouldn't
+            # disable bt across the whole sidecar).
+            continue
+        for i in range(0, len(payload), FRAME_RECORD_SIZE):
+            rec = payload[i:i + FRAME_RECORD_SIZE]
+            pc_start  = int.from_bytes(rec[0:4],  "little") & 0xFFFFFF
+            pc_end    = int.from_bytes(rec[4:8],  "little") & 0xFFFFFF
+            frame_sz  = int.from_bytes(rec[8:10], "little")
+            rtl_bytes = rec[10]
+            # Skip placeholder rows (both endpoints 0): the AsmPrinter
+            # guard normally filters these, but a relocation that
+            # resolved an entire empty function to bank 0 / addr 0
+            # would still leak through.
+            if pc_start == 0 and pc_end == 0:
+                continue
+            out.append((pc_start, pc_end, frame_sz, rtl_bytes))
+    # Sort by pcStart so bisect lookups stay O(log n) for large
+    # binaries (CoreMark has ~150 records; Lua ~600).
+    out.sort()
+    return out
+
+
+def frameAt(records, pc):
+    """Return the record covering pc, or None.  records must be sorted
+    by pcStart (loadFrameRecords guarantees this).
+    """
+    # Find largest pcStart <= pc via binary search.
+    lo, hi = 0, len(records) - 1
+    best = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if records[mid][0] <= pc:
+            best = records[mid]
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if best is None:
+        return None
+    pc_start, pc_end, _fs, _rtl = best
+    # pcEnd is exclusive (one past the last function instruction); if
+    # pc lies in the inter-function gap we still return the nearest
+    # preceding function — useful for diagnostic purposes but caller
+    # may want to disambiguate via pcEnd.
+    if pc < pc_end:
+        return best
+    return best   # keep the "nearest preceding" semantics
+
+
 def main():
     ap = argparse.ArgumentParser(description="PC -> source resolver")
     ap.add_argument("--sidecar", required=True,

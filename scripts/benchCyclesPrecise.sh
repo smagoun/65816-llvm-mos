@@ -11,11 +11,37 @@
 # Output: markdown table with cycles-per-call.  Both clang and the
 # Calypsi numbers (from `tools/calypsi/cc65816`) are reported when
 # Calypsi is installed.
+#
+# Flags:
+#   --no-layer2   Build the benches in plain ptr32 mode (Layer 1 only).
+#                 By default we pass `-mllvm -w65816-dbr-safe-ptrs`
+#                 (Layer 2 — stack-rel-indirect-Y ptr32 derefs) because
+#                 every published baseline in docs/USAGE.md and every
+#                 entry in memory/feedback_*.md was measured with Layer
+#                 2 on.  Without it, strLen / strcpy / djb2 / memcmp
+#                 lose the X-iter + Y-as-counter peephole chain in
+#                 W65816StackRelToImg and regress 2-4x.
+#
+# Env override:
+#   W65816_CC_EXTRA  Additional flags passed to every clang invocation
+#                    in this script.  Appended AFTER the layer flag
+#                    so callers can disable Layer 2 themselves
+#                    (`W65816_CC_EXTRA="" --no-layer2 ...`) or stack
+#                    extra `-mllvm` knobs on top of Layer 2.
 
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BENCH_DIR="$PROJECT_ROOT/benchmarks"
+
+# Layer 2 is the published baseline.  Use --no-layer2 to opt out.
+LAYER2_FLAGS=(-mllvm -w65816-dbr-safe-ptrs)
+for arg in "$@"; do
+    case "$arg" in
+        --no-layer2) LAYER2_FLAGS=() ;;
+        *) echo "unknown flag: $arg" >&2; exit 1 ;;
+    esac
+done
 
 CLANG="$PROJECT_ROOT/tools/llvm-mos-build/bin/clang"
 LLVM_MC="$PROJECT_ROOT/tools/llvm-mos-build/bin/llvm-mc"
@@ -122,9 +148,9 @@ int main(void) {
 }
 EOF
 
-    "$CLANG" --target=w65816 -O2 ${W65816_CC_EXTRA:-} -ffunction-sections -c "$cwrap" -o "$owrap" 2>/dev/null \
+    "$CLANG" --target=w65816 -O2 "${LAYER2_FLAGS[@]}" ${W65816_CC_EXTRA:-} -ffunction-sections -c "$cwrap" -o "$owrap" 2>/dev/null \
         || { echo "compile-fail"; rm -f "$cwrap" "$owrap"; return; }
-    "$CLANG" --target=w65816 -O2 ${W65816_CC_EXTRA:-} -ffunction-sections -c "$BENCH_DIR/$name.c" -o "$obench" 2>/dev/null \
+    "$CLANG" --target=w65816 -O2 "${LAYER2_FLAGS[@]}" ${W65816_CC_EXTRA:-} -ffunction-sections -c "$BENCH_DIR/$name.c" -o "$obench" 2>/dev/null \
         || { echo "compile-fail"; rm -f "$cwrap" "$owrap" "$obench"; return; }
     "$LINK" -o "$bin" --text-base 0x1000 "$oCrt0" "$oLibgcc" "$owrap" "$obench" 2>/dev/null \
         || { echo "link-fail"; rm -f "$cwrap" "$owrap" "$obench" "$bin"; return; }

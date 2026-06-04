@@ -76,36 +76,7 @@ FunctionPass *llvm::createW65816ABridgeViaX() {
   return new W65816ABridgeViaX();
 }
 
-// Same allowlist as TiedDefSpill — we target the same consumers.
-static bool isTiedAcc16Consumer(unsigned Opc) {
-  switch (Opc) {
-  case W65816::ADCfi:
-  case W65816::SBCfi:
-  case W65816::ANDfi:
-  case W65816::ORAfi:
-  case W65816::EORfi:
-  case W65816::ADCabs:
-  case W65816::SBCabs:
-  case W65816::ADCi16imm:
-  case W65816::SBCi16imm:
-  case W65816::ANDi16imm:
-  case W65816::ORAi16imm:
-  case W65816::EORi16imm:
-    return true;
-  default:
-    return false;
-  }
-}
-
-static bool hasTiedSrcDef(const MachineInstr &MI) {
-  if (!isTiedAcc16Consumer(MI.getOpcode())) return false;
-  for (unsigned i = 0; i < MI.getNumOperands(); ++i) {
-    const MachineOperand &MO = MI.getOperand(i);
-    if (!MO.isReg() || !MO.isUse()) continue;
-    if (MI.isRegTiedToDefOperand(i)) return true;
-  }
-  return false;
-}
+// Same predicate as TiedDefSpill via the shared helper.
 
 // Pre-RA check for "instruction may clobber an Img16 (DP $D0..$DF)
 // register."  Calls clobber them caller-save.  Any other DP load/store
@@ -155,7 +126,7 @@ bool W65816ABridgeViaX::runOnMachineFunction(MachineFunction &MF) {
 
   for (auto &MBB : MF) {
     for (auto &MI : MBB) {
-      if (!hasTiedSrcDef(MI)) continue;
+      if (!W65816Helpers::hasTiedAcc16Src(MI)) continue;
       for (unsigned i = 0; i < MI.getNumOperands(); ++i) {
         const MachineOperand &MO = MI.getOperand(i);
         if (!MO.isReg() || !MO.isUse()) continue;

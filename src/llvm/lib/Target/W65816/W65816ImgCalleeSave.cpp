@@ -92,7 +92,10 @@ FunctionPass *llvm::createW65816ImgCalleeSave() {
 }
 
 // IMG8..IMG15 physregs (in order so IMG_REGS[i] is the i'th high-half slot).
-// Their DP addresses are $C0, $C2, ..., $CE (each slot is 16 bits = 2 bytes).
+// Their DP addresses are $C0, $C2, ..., $CE (each slot is 16 bits = 2 bytes);
+// the DP layout is also expressed via W65816Helpers::imgDPAddr.  Keep the
+// parallel `IMG_DP` array for fast index→address lookup at the hot rewrite
+// sites below.
 static constexpr unsigned IMG_REGS[8] = {
     W65816::IMG8,  W65816::IMG9,  W65816::IMG10, W65816::IMG11,
     W65816::IMG12, W65816::IMG13, W65816::IMG14, W65816::IMG15};

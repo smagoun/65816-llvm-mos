@@ -6700,6 +6700,82 @@ else
     log "OK: rsrcProbe (real Resource Manager open/load/cache/close all green)"
 fi
 
+# IIgs RTC surface: build timeProbe and run it under GS/OS.  Exercises
+# the three layers of the time stack (iigsReadTimeHex -> time() ->
+# gettimeofday()).  The new sys/time.h shim must compile cleanly and
+# the wrapper must return without trashing the stack; if either fails,
+# control never reaches the marker store at $70.
+#
+# Gated on the same sys602.po + cadius + mame trifecta as docram.
+# Override with SMOKE_SKIP_TIMEPROBE=1.
+if [ "${SMOKE_SKIP_TIMEPROBE:-0}" = 1 ]; then
+    warn "SMOKE_SKIP_TIMEPROBE=1; skipping timeProbe stage"
+elif [ ! -f "$SYSDISK_DR" ] || [ ! -x "$CADIUS_DR" ] || ! command -v mame >/dev/null 2>&1; then
+    warn "timeProbe prerequisites missing; skipping"
+else
+    log "check: timeProbe (iigsReadTimeHex + time() + gettimeofday()) under GS/OS"
+    bash "$PROJECT_ROOT/demos/build.sh" timeProbe >/tmp/timeProbeBuildOut 2>&1 || {
+        cat /tmp/timeProbeBuildOut >&2
+        die "demos/build.sh timeProbe failed"
+    }
+    bash "$PROJECT_ROOT/scripts/runViaFinder.sh" \
+        "$PROJECT_ROOT/demos/timeProbe.omf" \
+        --check 0x70=0x99 >/tmp/timeProbeRunOut 2>&1 || {
+        cat /tmp/timeProbeRunOut >&2
+        die "timeProbe did not set marker 0x99 after time-stack sweep"
+    }
+    log "OK: timeProbe (RTC -> epoch -> timeval all green)"
+fi
+
+# Note Synth toolset ($19) dispatcher path.  Exercises NSVersion +
+# NSStatus + AllNotesOff (calls that don't require a full NSStartUp
+# instrument-table setup, which is finicky and not what this smoke is
+# trying to measure).  $70 = 0x42 if all three wrappers round-trip
+# cleanly through the dispatcher.
+if [ "${SMOKE_SKIP_MIDIPROBE:-0}" = 1 ]; then
+    warn "SMOKE_SKIP_MIDIPROBE=1; skipping midiProbe stage"
+elif [ ! -f "$SYSDISK_DR" ] || [ ! -x "$CADIUS_DR" ] || ! command -v mame >/dev/null 2>&1; then
+    warn "midiProbe prerequisites missing; skipping"
+else
+    log "check: midiProbe (NoteSynth NSVersion/NSStatus/AllNotesOff) under GS/OS"
+    bash "$PROJECT_ROOT/demos/build.sh" midiProbe >/tmp/midiProbeBuildOut 2>&1 || {
+        cat /tmp/midiProbeBuildOut >&2
+        die "demos/build.sh midiProbe failed"
+    }
+    bash "$PROJECT_ROOT/scripts/runViaFinder.sh" \
+        "$PROJECT_ROOT/demos/midiProbe.omf" \
+        --check 0x70=0x42 >/tmp/midiProbeRunOut 2>&1 || {
+        cat /tmp/midiProbeRunOut >&2
+        die "midiProbe did not set marker 0x42 after NoteSynth dispatcher sweep"
+    }
+    log "OK: midiProbe (NoteSynth dispatcher round-trip green)"
+fi
+
+# Standard File toolset ($17) dispatcher path.  Same idea as
+# midiProbe: exercise the no-StartUp-required surface (SFVersion +
+# SFStatus + SFShowInvisible) plus a stack-sanity sentinel.  Doesn't
+# attempt to actually open the SF dialog (would require an
+# interactive user to click "OK").  $70 = 0x42 if all three wrappers
+# round-trip cleanly AND the stack-sentinel SFReplyRec was untouched.
+if [ "${SMOKE_SKIP_STDFILE:-0}" = 1 ]; then
+    warn "SMOKE_SKIP_STDFILE=1; skipping stdFile stage"
+elif [ ! -f "$SYSDISK_DR" ] || [ ! -x "$CADIUS_DR" ] || ! command -v mame >/dev/null 2>&1; then
+    warn "stdFile prerequisites missing; skipping"
+else
+    log "check: stdFile (StandardFile SFVersion/SFStatus/SFShowInvisible) under GS/OS"
+    bash "$PROJECT_ROOT/demos/build.sh" stdFile >/tmp/stdFileBuildOut 2>&1 || {
+        cat /tmp/stdFileBuildOut >&2
+        die "demos/build.sh stdFile failed"
+    }
+    bash "$PROJECT_ROOT/scripts/runViaFinder.sh" \
+        "$PROJECT_ROOT/demos/stdFile.omf" \
+        --check 0x70=0x42 >/tmp/stdFileRunOut 2>&1 || {
+        cat /tmp/stdFileRunOut >&2
+        die "stdFile did not set marker 0x42 after Standard File dispatcher sweep"
+    }
+    log "OK: stdFile (Standard File dispatcher round-trip green)"
+fi
+
 # Phase 4.2 sprite engine: standalone SHR 320 init + 16x16 4bpp packed
 # sprite list + render/erase cycle.  Bare-metal (no GS/OS, no startdesk)
 # so we run via runInMame.sh --check-u8 reading actual SHR bytes at

@@ -319,6 +319,16 @@ class W65816AsmParser : public MCTargetAsmParser {
   void updateMatcherFeatures() {
     setAvailableFeatures(ComputeAvailableFeatures(CurFeatures));
   }
+  // Set/reset a (FeatureLow, FeatureHigh) pair to canonical "High" or "Low"
+  // state and refresh the matcher mask.  Shared by .a8/.a16/.i8/.i16
+  // directive handling and constructor conflict resolution; without it
+  // each toggle and conflict-rule was 2-4 lines of bit manipulation
+  // duplicated per axis.
+  void setModePair(unsigned FeatureLow, unsigned FeatureHigh, bool High) {
+    CurFeatures.reset(High ? FeatureLow  : FeatureHigh);
+    CurFeatures.set  (High ? FeatureHigh : FeatureLow);
+    updateMatcherFeatures();
+  }
 
   /// @name Auto-generated Matcher Functions
   /// {
@@ -333,21 +343,17 @@ public:
                   const MCInstrInfo &MII, const MCTargetOptions &Options)
       : MCTargetAsmParser(Options, STI, MII), Parser(Parser) {
     MCAsmParserExtension::Initialize(Parser);
-    // Seed CurFeatures from the Subtarget, then enforce conflict resolution:
-    // M and X each must be EXACTLY one direction.  If the user explicitly
-    // set -mattr=+mhigh on top of the default +mlow, drop +mlow (vice versa
-    // for X).  If neither side is set, default to M=16/X=16 (the C ABI) —
-    // belt-and-suspenders with the MC-layer Subtarget's CPU=w65816 default.
+    // Seed CurFeatures from the Subtarget, then enforce conflict resolution
+    // via setModePair: M and X each must be EXACTLY one direction.  If the
+    // user explicitly set -mattr=+mhigh on top of the default +mlow, drop
+    // +mlow (vice versa for X).  If neither side is set, default to
+    // M=16/X=16 (the C ABI) — belt-and-suspenders with the MC-layer
+    // Subtarget's CPU=w65816 default.
     CurFeatures = STI.getFeatureBits();
-    if (CurFeatures[W65816::FeatureMHigh])
-      CurFeatures.reset(W65816::FeatureMLow);
-    else if (!CurFeatures[W65816::FeatureMLow])
-      CurFeatures.set(W65816::FeatureMLow);
-    if (CurFeatures[W65816::FeatureXHigh])
-      CurFeatures.reset(W65816::FeatureXLow);
-    else if (!CurFeatures[W65816::FeatureXLow])
-      CurFeatures.set(W65816::FeatureXLow);
-    updateMatcherFeatures();
+    setModePair(W65816::FeatureMLow, W65816::FeatureMHigh,
+                CurFeatures[W65816::FeatureMHigh]);
+    setModePair(W65816::FeatureXLow, W65816::FeatureXHigh,
+                CurFeatures[W65816::FeatureXHigh]);
   }
 };
 
@@ -605,21 +611,15 @@ ParseStatus W65816AsmParser::parseDirective(AsmToken DirectiveID) {
   // subsequent `lda #imm`/`ldx #imm`/etc. encode with the right operand
   // width.  Both ca65 (.a8/.a16, .i8/.i16) and WDC/Merlin32 (.as/.al,
   // .xs/.xl) spellings are accepted.  No operands; expect EOL.
-  auto setM = [this](bool High) {
-    CurFeatures.reset(High ? W65816::FeatureMLow  : W65816::FeatureMHigh);
-    CurFeatures.set  (High ? W65816::FeatureMHigh : W65816::FeatureMLow);
-    updateMatcherFeatures();
-  };
-  auto setX = [this](bool High) {
-    CurFeatures.reset(High ? W65816::FeatureXLow  : W65816::FeatureXHigh);
-    CurFeatures.set  (High ? W65816::FeatureXHigh : W65816::FeatureXLow);
-    updateMatcherFeatures();
-  };
   bool IsModeDir = true;
-  if      (IDVal == ".a8"  || IDVal == ".as") setM(true);
-  else if (IDVal == ".a16" || IDVal == ".al") setM(false);
-  else if (IDVal == ".i8"  || IDVal == ".xs") setX(true);
-  else if (IDVal == ".i16" || IDVal == ".xl") setX(false);
+  if      (IDVal == ".a8"  || IDVal == ".as")
+    setModePair(W65816::FeatureMLow, W65816::FeatureMHigh, /*High=*/true);
+  else if (IDVal == ".a16" || IDVal == ".al")
+    setModePair(W65816::FeatureMLow, W65816::FeatureMHigh, /*High=*/false);
+  else if (IDVal == ".i8"  || IDVal == ".xs")
+    setModePair(W65816::FeatureXLow, W65816::FeatureXHigh, /*High=*/true);
+  else if (IDVal == ".i16" || IDVal == ".xl")
+    setModePair(W65816::FeatureXLow, W65816::FeatureXHigh, /*High=*/false);
   else IsModeDir = false;
   if (IsModeDir) {
     if (!getLexer().is(AsmToken::EndOfStatement))

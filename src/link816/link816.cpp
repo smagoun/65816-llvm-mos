@@ -147,6 +147,32 @@ static constexpr uint8_t R_W65816_DATA32   = 7;
 // ELFObjectWriter::recordRelocation.
 static constexpr uint8_t R_W65816_PCREL32  = 8;
 
+// ---------------------------------------------------------------- IIgs memory map
+// Bank-0 hazard zones the placement logic must route around.  Kept as
+// named constants to avoid sprinkling magic 0xC000 / 0xD000 across the
+// rodata/init/bss/heap placement code (previously: ~13 raw uses across
+// five distinct decisions).  Update both halves together if the IIgs
+// memory map ever needs revisiting.
+//
+//   $C000..$CFFF — IO and soft switches.  Reads return hardware
+//                  register values, writes hit soft switches.  Code,
+//                  data, and BSS placement all bump past this zone.
+//   $D000..$DFFF — Language Card 1.  Read-only ROM by default; crt0
+//                  enables LC1 RAM via the $C083 read-twice trick so
+//                  rodata/BSS/heap placed here is writable.
+//   $0001:0000   — Bank-0 ceiling; any range whose top exceeds this
+//                  must be split across banks (BSS handles up to 4
+//                  consecutive banks; rodata/init are bank-0 only).
+static constexpr uint32_t kIoWindowStart = 0xC000;  // $C000
+static constexpr uint32_t kIoWindowEnd   = 0xD000;  // first usable byte past IO
+static constexpr uint32_t kBank0Ceiling  = 0x10000; // first byte of bank 1
+
+// Returns true iff `[start, start+size)` overlaps the IO window OR
+// starts inside it.  Used by rodata / init_array / BSS placement.
+static inline bool overlapsIoWindow(uint32_t start, uint32_t size) {
+    return start < kIoWindowEnd && (start + size) > kIoWindowStart;
+}
+
 // ---------------------------------------------------------------- Helpers
 
 [[noreturn]] static void die(const std::string &msg) {
@@ -883,33 +909,32 @@ struct Linker {
                 L.textBase + L.textSize);
             die(msg);
         }
-        // Hard-fail if text crosses into the IO window ($C000-$CFFF).
-        // Code there would fetch instructions from hardware registers.
-        // Programs that grow this big need to split into bank 1 (not
-        // currently supported by this linker).
-        if (L.textBase < 0xC000 &&
-            L.textBase + L.textSize > 0xC000) {
+        // Hard-fail if text crosses into the IO window.  Code there
+        // would fetch instructions from hardware registers.  Programs
+        // that grow this big need to split into bank 1 (not currently
+        // supported by this linker).
+        if (overlapsIoWindow(L.textBase, L.textSize) &&
+            L.textBase < kIoWindowStart) {
             char msg[160];
             std::snprintf(msg, sizeof(msg),
-                "text [0x%X+%u] crosses IIgs IO window 0xC000-0xCFFF — "
+                "text [0x%X+%u] crosses IIgs IO window 0x%X-0x%X — "
                 "shrink the program or split into bank 1",
-                L.textBase, L.textSize);
+                L.textBase, L.textSize,
+                kIoWindowStart, kIoWindowEnd - 1);
             die(msg);
         }
-        // Auto-skip the IO window ($C000-$CFFF) if rodata would land
-        // there.  Loads from $C000-$CFFF return hardware register
-        // values (and writes hit the soft switches), so any rodata
-        // data that landed there would silently corrupt at runtime
-        // — caught when math.o grew past ~28KB and pushed string
-        // literals into the IO range, breaking smoke #86 (hash
-        // table strcmp returned garbage because the keys read back
-        // as IO register values).  Catches both "starts before IO,
-        // crosses in" and "starts inside IO" cases.
-        if (!rodataBase &&
-            L.rodataBase < 0xD000 &&
-            L.rodataBase + L.rodataSize > 0xC000) {
+        // Auto-skip the IO window if rodata would land there.  Loads
+        // from the IO range return hardware register values (and
+        // writes hit the soft switches), so any rodata data that
+        // landed there would silently corrupt at runtime — caught
+        // when math.o grew past ~28KB and pushed string literals into
+        // the IO range, breaking smoke #86 (hash table strcmp
+        // returned garbage because the keys read back as IO register
+        // values).  Catches both "starts before IO, crosses in" and
+        // "starts inside IO" cases.
+        if (!rodataBase && overlapsIoWindow(L.rodataBase, L.rodataSize)) {
             // Page-align upward past the IO window.
-            L.rodataBase = 0xD000;
+            L.rodataBase = kIoWindowEnd;
             // Pad the image so the gap between text-end and rodata-
             // start is just zeros.  The runInMame loader skips
             // writes to the IO range so the soft switches stay
@@ -920,22 +945,22 @@ struct Linker {
         L.initSize = curInit;
         // Init_array can also land in IO if rodata ends just before
         // or starts inside.
-        if (L.initBase < 0xD000 &&
-            L.initBase + L.initSize > 0xC000) {
-            L.initBase = 0xD000;
+        if (overlapsIoWindow(L.initBase, L.initSize)) {
+            L.initBase = kIoWindowEnd;
         }
         // After all skips, sanity-check we haven't gone past the LC
         // ceiling.  The IIgs LC area is $D000-$FFFF (12KB usable when
         // bank 1 is selected; the $E000-$FFFF chunk is common to both
         // banks).  crt0's `lda $C083` read-twice enables RAM read+write
         // for the entire LC range, so we can use through $FFFF.
-        if (L.initBase + L.initSize > 0x10000u) {
+        if (L.initBase + L.initSize > kBank0Ceiling) {
             char msg[160];
             std::snprintf(msg, sizeof(msg),
                 "rodata + init_array [0x%X+%u] exceeds bank-0 LC "
-                "ceiling 0x10000 — shrink the runtime or split into bank 1",
+                "ceiling 0x%X — shrink the runtime or split into bank 1",
                 L.rodataBase,
-                (unsigned)(L.initBase + L.initSize - L.rodataBase));
+                (unsigned)(L.initBase + L.initSize - L.rodataBase),
+                kBank0Ceiling);
             die(msg);
         }
         uint32_t initBase = L.initBase;
@@ -970,26 +995,25 @@ struct Linker {
             if (L.bssBase < loadEnd) {
                 // Page-align upward for nicer addresses in the map.
                 L.bssBase = (loadEnd + 0xFF) & ~0xFFu;
-                if (L.bssBase >= 0xC000 && L.bssBase < 0xD000) {
-                    L.bssBase = 0xD000;
+                if (L.bssBase >= kIoWindowStart && L.bssBase < kIoWindowEnd) {
+                    L.bssBase = kIoWindowEnd;
                 }
             }
             // Also bump past the IO window if BSS would SPAN it
-            // (starts below 0xC000, extends into or past 0xC000).
-            // BSS writes to 0xC000-0xCFFF hit soft switches — caught
+            // (starts below kIoWindowStart, extends into or past it).
+            // BSS writes to the IO range hit soft switches — caught
             // by smoke #128 hex dumper, where ~954-byte BSS pushed
-            // past 0xC000 and BSS-clear writes crashed MAME.
-            if (L.bssBase < 0xC000 &&
-                L.bssBase + L.bssSize > 0xC000) {
-                L.bssBase = 0xD000;
+            // past kIoWindowStart and BSS-clear writes crashed MAME.
+            if (overlapsIoWindow(L.bssBase, L.bssSize)) {
+                L.bssBase = kIoWindowEnd;
             }
-            if (L.bssBase + L.bssSize > 0x10000u) {
+            if (L.bssBase + L.bssSize > kBank0Ceiling) {
                 char msg[256];
                 std::snprintf(msg, sizeof(msg),
-                    "bss [0x%X+%u] exceeds bank-0 ceiling 0x10000 — "
+                    "bss [0x%X+%u] exceeds bank-0 ceiling 0x%X — "
                     "shrink runtime, or pass --bss-base 0xNN0000 "
                     "(multi-bank BSS up to 4 banks now supported)",
-                    L.bssBase, L.bssSize);
+                    L.bssBase, L.bssSize, kBank0Ceiling);
                 die(msg);
             }
         } else {
@@ -1089,26 +1113,34 @@ struct Linker {
         // range above bss_end.  Without this, the previous hardcoded
         // heap_end=$BF00 gave heap_end < heap_start whenever BSS
         // spilled into LC1 — malloc immediately returned NULL.
-        // If bank-0 heap would be tiny (<512B) push to LC1 ($D000+).
-        uint32_t heapStart = L.bssBase + L.bssSize;
+        // If bank-0 heap would be tiny (<512B) push to LC1 (just past
+        // the IO window).
+        //
+        // Bank-0 heap top sits one page below the IO window so heap
+        // alloc bumps never touch soft switches.  kIoWindowStart - 0x100
+        // = $BF00; encoded here for clarity rather than as a raw
+        // constant.
+        constexpr uint32_t kBank0HeapTop = kIoWindowStart - 0x100;  // $BF00
         constexpr uint32_t MIN_HEAP = 512;
-        if (heapStart >= 0xBF00 && heapStart < 0xD000) {
-            heapStart = 0xD000;  // skip IO window + tiny tail
-        } else if (heapStart < 0xBF00 && (0xBF00 - heapStart) < MIN_HEAP) {
-            heapStart = 0xD000;  // bank-0 sliver too small; use LC
+        uint32_t heapStart = L.bssBase + L.bssSize;
+        if (heapStart >= kBank0HeapTop && heapStart < kIoWindowEnd) {
+            heapStart = kIoWindowEnd;        // skip IO window + tiny tail
+        } else if (heapStart < kBank0HeapTop &&
+                   (kBank0HeapTop - heapStart) < MIN_HEAP) {
+            heapStart = kIoWindowEnd;        // bank-0 sliver too small; use LC
         }
         globalSyms["__heap_start"] = heapStart;
-        if (heapStart < 0xC000) {
-            globalSyms["__heap_end"] = 0xBF00;
-        } else if (heapStart < 0x10000u) {
+        if (heapStart < kIoWindowStart) {
+            globalSyms["__heap_end"] = kBank0HeapTop;
+        } else if (heapStart < kBank0Ceiling) {
             // Heap in LC area ($D000-$FFFF).  crt0's $C083 read-twice
             // enables read+write for the whole range.  Cap at 0xFFFE
-            // (not 0x10000) — relocation patching at the use site is
-            // 16-bit and 0x10000 truncates to 0; malloc would then
-            // think heap_end < heap_start and return NULL.
+            // (not kBank0Ceiling) — relocation patching at the use
+            // site is 16-bit and 0x10000 truncates to 0; malloc would
+            // then think heap_end < heap_start and return NULL.
             globalSyms["__heap_end"] = 0xFFFE;
         } else {
-            // Unreachable — bssBase + bssSize > 0x10000 check above.
+            // Unreachable — bssBase + bssSize > kBank0Ceiling check above.
             globalSyms["__heap_end"] = heapStart;
         }
 

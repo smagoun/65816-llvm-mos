@@ -757,7 +757,6 @@ bool W65816SepRepCleanup::runOnMachineFunction(MachineFunction &MF) {
         // Now find the iter++ sequence earlier in MBB: LDA IterSlotOff;
         // INA_PSEUDO; STA IterSlotOff.
         MachineInstr *IterLda = nullptr;
-        MachineInstr *IterIna = nullptr;
         MachineInstr *IterSta = nullptr;
         for (auto Walk = MBB.begin(); Walk != MachineBasicBlock::iterator(Php2); ++Walk) {
           if (Walk->getOpcode() != W65816::LDA_StackRel) continue;
@@ -775,7 +774,6 @@ bool W65816SepRepCleanup::runOnMachineFunction(MachineFunction &MF) {
           if (!N2->getOperand(0).isImm() ||
               N2->getOperand(0).getImm() != IterSlotOff) continue;
           IterLda = &*Walk;
-          IterIna = &*N1;
           IterSta = &*N2;
           break;
         }

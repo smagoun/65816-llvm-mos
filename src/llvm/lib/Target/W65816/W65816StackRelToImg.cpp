@@ -91,23 +91,17 @@ FunctionPass *llvm::createW65816StackRelToImg() {
 }
 
 
-// Returns the DP-form opcode for a stack-rel input.
+// Thin wrappers over the shared helpers in W65816InstrInfo.h.  Kept as
+// local statics so existing call sites in this file don't have to spell
+// the namespace.
 static unsigned getDpOpcode(unsigned Opc) {
-  switch (Opc) {
-  case W65816::LDA_StackRel: return W65816::LDA_DP;
-  case W65816::STA_StackRel: return W65816::STA_DP;
-  case W65816::ADC_StackRel: return W65816::ADC_DP;
-  case W65816::SBC_StackRel: return W65816::SBC_DP;
-  case W65816::CMP_StackRel: return W65816::CMP_DP;
-  case W65816::AND_StackRel: return W65816::AND_DP;
-  case W65816::ORA_StackRel: return W65816::ORA_DP;
-  case W65816::EOR_StackRel: return W65816::EOR_DP;
-  default: return 0;
-  }
+  return W65816Helpers::getDpOpcodeForStackRel(Opc);
 }
 
 
-static bool isStackRelOp(unsigned Opc) { return getDpOpcode(Opc) != 0; }
+static bool isStackRelOp(unsigned Opc) {
+  return W65816Helpers::isStackRelOpcode(Opc);
+}
 
 
 // Whitelist of libgcc functions verified to not touch IMG0..IMG7 ($D0..$DE).
@@ -2943,10 +2937,11 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
     }
     if (!selfLoop) continue;
 
-    // Find TXA ; STA_StackRel S ; INX in this MBB.
+    // Find TXA ; STA_StackRel S ; INX in this MBB.  The INX is left in
+    // place — Y-as-counter handles it elsewhere — so we only need to
+    // verify it's present.
     MachineInstr *Txa = nullptr;
     MachineInstr *StaS = nullptr;
-    MachineInstr *Inx = nullptr;
     int64_t Soff = -1;
     auto It = MBB.begin();
     while (It != MBB.end()) {
@@ -2964,7 +2959,8 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
         if (Sta->getNumOperands() < 1 || !Sta->getOperand(0).isImm()) {
           ++It; continue;
         }
-        Txa = &*It; StaS = &*Sta; Inx = &*P;
+        Txa = &*It;
+        StaS = &*Sta;
         Soff = Sta->getOperand(0).getImm();
         break;
       }

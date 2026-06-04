@@ -62,38 +62,40 @@ public:
 // printing (hex, '$' prefix, etc.).
 //===----------------------------------------------------------------------===//
 
-static DecodeStatus decodeImm8(MCInst &Inst, uint64_t Imm, uint64_t Address,
-                               const MCDisassembler *Decoder) {
-  Inst.addOperand(MCOperand::createImm(Imm & 0xFF));
+// Immediate / address operand decoders.  All five (Imm8/Imm16,
+// Addr8/Addr16/Addr24) just mask the raw bits to the operand width and
+// create a literal MCOperand — the printer handles per-class formatting
+// (hex prefix, '$' vs '0x', etc.).  Keeping width-specific shim
+// functions because the generated tables reference each by name.
+static inline DecodeStatus decodeImmWidth(MCInst &Inst, uint64_t Imm,
+                                          uint64_t Mask) {
+  Inst.addOperand(MCOperand::createImm(Imm & Mask));
   return MCDisassembler::Success;
 }
 
+static DecodeStatus decodeImm8(MCInst &Inst, uint64_t Imm, uint64_t Address,
+                               const MCDisassembler *Decoder) {
+  return decodeImmWidth(Inst, Imm, 0xFF);
+}
 
 static DecodeStatus decodeImm16(MCInst &Inst, uint64_t Imm, uint64_t Address,
                                 const MCDisassembler *Decoder) {
-  Inst.addOperand(MCOperand::createImm(Imm & 0xFFFF));
-  return MCDisassembler::Success;
+  return decodeImmWidth(Inst, Imm, 0xFFFF);
 }
-
 
 static DecodeStatus decodeAddr8(MCInst &Inst, uint64_t Imm, uint64_t Address,
                                 const MCDisassembler *Decoder) {
-  Inst.addOperand(MCOperand::createImm(Imm & 0xFF));
-  return MCDisassembler::Success;
+  return decodeImmWidth(Inst, Imm, 0xFF);
 }
-
 
 static DecodeStatus decodeAddr16(MCInst &Inst, uint64_t Imm, uint64_t Address,
                                  const MCDisassembler *Decoder) {
-  Inst.addOperand(MCOperand::createImm(Imm & 0xFFFF));
-  return MCDisassembler::Success;
+  return decodeImmWidth(Inst, Imm, 0xFFFF);
 }
-
 
 static DecodeStatus decodeAddr24(MCInst &Inst, uint64_t Imm, uint64_t Address,
                                  const MCDisassembler *Decoder) {
-  Inst.addOperand(MCOperand::createImm(Imm & 0xFFFFFF));
-  return MCDisassembler::Success;
+  return decodeImmWidth(Inst, Imm, 0xFFFFFF);
 }
 
 

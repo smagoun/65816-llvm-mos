@@ -82,38 +82,10 @@ FunctionPass *llvm::createW65816TiedDefSpill() {
 // to this set avoids regressing other patterns whose existing
 // regalloc behaviour is correct.
 //
-// All entries below have shape `(outs Acc16:$dst), (ins Acc16:$src,
-// memfi:$addr)` or similar tied-source-Acc16 + side-load form,
-// matching the failure pattern observed in `bump` / `eval`.
-static bool isTiedAcc16Consumer(unsigned Opc) {
-  switch (Opc) {
-  case W65816::ADCfi:
-  case W65816::SBCfi:
-  case W65816::ANDfi:
-  case W65816::ORAfi:
-  case W65816::EORfi:
-  case W65816::ADCabs:
-  case W65816::SBCabs:
-  case W65816::ADCi16imm:
-  case W65816::SBCi16imm:
-  case W65816::ANDi16imm:
-  case W65816::ORAi16imm:
-  case W65816::EORi16imm:
-    return true;
-  default:
-    return false;
-  }
-}
-
-static bool hasTiedSrcDef(const MachineInstr &MI) {
-  if (!isTiedAcc16Consumer(MI.getOpcode())) return false;
-  for (unsigned i = 0; i < MI.getNumOperands(); ++i) {
-    const MachineOperand &MO = MI.getOperand(i);
-    if (!MO.isReg() || !MO.isUse()) continue;
-    if (MI.isRegTiedToDefOperand(i)) return true;
-  }
-  return false;
-}
+// All entries (see W65816Helpers::isTiedAcc16Consumer) have shape
+// `(outs Acc16:$dst), (ins Acc16:$src, memfi:$addr)` or similar
+// tied-source-Acc16 + side-load form, matching the failure pattern
+// observed in `bump` / `eval`.  The shared predicate is reused below.
 
 bool W65816TiedDefSpill::runOnMachineFunction(MachineFunction &MF) {
   // Only pre-RA: skip if vregs are already gone.
@@ -139,7 +111,7 @@ bool W65816TiedDefSpill::runOnMachineFunction(MachineFunction &MF) {
 
   for (auto &MBB : MF) {
     for (auto &MI : MBB) {
-      if (!hasTiedSrcDef(MI)) continue;
+      if (!W65816Helpers::hasTiedAcc16Src(MI)) continue;
       // For each tied-source operand, check if the source vreg has
       // any use other than this MI.  If yes, queue for spill.
       for (unsigned i = 0; i < MI.getNumOperands(); ++i) {

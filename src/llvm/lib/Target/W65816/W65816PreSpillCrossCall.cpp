@@ -86,11 +86,16 @@ bool W65816PreSpillCrossCall::runOnMachineFunction(MachineFunction &MF) {
   // First pass: count call sites in the function.  Below the
   // heuristic threshold we don't bother — greedy handles low-call
   // functions fine and pre-spilling would just add bytes.
+  constexpr unsigned kCallCountThreshold = 4u;
   unsigned callCount = 0;
-  for (MachineBasicBlock &MBB : MF)
-    for (MachineInstr &MI : MBB)
-      if (MI.isCall()) callCount++;
-  if (callCount < 4) return false;
+  for (MachineBasicBlock &MBB : MF) {
+    for (MachineInstr &MI : MBB) {
+      if (MI.isCall()) {
+        callCount++;
+      }
+    }
+  }
+  if (callCount < kCallCountThreshold) return false;
 
   bool Changed = false;
 
