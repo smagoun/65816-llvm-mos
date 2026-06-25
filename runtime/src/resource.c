@@ -58,10 +58,7 @@ typedef struct {
 
 
 // --- State ---
-// Declared volatile to defeat the GlobalOpt i1-narrowing pass that
-// otherwise produces an `i1, zext` load the W65816 backend can't select.
-// (See MEMORY.md: feedback_i1_load_custom.md.)
-static volatile int  gResourceReady = 0;
+static int           gResourceReady = 0;
 static ResourceFileT gFiles[IIGS_RES_MAX_FILES];
 static HandleSlotT   gHandles[IIGS_RES_MAX_HANDLES];
 

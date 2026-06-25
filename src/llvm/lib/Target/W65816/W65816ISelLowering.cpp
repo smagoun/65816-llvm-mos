@@ -151,8 +151,13 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
   // every assignment is 0 or 1.  Custom-lower so LowerLoad rewrites
   // `zext/sext/anyext from i1` into a plain byte load + appropriate
   // mask.  Both i16 and i8 result widths can appear, depending on
-  // whether the consumer wants the value as `short` or `bool`.
-  for (MVT ResVT : {MVT::i8, MVT::i16}) {
+  // whether the consumer wants the value as `short` or `bool`.  Also
+  // i32 result widths under ptr32: an `if (!g)` guard against a
+  // narrowed-to-i1 global feeds an i32 comparison, so the legalizer
+  // requests ZEXTLOAD/SEXTLOAD/EXTLOAD i32 ← i1.  Without Custom action
+  // for the i32 result the legalizer leaves the load alone, isel has
+  // no matching pattern, and we get a "Cannot select" fatal at -O2.
+  for (MVT ResVT : {MVT::i8, MVT::i16, MVT::i32}) {
     setLoadExtAction(ISD::ZEXTLOAD, ResVT, MVT::i1, Custom);
     setLoadExtAction(ISD::SEXTLOAD, ResVT, MVT::i1, Custom);
     setLoadExtAction(ISD::EXTLOAD,  ResVT, MVT::i1, Custom);
@@ -1029,6 +1034,31 @@ SDValue W65816TargetLowering::LowerLoad(SDValue Op,
   // slot, global) or i32 (ptr32 deref); the recursive ADD handles
   // address arithmetic correctly via LowerI32Bin.
   if (VT == MVT::i32) {
+    EVT MemVT = Ld->getMemoryVT();
+    // ZEXTLOAD/SEXTLOAD/EXTLOAD from i1 memory — GlobalOpt narrowed a
+    // byte global to i1 because every assignment is 0/1.  The under-
+    // lying storage is still 1 byte: do ONE byte load, mask to a
+    // single bit, then zero/sign-extend to i32.  Splitting into two
+    // i16 loads would over-read the global.
+    if (MemVT == MVT::i1) {
+      SDValue ByteLd = DAG.getExtLoad(ISD::ZEXTLOAD, DL, MVT::i16, Chain,
+                                       Ptr, MVT::i8, Ld->getMemOperand());
+      SDValue Bit = DAG.getNode(ISD::AND, DL, MVT::i16, ByteLd,
+                                DAG.getConstant(1, DL, MVT::i16));
+      SDValue Lo, Hi;
+      if (Ld->getExtensionType() == ISD::SEXTLOAD) {
+        // i1 sign-extend: bit 0 -> -1 (= 0xFFFF in i16) -> {0xFFFF,
+        // 0xFFFF} in i32.  bit 0 = 0 -> 0 -> {0, 0}.
+        Lo = DAG.getNode(ISD::SUB, DL, MVT::i16,
+                         DAG.getConstant(0, DL, MVT::i16), Bit);
+        Hi = Lo;
+      } else {
+        Lo = Bit;
+        Hi = DAG.getConstant(0, DL, MVT::i16);
+      }
+      SDValue Wide = buildWide32(DAG, DL, Lo, Hi);
+      return DAG.getMergeValues({Wide, ByteLd.getValue(1)}, DL);
+    }
     EVT PtrVT = Ptr.getValueType();
     SDValue Two = DAG.getConstant(2, DL, PtrVT);
     SDValue Ptr2 = DAG.getNode(ISD::ADD, DL, PtrVT, Ptr, Two);

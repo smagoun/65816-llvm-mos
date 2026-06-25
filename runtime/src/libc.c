@@ -530,8 +530,6 @@ typedef struct FreeBlk {
 static FreeBlk      *freeList = (FreeBlk *)0;
 static char         *bumpPtr  = (char *)0;
 static char         *heapEnd  = (char *)0;
-// Use the bumpPtr nonzero-ness as the "initialized" flag — sidesteps
-// an i1-narrowing isel bug on a dedicated bool flag.
 static void mallocInitOnce(void) {
     if (bumpPtr) return;
     bumpPtr = __heap_start ? __heap_start : HEAP_DEFAULT_START;
@@ -782,8 +780,7 @@ void perror(const char *prefix) {
 // span days.  CLOCKS_PER_SEC is 60 (defined in time.h).
 
 // Toolbox-init flag, set by iigsToolboxInit().  time() guards on it.
-// volatile to dodge the i1-narrowing isel bug on bool flag globals.
-static volatile unsigned short __toolboxInited = 0;
+static unsigned short __toolboxInited = 0;
 
 void iigsToolboxInit(void) {
     if (__toolboxInited) return;
