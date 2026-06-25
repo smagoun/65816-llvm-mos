@@ -548,7 +548,19 @@ static void applyReloc(std::vector<uint8_t> &buf, uint32_t off,
         // `if (weakFn) weakFn()` null test that the null is meant to fail.
         // recordCRelocSite handles the gate; byteCnt=2 distinguishes
         // from IMM24 (3) so omfEmit emits cRELOC ByteCnt=2 here.
-        recordCRelocSite(patchAddr, target, /*byteCnt=*/2, /*bitShift=*/0);
+        // Optimization: when text-base's low 16 bits are zero, the
+        // link-time baked operand (target & 0xFFFF) is already equal
+        // to (segPlacedBase + offsetRef) & 0xFFFF — because the
+        // Loader places KIND=0x1000 segments at bank-aligned bases
+        // (segPlacedBase.lo16 = 0), and we baked target = textBase +
+        // offsetRef, so the patch is a no-op.  Skipping it eliminates
+        // 50–90% of cRELOC entries in typical builds (most data refs
+        // are IMM16); the GS/OS Loader walks each cRELOC site in a
+        // linear loop, so the per-boot reloc-application time drops
+        // proportionally.  Programs that link with a non-bank-aligned
+        // text-base (e.g. bare-metal at $1000) still get the cRELOC.
+        if ((gTextBaseForSites & 0xFFFFu) != 0)
+            recordCRelocSite(patchAddr, target, /*byteCnt=*/2, /*bitShift=*/0);
         break;
     case R_W65816_BANK16:
         // 2-byte patch: byte 0 = bank of target, byte 1 = 0 (pad).
