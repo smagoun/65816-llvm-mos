@@ -38,6 +38,7 @@ namespace {
 static constexpr uint8_t  OMF_OP_LCONST              = 0xF2;
 static constexpr uint8_t  OMF_OP_CRELOC              = 0xF5;
 static constexpr uint8_t  OMF_OP_END                 = 0x00;
+static constexpr uint8_t  OMF_OP_CINTERSEG            = 0xF6;
 [[maybe_unused]] static constexpr uint8_t  OMF_NUMLEN          = 4;
 [[maybe_unused]] static constexpr uint8_t  OMF_VERSION_V21     = 0x02;
 [[maybe_unused]] static constexpr uint32_t OMF_HDR_SIZE        = 44;
@@ -67,6 +68,21 @@ struct RelocSite {
     uint8_t  bitShift;   // 0 for offset relocs, 16 for BANK16
 };
 std::vector<RelocSite> gReloc24Sites;
+
+// Phase C.2 — inter-segment IMM24 site for cINTERSEG (0xF6) emission.
+// Populated from link816's per-seg sidecar (`<reloc-out>.seg<N>.reloc`)
+// when --manifest+--expressload is in effect.
+struct InterRelocSite {
+    uint16_t patchOff;     // in this segment
+    uint16_t targetOff;    // in target segment
+    uint8_t  targetSeg;    // 1-based target seg num (within this OMF)
+    uint8_t  byteCnt;      // 3 = IMM24
+    uint8_t  bitShift;     // 0
+};
+
+// cINTERSEG opcode wire size: 0xF6 + ByteCnt + BitShift + OffsetPatch
+// + SegNum + OffsetReference = 1 + 1 + 1 + 2 + 1 + 2 = 8 bytes per site.
+static constexpr uint32_t OMF_CINTERSEG_BYTES_PER_SITE = 8;
 
 static std::vector<uint8_t> readFile(const std::string &path) {
     std::ifstream f(path, std::ios::binary);
@@ -128,8 +144,35 @@ static std::vector<uint8_t> emitOneSeg(const std::vector<uint8_t> &image,
                                        uint16_t segNum,
                                        uint16_t kind,
                                        const std::string &name,
+                                       uint32_t bssSize,
+                                       uint32_t bssGap,
+                                       const std::vector<RelocSite> &relocSites,
+                                       const std::vector<InterRelocSite> &interSites);
+
+// Adapter: legacy single-seg call sites that read from `gReloc24Sites`.
+static std::vector<uint8_t> emitOneSeg(const std::vector<uint8_t> &image,
+                                       uint32_t entryOff,
+                                       uint32_t org,
+                                       uint16_t segNum,
+                                       uint16_t kind,
+                                       const std::string &name,
                                        uint32_t bssSize = 0,
                                        uint32_t bssGap = 0) {
+    static const std::vector<InterRelocSite> noInter;
+    return emitOneSeg(image, entryOff, org, segNum, kind, name,
+                       bssSize, bssGap, gReloc24Sites, noInter);
+}
+
+static std::vector<uint8_t> emitOneSeg(const std::vector<uint8_t> &image,
+                                       uint32_t entryOff,
+                                       uint32_t org,
+                                       uint16_t segNum,
+                                       uint16_t kind,
+                                       const std::string &name,
+                                       uint32_t bssSize,
+                                       uint32_t bssGap,
+                                       const std::vector<RelocSite> &relocSites,
+                                       const std::vector<InterRelocSite> &interSites) {
     std::vector<uint8_t> body;
     // Combined image: caller's LCONST data + zero-padding to bss-start
     // offset + bssSize zero bytes.  We embed BSS-as-zeros in the LCONST
@@ -166,12 +209,32 @@ static std::vector<uint8_t> emitOneSeg(const std::vector<uint8_t> &image,
     // (segPlacedBase + OffsetReference) at load time. This is what
     // makes JSL/JML/STAlong/etc. with intra-segment targets work when
     // the Loader places us at non-zero bank.
-    for (const auto &s : gReloc24Sites) {
+    for (const auto &s : relocSites) {
         body.push_back(OMF_OP_CRELOC);
         body.push_back(s.byteCnt);                  // ByteCnt (2 or 3)
         body.push_back(s.bitShift);                 // BitShift (0 or 16)
         put16(body, s.patchOff);                    // OffsetPatch
         put16(body, s.offsetRef);                   // OffsetReference
+    }
+    // cINTERSEG opcodes (0xF6) for cross-segment patch sites.  Format
+    // per Apple GS/OS Toolbox Reference Vol 3, Appendix B:
+    //   1B 0xF6 opcode
+    //   1B ByteCnt    (3 for IMM24 — the only width usable here)
+    //   1B BitShift   (0)
+    //   2B OffsetPatch    (in this segment)
+    //   1B SegNum         (target seg number; cINTERSEG is single-file)
+    //   2B OffsetReference (in target seg)
+    // The Loader patches segment[OffsetPatch..OffsetPatch+ByteCnt-1] to
+    // (targetSegPlacedBase + OffsetReference) ADDED to the constant
+    // already there.  link816 zeroes the patch bytes so the ADD becomes
+    // the bare resolved address — see applyTextReloc inter branch.
+    for (const auto &s : interSites) {
+        body.push_back(OMF_OP_CINTERSEG);
+        body.push_back(s.byteCnt);
+        body.push_back(s.bitShift);
+        put16(body, s.patchOff);
+        body.push_back(s.targetSeg);
+        put16(body, s.targetOff);
     }
     body.push_back(OMF_OP_END);                     // END opcode
 
@@ -404,6 +467,30 @@ static std::vector<uint8_t> emitOMF(const std::vector<uint8_t> &image,
 //                       +58..  : SEG_NAME (length-prefixed)
 //
 // All counts use NUMLEN=4 (4-byte length on LCONST opcodes).
+// Phase C — multi-user-segment ExpressLoad descriptor.  Each entry
+// describes one user code segment (plus its optional BSS tail and
+// per-segment cRELOC sites recorded by link816).  ENTRY_OFFSET is only
+// meaningful on the first user seg (= seg 2 of the OMF; the Loader
+// JSLs there to start the program).  bssSize/bssGap follow the same
+// LCONST-embedded-zeros convention as emitOneSeg.  relocSites is the
+// intra-segment cRELOC list — cross-segment references (cINTERSEG)
+// are NOT yet emitted; this descriptor is the prep for that work.
+struct UserSeg {
+    std::vector<uint8_t> image;
+    uint32_t              entryOffset = 0;
+    std::string           name;
+    uint32_t              bssSize = 0;
+    uint32_t              bssGap = 0;
+    std::vector<RelocSite> relocSites;
+    std::vector<InterRelocSite> interSites;     // Phase C.2 cINTERSEG sites
+};
+
+static std::vector<uint8_t> emitOmfExpressLoad(
+    const std::vector<UserSeg> &users,
+    uint32_t stackSize = 0);
+
+// Legacy single-user-seg adapter.  Reads cRELOC sites from the global
+// `gReloc24Sites` (filled by --relocs).
 static std::vector<uint8_t> emitOmfExpressLoad(
     const std::vector<uint8_t> &image,
     uint32_t entryOffset,
@@ -411,12 +498,35 @@ static std::vector<uint8_t> emitOmfExpressLoad(
     uint32_t stackSize = 0,
     uint32_t bssSize = 0,
     uint32_t bssGap = 0) {
+    UserSeg u;
+    u.image = image;
+    u.entryOffset = entryOffset;
+    u.name = userSegName;
+    u.bssSize = bssSize;
+    u.bssGap = bssGap;
+    u.relocSites = gReloc24Sites;
+    return emitOmfExpressLoad(std::vector<UserSeg>{u}, stackSize);
+}
 
-    // Step 1: build the user segment using KIND=0x1000 (CODE|PRIV).
-    // Same KIND emitOMF uses for single-segment apps. Verified
-    // Loader-launchable via the Finder smoke path.
-    auto userSeg = emitOneSeg(image, entryOffset, /*org*/0, /*segNum*/2,
-                              /*kind*/0x1000, userSegName, bssSize, bssGap);
+static std::vector<uint8_t> emitOmfExpressLoad(
+    const std::vector<UserSeg> &users,
+    uint32_t stackSize) {
+    if (users.empty()) die("emitOmfExpressLoad: no user segments");
+
+    // Step 1: build every user segment using KIND=0x1000 (CODE|PRIV).
+    // Same KIND emitOMF uses for single-segment apps.  Each user seg
+    // gets sequential SEGNUM starting at 2 (seg 1 is ~ExpressLoad).
+    // The optional DP/Stack seg gets the trailing SEGNUM.
+    std::vector<std::vector<uint8_t>> userSegs;
+    userSegs.reserve(users.size());
+    for (size_t k = 0; k < users.size(); k++) {
+        const auto &u = users[k];
+        userSegs.push_back(emitOneSeg(u.image, u.entryOffset, /*org*/0,
+                                        /*segNum*/(uint16_t)(k + 2),
+                                        /*kind*/OMF_KIND_CODE_PRIV,
+                                        u.name, u.bssSize, u.bssGap,
+                                        u.relocSites, u.interSites));
+    }
 
     // Optionally build the DP/Stack segment.  If present it lives in the
     // file AFTER the user seg and gets its own ExpressLoad segtable +
@@ -463,35 +573,59 @@ static std::vector<uint8_t> emitOmfExpressLoad(
     // uses LABLEN=0 (length-prefixed name): 1 length byte + 12 chars.
     const std::string elName = "~ExpressLoad";
     const uint32_t elNameAreaSize = LOAD_NAME_SIZE + 1 + (uint32_t)elName.size();
-    const uint32_t nSegs = haveDpStack ? 2 : 1;     // non-ExpressLoad segs
+    // Total non-ExpressLoad segs = N user segs + optional DP/Stack.
+    // Rebuild dpStackSeg with the correct trailing segNum now that we
+    // know how many user segs there are.
+    if (haveDpStack) {
+        dpStackSeg = emitDpStackSeg(stackSize,
+                                     /*segNum*/(uint16_t)(users.size() + 2));
+    }
+    const uint32_t nSegs = (uint32_t)users.size() + (haveDpStack ? 1u : 0u);
     const uint32_t elDataSize = HEADER_BYTES + (SEGTAB_ENTRY + REMAP_ENTRY + HDR_INFO_ENTRY) * nSegs;
     // Body size = 1 byte LCONST opcode + 4 byte length + data + 1 byte END
     const uint32_t elBodySize = 1 + 4 + elDataSize + 1;
     const uint32_t elSegSize = HDR_SIZE + elNameAreaSize + elBodySize;
 
-    // User segment file offsets (after ExpressLoad seg).
-    const uint32_t userSegStart = elSegSize;
-    const uint32_t userBodyOpOff = userSegStart + HDR_SIZE + userNameAreaSize;
-    const uint32_t userDataOff = userBodyOpOff + 5;  // 1 op + 4 length
+    // User segment file offsets (cascade after ExpressLoad seg).  For
+    // each user seg, dataOff = (segStart + HDR_SIZE + nameArea + 1B
+    // LCONST opcode + 4B length).
+    std::vector<uint32_t> userDataOffs;
+    std::vector<uint32_t> userCRelocOffs;
+    std::vector<uint32_t> userSegStarts;
+    userDataOffs.reserve(users.size());
+    userCRelocOffs.reserve(users.size());
+    userSegStarts.reserve(users.size());
+    uint32_t segStart = elSegSize;
+    for (size_t k = 0; k < users.size(); k++) {
+        userSegStarts.push_back(segStart);
+        const uint32_t bodyOpOff = segStart + HDR_SIZE + userNameAreaSize;
+        const uint32_t dataOff   = bodyOpOff + 5;
+        userDataOffs.push_back(dataOff);
+        const uint32_t dataLen = (uint32_t)users[k].image.size()
+                                + users[k].bssGap + users[k].bssSize;
+        userCRelocOffs.push_back(dataOff + dataLen);
+        segStart += (uint32_t)userSegs[k].size();
+    }
 
-    // DP/Stack segment file offsets (after user seg).  The DP/Stack body
-    // mirrors the real GNO/ME ~_STACK seg format: an LCONST opcode + 4
-    // byte length + `stackSize` zero bytes + END.  ExpressLoad's
+    // DP/Stack segment file offsets (after all user segs).  The DP/Stack
+    // body mirrors the real GNO/ME ~_STACK seg format: an LCONST opcode
+    // + 4 byte length + `stackSize` zero bytes + END.  ExpressLoad's
     // hdr_info entry has to point at the LCONST data so the Loader
     // copies the right number of zeros into the allocated chunk — a
     // body of just END (RESSPC-only) silently no-ops on the
     // ExpressLoad fast path, which is the bug this whole section fixes.
-    const uint32_t dpStackSegStart = userSegStart + (uint32_t)userSeg.size();
+    const uint32_t dpStackSegStart = segStart;
     const uint32_t dpStackBodyOff = dpStackSegStart + HDR_SIZE + (LOAD_NAME_SIZE + SEG_NAME_SIZE);
     const uint32_t dpStackDataOff = dpStackBodyOff + 5;  // 1 op + 4 length
 
     // Step 3: build the ExpressLoad LCONST data.
     std::vector<uint8_t> elData;
     // Header (6 bytes): reserved DWORD + count WORD.  count = N-2 where
-    // N = total segments in the file (including ExpressLoad).  With a
-    // DP/Stack seg N=3 so count=1; without it N=2 so count=0.
+    // N = total segments in the file (including ExpressLoad).  For a
+    // 1-user-seg layout count=0 (N=2) or count=1 (N=3 with DP/Stack);
+    // for K user segs count = K - 1 (+ 1 if DP/Stack).
     put32(elData, 0);                              // reserved
-    put16(elData, (uint16_t)(haveDpStack ? 1 : 0)); // count = N-2
+    put16(elData, (uint16_t)(nSegs - 1));           // count = N-2 = nSegs-1
 
     // Segment list: one 8-byte entry per non-ExpressLoad segment.  Each
     // entry's first WORD is the SELF-RELATIVE offset (from this entry's
@@ -508,52 +642,52 @@ static std::vector<uint8_t> emitOmfExpressLoad(
     }
 
     // Remap list: 1 WORD per non-ExpressLoad seg, giving the new
-    // segment number for each old segment position.  Old seg 1 (user
-    // code, would-be sole seg without ExpressLoad) → new seg 2.
-    // Old seg 2 (DP/Stack, only present when --stack-size) → new seg 3.
-    put16(elData, 2);
-    if (haveDpStack) {
-        put16(elData, 3);
+    // segment number for each old segment position.  Each non-EL seg
+    // gets new SEGNUM = (positionInExpressLoad + 2), starting at 2 for
+    // the first user seg.  DP/Stack lands last.
+    for (uint32_t i = 0; i < nSegs; i++) {
+        put16(elData, (uint16_t)(i + 2));
     }
 
-    // Header info entry for the user segment.
-    // data length = LCONST data size in the file.  emitOneSeg embeds
-    // bssGap bytes of zero padding + bssSize bytes of BSS-as-zeros in
-    // the LCONST after the caller's image, so the on-disk data is
-    // image.size() + bssGap + bssSize bytes.
-    put32(elData, userDataOff);                    // data offset in file
-    put32(elData, (uint32_t)image.size() + bssGap + bssSize); // data length
-    // cRELOC opcodes (if any) are emitted by emitOneSeg directly after
-    // the LCONST data and before the END opcode.  Tell ExpressLoad
-    // where they live so the Loader can apply them — without this the
-    // Loader skips the body walk and intra-segment IMM24 references
-    // (every JSL into our text) point at bank 0 even after relocation.
-    if (gReloc24Sites.empty()) {
-        put32(elData, 0);                          // reloc offset
-        put32(elData, 0);                          // reloc length
-    } else {
-        const uint32_t crelocOff =
-            userDataOff + (uint32_t)image.size() + bssGap + bssSize;
-        const uint32_t crelocLen =
-            OMF_CRELOC_BYTES_PER_SITE * (uint32_t)gReloc24Sites.size();
-        put32(elData, crelocOff);
-        put32(elData, crelocLen);
-    }
-
-    // Header copy: bytes [12..43] of user segment header, DISPDATA → 0.
-    if (userSeg.size() < HDR_SIZE) die("internal: user seg too small");
-    elData.insert(elData.end(), userSeg.begin() + 12, userSeg.begin() + HDR_SIZE);
-    // DISPDATA is at offset 42..43 of the original header; in the copy
-    // (which omits the first 12 bytes), it lands at offset 30..31.
-    elData[elData.size() - 32 + 30] = 0;
-    elData[elData.size() - 32 + 31] = 0;
-
-    // LOAD_NAME (10 bytes, space-padded — matches Merlin convention)
-    for (int i = 0; i < (int)LOAD_NAME_SIZE; i++) elData.push_back(0x20);
-    // SEG_NAME (10 bytes fixed-width, space-padded)
-    std::string truncated = userSegName.substr(0, SEG_NAME_SIZE);
-    for (size_t i = 0; i < SEG_NAME_SIZE; i++) {
-        elData.push_back(i < truncated.size() ? (uint8_t)truncated[i] : 0x20);
+    // Header info entries — one per non-ExpressLoad segment.  Each
+    // entry is 68 bytes: 16B (dataOff,dataLen,relocOff,relocLen) + 32B
+    // header copy + 10B LOAD_NAME + 10B SEG_NAME.  data length = LCONST
+    // data size in the file.  emitOneSeg embeds bssGap bytes of zero
+    // padding + bssSize bytes of BSS-as-zeros in the LCONST after the
+    // caller's image, so the on-disk data is image.size() + bssGap +
+    // bssSize bytes.  cRELOC opcodes (if any) are emitted by emitOneSeg
+    // directly after the LCONST data and before the END opcode; tell
+    // ExpressLoad where they live so the Loader can apply them.
+    for (size_t k = 0; k < users.size(); k++) {
+        const auto &u   = users[k];
+        const auto &seg = userSegs[k];
+        if (seg.size() < HDR_SIZE) die("internal: user seg too small");
+        const uint32_t dataLen = (uint32_t)u.image.size() + u.bssGap + u.bssSize;
+        put32(elData, userDataOffs[k]);            // data offset in file
+        put32(elData, dataLen);                    // data length
+        const uint32_t relocLen =
+            OMF_CRELOC_BYTES_PER_SITE * (uint32_t)u.relocSites.size() +
+            OMF_CINTERSEG_BYTES_PER_SITE * (uint32_t)u.interSites.size();
+        if (relocLen == 0) {
+            put32(elData, 0);                      // reloc offset
+            put32(elData, 0);                      // reloc length
+        } else {
+            put32(elData, userCRelocOffs[k]);
+            put32(elData, relocLen);
+        }
+        // Header copy: bytes [12..43] of user segment header, DISPDATA → 0.
+        elData.insert(elData.end(), seg.begin() + 12, seg.begin() + HDR_SIZE);
+        // DISPDATA is at offset 42..43 of the original header; in the copy
+        // (which omits the first 12 bytes), it lands at offset 30..31.
+        elData[elData.size() - 32 + 30] = 0;
+        elData[elData.size() - 32 + 31] = 0;
+        // LOAD_NAME (10 bytes, space-padded — matches Merlin convention)
+        for (int i = 0; i < (int)LOAD_NAME_SIZE; i++) elData.push_back(0x20);
+        // SEG_NAME (10 bytes fixed-width, space-padded)
+        std::string truncated = u.name.substr(0, SEG_NAME_SIZE);
+        for (size_t i = 0; i < SEG_NAME_SIZE; i++) {
+            elData.push_back(i < truncated.size() ? (uint8_t)truncated[i] : 0x20);
+        }
     }
 
     // Header info entry for the DP/Stack segment (when present).
@@ -627,14 +761,15 @@ static std::vector<uint8_t> emitOmfExpressLoad(
     if (elSeg.size() != elSegSize)
         die("internal: ExpressLoad segment size mismatch");
 
-    // Step 6: concatenate ExpressLoad + user segment + optional DP/Stack.
+    // Step 6: concatenate ExpressLoad + user segments + optional DP/Stack.
     // The DP/Stack seg's presence is now also recorded in the
     // ExpressLoad load script (segtable + remap + header_info entries
     // above) so the Loader's fast path honors KIND=0x4012 instead of
     // silently dropping it to its default 4 KB DP/Stack allocation.
     std::vector<uint8_t> result;
     result.insert(result.end(), elSeg.begin(), elSeg.end());
-    result.insert(result.end(), userSeg.begin(), userSeg.end());
+    for (const auto &seg : userSegs)
+        result.insert(result.end(), seg.begin(), seg.end());
     if (haveDpStack) {
         result.insert(result.end(), dpStackSeg.begin(), dpStackSeg.end());
     }
@@ -805,8 +940,9 @@ int main(int argc, char **argv) {
             die("--stack-size must be a multiple of 256 (page-aligned)");
         if (stackSize > 0xFFFF)
             die("--stack-size cannot exceed 65535 bytes (one bank)");
-        if (!manifest.empty())
-            die("--stack-size with --manifest not yet supported");
+        // --stack-size + --manifest is allowed when ExpressLoad wraps
+        // the multi-seg file (auto-enabled below); the DP/Stack seg
+        // gets the trailing SEGNUM after all user segs.
         // Plain (non-ExpressLoad) multi-segment OMFs do not launch
         // correctly under the GS/OS 6.0.2 Loader — verified empirically:
         // the bare DP/Stack + code combo is rejected (program never
@@ -857,6 +993,107 @@ int main(int argc, char **argv) {
     // Multi-segment mode.
     if (!manifest.empty()) {
         auto segs = parseManifest(manifest);
+        // --manifest + --expressload: wrap N user segments in a single
+        // ~ExpressLoad descriptor (Phase C.1).  Each user seg gets
+        // KIND=0x1000 (CODE|PRIV), so the Loader picks banks dynamically
+        // — programs MUST NOT depend on link-time bank placement of
+        // cross-segment IMM24 targets (those need cINTERSEG, deferred
+        // to Phase C.2).  Intra-segment cRELOC is supported via the
+        // global gReloc24Sites (single-sidecar path; per-seg sidecars
+        // also deferred to Phase C.2).
+        if (expressload) {
+            std::vector<UserSeg> users;
+            users.reserve(segs.size());
+            // Phase C.2 — when link816 is invoked with
+            // --multi-seg-expressload --reloc-out FILE, it writes per-seg
+            // sidecars at FILE.seg<N>.reloc with intra + inter site
+            // lists.  Look for them next to the user-supplied relocFile.
+            for (size_t k = 0; k < segs.size(); ++k) {
+                const auto &s = segs[k];
+                UserSeg u;
+                u.image = readFile(s.image);
+                u.entryOffset = (k == 0) ? s.entryOff : 0;
+                u.name = s.name;
+                if (!relocFile.empty()) {
+                    char perSegPath[512];
+                    std::snprintf(perSegPath, sizeof(perSegPath),
+                                  "%s.seg%u.reloc", relocFile.c_str(),
+                                  s.num);
+                    std::ifstream pf(perSegPath, std::ios::binary);
+                    if (pf) {
+                        std::vector<uint8_t> raw(
+                            (std::istreambuf_iterator<char>(pf)),
+                            std::istreambuf_iterator<char>());
+                        if (raw.size() < 8)
+                            die(std::string(perSegPath) + ": too small");
+                        uint32_t intraCount = (uint32_t)raw[0]
+                            | ((uint32_t)raw[1] << 8)
+                            | ((uint32_t)raw[2] << 16)
+                            | ((uint32_t)raw[3] << 24);
+                        uint32_t interCount = (uint32_t)raw[4]
+                            | ((uint32_t)raw[5] << 8)
+                            | ((uint32_t)raw[6] << 16)
+                            | ((uint32_t)raw[7] << 24);
+                        size_t want = 8 + 12 * (size_t)intraCount
+                                        + 12 * (size_t)interCount;
+                        if (raw.size() != want)
+                            die(std::string(perSegPath) + ": size mismatch");
+                        size_t off = 8;
+                        for (uint32_t i = 0; i < intraCount; i++) {
+                            uint32_t po = (uint32_t)raw[off]
+                                | ((uint32_t)raw[off+1] << 8)
+                                | ((uint32_t)raw[off+2] << 16)
+                                | ((uint32_t)raw[off+3] << 24);
+                            uint32_t orf = (uint32_t)raw[off+4]
+                                | ((uint32_t)raw[off+5] << 8)
+                                | ((uint32_t)raw[off+6] << 16)
+                                | ((uint32_t)raw[off+7] << 24);
+                            RelocSite r;
+                            r.patchOff  = (uint16_t)po;
+                            r.offsetRef = (uint16_t)orf;
+                            r.byteCnt   = raw[off+8];
+                            r.bitShift  = raw[off+9];
+                            u.relocSites.push_back(r);
+                            off += 12;
+                        }
+                        for (uint32_t i = 0; i < interCount; i++) {
+                            uint32_t po = (uint32_t)raw[off]
+                                | ((uint32_t)raw[off+1] << 8)
+                                | ((uint32_t)raw[off+2] << 16)
+                                | ((uint32_t)raw[off+3] << 24);
+                            uint32_t to = (uint32_t)raw[off+4]
+                                | ((uint32_t)raw[off+5] << 8)
+                                | ((uint32_t)raw[off+6] << 16)
+                                | ((uint32_t)raw[off+7] << 24);
+                            InterRelocSite is;
+                            is.patchOff  = (uint16_t)po;
+                            is.targetOff = (uint16_t)to;
+                            // Remap link816 seg N → OMF SEGNUM (N+1):
+                            // ExpressLoad occupies OMF seg 1, so each
+                            // user seg's OMF SEGNUM is link816 seg + 1.
+                            is.targetSeg = (uint8_t)(raw[off+8] + 1);
+                            is.byteCnt   = raw[off+9];
+                            is.bitShift  = raw[off+10];
+                            u.interSites.push_back(is);
+                            off += 12;
+                        }
+                    }
+                }
+                // Back-compat for layouts without per-seg sidecars: seg
+                // 1 inherits the global --relocs flat list.
+                if (u.relocSites.empty() && u.interSites.empty() && k == 0)
+                    u.relocSites = gReloc24Sites;
+                users.push_back(std::move(u));
+            }
+            auto blob = emitOmfExpressLoad(users, stackSize);
+            std::ofstream f(output, std::ios::binary);
+            if (!f) die("cannot open '" + output + "' for writing");
+            f.write(reinterpret_cast<const char *>(blob.data()), blob.size());
+            std::fprintf(stderr,
+                "OMF: ExpressLoad + %zu user segments -> %s (%zu bytes total)\n",
+                segs.size(), output.c_str(), blob.size());
+            return 0;
+        }
         std::vector<uint8_t> blob;
         size_t totalPayload = 0;
         for (size_t k = 0; k < segs.size(); ++k) {

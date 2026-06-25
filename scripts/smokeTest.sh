@@ -5360,6 +5360,129 @@ EOF
         rm -f "$cMsegFile" "$oMsegFile" "$binMseg" "$mfMseg" \
               "${binMseg%.bin}".seg*.bin
 
+        # Phase A: per-segment placement attribute.  A function tagged
+        # __attribute__((section(".text.seg2"))) lands in seg 2 (bank-
+        # aligned at the default segmentBankBase 0x040000), not greedy-
+        # packed into seg 1.  The main() in seg 1 calls into seg 2 via
+        # a cross-bank JSL; the value round-trips through pinnedFn and
+        # arrives at the check address.
+        log "check: link816 honors __attribute__((section(\".text.seg2\")))"
+        cPinFile="$(mktemp --suffix=.c)"
+        oPinFile="$(mktemp --suffix=.o)"
+        binPin="$(mktemp --suffix=.bin)"
+        mfPin="$(mktemp --suffix=.json)"
+        cat > "$cPinFile" <<'EOF'
+__attribute__((section(".text.seg2"), noinline))
+int pinnedFn(int x) { return x * 7 + 3; }
+volatile int gIn = 11;
+int main(void) {
+    int r = pinnedFn(gIn);
+    *(volatile unsigned short *)0x025000 = (unsigned short)r;
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cPinFile" -o "$oPinFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binPin" --text-base 0x1000 \
+            --manifest "$mfPin" \
+            "$oCrt0F" "$oLibgccFile" "$oPinFile" >/dev/null 2>&1
+        if ! grep -q '"num": 2' "$mfPin"; then
+            die "Phase A: .text.seg2 did not produce a seg 2 in the manifest"
+        fi
+        if ! grep -q '"base": "0x040000"' "$mfPin"; then
+            die "Phase A: seg 2 base should be 0x040000 (segmentBankBase default)"
+        fi
+        if ! bash "$PROJECT_ROOT/scripts/runMultiSeg.sh" "$mfPin" --check \
+                  0x025000=0050 </dev/null >/dev/null 2>&1; then
+            die "MAME: Phase A pinnedFn(11) cross-bank JSL != 0x50"
+        fi
+        rm -f "$cPinFile" "$oPinFile" "$binPin" "$mfPin" \
+              "${binPin%.bin}".seg*.bin
+
+        # Phase B: opt-in far globals.  Globals declared via
+        # __attribute__((section(".rodata.far"))) / .data.far / .bss.far
+        # get LDA_Long/STA_Long codegen (bank-explicit), so they read
+        # correctly even when DBR points at a different bank.  Layout:
+        # rodata in bank 0, BSS in bank 2 (--bss-base 0x020000); crt0
+        # sets DBR=2.  A short-form LDA on the rodata symbol would read
+        # bank 2:offset (garbage); the long-form reads bank-0:offset.
+        log "check: link816 + AsmPrinter Phase B (far globals cross-bank)"
+        cFarFile="$(mktemp --suffix=.c)"
+        oFarFile="$(mktemp --suffix=.o)"
+        binFar="$(mktemp --suffix=.bin)"
+        cat > "$cFarFile" <<'EOF'
+__attribute__((section(".rodata.far")))
+const unsigned short gFarArr[3] = { 0xCAFE, 0xBABE, 0xF00D };
+__attribute__((section(".data.far")))
+volatile int gFarIdx = 1;
+int main(void) {
+    *(volatile unsigned short *)0x025000 = gFarArr[gFarIdx];
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cFarFile" -o "$oFarFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binFar" --text-base 0x1000 \
+            --bss-base 0x020000 "$oCrt0F" "$oLibgccFile" "$oFarFile" >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binFar" --check \
+                  0x025000=babe </dev/null >/dev/null 2>&1; then
+            die "MAME: Phase B far-global cross-bank read != 0xBABE"
+        fi
+        rm -f "$cFarFile" "$oFarFile" "$binFar"
+
+        # Phase C.1: omfEmit --manifest --expressload wraps a multi-seg
+        # link816 manifest in a ~ExpressLoad OMF (KIND=0x1000 per user
+        # seg) instead of the static-bake KIND=0x8800 path.  Verifies
+        # the structural output: 1 ExpressLoad seg + N user segs.
+        # Cross-segment JSL (Phase C.2 cINTERSEG) NOT yet implemented;
+        # cross-seg refs are still link-time-baked, so this OMF only
+        # works under runMultiSeg.sh's mini Lua loader (static placement
+        # honors link-time bases) — real GS/OS Loader launch needs C.2.
+        log "check: omfEmit --manifest --expressload produces wrapped multi-seg OMF"
+        cPhCFile="$(mktemp --suffix=.c)"
+        oPhCFile="$(mktemp --suffix=.o)"
+        binPhC="$(mktemp --suffix=.bin)"
+        mfPhC="$(mktemp --suffix=.json)"
+        omfPhC="$(mktemp --suffix=.omf)"
+        cat > "$cPhCFile" <<'EOF'
+__attribute__((section(".text.seg2"), noinline))
+int pinnedFn(int x) { return x * 7 + 3; }
+volatile int gIn = 11;
+int main(void) {
+    *(volatile unsigned short *)0x025000 = (unsigned short)pinnedFn(gIn);
+    while (1) {}
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cPhCFile" -o "$oPhCFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binPhC" --text-base 0x1000 \
+            --manifest "$mfPhC" \
+            "$oCrt0F" "$oLibgccFile" "$oPhCFile" >/dev/null 2>&1
+        "$PROJECT_ROOT/tools/omfEmit" --manifest "$mfPhC" --expressload \
+            --output "$omfPhC" >/dev/null 2>&1
+        # Verify exactly 3 segments and correct KINDs.
+        nPhCSeg=$(python3 -c "
+import struct
+data = open('$omfPhC','rb').read()
+pos = 0; ok_kinds = []
+while pos < len(data):
+    bytecnt = struct.unpack_from('<I', data, pos)[0]
+    kind    = struct.unpack_from('<H', data, pos+20)[0]
+    ok_kinds.append(kind)
+    pos += bytecnt
+expected = [0x8001, 0x1000, 0x1000]
+print('OK' if ok_kinds == expected else 'BAD ' + str(ok_kinds))
+")
+        if [ "$nPhCSeg" != "OK" ]; then
+            die "Phase C.1: ExpressLoad-multi-seg KIND sequence wrong (got $nPhCSeg)"
+        fi
+        # Round-trip via runMultiSeg.sh proves the per-seg link816 .bin
+        # files are intact (this loader bypasses the OMF wrap; full
+        # OMF launch under real GS/OS needs Phase C.2 cINTERSEG).
+        if ! bash "$PROJECT_ROOT/scripts/runMultiSeg.sh" "$mfPhC" --check \
+                  0x025000=0050 </dev/null >/dev/null 2>&1; then
+            die "MAME: Phase C.1 multi-seg .bin round-trip != 0x50"
+        fi
+        rm -f "$cPhCFile" "$oPhCFile" "$binPhC" "$mfPhC" "$omfPhC" \
+              "${binPhC%.bin}".seg*.bin
+
         rm -f "$oLibcF" "$oStrtolF" "$oSnprintfF" "$oQsortF" \
               "$oExtrasF" "$oStrtokF" "$oMathF" "$oSfF" "$oSdF" "$oCrt0F"
     else
@@ -6392,6 +6515,58 @@ EOF
     fi
     rm -f "$cGsfFile" "$oGsfFile" "$binGsf" "$mapGsf" "$relGsf" \
           "$omfGsf" "$testFileGsf"
+fi
+
+# Phase C.2: cINTERSEG cross-segment JSL under real GS/OS Loader.
+# Links a 2-user-seg program (main in seg 1, pinnedFn in seg 2 via
+# __attribute__((section(".text.seg2")))), uses --multi-seg-expressload
+# so link816 emits per-seg sidecars with the cross-seg JSL marked as
+# inter (and zeros the patch bytes).  omfEmit --manifest --expressload
+# wraps in ExpressLoad with KIND=0x1000 per user seg and emits cINTERSEG
+# (0xF6) opcodes so the Loader patches the JSL after picking banks
+# dynamically.  Under Finder launch the JSL must reach pinnedFn and the
+# marker at $70 reads 0x50 = 11*7+3.  Skips under SMOKE_SKIP_PHASEC2=1.
+if [ "${SMOKE_SKIP_PHASEC2:-0}" != "1" ] \
+    && [ -x "$CLANG" ] && [ -x "$CADIUS" ] && [ -f "$SYSDISK" ] \
+    && command -v mame >/dev/null 2>&1; then
+    log "check: Phase C.2 cINTERSEG cross-seg JSL via GS/OS Loader"
+    cPhc2="$(mktemp --suffix=.c)"
+    oPhc2="$(mktemp --suffix=.o)"
+    binPhc2="$(mktemp --suffix=.bin)"
+    mapPhc2="$(mktemp --suffix=.map)"
+    relPhc2="$(mktemp --suffix=.reloc)"
+    mfPhc2="$(mktemp --suffix=.json)"
+    omfPhc2="$(mktemp --suffix=.omf)"
+    cat > "$cPhc2" <<'EOF'
+__attribute__((section(".text.seg2"), noinline))
+int pinnedFn(int x) { return x * 7 + 3; }
+volatile int gIn = 11;
+int main(void) {
+    int r = pinnedFn(gIn);
+    *(volatile unsigned char *)0x70 = (unsigned char)r;
+    return 0;
+}
+EOF
+    "$CLANG" --target=w65816 -I"$PROJECT_ROOT/runtime/include" -O2 \
+        -ffunction-sections -c "$cPhc2" -o "$oPhc2"
+    "$PROJECT_ROOT/tools/link816" -o "$binPhc2" --text-base 0x1000 \
+        --bss-base 0xA000 --manifest "$mfPhc2" --map "$mapPhc2" \
+        --reloc-out "$relPhc2" --multi-seg-expressload \
+        "$PROJECT_ROOT/runtime/crt0Gsos.o" "$oPhc2" \
+        "$PROJECT_ROOT/runtime/libgcc.o" >/dev/null 2>&1 \
+        || die "Phase C.2: link failed"
+    "$PROJECT_ROOT/tools/omfEmit" --manifest "$mfPhc2" --expressload \
+        --relocs "$relPhc2" --output "$omfPhc2" >/dev/null 2>&1 \
+        || die "Phase C.2: omfEmit failed"
+    if ! bash "$PROJECT_ROOT/scripts/runViaFinder.sh" "$omfPhc2" \
+              --check 0x70=0x50 >/dev/null 2>&1; then
+        bash "$PROJECT_ROOT/scripts/runViaFinder.sh" "$omfPhc2" \
+              --check 0x70=0x50 2>&1 | tail -5 >&2
+        die "Phase C.2: cINTERSEG cross-seg JSL marker != 0x50"
+    fi
+    rm -f "$cPhc2" "$oPhc2" "$binPhc2" "$mapPhc2" "$relPhc2" \
+          "$mfPhc2" "$omfPhc2" \
+          "${binPhc2%.bin}".seg*.bin "${relPhc2}".seg*.reloc
 fi
 
 # Stack-size end-to-end: omfEmit --stack-size must actually propagate a

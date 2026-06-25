@@ -188,6 +188,27 @@ static std::vector<uint8_t> readFile(const std::string &path) {
     return buf;
 }
 
+// Section-name parser for the per-segment placement attribute.  Returns 0 if
+// the section is unpinned (default greedy packing), or N >= 1 if the section
+// is pinned to seg N.  Convention: a text section whose name starts with
+// `.text.segN` (decimal, 1-based) — directly or with a trailing dotted
+// qualifier — pins that section's contents into segment N.  Users author
+// via `__attribute__((section(".text.seg2")))` or similar.  Rationale: the
+// existing sectionKind() classifier already treats `.text.<anything>` as
+// the "text" kind, so the new convention costs nothing in the kind axis.
+static uint32_t requestedSegment(const std::string &name) {
+    const std::string prefix = ".text.seg";
+    if (name.rfind(prefix, 0) != 0) return 0;
+    size_t p = prefix.size();
+    if (p >= name.size() || !std::isdigit((unsigned char)name[p])) return 0;
+    size_t e = p;
+    while (e < name.size() && std::isdigit((unsigned char)name[e])) ++e;
+    if (e < name.size() && name[e] != '.') return 0;  // `.text.seg2foo` is not a pin
+    uint32_t n = static_cast<uint32_t>(std::stoul(name.substr(p, e - p)));
+    return n;
+}
+
+
 static std::string sectionKind(const std::string &name) {
     if (name == ".text"   || name.rfind(".text.",   0) == 0) return "text";
     if (name == ".rodata" || name.rfind(".rodata.", 0) == 0) return "rodata";
@@ -411,6 +432,31 @@ static std::vector<Imm24Site> gImm24Sites;
 static uint32_t gTextBaseForSites = 0;
 static bool    gRecordSites = false;
 
+// Phase C.2 — per-segment + cross-segment IMM24 site tracking, used
+// when multi-segment ExpressLoad OMFs need the GS/OS Loader to patch
+// cross-seg JSLs after picking banks dynamically.
+//
+// gIntraImm24SitesPerSeg[N] = sites within seg N whose target is also
+// in seg N (cRELOC 0xF5 — Loader rewrites bytes to (segPlacedBase +
+// offsetRef) when seg N lands).
+//
+// gInterImm24Sites = sites whose patch is in one seg but target lives
+// in a different seg (cINTERSEG 0xF6 — Loader rewrites bytes to
+// (targetSegPlacedBase + offsetRef) after picking banks for both
+// segs).  link816 bakes 0 at the patch site so the Loader's add does
+// not double-count.
+struct InterImm24Site {
+    uint16_t patchSeg;   // 1-based seg containing the patch
+    uint16_t patchOff;   // offset within patchSeg
+    uint8_t  targetSeg;  // 1-based seg containing the target
+    uint16_t targetOff;  // offset within targetSeg
+    uint8_t  byteCnt;    // 3 = IMM24 (only kind supported for cINTERSEG today)
+    uint8_t  bitShift;   // 0
+};
+static std::map<uint32_t, std::vector<Imm24Site>> gIntraImm24SitesPerSeg;
+static std::vector<InterImm24Site> gInterImm24Sites;
+static bool gMultiSegRelocMode = false;   // set when text layout has >1 segment
+
 
 // Record an intra-segment patch site for cRELOC emission.  A target
 // below the text base is never intra-segment (it is an undefined-weak
@@ -429,6 +475,19 @@ static void recordCRelocSite(uint32_t patchAddr, uint32_t target,
     s.byteCnt   = byteCnt;
     s.bitShift  = bitShift;
     gImm24Sites.push_back(s);
+}
+
+// Phase C.2 helper — find which text segment contains a 24-bit
+// address.  Returns the 1-based segNum, or 0 if the address is
+// outside every text seg (e.g. rodata, bss, init_array, or an
+// absolute address like an MMIO register).
+static uint32_t findSegContaining(uint32_t addr,
+                                   const std::vector<TextSeg> &segments) {
+    for (const auto &seg : segments) {
+        if (addr >= seg.base && addr < seg.base + seg.size)
+            return seg.segNum;
+    }
+    return 0;
 }
 
 // Number of bytes patched by a given reloc type.  Used by callers
@@ -588,6 +647,110 @@ static void applyReloc(std::vector<uint8_t> &buf, uint32_t off,
     }
 }
 
+// Phase C.2 — text-section reloc patcher with per-seg / cross-seg
+// classification.  In multi-seg-reloc mode (gMultiSegRelocMode), an
+// IMM24 site whose target lives in a different text segment is
+// recorded as a cINTERSEG (Loader patches at load time after picking
+// banks); the 3 bytes at the patch site are zeroed so the Loader's
+// ADD computes (targetSegPlacedBase + targetOff) cleanly.  Intra-seg
+// IMM24/IMM16 sites still bake link-time-absolute bytes and are
+// recorded as cRELOC (per-seg list).  Sites whose target is outside
+// every text segment (rodata / bss / init_array, or an undefined-weak
+// resolving to 0) fall through to the legacy applyReloc path.
+//
+// Outside multi-seg-reloc mode, this is a thin wrapper that just
+// calls applyReloc + recordCRelocSite via the legacy code path.
+static void applyTextReloc(std::vector<uint8_t> &buf, uint32_t off,
+                            uint32_t patchAddr, uint32_t target,
+                            uint8_t rtype,
+                            const std::string &symName,
+                            uint32_t patchSeg,
+                            const std::vector<TextSeg> &segments) {
+    if (!gMultiSegRelocMode) {
+        applyReloc(buf, off, patchAddr, target, rtype, symName);
+        return;
+    }
+    if (patchSeg == 0 || patchSeg > segments.size()) {
+        applyReloc(buf, off, patchAddr, target, rtype, symName);
+        return;
+    }
+    const TextSeg &pseg = segments[patchSeg - 1];
+    uint32_t targetSeg = findSegContaining(target, segments);
+    // Non-text target (rodata / bss / init_array / weak-zero) — use
+    // the legacy applyReloc path (which records via recordCRelocSite
+    // into gImm24Sites for back-compat AND also pushes into the new
+    // per-seg list for seg 1, since rodata is in seg 1's bank by
+    // design).
+    if (targetSeg == 0) {
+        applyReloc(buf, off, patchAddr, target, rtype, symName);
+        // Also push into the per-seg list with the same gates as
+        // recordCRelocSite (target in same bank as textBase and
+        // >= textBase).  Without these gates a target=0 reference
+        // (undefined-weak) would underflow offsetRef.
+        if (gRecordSites &&
+            (rtype == R_W65816_IMM24 || rtype == R_W65816_DATA32 ||
+             rtype == R_W65816_IMM16 || rtype == R_W65816_BANK16)) {
+            uint32_t targetBank = target & 0xFF0000;
+            uint32_t baseBank   = gTextBaseForSites & 0xFF0000;
+            if (targetBank == baseBank && target >= gTextBaseForSites) {
+                Imm24Site s;
+                s.patchOff  = patchAddr - pseg.base;
+                s.offsetRef = target - gTextBaseForSites;
+                s.byteCnt   = (rtype == R_W65816_IMM24 ||
+                               rtype == R_W65816_DATA32) ? 3 : 2;
+                s.bitShift  = (rtype == R_W65816_BANK16) ? 16 : 0;
+                gIntraImm24SitesPerSeg[patchSeg].push_back(s);
+            }
+        }
+        return;
+    }
+    // Cross-segment target: emit cINTERSEG.  Currently only IMM24
+    // (3-byte JSL/JML/STAlong/LDAlong/DATA32) is supported.  IMM16
+    // cross-seg refs can't be safely patched at load time (the bank
+    // byte the Loader could write doesn't fit), so they're rejected.
+    if (targetSeg != patchSeg) {
+        if (rtype != R_W65816_IMM24 && rtype != R_W65816_DATA32) {
+            char msg[200];
+            std::snprintf(msg, sizeof(msg),
+                "cross-segment reloc to '%s' uses %u-byte form; only "
+                "IMM24 / DATA32 (3-byte JSL/JML/STAlong/LDAlong) supports "
+                "cINTERSEG patching under dynamic Loader placement",
+                symName.c_str(), relocWidth(rtype));
+            die(msg);
+        }
+        // Zero the 3 bytes so the Loader's cINTERSEG ADD doesn't
+        // double-count.  DATA32's high byte (the pad) stays untouched.
+        buf[off]     = 0;
+        buf[off + 1] = 0;
+        buf[off + 2] = 0;
+        if (gRecordSites) {
+            const TextSeg &tseg = segments[targetSeg - 1];
+            InterImm24Site s;
+            s.patchSeg  = static_cast<uint16_t>(patchSeg);
+            s.patchOff  = static_cast<uint16_t>(patchAddr - pseg.base);
+            s.targetSeg = static_cast<uint8_t>(targetSeg);
+            s.targetOff = static_cast<uint16_t>(target - tseg.base);
+            s.byteCnt   = 3;
+            s.bitShift  = 0;
+            gInterImm24Sites.push_back(s);
+        }
+        return;
+    }
+    // Intra-segment in multi-seg mode: bake bytes + record per-seg
+    // cRELOC.  Do the byte write via applyReloc (which handles the
+    // type-specific layout) then push into the per-seg list.
+    applyReloc(buf, off, patchAddr, target, rtype, symName);
+    if (gRecordSites && (rtype == R_W65816_IMM24 || rtype == R_W65816_DATA32 ||
+                          rtype == R_W65816_IMM16 || rtype == R_W65816_BANK16)) {
+        Imm24Site s;
+        s.patchOff  = patchAddr - pseg.base;
+        s.offsetRef = target    - pseg.base;
+        s.byteCnt   = (rtype == R_W65816_IMM24 || rtype == R_W65816_DATA32) ? 3 : 2;
+        s.bitShift  = (rtype == R_W65816_BANK16) ? 16 : 0;
+        gIntraImm24SitesPerSeg[patchSeg].push_back(s);
+    }
+}
+
 struct Linker {
     std::vector<std::unique_ptr<InputObject>> objs;
     uint32_t textBase   = 0x8000;
@@ -601,6 +764,13 @@ struct Linker {
     uint32_t segmentCap        = 0;
     uint32_t segmentBankBase   = 0x040000;
     std::string manifestPath;
+    // Phase C.2 — opt-in for ExpressLoad-multi-seg cINTERSEG emission.
+    // When true AND --reloc-out is set, link816 zeros cross-seg IMM24
+    // patch sites and records them in gInterImm24Sites for omfEmit to
+    // emit as cINTERSEG (0xF6) opcodes.  When false, cross-seg IMM24
+    // sites stay link-time-absolute (the existing static-multi-seg
+    // behaviour used by runMultiSeg.sh).
+    bool multiSegExpressLoad = false;
     // ProDOS file metadata for the resulting OMF.  Set via --filetype /
     // --aux.  Used by disk-image builders (e.g. cppo, Cadius) to set
     // the on-disk filetype/aux when copying the .bin onto a 2mg.
@@ -833,29 +1003,74 @@ struct Linker {
         std::vector<uint32_t> segSizes = {0};   // bytes packed into each segment (1-based; index 0 = seg 1)
         uint32_t curSeg = 1;
         computeLiveSet();
+
+        // Pass 1: place sections that carry an explicit `.text.segN` pin
+        // (Phase A — per-segment placement attribute).  Each pinned
+        // section is placed directly into segSizes[N-1], growing the
+        // segSizes vector as needed; the section's textBaseInMerged is
+        // accumulated in source-order alongside non-pinned sections so
+        // intra-object section ordering stays stable for `__text_*`
+        // boundary symbols.
+        auto growToSeg = [&](uint32_t seg) {
+            while (segSizes.size() < seg) segSizes.push_back(0);
+        };
         for (size_t fi = 0; fi < objs.size(); ++fi) {
             ObjOffsets &oo = objOff[fi];
             oo.textBaseInMerged = curText;
             for (uint32_t idx : objs[fi]->sectionsByKind("text")) {
                 if (!isLive(fi, idx)) continue;
                 uint32_t sz = objs[fi]->sections[idx].size;
-                // If adding this section would exceed the cap, start a
-                // new segment.  Skip empty sections in the cap check
-                // (they fit anywhere).  Sections larger than the cap
-                // get their own segment (we don't split a single
-                // section across banks — it'd violate intra-section
-                // PCREL and 16-bit absolute addressing).
-                if (segmentCap && sz > 0 &&
-                    segSizes[curSeg - 1] > 0 &&
-                    segSizes[curSeg - 1] + sz > segmentCap) {
-                    curSeg++;
+                uint32_t wanted = requestedSegment(objs[fi]->sections[idx].name);
+                if (wanted == 0) continue;   // unpinned — pass 2 handles it
+                growToSeg(wanted);
+                oo.textSegOf[idx]  = wanted;
+                oo.textWithin[idx] = segSizes[wanted - 1];
+                segSizes[wanted - 1] += sz;
+                curText += sz;
+                if (segmentCap && segSizes[wanted - 1] > segmentCap) {
+                    char msg[200];
+                    std::snprintf(msg, sizeof(msg),
+                        "pinned text in seg %u exceeds --segment-cap %u "
+                        "(have %u bytes pinned, cap %u)",
+                        wanted, segmentCap,
+                        segSizes[wanted - 1], segmentCap);
+                    die(msg);
+                }
+            }
+        }
+
+        // Pass 2: greedy-pack non-pinned text sections.  When the cap is
+        // exceeded — or when curSeg's slot is already full from pinned
+        // content — advance to the next slot with room.  Empty sections
+        // fit anywhere; sections larger than the cap get their own seg
+        // (we don't split a single section across banks — it'd violate
+        // intra-section PCREL and 16-bit absolute addressing).
+        for (size_t fi = 0; fi < objs.size(); ++fi) {
+            ObjOffsets &oo = objOff[fi];
+            for (uint32_t idx : objs[fi]->sectionsByKind("text")) {
+                if (!isLive(fi, idx)) continue;
+                if (requestedSegment(objs[fi]->sections[idx].name) != 0) continue;
+                uint32_t sz = objs[fi]->sections[idx].size;
+                if (sz > 0) {
+                    while (true) {
+                        if (curSeg > segSizes.size()) segSizes.push_back(0);
+                        if (segSizes[curSeg - 1] == 0) break;
+                        if (!segmentCap) break;
+                        if (segSizes[curSeg - 1] + sz <= segmentCap) break;
+                        curSeg++;
+                    }
+                } else if (curSeg > segSizes.size()) {
                     segSizes.push_back(0);
                 }
-                oo.textSegOf[idx] = curSeg;
+                oo.textSegOf[idx]  = curSeg;
                 oo.textWithin[idx] = segSizes[curSeg - 1];
                 segSizes[curSeg - 1] += sz;
                 curText += sz;
             }
+        }
+
+        for (size_t fi = 0; fi < objs.size(); ++fi) {
+            ObjOffsets &oo = objOff[fi];
             oo.rodataBaseInMerged = curRodata;
             for (uint32_t idx : objs[fi]->sectionsByKind("rodata")) {
                 if (!isLive(fi, idx)) continue;
@@ -1295,8 +1510,8 @@ struct Linker {
                             die(msg);
                         }
                     }
-                    applyReloc(textBuf, patchOff, patchAddr, target, r.type,
-                               resolvedName);
+                    applyTextReloc(textBuf, patchOff, patchAddr, target,
+                                    r.type, resolvedName, segNum, L.segments);
                 }
             }
         }
@@ -1723,6 +1938,9 @@ int main(int argc, char **argv) {
         } else if (a == "--manifest") {
             if (++i >= argc) usage(argv[0]);
             linker.manifestPath = argv[i++];
+        } else if (a == "--multi-seg-expressload") {
+            linker.multiSegExpressLoad = true;
+            i++;
         } else if (a == "--filetype") {
             if (++i >= argc) usage(argv[0]);
             linker.fileType = (int32_t)parseInt(argv[i++]);
@@ -1750,7 +1968,17 @@ int main(int argc, char **argv) {
         gRecordSites = true;
         gTextBaseForSites = linker.textBase;
         gImm24Sites.clear();
+        gIntraImm24SitesPerSeg.clear();
+        gInterImm24Sites.clear();
     }
+    // Phase C.2 — multi-seg-relocation mode is opt-in via
+    // `--multi-seg-expressload`.  It changes the cross-segment IMM24
+    // bake from "link-time absolute address" (the static-multi-seg
+    // default consumed by runMultiSeg.sh's Lua loader) to "zero bytes
+    // + cINTERSEG sidecar entry" (consumed by omfEmit --manifest
+    // --expressload, which emits cINTERSEG 0xF6 opcodes so the GS/OS
+    // Loader patches cross-seg JSLs after picking banks dynamically).
+    gMultiSegRelocMode = linker.multiSegExpressLoad;
 
     std::vector<uint8_t> image;
     Layout L = linker.link(image);
@@ -1777,7 +2005,7 @@ int main(int argc, char **argv) {
     if (!mapPath.empty()) linker.writeMap(mapPath);
     if (!debugOutPath.empty()) linker.writeDebugSidecar(debugOutPath);
     if (!relocOutPath.empty()) {
-        // Sidecar binary format (v3):
+        // Single-flat sidecar binary format (v3):
         //   u32 count
         //   { u32 patchOff; u32 offsetRef; u8 byteCnt; u8 bitShift;
         //     u8 pad[2]; } × count
@@ -1787,6 +2015,24 @@ int main(int argc, char **argv) {
         // with the bank byte instead of the offset).  v2 used pad[0]=0
         // for byteCnt 2/3, so v3 is backwards-compatible: pad[0] was
         // always 0 then, equivalent to bitShift=0.
+        //
+        // Phase C.2 — under --multi-seg-expressload, we instead write a
+        // per-segment sidecar file alongside the main one:
+        //   <relocOutPath>.seg<N>.reloc
+        // Each per-seg file uses v4 format:
+        //   u32 intraCount
+        //   u32 interCount
+        //   intraCount × 12B   (same v3 layout, offsets within this seg)
+        //   interCount × 12B   inter entries:
+        //       u32 patchOff (in this seg)
+        //       u32 targetOff (in target seg)
+        //       u8  targetSeg
+        //       u8  byteCnt
+        //       u8  bitShift
+        //       u8  pad
+        // omfEmit reads the per-seg files when --manifest+--expressload
+        // is in effect; otherwise it reads the flat file (single-seg
+        // back-compat).
         std::ofstream rf(relocOutPath, std::ios::binary);
         if (!rf) die("cannot open '" + relocOutPath + "' for writing");
         uint32_t count = (uint32_t)gImm24Sites.size();
@@ -1799,6 +2045,46 @@ int main(int argc, char **argv) {
             rf.write(reinterpret_cast<const char *>(&bc), 1);
             rf.write(reinterpret_cast<const char *>(&bs), 1);
             rf.write(reinterpret_cast<const char *>(pad), 2);
+        }
+        if (linker.multiSegExpressLoad) {
+            for (size_t k = 0; k < L.segments.size(); k++) {
+                uint32_t segNum = L.segments[k].segNum;
+                char perSegPath[512];
+                std::snprintf(perSegPath, sizeof(perSegPath),
+                              "%s.seg%u.reloc", relocOutPath.c_str(), segNum);
+                std::ofstream pf(perSegPath, std::ios::binary);
+                if (!pf) die(std::string("cannot open '") + perSegPath +
+                              "' for writing");
+                const auto &intra = gIntraImm24SitesPerSeg[segNum];
+                uint32_t interForSeg = 0;
+                for (const auto &s : gInterImm24Sites) {
+                    if (s.patchSeg == segNum) interForSeg++;
+                }
+                uint32_t intraCount = (uint32_t)intra.size();
+                pf.write(reinterpret_cast<const char *>(&intraCount), 4);
+                pf.write(reinterpret_cast<const char *>(&interForSeg), 4);
+                for (const auto &s : intra) {
+                    uint32_t po = s.patchOff, off = s.offsetRef;
+                    uint8_t bc = s.byteCnt, bs = s.bitShift, pad[2] = {0, 0};
+                    pf.write(reinterpret_cast<const char *>(&po), 4);
+                    pf.write(reinterpret_cast<const char *>(&off), 4);
+                    pf.write(reinterpret_cast<const char *>(&bc), 1);
+                    pf.write(reinterpret_cast<const char *>(&bs), 1);
+                    pf.write(reinterpret_cast<const char *>(pad), 2);
+                }
+                for (const auto &s : gInterImm24Sites) {
+                    if (s.patchSeg != segNum) continue;
+                    uint32_t po = s.patchOff;
+                    uint32_t to = s.targetOff;
+                    uint8_t ts = s.targetSeg, bc = s.byteCnt, bs = s.bitShift, pad = 0;
+                    pf.write(reinterpret_cast<const char *>(&po), 4);
+                    pf.write(reinterpret_cast<const char *>(&to), 4);
+                    pf.write(reinterpret_cast<const char *>(&ts), 1);
+                    pf.write(reinterpret_cast<const char *>(&bc), 1);
+                    pf.write(reinterpret_cast<const char *>(&bs), 1);
+                    pf.write(reinterpret_cast<const char *>(&pad), 1);
+                }
+            }
         }
     }
     // Multi-segment: write per-segment images + manifest if there's

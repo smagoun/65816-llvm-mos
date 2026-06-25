@@ -110,6 +110,22 @@ static constexpr unsigned kFrameRecordSize  = 12;
 static constexpr unsigned kJslRtlBytes      = 3;
 static constexpr const char *kFrameSection  = ".debug_frame_w65816";
 
+// Phase B — opt-in far globals.  A global declared via
+// `__attribute__((section("X")))` where X contains ".far" (canonically
+// .rodata.far / .data.far / .bss.far) routes through LDA_Long / STA_Long
+// instead of LDA_Abs / STA_Abs at AsmPrinter pseudo expansion, so its
+// bank byte is encoded explicitly and the linker patches the full
+// 24-bit address via R_W65816_IMM24.  This is the opt-in path for
+// programs whose data overflows the small-data bank (DBR is pinned at
+// the BSS-seg-0 bank by crt0; large rodata/BSS in other banks needs
+// long-form addressing).
+static bool isFarGlobalOperand(const llvm::MachineOperand &MO) {
+  if (!MO.isGlobal()) return false;
+  const llvm::GlobalValue *GV = MO.getGlobal();
+  if (!GV->hasSection()) return false;
+  return GV->getSection().find(".far") != llvm::StringRef::npos;
+}
+
 namespace {
 
 class W65816AsmPrinter : public AsmPrinter {
@@ -655,6 +671,16 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     //                               like *(uint16*)0x70).
     //   $100..$FFFF   -> Abs-form  (DBR-relative).
     //   non-zero bank -> Long-form (4-byte, bank-explicit).
+    //   Far global    -> Long-form (Phase B opt-in: a global declared
+    //                               via __attribute__((section("X")))
+    //                               where X contains ".far" — usually
+    //                               .rodata.far, .data.far, or .bss.far
+    //                               — gets bank-explicit 24-bit access
+    //                               regardless of DBR.  This is how a
+    //                               program with > 60 KB of data spreads
+    //                               it across multiple banks while keeping
+    //                               DBR pinned at the small-data bank for
+    //                               the rest of the program.)
     // The DP pickup is what makes the bank-0-anchored __indirTarget
     // slot at $00:00B8 (see runtime/src/libgcc.s) addressable correctly
     // from codegen-emitted indirect-call sequences when DBR != 0 (crt0
@@ -680,8 +706,12 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
         return;
       }
     }
+    bool IsFarGlobal = AddrOp.isGlobal() &&
+                       AddrOp.getGlobal()->hasSection() &&
+                       AddrOp.getGlobal()->getSection().find(".far") !=
+                           StringRef::npos;
     EmitToStreamer(*OutStreamer,
-        MCInstBuilder(OpAbs)
+        MCInstBuilder(IsFarGlobal ? OpLong : OpAbs)
             .addOperand(lowerOperand(AddrOp, MCInstLowering)));
     return;
   }
@@ -778,8 +808,12 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
   case W65816::LDA8long: {
     // i8 absolute load — same M=8 wrap as LDA_Abs; LDA8long uses
     // LDA_Long (0xAF, bank-explicit) for const-int MMIO addresses.
+    // A global declared in a `.far*` section also routes through
+    // LDA_Long so its bank byte is encoded explicitly (Phase B).
     bool IsLong = MI->getOpcode() == W65816::LDA8long;
-    MCOperand Addr = lowerOperand(MI->getOperand(1), MCInstLowering);
+    const MachineOperand &AddrMO = MI->getOperand(1);
+    IsLong = IsLong || isFarGlobalOperand(AddrMO);
+    MCOperand Addr = lowerOperand(AddrMO, MCInstLowering);
     if (IsLong && Addr.isImm()) {
       // 16-bit pointer sign-extended into i32 imm — mask back to 16 bits
       // so the encoded bank byte is 0.  See STA8long for the rationale.
@@ -795,20 +829,27 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
   case W65816::LDA8absX: {
     // i8 indexed-global load: SEP #0x20 ; LDA <addr>, X ; REP #0x20
     // X holds the index (set up by CopyToReg before this MI).
+    // A `.far*` global routes through LDA_LongX (0xBF) for explicit
+    // 24-bit bank addressing (Phase B).
+    const MachineOperand &AddrMO = MI->getOperand(0);
+    bool IsFar = isFarGlobalOperand(AddrMO);
     emitSepM();
     EmitToStreamer(*OutStreamer,
-        MCInstBuilder(W65816::LDA_AbsX)
-            .addOperand(lowerOperand(MI->getOperand(0), MCInstLowering)));
+        MCInstBuilder(IsFar ? W65816::LDA_LongX : W65816::LDA_AbsX)
+            .addOperand(lowerOperand(AddrMO, MCInstLowering)));
     emitRepM();
     return;
   }
   case W65816::STA8absX: {
     // i8 indexed-global store: SEP #0x20 ; STA <addr>, X ; REP #0x20
-    // A holds the value, X holds the index.
+    // A holds the value, X holds the index.  `.far*` global routes
+    // through STA_LongX (0x9F) for explicit 24-bit bank addressing.
+    const MachineOperand &AddrMO = MI->getOperand(0);
+    bool IsFar = isFarGlobalOperand(AddrMO);
     emitSepM();
     EmitToStreamer(*OutStreamer,
-        MCInstBuilder(W65816::STA_AbsX)
-            .addOperand(lowerOperand(MI->getOperand(0), MCInstLowering)));
+        MCInstBuilder(IsFar ? W65816::STA_LongX : W65816::STA_AbsX)
+            .addOperand(lowerOperand(AddrMO, MCInstLowering)));
     emitRepM();
     return;
   }
@@ -821,8 +862,10 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     // from STA8abs only in the underlying opcode (0x8F vs 0x8D): long
     // is bank-explicit, abs is DBR-relative.  Long is required for
     // const-int MMIO addresses since the data bank is non-zero under
-    // GS/OS Loader.
-    bool IsLong = MI->getOpcode() == W65816::STA8long;
+    // GS/OS Loader.  Far globals (`.far*` section) also route through
+    // STA_Long for explicit bank addressing (Phase B).
+    bool IsLong = MI->getOpcode() == W65816::STA8long ||
+                  isFarGlobalOperand(MI->getOperand(1));
     bool UsesAcc8 = MI->getMF()
                         ->getInfo<W65816MachineFunctionInfo>()
                         ->getUsesAcc8();
@@ -857,8 +900,12 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
   case W65816::SBCabs: {
     bool IsSub = MI->getOpcode() == W65816::SBCabs;
     emitOp(IsSub ? W65816::SEC : W65816::CLC);
+    bool IsFar = isFarGlobalOperand(MI->getOperand(2));
+    unsigned Mc = IsSub
+        ? (IsFar ? W65816::SBC_Long : W65816::SBC_Abs)
+        : (IsFar ? W65816::ADC_Long : W65816::ADC_Abs);
     EmitToStreamer(*OutStreamer,
-        MCInstBuilder(IsSub ? W65816::SBC_Abs : W65816::ADC_Abs)
+        MCInstBuilder(Mc)
             .addOperand(lowerOperand(MI->getOperand(2), MCInstLowering)));
     return;
   }
@@ -866,8 +913,12 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
   case W65816::SBCEabs: {
     // Chained variant — no CLC/SEC prefix.
     bool IsSub = MI->getOpcode() == W65816::SBCEabs;
+    bool IsFar = isFarGlobalOperand(MI->getOperand(2));
+    unsigned Mc = IsSub
+        ? (IsFar ? W65816::SBC_Long : W65816::SBC_Abs)
+        : (IsFar ? W65816::ADC_Long : W65816::ADC_Abs);
     EmitToStreamer(*OutStreamer,
-        MCInstBuilder(IsSub ? W65816::SBC_Abs : W65816::ADC_Abs)
+        MCInstBuilder(Mc)
             .addOperand(lowerOperand(MI->getOperand(2), MCInstLowering)));
     return;
   }
@@ -888,8 +939,9 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     return;
   }
   case W65816::CMPabs: {
+    bool IsFar = isFarGlobalOperand(MI->getOperand(1));
     EmitToStreamer(*OutStreamer,
-        MCInstBuilder(W65816::CMP_Abs)
+        MCInstBuilder(IsFar ? W65816::CMP_Long : W65816::CMP_Abs)
             .addOperand(lowerOperand(MI->getOperand(1), MCInstLowering)));
     return;
   }
@@ -912,11 +964,12 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
   case W65816::ANDabs:
   case W65816::ORAabs:
   case W65816::EORabs: {
+    bool IsFar = isFarGlobalOperand(MI->getOperand(2));
     unsigned mc = 0;
     switch (MI->getOpcode()) {
-    case W65816::ANDabs: mc = W65816::AND_Abs; break;
-    case W65816::ORAabs: mc = W65816::ORA_Abs; break;
-    case W65816::EORabs: mc = W65816::EOR_Abs; break;
+    case W65816::ANDabs: mc = IsFar ? W65816::AND_Long : W65816::AND_Abs; break;
+    case W65816::ORAabs: mc = IsFar ? W65816::ORA_Long : W65816::ORA_Abs; break;
+    case W65816::EORabs: mc = IsFar ? W65816::EOR_Long : W65816::EOR_Abs; break;
     }
     EmitToStreamer(*OutStreamer,
         MCInstBuilder(mc).addOperand(
