@@ -79,6 +79,11 @@ cc  "$SRC/uiBuilder.c"
 cc  "$SRC/resource.c"
 asm "$SRC/iigsGsos.s"
 asm "$SRC/iigsToolbox.s"
+# Hand-written wrappers that don't fit genToolbox.py's standard shape
+# (struct-returning toolbox calls, etc.).  Linked alongside the auto-
+# generated iigsToolbox.s so a `python3 scripts/genToolbox.py` regen
+# doesn't clobber them.  See runtime/src/iigsToolboxExtra.s.
+asm "$SRC/iigsToolboxExtra.s"
 # softDouble.c builds at -O2.  dpack is noinline to dodge a backend
 # stack-slot aliasing bug; dclass stays inline because pointer-arg
 # stores from a noinline boundary use DBR-relative addressing (broken

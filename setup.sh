@@ -2,15 +2,18 @@
 # Top-level installer for the llvm816 project. Installs everything into
 # ./tools/ so the tree is self-contained and deletable.
 #
-# Stages (6/6):
+# Stages (5/5):
 #   1. apt dependencies
 #   2. llvm-mos clone + W65816 backend apply + cmake/ninja build of
 #      clang/llc/llvm-mc + build link816/omfEmit + build runtime (.o)
 #   3. MAME + apple2gs ROMs
 #   4. Calypsi 5.16 (reference compiler — optional)
-#   5. ORCA/C source (header reference — optional)
-#   6. GNO/ME 2.0.6 + GS/OS 6.0.4 (shell-command runtime — optional;
+#   5. GNO/ME 2.0.6 + GS/OS 6.0.4 (shell-command runtime — optional;
 #      cadius + .shk archives + system disks for runInGno.sh)
+#
+# Toolbox bindings (iigs/toolbox.h) are generated from NList.Data — a
+# non-ORCA, non-OPUS toolbox database checked into tools/nlist/.  No
+# Byte Works / ORCA / OPUS sources are required or installed.
 #
 # Usage:
 #   ./setup.sh                    # install + build everything (~30-60 min)
@@ -18,7 +21,6 @@
 #   ./setup.sh --skip-llvm        # skip stage 2 (clang/runtime/link816)
 #   ./setup.sh --skip-mame        # skip MAME + ROM fetch
 #   ./setup.sh --skip-calypsi     # skip Calypsi
-#   ./setup.sh --skip-orca        # skip ORCA/C reference
 #   ./setup.sh --skip-gno         # skip GNO/ME + GS/OS 6.0.4 fetch
 #   ./setup.sh --skip-verify      # skip the post-install verification
 #   ./setup.sh --verify-only      # run verification only
@@ -33,7 +35,6 @@ doDeps=1
 doLlvm=1
 doMame=1
 doCalypsi=1
-doOrca=1
 doGno=1
 doVerify=1
 buildLlvm=0
@@ -45,7 +46,6 @@ for arg in "$@"; do
         --skip-llvm)     doLlvm=0 ;;
         --skip-mame)     doMame=0 ;;
         --skip-calypsi)  doCalypsi=0 ;;
-        --skip-orca)     doOrca=0 ;;
         --skip-gno)      doGno=0 ;;
         --skip-verify)   doVerify=0 ;;
         --build-llvm)    buildLlvm=1 ;;
@@ -85,17 +85,12 @@ if [ "$doMame" -eq 1 ]; then
 fi
 
 if [ "$doCalypsi" -eq 1 ]; then
-    log "=== 4/6 calypsi ==="
+    log "=== 4/5 calypsi ==="
     bash "$SCRIPT_DIR/scripts/installCalypsi.sh"
 fi
 
-if [ "$doOrca" -eq 1 ]; then
-    log "=== 5/6 orca-c reference ==="
-    bash "$SCRIPT_DIR/scripts/installOrcaC.sh"
-fi
-
 if [ "$doGno" -eq 1 ]; then
-    log "=== 6/6 gno/me + gs/os 6.0.4 ==="
+    log "=== 5/5 gno/me + gs/os 6.0.4 ==="
     bash "$SCRIPT_DIR/scripts/installGno.sh"
 fi
 

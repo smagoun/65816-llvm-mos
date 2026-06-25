@@ -79,6 +79,7 @@ fi
     "$PROJECT_ROOT/runtime/softDouble.o" \
     "$PROJECT_ROOT/runtime/iigsGsos.o" \
     "$PROJECT_ROOT/runtime/iigsToolbox.o" \
+    "$PROJECT_ROOT/runtime/iigsToolboxExtra.o" \
     "$PROJECT_ROOT/runtime/desktop.o" \
     "$PROJECT_ROOT/runtime/sound.o" \
     "$PROJECT_ROOT/runtime/cursor.o" \

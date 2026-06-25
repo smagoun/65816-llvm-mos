@@ -50,7 +50,7 @@ echo "link: -> $BASE.bin"
     "$RT/libc.o" "$RT/snprintf.o" "$RT/extras.o" \
     "$RT/softFloat.o" "$RT/softDouble.o" \
     "$RT/math.o" \
-    "$RT/iigsToolbox.o" \
+    "$RT/iigsToolbox.o" "$RT/iigsToolboxExtra.o" \
     "$RT/libgcc.o" \
     "$RT/libcxxabi.o" "$RT/libcxxabiSjlj.o"
 

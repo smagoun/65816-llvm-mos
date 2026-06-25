@@ -68,7 +68,7 @@ llvm816/                            ← repo root; everything is contained here
 │   ├── mame/                       ← Apple IIgs ROMs for MAME
 │   ├── gsos/                       ← GS/OS 6.0.2 / 6.0.4 disk images
 │   ├── calypsi/                    ← reference compiler for comparison (~580 MB)
-│   └── orca-c/                     ← reference compiler (header sources)
+│   └── nlist/                      ← NList.Data toolbox-binding catalog
 ├── demos/                          ← example IIgs programs
 ├── benchmarks/                     ← cycle-count benchmarks
 ├── compare/                        ← side-by-side ours-vs-Calypsi assembly

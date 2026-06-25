@@ -1,29 +1,25 @@
 #!/usr/bin/env python3
-# genToolbox.py — generate IIgs toolbox wrappers from ORCA-C headers.
+# genToolbox.py — generate IIgs toolbox wrappers from NList.Data.
 #
-# Reads ORCA's extern declarations of the form:
-#   extern pascal RetType FuncName(ArgType, ArgType) inline(0xNNTT, dispatcher);
-# and emits two outputs:
+# Reads Dave Lyons' NiftyList database (`tools/nlist/NList.Data.txt`),
+# which catalogues every IIgs toolbox call and GS/OS call with tool
+# number, parameter sizes, and return-value size.  Emits two outputs:
 #   - C header with `static inline` wrappers using clang inline-asm
 #   - .s file with extern wrapper bodies for multi-arg routines that
 #     can't fit in inline asm (our backend's constraints don't take
 #     memory operands).
 #
-# Tool number convention: 0xNNTT  high byte = function, low byte = tool set
-# Dispatcher: JSL $E10000 for normal toolbox; JSL $E100A8 for GS/OS
-# (only the ProDOS-16 / GS/OS calls use _CallBackVector).
+# NList line format (see tools/nlist/README.md):
+#   TTTT [NS:]FuncName([N:]arg[/sz], ...)[:ret[/sz]]
 #
-# Calling convention conversion: ORCA uses Pascal (args pushed L-to-R),
-# our C ABI passes arg0 in A and arg1+ on stack RTL.  Each generated
-# wrapper re-pushes args in toolbox order.
+# Tool number convention: TTTT loaded into X; low byte = tool-set,
+# high byte = function code.  Dispatcher: JSL $E10000 for normal
+# toolbox; JSL $E100A8 for GS/OS (entries prefixed `GS/OS:`).
 #
-# Type widths (matching ORCA):
-#   Word, Boolean, Integer, Char, Byte = 2 bytes (16-bit)
-#   LongWord, Long, Handle, Pointer = 4 bytes (32-bit)
-#   Ptr, Ref, ResType = 4 bytes
-# (Pointer is 4 bytes in ORCA -- it's a far/24-bit pointer.  Our backend
-# uses 16-bit pointers, but the toolbox expects 32-bit on the stack;
-# we extend with a zero high word.)
+# Calling convention: C ABI passes arg0 (i16) in A, arg0 (i32) in A:X,
+# arg1+ on stack RTL.  Each generated wrapper re-pushes args in toolbox
+# (Pascal-style L-to-R) order, with result space first (if any), then
+# JSL the dispatcher, then pops result.
 #
 # Output files are written to the runtime tree.
 
@@ -31,7 +27,7 @@ import re
 import sys
 from pathlib import Path
 
-ORCA_DIR = Path("/home/scott/claude/llvm816/tools/orca-c/ORCACDefs")
+NLIST_PATH = Path("/home/scott/claude/llvm816/tools/nlist/NList.Data.txt")
 OUT_HEADER = Path("/home/scott/claude/llvm816/runtime/include/iigs/toolbox.h")
 OUT_ASM = Path("/home/scott/claude/llvm816/runtime/src/iigsToolbox.s")
 
@@ -106,32 +102,128 @@ TOOLSET_NAME = {
 }
 
 
-def parseLine(line):
-    """Parse `extern pascal RetType Name(args) inline(0xNNTT, dispatcher);`
-    Returns dict or None if not a toolbox decl.
+# NList default sizes.  Pointer (`@name`) is 4 bytes; an explicit `/N`
+# suffix overrides.  Also: a handle abbreviation (bare `H`, or any
+# trailing capital `H` on a short name like `StateH`, `MsgH`) is 4
+# bytes — that's NList's convention for `:H`-style return values
+# (NewHandle, GetMsgHandle, SaveTextState all use it).  Everything
+# else defaults to 2 bytes (Word).
+_HANDLE_SHORTHAND_RE = re.compile(r"^[A-Z][a-zA-Z]*H$")
+
+
+def parseSize(rawName):
+    """Strip a trailing /N size suffix and return (bareName, size, isPtr).
+    isPtr is True when the source spelling implied a pointer/handle (the
+    `@` prefix or an `H`-shorthand for handle); the generator then picks
+    `void *` rather than `unsigned long` as the C type.
     """
-    m = re.match(
-        r'^\s*extern\s+pascal\s+(\w+)\s+(\w+)\s*\((.*?)\)\s+inline\(0x([0-9A-Fa-f]+)\s*,\s*(\w+)\)\s*;',
-        line,
-    )
+    rawName = rawName.strip()
+    if not rawName:
+        return ("", 0, False)
+    sz = None
+    m = re.search(r"/(\d+)$", rawName)
+    if m:
+        sz = int(m.group(1))
+        rawName = rawName[: m.start()].strip()
+    isPtr = rawName.startswith("@")
+    if isPtr:
+        rawName = rawName[1:]
+    isHandle = rawName == "H" or bool(_HANDLE_SHORTHAND_RE.match(rawName))
+    if sz is None:
+        if isPtr:
+            sz = 4
+        elif isHandle:
+            sz = 4
+        else:
+            sz = 2
+    return (rawName, sz, isPtr or (sz == 4 and isHandle))
+
+
+_ENTRY_RE = re.compile(
+    r"^([0-9A-Fa-f]{4})\s+"
+    r"(?:(GS/OS|P8|P16|Shell|\w+:[\w/]+):)?"   # optional namespace prefix(es)
+    r"(\w+)\s*"                                # function name
+    r"\(([^)]*)\)"                             # arg list
+    r"(?::([^,\s]+(?:,[^,\s]+)*))?\s*$"        # optional :ret(,ret2,...)
+)
+
+
+def parseLine(line):
+    """Parse an NList.Data line into a toolbox decl dict.
+    Returns None for comments, section dividers, unfilled stubs, or
+    non-toolbox namespaces (P8 / P16 / Shell).
+    """
+    line = line.rstrip()
+    if not line:
+        return None
+    # Comment forms: `* ...`, `fff9 | ...`, `TTTT === name ===`.
+    head4 = line[:4]
+    rest = line[4:].lstrip() if len(line) > 4 else ""
+    if not re.fullmatch(r"[0-9A-Fa-f]{4}", head4):
+        return None
+    if rest.startswith("|") or rest.startswith("==="):
+        return None
+    if rest.startswith("(...)") or "(...)" in rest:
+        return None
+
+    # Filter by namespace.  Standard toolbox calls have no prefix.
+    # GS/OS calls have `GS/OS:` and dispatch via $E100A8.  Skip P8/P16/
+    # Shell — they use other dispatchers we don't currently expose.
+    dispatcher = "dispatcher"           # → JSL $E10000
+    nsMatch = re.match(r"^([A-Za-z][\w/]*):", rest)
+    if nsMatch:
+        ns = nsMatch.group(1)
+        if ns == "GS/OS":
+            dispatcher = "_CallBackVector"  # → JSL $E100A8
+            rest = rest[nsMatch.end():]
+        elif ns in ("P8", "P16", "Shell"):
+            return None
+        else:
+            # Sub-prefix like `P8:ATLK:...` — already filtered above by
+            # the outer P8; anything else unknown gets skipped.
+            return None
+
+    m = re.match(r"^(\w+)\s*\(([^)]*)\)(.*)$", rest)
     if not m:
         return None
-    retType, name, args, toolHex, dispatcher = m.group(1, 2, 3, 4, 5)
-    toolNum = int(toolHex, 16)
+    name, argsRaw, tail = m.group(1, 2, 3)
+    toolNum = int(head4, 16)
 
-    # Parse arg types (just the types, no names since ORCA omits them).
-    args = args.strip()
-    argTypes = []
-    if args and args != "void":
-        for a in args.split(","):
-            a = a.strip()
-            # ORCA may have type-only or "type name"; take the first word.
-            t = a.split()[0]
-            argTypes.append(t)
+    # Return type lives after `:`.  Strip optional leading whitespace.
+    # Multi-value returns (e.g. `:Created,Type`) sum sizes; if any
+    # element looked pointer-ish, the overall return type is `void *`
+    # (handle-style returns are the dominant 4-byte case).
+    retSize = 0
+    retIsPtr = False
+    tail = tail.strip()
+    if tail.startswith(":"):
+        retSpec = tail[1:].strip()
+        for r in retSpec.split(","):
+            _, sz, isPtr = parseSize(r)
+            retSize += sz
+            retIsPtr = retIsPtr or isPtr
+
+    # Arg list: strip optional leading arg-count `N:` (e.g. `1-7:` or
+    # `4or84:`) and split on commas.
+    argsRaw = argsRaw.strip()
+    if ":" in argsRaw:
+        head, sep, body = argsRaw.partition(":")
+        if re.fullmatch(r"[\d\-or ]+", head.strip()):
+            argsRaw = body.strip()
+
+    argSpec = []
+    if argsRaw and argsRaw != "void":
+        for a in argsRaw.split(","):
+            _, sz, isPtr = parseSize(a)
+            if sz == 0:
+                return None
+            argSpec.append((sz, isPtr))
+
     return {
-        "ret": retType,
         "name": name,
-        "args": argTypes,
+        "argSpec": argSpec,         # list of (size, isPtr)
+        "retSize": retSize,
+        "retIsPtr": retIsPtr,
         "tool": toolNum,
         "dispatcher": dispatcher,
     }
@@ -145,14 +237,40 @@ def typeInfo(t):
     return (4, "void *")
 
 
+# Map an (NList byte size, isPtr) tuple to a (stack-size, c-type) tuple.
+# NList only carries sizes — no semantic type names — so the generator
+# picks a generic C type.  isPtr=True (NList `@name` prefix or `H`
+# shorthand) selects `void *` for 4-byte slots; otherwise 4-byte
+# non-pointer args become `unsigned long` so the common
+# `NewHandle(0x900UL, ...)` pattern compiles without a pointer cast.
+def sizeInfo(sz, isPtr=False):
+    """Return (effective-size, c-type) for an NList byte size."""
+    if sz == 0:
+        return (0, "void")
+    if sz == 1:
+        return (2, "unsigned char")        # widened on stack
+    if sz == 2:
+        return (2, "unsigned short")
+    if sz == 3:
+        return (4, "unsigned long")        # rare; widened to 4
+    if sz == 4:
+        return (4, "void *" if isPtr else "unsigned long")
+    if sz == 8:
+        return (8, "long long")
+    if sz == 10:
+        return (10, "long double")
+    return (4, "void *")
+
+
 def emit(decls):
     """Generate C header and .s file from parsed decls."""
 
     cLines = [
-        "// AUTOGENERATED by scripts/genToolbox.py from ORCA-C ORCACDefs/.",
+        "// AUTOGENERATED by scripts/genToolbox.py from NList.Data.",
         "// DO NOT EDIT by hand — regenerate to update.",
+        "// Source: tools/nlist/NList.Data.txt (Dave Lyons' NiftyList database).",
         "//",
-        "// Complete IIgs toolbox: ~1300 routines across 35 tool sets.",
+        "// Complete IIgs toolbox + GS/OS surface (~2000 routines).",
         "// Names match Apple's IIgs Toolbox Reference (TLStartUp,",
         "// MMStartUp, NewWindow, SysBeep, etc.).  Multi-arg wrappers",
         "// (those whose stub body uses memory operands) live in",
@@ -177,8 +295,9 @@ def emit(decls):
     ]
 
     sLines = [
-        "; AUTOGENERATED by scripts/genToolbox.py from ORCA-C ORCACDefs/.",
+        "; AUTOGENERATED by scripts/genToolbox.py from NList.Data.",
         "; DO NOT EDIT by hand — regenerate to update.",
+        "; Source: tools/nlist/NList.Data.txt (Dave Lyons' NiftyList database).",
         ";",
         "; IIgs toolbox multi-arg wrappers.",
         ";",
@@ -201,20 +320,36 @@ def emit(decls):
     for d in decls:
         name = d["name"]
         if name in seenNames:
-            continue  # duplicate from header re-include, etc.
+            continue  # duplicate (e.g. P16 / GS/OS overload of same name).
         seenNames.add(name)
 
-        retType = d["ret"]
-        argTypes = d["args"]
         tool = d["tool"]
         dispatcher = d["dispatcher"]
 
-        # Check if all types are known.
-        retSize, retC = typeInfo(retType)
-        argInfo = [typeInfo(a) for a in argTypes]
-        if any(ai is None for ai in argInfo):
-            skipped.append((name, "unknown arg type"))
-            continue
+        # Translate NList byte sizes into (effective-size, c-type) tuples
+        # the emit logic expects.  argTypes is rebuilt for the diagnostic
+        # comment only.  Pointer detection follows NList's signal: an
+        # `@name` prefix or `H`/`*H`-shorthand → `void *`; an explicit
+        # `/4` without those markers → `unsigned long`.  That matches
+        # how the NList catalog distinguishes integer Long/LongWord
+        # values (TickCount → :Ticks/4) from pointers/handles
+        # (NewHandle → :H, GetCursorAdr → :@Curs).
+        retSize, retC = sizeInfo(d["retSize"], d["retIsPtr"])
+        argInfo = [sizeInfo(sz, isPtr) for (sz, isPtr) in d["argSpec"]]
+        argTypes = [
+            "Pointer" if ai[1] == "void *" else
+            "LongWord" if ai[0] == 4 else
+            "Word" if ai[0] == 2 else
+            f"{ai[0]}B"
+            for ai in argInfo
+        ]
+        retType = (
+            "Pointer" if retC == "void *" else
+            "LongWord" if retSize == 4 else
+            "Word" if retSize == 2 else
+            "void" if retSize == 0 else
+            f"{retSize}B"
+        )
 
         # Build C-style arg list.
         cArgs = ", ".join(f"{ai[1]} a{i}" for i, ai in enumerate(argInfo))
@@ -448,12 +583,14 @@ def emit(decls):
 
 def main():
     decls = []
-    for h in sorted(ORCA_DIR.glob("*.h")):
-        for line in h.read_text().splitlines():
-            d = parseLine(line)
-            if d:
-                decls.append(d)
-    print(f"parsed {len(decls)} declarations from {ORCA_DIR}")
+    if not NLIST_PATH.exists():
+        print(f"error: {NLIST_PATH} not found", file=sys.stderr)
+        sys.exit(1)
+    for line in NLIST_PATH.read_text().splitlines():
+        d = parseLine(line)
+        if d:
+            decls.append(d)
+    print(f"parsed {len(decls)} declarations from {NLIST_PATH}")
     emit(decls)
 
 

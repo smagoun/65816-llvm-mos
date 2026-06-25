@@ -60,10 +60,9 @@ if [ -d "$TOOLS_DIR/calypsi" ]; then
         test -x "$TOOLS_DIR/calypsi/usr/local/lib/calypsi-65816-5.16/bin/cc65816"
 fi
 
-# ORCA/C reference (optional; --skip-orca skips this).
-if [ -d "$TOOLS_DIR/orca-c" ]; then
-    check "orca-c source"   test -d "$TOOLS_DIR/orca-c/.git"
-fi
+# Toolbox bindings come from NList.Data (Dave Lyons' NiftyList catalog
+# at tools/nlist/NList.Data.txt) — no ORCA/OPUS source required.
+check "nlist data"      test -s "$PROJECT_ROOT/tools/nlist/NList.Data.txt"
 
 # End-to-end smoke: compile a tiny C program for W65816 to prove the
 # toolchain actually produces machine code.

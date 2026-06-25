@@ -23,7 +23,7 @@ After install, the `llvm816/` directory tree contains everything:
 | `tools/llvm-mos-build/` | 1.4 GB | Compiled clang/llc/llvm-mc binaries.  This is where you actually run the compiler from. |
 | `tools/llvm-mos-sdk/` | 400 MB | Prebuilt llvm-mos SDK (the original 6502 distribution).  Mostly unused by us; kept as a reference baseline. |
 | `tools/calypsi/` | 580 MB | Commercial Calypsi 5.16 65816 C compiler — installed for output-quality comparisons in `compare/`. |
-| `tools/orca-c/` | 10 MB | Apple's official ORCA/C compiler source — header reference for the IIgs Toolbox bindings. |
+| `tools/nlist/` | 68 KB | Dave Lyons' NiftyList toolbox catalog (`NList.Data.txt`).  Source of truth for the IIgs toolbox bindings auto-generated into `runtime/include/iigs/toolbox.h`. |
 | `tools/gsos/` | 13 MB | Apple GS/OS 6.0.2 / 6.0.4 disk images for booting under MAME. |
 | `tools/mame/roms/` | 1.5 MB | Apple IIgs ROM 01 + ROM 03 (downloaded from archive.org). |
 | **Total** | **~7-8 GB** | |
@@ -104,7 +104,7 @@ That's it.  `setup.sh` runs five stages in order:
 | 2/5 | `installLlvmMos.sh` | Clone `llvm-mos` source (5 GB), download prebuilt llvm-mos SDK (400 MB), **apply our W65816 backend** (symlinks + patches), **build clang/llc/llvm-mc with W65816 target enabled**, **build `link816` + `omfEmit`**, and **build the runtime libraries** (`libc.o`, `crt0.o`, `libgcc.o`, soft-float, etc.).  After this stage you have a working W65816 toolchain end-to-end. | ~30-60 min (first time; LLVM build is the long pole) |
 | 3/5 | `installMame.sh` | Install MAME via apt, download `apple2gs.zip` (ROM 03) and `apple2gsr1.zip` (ROM 01) into `tools/mame/roms/`. | ~30 s |
 | 4/5 | `installCalypsi.sh` | Download Calypsi 5.16 .deb, extract its payload into `tools/calypsi/` (no system-wide install). | ~30 s |
-| 5/5 | `installOrcaC.sh` | Shallow clone of byteworksinc's ORCA/C repo into `tools/orca-c/` for toolbox header reference. | ~15 s |
+| 5/5 | `installGno.sh` | Fetch GNO/ME 2.0.6 + GS/OS 6.0.4 disk images for shell-command testing under MAME. | ~30 s |
 
 After each stage, the script prints `=== N/5 stage-name ===` so you
 can follow progress.  At the end it runs `verify.sh` which sanity-
@@ -131,7 +131,6 @@ LLVM build didn't include the W65816 target.  Re-run
 | `--skip-llvm` | Skip the LLVM clone + build + runtime.  Useful for iterating on other parts. |
 | `--skip-mame` | Skip MAME + ROM download. |
 | `--skip-calypsi` | Skip Calypsi (saves 580 MB if you don't need the comparison benchmarks). |
-| `--skip-orca` | Skip ORCA/C (saves ~10 MB; only needed if you regenerate `iigs/toolbox.h`). |
 | `--skip-verify` | Don't run the post-install verification check. |
 | `--verify-only` | Just run the verification check, don't install anything. |
 | `--build-llvm` | Deprecated alias — the LLVM build is now always part of stage 2/5 (without it we wouldn't have a usable W65816 compiler). |
@@ -182,7 +181,7 @@ llvm816/                            ← your repo checkout
     ├── omfEmit                         (~70 KB) — OMF v2.1 emitter for GS/OS Loader
     ├── cadius/                         — Apple ProDOS / GS/OS disk image tool
     ├── calypsi/                        (580 MB) — Calypsi 5.16 reference compiler
-    ├── orca-c/                         (10 MB) — ORCA/C compiler (header reference)
+    ├── nlist/                          (68 KB) — NList.Data (toolbox-binding catalog)
     ├── gsos/                           (13 MB) — GS/OS 6.0.2 / 6.0.4 disk images
     ├── mame/
     │   └── roms/                       (1.5 MB) — apple2gs ROM 01 + ROM 03
@@ -240,12 +239,11 @@ bash scripts/installLlvmMos.sh        # llvm-mos clone + prebuilt SDK
 bash scripts/installLlvmMos.sh --build  # also build clang/llc (slow)
 bash scripts/installMame.sh           # MAME + apple2gs ROMs
 bash scripts/installCalypsi.sh        # reference compiler (optional)
-bash scripts/installOrcaC.sh          # reference compiler (optional)
 bash scripts/verify.sh                # sanity-check everything
 ```
 
 If you only want to *build* C programs (no benchmarks, no comparisons),
-`installCalypsi.sh` and `installOrcaC.sh` are skippable.
+`installCalypsi.sh` is skippable.
 
 ### Building W65816 clang from source
 
@@ -315,7 +313,7 @@ If you want a fully clean rebuild (e.g., to chase a "stale .o" bug):
 
 ```bash
 rm -rf tools/llvm-mos-build
-./setup.sh --skip-deps --skip-mame --skip-calypsi --skip-orca
+./setup.sh --skip-deps --skip-mame --skip-calypsi
 ```
 
 ---
