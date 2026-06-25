@@ -34,19 +34,39 @@
 ;   ... arg pushes ...
 ;   jsl __jsl_indir
 ;
-; __indirTarget MUST live at a fixed bank-0 storage slot.  On the
-; 65816, JMP (abs) (opcode 0x6C) reads its vector from BANK 0
-; unconditionally — it ignores both PBR and DBR.  If __indirTarget
-; were in normal BSS, GS/OS Loader / GNO would relocate the BSS
-; storage into the program's bank (e.g., $01:9180), but the JMP would
-; still read from $00:9180 — wherever, garbage, crash.  Pinning it
-; at DP $B8 sidesteps the relocation: DP=0 in our runtime, so DP slot
-; $B8 IS bank-0 byte $00:00B8.  Callers store via `sta $B8` (DP form),
-; which writes to the same $00:00B8 regardless of DBR; the trampoline
-; below reads via `jmp ($00B8)` (16-bit abs operand into bank-0
-; indirect).  Single-bank assumption on the *target's* code remains
-; (JMP indirect transfers to current PBR), but program data location
-; no longer matters.
+; __indirTarget is a DP-relative slot at offset $B8.  Callers store the
+; target's 16-bit address with `sta $B8` (DP-form, writes to (DP+$B8)
+; in bank 0).  The trampoline below is a JMP (abs) whose operand has
+; been patched by the crt0 variant at startup to point at the runtime
+; DP+$B8 anchor; the JSL → JMP → target flow then takes a single CPU
+; instruction past the JSL, so A and X (which hold arg0 for the 65816
+; C ABI) survive the indirection unmodified.
+;
+; Why the SMC dispatch instead of a fixed `jmp ($00B8)`:
+;   Under bare-metal (crt0.s) and GNO/ME (crt0Gno.s) the runtime sets
+;   DP=0, so the patched operand stays $00B8 and the dispatch is byte-
+;   identical to the legacy fixed form.  Under the GS/OS Loader
+;   (crt0Gsos.s) we now keep DP at the Loader-allocated value rather
+;   than forcing DP=0 — that keeps every codegen scratch slot (the
+;   indirect-call anchor at $B8, the PBR stash at $BE, the libcall
+;   scratch at $E0..$FF) in Loader-reserved bank-0 memory instead of
+;   on top of system zero page that ROM IRQ handlers and GS/OS
+;   dispatcher state freely scribble.  Forcing DP=0 was making clang-
+;   built S16 apps with C++ ctors crash during the init_array
+;   indirect-dispatch loop for exactly that reason.
+;
+; Constraint preserved: the JMP-indirect anchor must be in bank 0 (the
+; 65816 JMP (abs) opcode 0x6C reads its PC vector from bank-0
+; unconditionally).  DP is always in bank 0 on the 65816, so
+; (DP+$B8) is automatically a bank-0 address.  The target that gets
+; jumped to runs in the current PBR (intra-bank function pointer);
+; cross-bank function pointers need a different dispatch (the Phase
+; C.2 cINTERSEG path on the JSL, not on this vector).
+;
+; SMC patch site: crt0 variants compute (DP + $B8) at startup with
+;   tdc ; clc ; adc #0xb8 ; sta __jsl_indir_op
+; The default operand below is $00B8 so a program that links without
+; patching (e.g. an asm-only test) still works under DP=0.
 ; --------------------------------------------------------------------
 	.globl __indirTarget
 __indirTarget = 0xb8
@@ -54,9 +74,14 @@ __indirTarget = 0xb8
 	.text
 	.globl __jsl_indir
 __jsl_indir:
-	; PC <- mem[$00:00B8].  Indirect dispatch through the bank-0-
-	; anchored function-pointer slot — opcode 0x6C (JMP (abs)).
-	jmp	(__indirTarget)
+	.byte 0x6c         ; JMP (abs) opcode (Apple 65816 uses 16-bit operand;
+	                   ; the resulting effective address is bank-0:operand,
+	                   ; from which the 16-bit target PC is read).
+	.globl __jsl_indir_op
+__jsl_indir_op:
+	.byte 0xb8, 0x00   ; operand: bank-0 address of the target slot.
+	                   ; Patched at startup by crt0 to (DP + $B8); default
+	                   ; $00B8 is correct when DP=0 (bare-metal, GNO).
 
 ; --------------------------------------------------------------------
 ; __run_cxa_atexit — weak no-op fallback.

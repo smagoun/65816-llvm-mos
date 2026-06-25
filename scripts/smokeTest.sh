@@ -6569,6 +6569,61 @@ EOF
           "${binPhc2%.bin}".seg*.bin "${relPhc2}".seg*.reloc
 fi
 
+# crt0Gsos indirect-dispatch regression: ensure the __jsl_indir SMC patch
+# (`tdc; clc; adc #$B8; sta __jsl_indir_op` in crt0Gsos.s) lets a clang-
+# built S16 app survive an init_array-style indirect call under the
+# real GS/OS Loader.  Before the fix, crt0Gsos forced DP=0 and the
+# indirect dispatcher hard-coded $00B8 — but bank-0 zero page is
+# scribbled by ROM IRQ handlers + GS/OS dispatcher state, so the first
+# indirect call (C++ static ctor, etc.) raced and crashed.  The probe
+# below uses a function-pointer table to force the codegen indirect
+# path through __jsl_indir.  Marker $70 = 0x0B = twice(7) + neg(3).
+if [ "${SMOKE_SKIP_GSOSINDIR:-0}" != "1" ] \
+    && [ -x "$CLANG" ] && [ -x "$CADIUS" ] && [ -f "$SYSDISK" ] \
+    && command -v mame >/dev/null 2>&1; then
+    log "check: crt0Gsos indirect-dispatch under real GS/OS Loader"
+    cGin="$(mktemp --suffix=.c)"
+    oGin="$(mktemp --suffix=.o)"
+    binGin="$(mktemp --suffix=.bin)"
+    mapGin="$(mktemp --suffix=.map)"
+    relGin="$(mktemp --suffix=.reloc)"
+    omfGin="$(mktemp --suffix=.omf)"
+    cat > "$cGin" <<'EOF'
+typedef int (*FnT)(int);
+static int twice(int x) { return x * 2; }
+static int neg(int x) { return -x; }
+volatile int gI = 0;
+int main(void) {
+    FnT tab[2] = { twice, neg };
+    int r = tab[gI](7) + tab[1](3);
+    *(volatile unsigned char *)0x70 = (unsigned char)r;
+    return 0;
+}
+EOF
+    "$CLANG" --target=w65816 -I"$PROJECT_ROOT/runtime/include" -O2 \
+        -ffunction-sections -c "$cGin" -o "$oGin"
+    "$PROJECT_ROOT/tools/link816" -o "$binGin" --text-base 0x1000 \
+        --bss-base 0xA000 --map "$mapGin" --reloc-out "$relGin" \
+        "$PROJECT_ROOT/runtime/crt0Gsos.o" "$oGin" \
+        "$PROJECT_ROOT/runtime/libc.o" "$PROJECT_ROOT/runtime/snprintf.o" \
+        "$PROJECT_ROOT/runtime/extras.o" \
+        "$PROJECT_ROOT/runtime/softFloat.o" "$PROJECT_ROOT/runtime/softDouble.o" \
+        "$PROJECT_ROOT/runtime/iigsGsos.o" \
+        "$PROJECT_ROOT/runtime/iigsToolbox.o" "$PROJECT_ROOT/runtime/iigsToolboxExtra.o" \
+        "$PROJECT_ROOT/runtime/libgcc.o" >/dev/null 2>&1 \
+        || die "crt0Gsos indirect: link failed"
+    "$PROJECT_ROOT/tools/omfEmit" --input "$binGin" --map "$mapGin" \
+        --base 0x1000 --entry __start --output "$omfGin" \
+        --name INDIR --expressload --relocs "$relGin" >/dev/null 2>&1
+    if ! bash "$PROJECT_ROOT/scripts/runViaFinder.sh" "$omfGin" \
+              --check 0x70=0x0b >/dev/null 2>&1; then
+        bash "$PROJECT_ROOT/scripts/runViaFinder.sh" "$omfGin" \
+              --check 0x70=0x0b 2>&1 | tail -5 >&2
+        die "crt0Gsos indirect: marker != 0x0B (DP scribble?)"
+    fi
+    rm -f "$cGin" "$oGin" "$binGin" "$mapGin" "$relGin" "$omfGin"
+fi
+
 # Stack-size end-to-end: omfEmit --stack-size must actually propagate a
 # larger DP/Stack chunk to the GS/OS Loader.  Background: prior to the
 # 2026-06-02 fix, the ~Direct DP/Stack segment was appended to the OMF
@@ -6595,12 +6650,15 @@ if [ "${SMOKE_SKIP_STACKSIZE:-0}" != "1" ] \
 // store its high byte at $71 so the harness can verify Loader honored
 // --stack-size.  $70 = 0x99 marker = program ran.
 int main(void) {
+    // sta long $00:0071 — force bank-0 absolute (not DP form).  crt0Gsos
+    // now honors the Loader-allocated DP rather than forcing DP=0, so a
+    // bare `sta $71` would land at (LoaderDP+$71) and miss bank-0:$71.
     __asm__ volatile (
         "rep #0x30\n"
         "tsc\n"
         "xba\n"
         "sep #0x20\n"
-        "sta 0x71\n"
+        ".byte 0x8f, 0x71, 0x00, 0x00\n"
         "rep #0x20\n"
     );
     *(volatile unsigned char *)0x70 = 0x99;

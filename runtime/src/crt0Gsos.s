@@ -34,18 +34,38 @@ __start:
 	phk
 	plb
 
-	; Set DP=0. The C compiler assumes DP=0 for all `sta dp` and
-	; `[dp],y`-style accesses; GS/OS hands us a Memory-Manager-
-	; allocated DP page that we discard.
+	; HONOR the Loader-allocated DP.  GS/OS' System Loader hands us a
+	; Memory-Manager-reserved direct-page (via the ~Direct OMF segment,
+	; or its 4 KB default) and points D at it on entry to __start.
+	; Earlier this crt did `lda #0 ; tcd` to force DP=0 because the
+	; libgcc `__jsl_indir` trampoline hard-coded `jmp ($00B8)` for
+	; indirect dispatch (which only matches DP-relative `sta $B8` when
+	; DP=0).  That put every codegen DP slot — the indirect-call vector
+	; at $B8, the PBR stash at $BE, the libcall scratch at $E0..$FF —
+	; on top of bank-0 system zero page, which ROM IRQ handlers and
+	; GS/OS dispatcher state freely scribble.  Clang-built S16 apps
+	; with C++ ctors crashed in the init_array indirect-dispatch loop
+	; for exactly that reason.
+	;
+	; The fix: keep DP at the Loader's allocation (no `tcd #0` here),
+	; AND patch `__jsl_indir_op` (the operand of the JMP (abs) inside
+	; libgcc's __jsl_indir trampoline) to (DP + $B8) so the trampoline
+	; reads the indirect target from the right bank-0 slot.  See
+	; libgcc.s commentary on the SMC anchor.  Every codegen DP slot
+	; now lands in Loader-reserved memory that no system code touches.
 	rep #0x30
-	lda #0
-	tcd
+	tdc
+	clc
+	adc #0xb8
+	sta __jsl_indir_op
 
 	; Persistent "current data bank" byte at DP $BE.  Set to PBR
 	; (= our load bank) so the LDAptr/STAptr/STBptr inserters'
 	; "LDA $BE; STA $E2" sequence puts pointer derefs in our bank,
 	; matching DBR-relative absolute stores.  $BE is outside the
 	; libcall scratch range ($E0..$FF used by libgcc.s for i64 ops).
+	; The DP form `sta $BE` writes to (DP+$BE) — Loader-allocated
+	; memory under GS/OS, bank-0 zero page under bare-metal/GNO.
 	; See crt0.s.
 	sep #0x20
 	phk
