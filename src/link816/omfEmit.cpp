@@ -270,7 +270,18 @@ static std::vector<uint8_t> emitOneSeg(const std::vector<uint8_t> &image,
     // Earlier I tried 0 (matched one decoded file) but real
     // executable code segments use 0x10000.
     const uint32_t BANKSIZE = 0x10000;
-    const uint32_t ALIGN    = 0;
+    // ALIGN = 0x10000 — BANK-ALIGN the segment.  This is REQUIRED for the
+    // multi-segment model: link816 lays out each segment at a bank base
+    // (--text-base 0 / --segment-bank-base) and the code uses 16-bit self-
+    // references (computed-goto `rts` tables, intra-segment branches) whose
+    // operands equal the link offset.  Those only resolve correctly when the
+    // System Loader places the segment at bank:0000 so runtime_offset ==
+    // link_offset.  With ALIGN=0 the Loader puts a segment wherever the
+    // Memory Manager has room (e.g. $07:BB11) -> every computed-goto jumps to
+    // bank:link_offset instead of bank:(base+link_offset) -> wild crash.
+    // (KIND=0x1000 / ABSBANK only means "fits in one bank", NOT "bank-
+    // aligned"; the ALIGN field is what forces alignment.)
+    const uint32_t ALIGN    = 0x10000;
     const uint8_t  NUMSEX   = 0;
 
     std::vector<uint8_t> hdr;
@@ -521,9 +532,20 @@ static std::vector<uint8_t> emitOmfExpressLoad(
     userSegs.reserve(users.size());
     for (size_t k = 0; k < users.size(); k++) {
         const auto &u = users[k];
+        // In a MULTI-segment file the MAIN/root segment (first user seg =
+        // the one the Loader JSLs to) must carry the DYNAMIC attribute
+        // (0x0100) on top of the CODE kind -- a real GS/OS multi-seg app
+        // (the Finder's root FINDER seg) is KIND=0x1100 while its other
+        // segs are 0x1000.  Without DYNAMIC on the root, the GS/OS Loader
+        // rejects the whole multi-seg file (no crt0 lands in any bank).
+        // Single-segment files keep the plain 0x1000 (known-good; one seg,
+        // no root marker needed).
+        const uint16_t segKind = (k == 0 && users.size() > 1)
+            ? (uint16_t)(OMF_KIND_CODE_PRIV | 0x0100)
+            : OMF_KIND_CODE_PRIV;
         userSegs.push_back(emitOneSeg(u.image, u.entryOffset, /*org*/0,
                                         /*segNum*/(uint16_t)(k + 2),
-                                        /*kind*/OMF_KIND_CODE_PRIV,
+                                        /*kind*/segKind,
                                         u.name, u.bssSize, u.bssGap,
                                         u.relocSites, u.interSites));
     }
@@ -624,6 +646,13 @@ static std::vector<uint8_t> emitOmfExpressLoad(
     // N = total segments in the file (including ExpressLoad).  For a
     // 1-user-seg layout count=0 (N=2) or count=1 (N=3 with DP/Stack);
     // for K user segs count = K - 1 (+ 1 if DP/Stack).
+    // NOTE 2026-06-26: tried count=nSegs and count=0 -- neither makes a
+    // multi-seg ExpressLoad OMF load under real GS/OS (the Loader rejects
+    // the whole file regardless of count). The real blocker is upstream:
+    // the multi-seg segments carry NO cRELOC/cINTERSEG records and NO
+    // embedded BSS (the --manifest path never wires link816's reloc/inter
+    // sites or bssSize into the UserSegs), unlike the single-seg --relocs
+    // path. Completing that pipeline is the open multi-seg work.
     put32(elData, 0);                              // reserved
     put16(elData, (uint16_t)(nSegs - 1));           // count = N-2 = nSegs-1
 
@@ -956,7 +985,12 @@ int main(int argc, char **argv) {
     //   { u32 patchOff; u32 offsetRef; u8 byteCnt; u8 bitShift; u8 pad[2]; }
     // v2 used pad[3]=0 — v3 keeps the same size by repurposing pad[0] as
     // bitShift.  v2 sidecars are read transparently (bitShift = pad[0]=0).
-    if (!relocFile.empty()) {
+    //
+    // In MANIFEST mode --relocs names the per-seg sidecar BASE
+    // (<base>.seg<N>.reloc), read later per UserSeg; the flat file here is
+    // the single-seg format and would abort on a multi-seg build's absolute
+    // offsets, so skip it when a manifest is in play.
+    if (!relocFile.empty() && manifest.empty()) {
         auto raw = readFile(relocFile);
         if (raw.size() < 4) die("--relocs file too small");
         uint32_t cnt = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8)

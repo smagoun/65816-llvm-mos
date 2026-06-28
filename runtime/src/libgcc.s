@@ -55,13 +55,16 @@
 ;   built S16 apps with C++ ctors crash during the init_array
 ;   indirect-dispatch loop for exactly that reason.
 ;
-; Constraint preserved: the JMP-indirect anchor must be in bank 0 (the
-; 65816 JMP (abs) opcode 0x6C reads its PC vector from bank-0
+; Constraint preserved: the long-indirect anchor must be in bank 0 (the
+; 65816 JML [abs] opcode 0xDC reads its 24-bit PC vector from bank-0
 ; unconditionally).  DP is always in bank 0 on the 65816, so
-; (DP+$B8) is automatically a bank-0 address.  The target that gets
-; jumped to runs in the current PBR (intra-bank function pointer);
-; cross-bank function pointers need a different dispatch (the Phase
-; C.2 cINTERSEG path on the JSL, not on this vector).
+; (DP+$B8) is automatically a bank-0 address.  The fetched 24-bit
+; pointer (offset $B8-$B9 + bank $BA, both stored by clang at the call
+; site) is honored BANK-EXPLICIT, so a cross-bank function pointer --
+; e.g. &func of a function the linker placed in a different segment/
+; bank, redirected through a seg1 JML trampoline -- lands in the
+; correct bank.  When bank==PBR (single-segment) this is byte-for-byte
+; equivalent to the old 0x6C/16-bit dispatch.
 ;
 ; SMC patch site: crt0 variants compute (DP + $B8) at startup with
 ;   tdc ; clc ; adc #0xb8 ; sta __jsl_indir_op
@@ -74,9 +77,13 @@ __indirTarget = 0xb8
 	.text
 	.globl __jsl_indir
 __jsl_indir:
-	.byte 0x6c         ; JMP (abs) opcode (Apple 65816 uses 16-bit operand;
-	                   ; the resulting effective address is bank-0:operand,
-	                   ; from which the 16-bit target PC is read).
+	.byte 0xdc         ; JML [abs] opcode -- 24-bit LONG indirect. Reads a
+	                   ; 24-bit pointer (offset $B8-$B9 + bank $BA) from
+	                   ; bank-0:operand and jumps BANK-EXPLICIT, so a
+	                   ; cross-bank function pointer lands in the right bank.
+	                   ; (Was 0x6C JMP(abs), 16-bit/PBR-local; clang already
+	                   ; stores the pointer's bank byte to $BA, so this just
+	                   ; honors it. Identical to the old form when bank==PBR.)
 	.globl __jsl_indir_op
 __jsl_indir_op:
 	.byte 0xb8, 0x00   ; operand: bank-0 address of the target slot.

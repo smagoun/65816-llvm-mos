@@ -432,6 +432,16 @@ static std::vector<Imm24Site> gImm24Sites;
 static uint32_t gTextBaseForSites = 0;
 static bool    gRecordSites = false;
 
+// --report-self-mod: audit diagnostic.  Reports every intra-.text-section
+// IMM16 reference made with a STORE opcode (absolute, DBR-relative) into the
+// section's OWN code -- i.e. self-modifying code.  Such a store only reaches
+// the real instruction when the code's bank equals DBR; if the linker places
+// the section in a non-DBR bank (seg2) it writes to the wrong bank and
+// corrupts the patch.  The fix is to make the self-mod bank-explicit (DBR=PBR
+// around it).  PC-relative branches, jsr/jmp (PBR), and immediate (#) operands
+// are bank-safe and not reported.
+static bool    gReportSelfMod = false;
+
 // Phase C.2 — per-segment + cross-segment IMM24 site tracking, used
 // when multi-segment ExpressLoad OMFs need the GS/OS Loader to patch
 // cross-seg JSLs after picking banks dynamically.
@@ -456,6 +466,30 @@ struct InterImm24Site {
 static std::map<uint32_t, std::vector<Imm24Site>> gIntraImm24SitesPerSeg;
 static std::vector<InterImm24Site> gInterImm24Sites;
 static bool gMultiSegRelocMode = false;   // set when text layout has >1 segment
+
+// ---- Cross-segment function-pointer TRAMPOLINE table (GS/OS jump-table
+// model, all-resident form). clang forms &func as a 16-bit offset + the bank
+// from $00BE (the LOAD/seg1 bank), so &func of a function the linker placed
+// in seg2+ (a different bank) gets the WRONG (seg1) bank and crashes when the
+// pointer is called.  Fix: for each cross-seg-function IMM16 address-take,
+// emit a `JML func` trampoline in SEG1 (offset + $BE seg1 bank are then
+// correct) and redirect the IMM16 to it; the JML's 24-bit target is cINTERSEG
+// -relocated so the Loader patches the real seg2 bank.  Calling through the
+// pointer reaches the seg1 trampoline and tail-jumps (JML) into the function.
+// (The matching call-site half -- libgcc __jsl_indir widened to JML[$00B8],
+// 24-bit -- lets the dispatch honor the bank.)  Keyed by the target's
+// (segNum, offsetWithinSeg) so one trampoline serves every reference.
+struct TrampKey {
+    uint32_t seg;
+    uint32_t off;
+    bool operator<(const TrampKey &o) const {
+        return seg != o.seg ? seg < o.seg : off < o.off;
+    }
+};
+static std::map<TrampKey, uint32_t> gTrampMap;   // key -> trampoline index
+static std::vector<TrampKey>        gTrampList;  // index -> key (emit order)
+static uint32_t gTrampBase = 0;   // byte offset of the table within seg1
+static constexpr uint32_t kTrampBytes = 4;       // JML abs-long: 0x5C + 24-bit
 
 
 // Record an intra-segment patch site for cRELOC emission.  A target
@@ -688,6 +722,26 @@ static void applyTextReloc(std::vector<uint8_t> &buf, uint32_t off,
     }
     const TextSeg &pseg = segments[patchSeg - 1];
     uint32_t targetSeg = findSegContaining(target, segments);
+    // Cross-segment FUNCTION POINTER (IMM16 &func to a function in seg2+):
+    // clang forms the pointer as func's 16-bit offset + the $00BE seg1 bank,
+    // which is wrong for a function in another bank.  Redirect the IMM16 to
+    // the seg1 JML trampoline reserved for this target (pre-pass) so the
+    // pointer (seg1 offset + seg1 bank) is valid and tail-jumps into the real
+    // function.  Runs BEFORE the cross-seg/intra split because the common
+    // crash is an INTRA-seg2 &func (targetSeg == patchSeg); targetSeg>1 (a
+    // non-seg1 bank) is the real key.  No cRELOC: the baked value is a seg1
+    // offset and seg1 (KIND=0x1000) always bank-aligns, so the low16 is
+    // already the runtime offset (matches the --text-base 0 IMM16 contract).
+    if (rtype == R_W65816_IMM16 && targetSeg > 1) {
+        uint32_t targetOff = target - segments[targetSeg - 1].base;
+        auto tIt = gTrampMap.find(TrampKey{targetSeg, targetOff});
+        if (tIt != gTrampMap.end()) {
+            uint32_t trampAddr = segments[0].base
+                               + gTrampBase + kTrampBytes * tIt->second;
+            applyReloc(buf, off, patchAddr, trampAddr, rtype, symName);
+            return;
+        }
+    }
     // Non-text target (rodata / bss / init_array / weak-zero) — use
     // the legacy applyReloc path (which records via recordCRelocSite
     // into gImm24Sites for back-compat AND also pushes into the new
@@ -1102,6 +1156,148 @@ struct Linker {
                 curInit += objs[fi]->sections[idx].size;
             }
         }
+
+        // ---- TRAMPOLINE pre-pass (multi-seg only).  Find every IMM16
+        // address-take of a function the layout placed in a text seg N>1 (a
+        // different bank than seg1, whose bank is what $00BE/&func will use)
+        // and reserve one `JML func` trampoline in seg1 per distinct target.
+        // Done HERE -- after section->seg packing, before the segment bases --
+        // so growing segSizes[0] shifts rodata/bss/globalSyms automatically
+        // (no second pass).  A name->(seg,off) map mirrors the globalSyms
+        // strong/weak resolution so these keys match findSegContaining()'s in
+        // applyTextReloc; offsets-within-seg are base-independent.
+        gTrampMap.clear();
+        gTrampList.clear();
+        gTrampBase = 0;
+        if (gMultiSegRelocMode) {
+            std::map<std::string, TrampKey> symSeg;     // name -> (seg, off)
+            std::map<std::string, bool>     symStrong;
+            for (size_t fi = 0; fi < objs.size(); ++fi) {
+                const auto &obj = *objs[fi];
+                const auto &oo  = objOff[fi];
+                for (const Symbol &sym : obj.symbols) {
+                    if (sym.name.empty()) continue;
+                    if (sym.shndx == SHN_UNDEF || sym.shndx == SHN_ABS ||
+                        sym.shndx == SHN_COMMON || sym.shndx >= obj.sections.size())
+                        continue;
+                    if (!isLive(fi, sym.shndx)) continue;
+                    if (sectionKind(obj.sections[sym.shndx].name) != "text") continue;
+                    auto sIt = oo.textSegOf.find(sym.shndx);
+                    uint32_t segNum = (sIt == oo.textSegOf.end()) ? 1 : sIt->second;
+                    auto wIt = oo.textWithin.find(sym.shndx);
+                    uint32_t off = (wIt == oo.textWithin.end() ? 0 : wIt->second)
+                                 + sym.value;
+                    bool thisStrong = (sym.bind != STB_WEAK);
+                    auto it = symStrong.find(sym.name);
+                    if (it == symStrong.end()) {
+                        symSeg[sym.name] = {segNum, off};
+                        symStrong[sym.name] = thisStrong;
+                    } else if (thisStrong && !it->second) {
+                        symSeg[sym.name] = {segNum, off};
+                        it->second = true;
+                    }   // weak-after-* / strong-after-strong: keep first
+                }
+            }
+            // Resolve a reloc's target to a (text-seg>1, off) key, matching
+            // resolveSym's section-symbol vs named-symbol handling.
+            auto crossSegFunc = [&](const InputObject &obj, const ObjOffsets &oo,
+                                    const Reloc &r, TrampKey &key) -> bool {
+                if (r.symIdx >= obj.symbols.size()) return false;
+                const Symbol &sym = obj.symbols[r.symIdx];
+                if (sym.type == STT_SECTION) {
+                    if (sym.shndx >= obj.sections.size()) return false;
+                    if (sectionKind(obj.sections[sym.shndx].name) != "text")
+                        return false;
+                    auto sIt = oo.textSegOf.find(sym.shndx);
+                    uint32_t segNum = (sIt == oo.textSegOf.end()) ? 1 : sIt->second;
+                    if (segNum <= 1) return false;
+                    auto wIt = oo.textWithin.find(sym.shndx);
+                    key.seg = segNum;
+                    key.off = (wIt == oo.textWithin.end() ? 0 : wIt->second)
+                            + (uint32_t)r.addend;
+                    return true;
+                }
+                auto it = symSeg.find(sym.name);
+                if (it == symSeg.end() || it->second.seg <= 1) return false;
+                key.seg = it->second.seg;
+                key.off = it->second.off + (uint32_t)r.addend;
+                return true;
+            };
+            for (size_t fi = 0; fi < objs.size(); ++fi) {
+                const auto &obj = *objs[fi];
+                const auto &oo  = objOff[fi];
+                for (uint32_t textIdx : obj.sectionsByKind("text")) {
+                    if (!isLive(fi, textIdx)) continue;
+                    auto rIt = obj.relocs.find(textIdx);
+                    if (rIt == obj.relocs.end()) continue;
+                    for (const Reloc &r : rIt->second) {
+                        if (r.type != R_W65816_IMM16) continue;
+                        // Skip INTRA-section refs: asm self-modification
+                        // (`sta label+2`), local branch/label address-takes,
+                        // any abs operand into the section's OWN code.  Those
+                        // use the offset with the current bank (DBR/PBR), NOT
+                        // the $00BE function-pointer form, so trampolining them
+                        // would redirect the write/branch to the table and
+                        // break it.  A real C &func crosses sections (clang
+                        // -ffunction-sections), so it is never skipped here.
+                        if (r.symIdx < obj.symbols.size() &&
+                            obj.symbols[r.symIdx].shndx == textIdx) {
+                            if (gReportSelfMod) {
+                                const uint8_t *sd = obj.sectionData(textIdx);
+                                uint8_t opc = (r.offset >= 1) ? sd[r.offset - 1] : 0;
+                                // Absolute STORE opcodes (DBR-relative): sta/
+                                // stx/sty/stz abs, abs,x, abs,y -> self-mod.
+                                bool isStore =
+                                    opc == 0x8D || opc == 0x9D || opc == 0x99 ||
+                                    opc == 0x8E || opc == 0x8C ||
+                                    opc == 0x9C || opc == 0x9E;
+                                // Absolute READ opcodes (DBR-relative): a read
+                                // of a table embedded in the code's OWN .text
+                                // gets the wrong bank when DBR != the code bank
+                                // (e.g. code in seg2, DBR=globals seg1).
+                                bool isLoad =
+                                    opc == 0xAD || opc == 0xBD || opc == 0xB9 ||
+                                    opc == 0xAE || opc == 0xBE ||
+                                    opc == 0xAC || opc == 0xBC ||
+                                    opc == 0x0D || opc == 0x2D || opc == 0x4D ||
+                                    opc == 0x6D || opc == 0xCD || opc == 0xED ||
+                                    opc == 0x2C;
+                                if (isStore || isLoad) {
+                                    const Symbol &ts = obj.symbols[r.symIdx];
+                                    std::fprintf(stderr,
+                                        "link816: SELF-REF %s (bank-sensitive): "
+                                        "%s .text+0x%x opcode 0x%02X -> %s+%d "
+                                        "[fix: DBR=PBR around it]\n",
+                                        isStore ? "STORE" : "READ",
+                                        obj.path.c_str(), r.offset, opc,
+                                        ts.name.empty() ? "<sec>" : ts.name.c_str(),
+                                        r.addend);
+                                }
+                            }
+                            continue;
+                        }
+                        TrampKey key{};
+                        if (!crossSegFunc(obj, oo, r, key)) continue;
+                        if (gTrampMap.find(key) == gTrampMap.end()) {
+                            gTrampMap[key] = (uint32_t)gTrampList.size();
+                            gTrampList.push_back(key);
+                        }
+                    }
+                }
+            }
+            if (!gTrampList.empty()) {
+                gTrampBase = segSizes[0];
+                segSizes[0] += kTrampBytes * (uint32_t)gTrampList.size();
+                if (segmentCap && segSizes[0] > segmentCap)
+                    die("cross-segment trampoline table pushes seg 1 over "
+                        "--segment-cap");
+                std::fprintf(stderr,
+                    "link816: %zu cross-seg function trampolines (%u bytes) "
+                    "in seg 1\n", gTrampList.size(),
+                    kTrampBytes * (uint32_t)gTrampList.size());
+            }
+        }
+
         // Build the segment list with bases.
         std::vector<TextSeg> segments;
         segments.resize(segSizes.size());
@@ -1465,6 +1661,29 @@ struct Linker {
                 const uint8_t *p = objs[fi]->sectionData(idx);
                 auto &buf = segTextBufs[segNum - 1];
                 buf.insert(buf.end(), p, p + objs[fi]->sections[idx].size);
+            }
+        }
+        // ---- Emit the cross-seg trampoline table at the end of seg 1's text.
+        // Each entry is `JML func` (0x5C + 24-bit target, zeroed); its cINTERSEG
+        // site makes the Loader patch the target to func's runtime bank:offset.
+        // segTextBufs[0] holds exactly gTrampBase bytes here (all seg-1 text),
+        // so entry i lands at offset gTrampBase + 4*i, and applyTextReloc
+        // redirects each cross-seg IMM16 &func to that offset.
+        if (!gTrampList.empty()) {
+            auto &b0 = segTextBufs[0];
+            for (size_t i = 0; i < gTrampList.size(); ++i) {
+                b0.push_back(0x5C);                    // JML abs-long opcode
+                b0.push_back(0); b0.push_back(0); b0.push_back(0);  // 24-bit tgt
+                if (gRecordSites) {
+                    InterImm24Site s;
+                    s.patchSeg  = 1;
+                    s.patchOff  = static_cast<uint16_t>(gTrampBase + 4 * i + 1);
+                    s.targetSeg = static_cast<uint8_t>(gTrampList[i].seg);
+                    s.targetOff = static_cast<uint16_t>(gTrampList[i].off);
+                    s.byteCnt   = 3;
+                    s.bitShift  = 0;
+                    gInterImm24Sites.push_back(s);
+                }
             }
         }
         std::vector<uint8_t> rodataBuf;
@@ -1952,6 +2171,9 @@ int main(int argc, char **argv) {
             linker.manifestPath = argv[i++];
         } else if (a == "--multi-seg-expressload") {
             linker.multiSegExpressLoad = true;
+            i++;
+        } else if (a == "--report-self-mod") {
+            gReportSelfMod = true;
             i++;
         } else if (a == "--filetype") {
             if (++i >= argc) usage(argv[0]);

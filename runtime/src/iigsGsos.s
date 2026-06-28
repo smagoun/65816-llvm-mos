@@ -76,11 +76,24 @@ __gsosIsRealImpl:
 ; The macro generates a unique pbLabel-suffixed `.long 0` slot whose
 ; low 24 bits get patched by the prologue, leaving the pad byte at 0.
 	.macro gsosDispatch callNum, pbLabel
+	; The two `sta \pbLabel` stores self-modify the INLINE pBlock slot
+	; below, which lives in THIS wrapper's code bank (PBR). They must
+	; target PBR, not DBR (the caller's data/globals bank): under multi-
+	; segment this wrapper can land in seg2 while DBR=seg1, so a DBR-
+	; relative store would patch the wrong bank, leaving the inline
+	; `.long 0` unpatched -> GS/OS dispatches on a null pBlock. phb saves
+	; the caller DBR; phk/plb sets DBR:=PBR for the patch; the final plb
+	; restores the caller DBR before the dispatch. A (offset) and X (bank)
+	; are untouched by phb/phk/plb. Stack is balanced before the jsl.
+	phb
+	phk
+	plb
 	sta \pbLabel
 	sep #0x20
 	txa
 	sta \pbLabel+2
 	rep #0x20
+	plb
 	jsl 0xe100a8
 	.word \callNum
 \pbLabel:
