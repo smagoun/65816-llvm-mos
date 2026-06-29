@@ -29,13 +29,14 @@ __start:
 	;         NUL-terminated C string of the invocation command line.
 	; Stash the cmdline pointer (Y:X) to bank-0 scratch $00:00B0..B3
 	; and the user ID (A) to $00:00B6, BEFORE we switch to DP=0.
-	; Bank-explicit `sta long` so we don't depend on DP/DBR here.
+	; Bank-explicit `sta long` (force-long `>` prefix) so we don't depend
+	; on DP/DBR here.
 	rep #0x30
-	.byte 0x8f, 0xb6, 0x00, 0x00   ; sta long $00:00B6 (user ID)
+	sta >$0000B6                    ; sta long $00:00B6 (user ID)
 	tya
-	.byte 0x8f, 0xb0, 0x00, 0x00   ; sta long $00:00B0 (cmdline low word = Y)
+	sta >$0000B0                    ; sta long $00:00B0 (cmdline low word = Y)
 	txa
-	.byte 0x8f, 0xb2, 0x00, 0x00   ; sta long $00:00B2 (cmdline high word = X)
+	sta >$0000B2                    ; sta long $00:00B2 (cmdline high word = X)
 
 	; Set DBR := PBR (our entry-segment bank) — same Loader-contract
 	; mitigation as crt0Gsos.s.
@@ -49,7 +50,7 @@ __start:
 	; GS/OS calls (see __gnoSaveDP / gsosWrite-under-GNO path).
 	rep #0x30
 	tdc                            ; A = current (GNO) DP
-	.byte 0x8f, 0xb4, 0x00, 0x00   ; sta long $00:00B4 (stash GNO DP word)
+	sta >$0000B4                   ; sta long $00:00B4 (stash GNO DP word)
 
 	; Set DP=0 — backend assumes DP=0 for `sta dp` / `[dp],y` etc.
 	lda #0
