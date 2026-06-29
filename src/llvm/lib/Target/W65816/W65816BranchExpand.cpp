@@ -42,6 +42,7 @@
 #include "W65816.h"
 #include "W65816InstrInfo.h"
 #include "W65816Subtarget.h"
+#include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstr.h"
@@ -152,7 +153,8 @@ static unsigned estimateDistance(MachineFunction &MF,
 // sliced after each non-final conditional, so every MBB ends up with
 // at most one conditional terminator.  Returns true if any MBB was
 // split.
-static bool splitMultiBranchMBBs(MachineFunction &MF) {
+static bool splitMultiBranchMBBs(MachineFunction &MF,
+                                 SmallVectorImpl<MachineBasicBlock *> &NewBlocks) {
   bool Changed = false;
   // Snapshot MBBs first (we mutate the list during iteration).
   SmallVector<MachineBasicBlock *, 16> MBBs;
@@ -183,6 +185,7 @@ static bool splitMultiBranchMBBs(MachineFunction &MF) {
       // Create new MBB; transfer everything after splitAfter to it.
       auto *NewMBB = MF.CreateMachineBasicBlock(MBB->getBasicBlock());
       MF.insert(std::next(MBB->getIterator()), NewMBB);
+      NewBlocks.push_back(NewMBB);
       // Move instructions [splitAfter+1 .. end) to NewMBB.
       auto moveStart = std::next(splitAfter);
       NewMBB->splice(NewMBB->end(), MBB, moveStart, MBB->end());
@@ -331,6 +334,13 @@ bool W65816BranchExpand::runOnMachineFunction(MachineFunction &MF) {
   const auto &STI = MF.getSubtarget<W65816Subtarget>();
   const auto *TII = STI.getInstrInfo();
   bool AnyChanged = false;
+  // Blocks created below (split tails + `BRL Target` bridges).  These are
+  // wired into the CFG with successors but no live-in lists; we recompute
+  // live-ins for exactly these blocks at the end so downstream passes that
+  // query successor live-ins (W65816SepRepCleanup) stay sound.  Existing
+  // blocks' live-ins are unaffected by inserting predecessors, so there's
+  // no need to recompute the whole function.
+  SmallVector<MachineBasicBlock *, 8> NewBlocks;
 
   // Step -1: invert Bxx + BRA when cond target is the next MBB.  Saves
   // 3 cyc per backedge in tight loops (sumOfSquares 50 iters: -150 cyc).
@@ -342,7 +352,7 @@ bool W65816BranchExpand::runOnMachineFunction(MachineFunction &MF) {
   AnyChanged |= dropDeadConditionalsToBRATarget(MF);
 
   // Step 1: split multi-conditional-terminator MBBs.
-  AnyChanged |= splitMultiBranchMBBs(MF);
+  AnyChanged |= splitMultiBranchMBBs(MF, NewBlocks);
 
   // Step 2: iterate to fixed-point.  Each expansion adds 3 bytes
   // (bridge BRA), which may push another previously-OK branch over
@@ -414,6 +424,7 @@ bool W65816BranchExpand::runOnMachineFunction(MachineFunction &MF) {
       MachineBasicBlock *Bridge =
           MF.CreateMachineBasicBlock(MBB->getBasicBlock());
       MF.insert(std::next(MBB->getIterator()), Bridge);
+      NewBlocks.push_back(Bridge);
 
       // Replace successor edges: MBB used to have {Target, Skip}; now
       // it has {Bridge, Skip}.  Bridge has {Target}.
@@ -485,5 +496,21 @@ bool W65816BranchExpand::runOnMachineFunction(MachineFunction &MF) {
     Last->eraseFromParent();
     AnyChanged = true;
   }
+
+  // Bridge/split blocks created above are wired into the CFG with successors
+  // but no live-in lists, so they are left with EMPTY live-ins even though
+  // values flow through them to their targets.  Downstream peepholes that
+  // query successor live-in sets (W65816SepRepCleanup's PHI-copy hoist and
+  // lagged-ptr sink guards both call Succ->isLiveIn(A)) would then wrongly
+  // conclude A is dead at a block exit and hoist a clobbering def across a
+  // still-live value.  This is the root cause of the malloc over-heap
+  // miscompile: the over-heap NULL return (A=0) lived out only through a
+  // Bridge block, so the hoist replaced it with the bounds-compare result.
+  // Recompute live-ins for exactly the new blocks (their successors are
+  // existing blocks whose live-ins are already correct; fullyRecomputeLiveIns
+  // converges across chained new blocks).  Existing blocks are untouched, so
+  // this stays O(new blocks) instead of O(function) per invocation.
+  if (!NewBlocks.empty())
+    fullyRecomputeLiveIns(NewBlocks);
   return AnyChanged;
 }

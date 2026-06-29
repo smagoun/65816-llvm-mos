@@ -2894,6 +2894,94 @@ EOF
         fi
         rm -f "$cMcFile" "$oMcFile" "$binMcFile"
 
+        # Regression: W65816SepRepCleanup's PHI-copy hoist must NOT move a
+        # NULL-return materialization (lda #0) across the bump bounds-compare
+        # when the over-heap edge leaves via a BranchExpand-created Bridge
+        # (BRL) block.  Pre-fix that hoist was unsound because the Bridge
+        # block's live-ins were left empty, so the guard wrongly concluded A
+        # was dead and the over-heap path returned the compare result instead
+        # of NULL — letting a drain run off the heap.  Fixed by recomputing
+        # live-ins for newly-created blocks in W65816BranchExpand.  This
+        # self-contained malloc-shaped reproducer (free-list walk + split +
+        # i32 cap raise the register pressure / force the Bridge block) drains
+        # a fixed nine-block heap; pre-fix it ran to the 0x40 cap (over-run),
+        # post-fix it stops at 9.
+        log "check: MAME malloc-shape drain stops at heap end (#176 SepRep/BranchExpand live-in)"
+        cBrFile="$(mktemp --suffix=.c)"
+        oBrFile="$(mktemp --suffix=.o)"
+        binBrFile="$(mktemp --suffix=.bin)"
+        cat > "$cBrFile" <<'EOF'
+typedef unsigned long  u32;
+typedef unsigned short u16;
+typedef struct B { u16 size; struct B *next; } B;
+#define HDR        ((u16)sizeof(u16))
+#define MIN_SPLIT  ((u16)(sizeof(u16) + sizeof(B *) + 2))
+#define MAX_REQ    ((u32)0x7FF0)
+#define DRAIN_CAP  ((u16)0x40)
+static B    *freeList;
+static char *bumpPtr;
+static char *heapEnd;
+volatile u32 vStart = 0x2E80;
+volatile u32 vEnd   = 0xBF00;
+volatile u32 vReq   = 0x1000;
+__attribute__((noinline)) static void *mal(u32 n0) {
+    if (n0 > MAX_REQ) {
+        return (void *)0;
+    }
+    u16 n = (u16)n0;
+    B **link = &freeList;
+    B  *cur  = freeList;
+    while (cur) {
+        if (cur->size >= n) {
+            if (cur->size >= n + MIN_SPLIT) {
+                u16 rem = (u16)(cur->size - n - HDR);
+                B *tail = (B *)((char *)cur + HDR + n);
+                tail->size = rem;
+                tail->next = cur->next;
+                cur->size  = n;
+                *link = tail;
+            } else {
+                *link = cur->next;
+            }
+            return (char *)cur + HDR;
+        }
+        link = &cur->next;
+        cur  = cur->next;
+    }
+    char *p = bumpPtr;
+    if (p + HDR + n > heapEnd) {
+        return (void *)0;
+    }
+    *(u16 *)p = n;
+    bumpPtr = p + HDR + n;
+    return p + HDR;
+}
+int main(void) {
+    bumpPtr  = (char *)vStart;
+    heapEnd  = (char *)vEnd;
+    freeList = (B *)0;
+    u16 count = 0;
+    for (u16 i = 0; i < DRAIN_CAP; i++) {
+        if (!mal(vReq)) {
+            break;
+        }
+        count++;
+    }
+    *(volatile u16 *)0x025000 = count;
+    while (1) {
+    }
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c "$cBrFile" -o "$oBrFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binBrFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibgccFile" "$oBrFile" >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binBrFile" --check \
+                  0x025000=0009 >/dev/null 2>&1; then
+            die "MAME: malloc-shape drain over-ran heap (BranchExpand live-in regression)"
+        fi
+        log "OK: malloc-shape drain stopped at the 9-block heap end (no over-run)"
+        rm -f "$cBrFile" "$oBrFile" "$binBrFile"
+
         log "check: MAME runs strtok 'a,b,,c' continuation (#84 fixed)"
         cTkFile="$(mktemp --suffix=.c)"
         oTkFile="$(mktemp --suffix=.o)"

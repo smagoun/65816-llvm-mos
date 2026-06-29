@@ -1030,11 +1030,11 @@ int main(int argc, char **argv) {
         // --manifest + --expressload: wrap N user segments in a single
         // ~ExpressLoad descriptor (Phase C.1).  Each user seg gets
         // KIND=0x1000 (CODE|PRIV), so the Loader picks banks dynamically
-        // — programs MUST NOT depend on link-time bank placement of
-        // cross-segment IMM24 targets (those need cINTERSEG, deferred
-        // to Phase C.2).  Intra-segment cRELOC is supported via the
-        // global gReloc24Sites (single-sidecar path; per-seg sidecars
-        // also deferred to Phase C.2).
+        // — programs MUST NOT depend on link-time bank placement.  Both
+        // intra-segment cRELOC and cross-segment IMM24 targets (via
+        // cINTERSEG, 0xF6) are handled: Phase C.2 (per-seg sidecars with
+        // intra + inter site lists) is implemented in the loop below.
+        // Intra-only single-sidecar builds still use global gReloc24Sites.
         if (expressload) {
             std::vector<UserSeg> users;
             users.reserve(segs.size());

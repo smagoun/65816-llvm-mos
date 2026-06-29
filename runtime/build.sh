@@ -84,10 +84,11 @@ asm "$SRC/iigsToolbox.s"
 # generated iigsToolbox.s so a `python3 scripts/genToolbox.py` regen
 # doesn't clobber them.  See runtime/src/iigsToolboxExtra.s.
 asm "$SRC/iigsToolboxExtra.s"
-# softDouble.c builds at -O2.  dpack is noinline to dodge a backend
-# stack-slot aliasing bug; dclass stays inline because pointer-arg
-# stores from a noinline boundary use DBR-relative addressing (broken
-# under DBR != 0).  Both choices documented in the source.
+# softDouble.c builds at -O2.  dpack is a plain inline static now (the
+# old stack-slot aliasing bug was fixed in-backend, see
+# feedback_dpack_inline_fixed).  dclass is KEPT inline because pointer-arg
+# stores from a noinline boundary lower to DBR-relative `sta (d,s),y`
+# (broken under DBR != 0).  That choice is documented in the source.
 cc  "$SRC/softDouble.c"
 
 # Phase 6.2 UBSan-min runtime.  MUST be compiled with

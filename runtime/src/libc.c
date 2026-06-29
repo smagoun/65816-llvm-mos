@@ -542,10 +542,12 @@ void *malloc(size_t n0) {
     // Heap ceiling is ~32KB so anything > 0x7FF0 is unsatisfiable.
     if (n0 > (size_t)0x7FF0) return (void *)0;
     // Round up to 2-byte alignment, with a minimum of FREE_NODE_SZ-HDR_SZ.
-    // Keep this in 16-bit arithmetic — the 0x7FF0 cap above guarantees the
-    // value fits.  Going through `unsigned long` here triggers an i32 umax
-    // pattern that our backend currently miscompiles; staying 16-bit dodges
-    // that path entirely.
+    // Keep this in 16-bit arithmetic: the 0x7FF0 cap above guarantees the
+    // value fits, and 16-bit ops are cheaper than i32 on the 65816.  (An
+    // earlier comment here blamed an "i32 umax miscompile" for staying
+    // 16-bit; that was a misattribution.  The i32 path is correct, verified
+    // in MAME; the real over-heap bug was a control-flow live-in staleness
+    // bug in W65816BranchExpand, since fixed.)
     u16 n = (u16)n0;
     if (n == 0) n = 1;
     n = (u16)((n + 1) & ~(u16)1);
@@ -572,13 +574,17 @@ void *malloc(size_t n0) {
         link = &cur->next;
         cur  = cur->next;
     }
-    // Bump-allocate from the high end. Big allocations (e.g. the 16 KB sprite
-    // codegen scratch) are routed through halBigAlloc -> the Memory Manager,
-    // NOT this heap, so n is always small here and the historical
-    // `p + HDR_SZ + n > heapEnd` over-heap miscompile (only manifested for
-    // oversized n) is never exercised. A `heapEnd - p` reformulation went
-    // through the same i32 path and spuriously failed small mallocs, so keep
-    // the original simple compare.
+    // Bump-allocate from the high end.  This heap only serves small
+    // allocations: the 0x7FF0 cap at the top of malloc() bounds n, and
+    // callers needing big buffers (e.g. a 16 KB sprite scratch) get them
+    // straight from the GS/OS Memory Manager, not malloc.  (There is no
+    // "halBigAlloc" routing -- an older comment here described one that was
+    // never implemented; oversized requests simply hit the 0x7FF0 cap and
+    // return NULL.)  The `p + HDR_SZ + n > heapEnd` compare is correct and
+    // is covered by smoke check #176.  The historical "over-heap" failures
+    // were the W65816BranchExpand/SepRepCleanup live-in bug (since fixed),
+    // not an i32 miscompile; `heapEnd - p` is equally correct now, MAME-
+    // verified -- the addition form is kept only because it is the tested one.
     char *p = bumpPtr;
     if (p + HDR_SZ + n > heapEnd) return (void *)0;
     *(u16 *)p = (u16)n;
