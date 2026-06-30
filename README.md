@@ -60,6 +60,31 @@ bash scripts/runInMame.sh hello.bin --check 0x025000=0037
 See [docs/USAGE.md](docs/USAGE.md) for a full walkthrough including
 multi-segment builds and the Apple IIgs Toolbox.
 
+### Register-heavy code and the regalloc fallback
+
+The 65816 has a single accumulator, so a few unusually register-heavy
+functions exceed what LLVM's default `greedy` allocator can place and
+abort with `ran out of registers during register allocation`.  This is a
+hardware constraint, not a miscompile; LLVM's `basic` allocator handles
+those functions correctly (greedy stays the default everywhere else
+because its codegen is smaller and faster).
+
+The project build scripts handle this automatically via
+`scripts/ccRegallocFallback.sh`, which compiles with greedy and silently
+retries the affected translation unit with `-mllvm -regalloc=basic` only
+when it hits that error.  `tests/lua/build.sh`, `tests/coremark/build.sh`,
+and `runtime/build.sh` route their compiles through it.
+
+If you invoke `clang` directly and hit the error on your own
+register-heavy code, either compile that file through the wrapper:
+
+```bash
+./scripts/ccRegallocFallback.sh ./tools/llvm-mos-build/bin/clang \
+    --target=w65816 -O2 -c heavy.c -o heavy.o
+```
+
+or just add `-mllvm -regalloc=basic` to that one compile.
+
 ## Project layout
 
 ```

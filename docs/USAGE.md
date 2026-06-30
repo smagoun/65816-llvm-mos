@@ -353,8 +353,9 @@ See [STATUS.md](../STATUS.md) for the full feature matrix.
 ## Linking — full reference
 
 `link816` produces a flat binary suitable for direct execution (loaded
-into a fixed address) or, with `--omf`, an OMF binary that the GS/OS
-Loader can load and relocate.
+into a fixed address).  To get an OMF binary that the GS/OS Loader can
+load and relocate, pass `link816`'s output through the separate `omfEmit`
+tool (see "Multi-segment OMF (for GS/OS Loader)" below).
 
 ### Raw binary (fixed-address load)
 
@@ -1161,10 +1162,14 @@ is a follow-up under the `cxxsmoke` GNO MAME harness.
   trigger FP-relative addressing.  Most programs fit under that limit.
   See the `frame-rel` discussion in
   [LLVM_65816_DESIGN.md](../LLVM_65816_DESIGN.md).
-- **Three Lua functions** (`luaV_execute`, `symbexec`, `auxsort`) hit
-  the greedy register allocator's complexity budget.  Workaround:
-  compile those TUs with `-mllvm -regalloc=basic`.  Documented in
-  [`tests/lua/README.md`](../tests/lua/README.md).
+- **Register-heavy functions** (e.g. Lua's `luaV_execute`, `symbexec`,
+  `auxsort`) can exceed what the `greedy` allocator places with the
+  65816's single accumulator and abort with `ran out of registers`.
+  This is handled automatically by `scripts/ccRegallocFallback.sh`
+  (retries the TU with `-mllvm -regalloc=basic`); the project build
+  scripts route through it.  For a direct `clang` invocation, use the
+  wrapper or add `-mllvm -regalloc=basic`.  See the Quick start note in
+  [`../README.md`](../README.md) and [`tests/lua/README.md`](../tests/lua/README.md).
 
 ---
 

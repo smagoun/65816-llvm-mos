@@ -285,7 +285,7 @@ bash runtime/build.sh
 # Compile + disassemble a small C demo
 bash scripts/cDemo.sh
 
-# Run the full smoke test suite (~150 checks, takes ~3 min)
+# Run the full smoke test suite (~175 checks, takes a few min)
 bash scripts/smokeTest.sh
 ```
 

@@ -14,6 +14,9 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 CM_SRC="$SCRIPT_DIR/coremark-src"
 OUT="$SCRIPT_DIR/build"
 CLANG="$PROJECT_ROOT/tools/llvm-mos-build/bin/clang"
+# Auto-fall-back to basic regalloc on the single-accumulator deadlock
+# instead of hard-failing the build -- see scripts/ccRegallocFallback.sh.
+CC="$PROJECT_ROOT/scripts/ccRegallocFallback.sh"
 
 ITERATIONS="${ITERATIONS:-1}"
 
@@ -36,11 +39,11 @@ CFLAGS=(--target=w65816 -O2 -ffunction-sections
 CORE_FILES="core_list_join core_main core_matrix core_state core_util"
 for f in $CORE_FILES; do
     echo "  CC  $f.c"
-    "$CLANG" "${CFLAGS[@]}" -c "$CM_SRC/$f.c" -o "$OUT/$f.o"
+    "$CC" "$CLANG" "${CFLAGS[@]}" -c "$CM_SRC/$f.c" -o "$OUT/$f.o"
 done
 
 echo "  CC  core_portme.c"
-"$CLANG" "${CFLAGS[@]}" -c "$SCRIPT_DIR/core_portme.c" -o "$OUT/core_portme.o"
+"$CC" "$CLANG" "${CFLAGS[@]}" -c "$SCRIPT_DIR/core_portme.c" -o "$OUT/core_portme.o"
 
 echo ""
 echo "CoreMark built: $(ls "$OUT"/*.o | wc -l) objects, $(du -sh "$OUT" | cut -f1) total"

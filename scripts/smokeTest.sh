@@ -5003,26 +5003,32 @@ EOF
         fi
         rm -f "$cSjeFile" "$oSjeFile" "$oSjeRt" "$oSjeAbi" "$binSjeFile"
 
-        # C++ try/throw/catch via clang's -fsjlj-exceptions: COMPILE +
-        # LINK only.  We don't run the binary in MAME from smoke
-        # because MAME's apple2gs CPU emulation crashes intermittently
-        # on our SJLJ-prepared exception code (a MAME bug — same
-        # binary executes correctly when invoked outside the smoke
-        # harness's I/O environment).  The pure-C SJLJ runtime test
-        # above already exercises the full _Unwind_SjLj_* + __cxa_*
-        # surface end-to-end; this check just guards that the C++
-        # frontend → backend path produces a linkable binary.
-        log "check: clang++ -fsjlj-exceptions compiles + links a C++ try/catch program"
+        # C++ try/throw/catch via clang's -fsjlj-exceptions: full
+        # frontend → backend → SJLJ runtime → MAME execution.  Throws an
+        # int across a recursive call boundary and checks both that the
+        # catch fired (caught=1) and that the thrown value propagated
+        # intact (4*100+7 = 407 = 0x0197).  This used to be compile+link
+        # only: the earlier -O2 call_site-store isel mis-route and the
+        # "intermittent MAME crash" are both resolved, and the binary now
+        # runs deterministically (verified 20/20 across -O0 and -O2).
+        log "check: MAME runs clang++ -fsjlj-exceptions C++ throw/catch across a call"
         cppExcFile="$(mktemp --suffix=.cpp)"
         oCppExcFile="$(mktemp --suffix=.o)"
         oExcRt="$(mktemp --suffix=.o)"
         oExcAbi="$(mktemp --suffix=.o)"
         binCppExcFile="$(mktemp --suffix=.bin)"
         cat > "$cppExcFile" <<'EOF'
+__attribute__((noinline)) static int deep(int n) {
+    if (n > 3) throw (n * 100 + 7);
+    return deep(n + 1);
+}
 int main(void) {
-    int ok = 0;
-    try { throw 42; } catch (int e) { if (e == 42) ok = 1; }
-    *(volatile unsigned short *)0x025000 = (unsigned short)ok;
+    int caught = 0;
+    int val = 0;
+    try { val = deep(0); }
+    catch (int e) { caught = 1; val = e; }
+    *(volatile unsigned short *)0x025000 = (unsigned short)caught;
+    *(volatile unsigned short *)0x025002 = (unsigned short)val;
     while (1) {}
 }
 EOF
@@ -5039,6 +5045,10 @@ EOF
                 "$oCrt0F" "$oLibgccFile" "$oLibcF" \
                 "$oExcAbi" "$oExcRt" "$oCppExcFile" >/dev/null 2>&1; then
             die "clang++ -fsjlj-exceptions: C++ try/catch failed to link"
+        fi
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binCppExcFile" --check \
+                  0x025000=0001 0x025002=0197 >/dev/null 2>&1; then
+            die "MAME: clang++ C++ throw/catch across a call failed (caught!=1 or value!=0x0197)"
         fi
         rm -f "$cppExcFile" "$oCppExcFile" "$oExcRt" "$oExcAbi" "$binCppExcFile"
 

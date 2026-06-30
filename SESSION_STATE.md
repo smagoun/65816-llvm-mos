@@ -377,7 +377,7 @@ All under `/home/scott/claude/llvm816/tools/`:
 | MAME 0.264 | `/usr/games/mame` (apt) | supports `-console` (Lua) |
 | Apple IIgs ROMs | `tools/mame/roms/apple2gs.zip`, `apple2gsr1.zip` | from archive.org |
 | Calypsi 5.16 | `tools/calypsi/` | extracted .deb |
-| ORCA/C source | `tools/orca-c/` | reference only |
+| Toolbox catalogue | `tools/nlist/NList.Data.txt` | Dave Lyons' NiftyList data; source for `scripts/genToolbox.py` |
 
 `./setup.sh --verify-only` passed all checks as of the prior session.
 
@@ -390,7 +390,7 @@ llvm816/                                      # git repo, branch main
 ├── setup.sh                                  # tracked
 ├── scripts/                                  # tracked
 │   ├── common.sh
-│   ├── installDeps.sh  installCalypsi.sh  installOrcaC.sh
+│   ├── installDeps.sh  installCalypsi.sh  installGno.sh
 │   ├── installLlvmMos.sh                     # non-destructive (see §8)
 │   ├── installMame.sh  verify.sh
 │   ├── applyBackend.sh                       # src/ + patches/ -> tools/llvm-mos/

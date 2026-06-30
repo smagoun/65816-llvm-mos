@@ -31,7 +31,10 @@ cc() {
     local o="$OUT/$(basename "${c%.c}").o"
     local extra=("${@:2}")
     echo "  CC  $(basename "$c")"
-    "$CLANG" -target w65816 -O2 -ffunction-sections \
+    # Route through the regalloc fallback so a register-heavy runtime TU
+    # auto-retries with basic regalloc instead of hard-failing the build.
+    "$PROJECT_ROOT/scripts/ccRegallocFallback.sh" "$CLANG" \
+        -target w65816 -O2 -ffunction-sections \
         "${extra[@]}" \
         -I"$PROJECT_ROOT/runtime/include" \
         -c "$c" -o "$o"

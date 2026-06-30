@@ -22,17 +22,19 @@ bash tests/lua/runLuaTest.sh   # build + link the test wrapper
 
 ## Caveats
 
-Three functions (`symbexec` in ldebug.c, `auxsort` in ltablib.c,
-`luaV_execute` in lvm.c) hit our greedy register allocator's complexity
-budget and fail with an `IndexedMap` assertion.  Workaround: compile
-these specific TUs with `-mllvm -regalloc=basic` (the simpler-but-
-slower allocator).  Object size with basic-regalloc + -O2 is ~3.5×
-smaller than -O0 (lvm.o: 220KB → 63KB), so this is the preferred
-fallback over `-O0`.
+A few functions (`symbexec` in ldebug.c, `auxsort` in ltablib.c,
+`luaV_execute` in lvm.c, plus `lstrlib.c` under `--layer2`) exceed what
+LLVM's `greedy` allocator can place with the 65816's single accumulator
+and abort with `ran out of registers during register allocation`.  This
+is a hardware constraint, not a miscompile.  `build.sh` handles it
+automatically: it compiles through `scripts/ccRegallocFallback.sh`, which
+retries an affected TU with `-mllvm -regalloc=basic` (the simpler,
+always-terminating allocator) only when greedy fails.  No per-file list
+is maintained; a newly register-heavy TU is handled transparently.
 
-These three functions are the largest in Lua and exhibit unusual
-register pressure (luaV_execute is a 30+ case VM dispatch).  Greedy
-regalloc improvements may eventually handle them.
+These functions are the largest in Lua and exhibit unusual register
+pressure (luaV_execute is a 30+ case VM dispatch).  See the regalloc
+discussion in [`../../LLVM_65816_DESIGN.md`](../../LLVM_65816_DESIGN.md).
 
 ## Runtime execution status
 
@@ -48,7 +50,8 @@ plain shell.
 ## Files
 
 - `lua-5.1.5/` — vendored Lua 5.1.5 source tree (from www.lua.org)
-- `build.sh` — compile script (handles per-file regalloc tuning)
+- `build.sh` — compile script (auto-falls-back to basic regalloc via
+  `scripts/ccRegallocFallback.sh` when greedy can't place a TU)
 - `luaStubs.c` — `strcoll`, `strxfrm`, `freopen` stubs for missing libc
 - `luaTest.c` — minimal Lua API test (sentinel `0xC0DE` if pass)
 - `runLuaTest.sh` — full build + run wrapper
