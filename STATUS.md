@@ -285,6 +285,17 @@ which runs correctly under MAME (apple2gs).
   rodata/bss/init_array relocations applied to every `.debug_*`
   section, so `.debug_addr` / `.debug_line` PC values are final-
   image addresses.
+- `llvm-mc --disassemble` / `llvm-objdump -d` decode W65816 object
+  code, tracking the M (accumulator/memory) and X (index) width
+  flags across a linear sweep: state is seeded to the C ABI default
+  (M=16/X=16), updated as REP/SEP immediates are decoded, and used to
+  pick the 1-byte vs 2-byte immediate form of the mode-sensitive
+  LDA/LDX/.../CPY opcodes.  Best-effort linear heuristic only (it
+  cannot see mode set across branches, by a caller's ABI convention,
+  or through data-in-code, and there is no per-section reset), but it
+  decodes clang codegen (M=16/X=16 invariant) and straight-line
+  hand-written 8-bit-mode asm correctly — crt0.o and libc.o (23k
+  insns) disassemble fully coherent.
 - `runtime/build.sh` builds crt0, libc, soft-float, soft-double,
   libgcc into linkable objects.
 - `scripts/smokeTest.sh` runs 148 end-to-end checks at -O2:

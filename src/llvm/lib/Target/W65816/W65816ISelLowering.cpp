@@ -6,8 +6,12 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Minimum DAG lowering sufficient for a no-argument function returning an
-// i16 constant.  Argument passing and non-trivial calls still unimplemented.
+// DAG lowering for the W65816: argument passing and returns over the
+// A/X/Y/DPF0 register ABI (i8/i16 in A, i32 in A:X, i64 across A:X:Y + a DP
+// slot, larger aggregates via sret), direct and indirect calls (the latter
+// through the __jsl_indir trampoline), i32 arithmetic over the Wide32 reg
+// class, custom BR_CC / SELECT_CC / SETCC including the i32 high/low split,
+// and the pointer-deref load/store lowerings.
 //
 //===----------------------------------------------------------------------===//
 
@@ -23,6 +27,7 @@
 #include "llvm/CodeGen/SelectionDAG.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
 #include "llvm/Support/KnownBits.h"
+#include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/Function.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -30,6 +35,24 @@
 using namespace llvm;
 
 #define DEBUG_TYPE "w65816-lower"
+
+// Emit a clean, source-located "unsupported" diagnostic instead of an
+// internal abort for ABI cases we can't represent (types wider than the
+// 4-register return ABI, value types the calling convention never sees a
+// legalized form of, condition codes normalizeCC can't map).  These paths
+// are unreachable from valid C today — the type legalizer and soft-float
+// lowering normalize every user type into the i8/i16/i32 halves the ABI
+// handles, and large aggregates go via sret — but a future frontend or an
+// exotic input should get a proper `error:` with the function's location,
+// never an LLVM-internal stack trace.  Callers emit the diagnostic and then
+// return a safe placeholder so the rest of the function finishes building;
+// codegen still fails overall because the diagnostic is an error.
+static void reportUnsupported(SelectionDAG &DAG, const SDLoc &DL,
+                              const Twine &Msg) {
+  MachineFunction &MF = DAG.getMachineFunction();
+  DAG.getContext()->diagnose(
+      DiagnosticInfoUnsupported(MF.getFunction(), Msg, DL.getDebugLoc()));
+}
 
 // Loader-compat workaround: when set, LDAptr/STAptr/STBptr inserters
 // load the bank byte from DP $BE (initialized by crt0 to PHK / current
@@ -777,7 +800,8 @@ SDValue W65816TargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
       case ISD::SETUGT: HiCC = ISD::SETUGT; LoCCu = ISD::SETUGT; break;
       case ISD::SETUGE: HiCC = ISD::SETUGT; LoCCu = ISD::SETUGE; break;
       default:
-        report_fatal_error("W65816: unexpected i32 BR_CC condition");
+        reportUnsupported(DAG, DL, "unsupported i32 branch condition code");
+        return Chain; // safe placeholder; the diagnostic fails compilation
       }
       SDValue HiOk = DAG.getSetCC(DL, MVT::i16, LH, RH, HiCC);
       SDValue HiEq = DAG.getSetCC(DL, MVT::i16, LH, RH, ISD::SETEQ);
@@ -791,8 +815,10 @@ SDValue W65816TargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   }
 
   W65816CC::CondCode TCC = normalizeCC(LHS, RHS, CC, DAG, DL);
-  if (TCC == W65816CC::COND_INVALID)
-    report_fatal_error("W65816: branch condition not yet implemented");
+  if (TCC == W65816CC::COND_INVALID) {
+    reportUnsupported(DAG, DL, "unsupported branch condition code");
+    return Chain; // safe placeholder; the diagnostic fails compilation
+  }
 
   // Multi-branch CCs only have inserter support via SELECT_CC16.  For
   // BR_CC, reroute through SETCC: materialise the boolean to A, then
@@ -918,7 +944,8 @@ SDValue W65816TargetLowering::LowerSETCC(SDValue Op, SelectionDAG &DAG) const {
     case ISD::SETUGT: HiCC = ISD::SETUGT; LoCCu = ISD::SETUGT; break;
     case ISD::SETUGE: HiCC = ISD::SETUGT; LoCCu = ISD::SETUGE; break;
     default:
-      report_fatal_error("W65816: unexpected i32 SETCC condition");
+      reportUnsupported(DAG, DL, "unsupported i32 comparison condition code");
+      return DAG.getUNDEF(VT); // safe placeholder
     }
     SDValue HiOk = DAG.getSetCC(DL, VT, LH, RH, HiCC);
     SDValue HiEq = DAG.getSetCC(DL, VT, LH, RH, ISD::SETEQ);
@@ -973,8 +1000,10 @@ SDValue W65816TargetLowering::LowerSELECT_CC(SDValue Op,
   }
 
   W65816CC::CondCode TCC = normalizeCC(LHS, RHS, CC, DAG, DL);
-  if (TCC == W65816CC::COND_INVALID)
-    report_fatal_error("W65816: select_cc condition not yet implemented");
+  if (TCC == W65816CC::COND_INVALID) {
+    reportUnsupported(DAG, DL, "unsupported select condition code");
+    return DAG.getUNDEF(Op.getValueType()); // safe placeholder
+  }
 
   SDValue Glue = DAG.getNode(W65816ISD::CMP, DL, MVT::Glue, LHS, RHS);
   SDValue CCOp = DAG.getTargetConstant(TCC, DL, MVT::i8);
@@ -2029,8 +2058,14 @@ SDValue W65816TargetLowering::LowerFormalArguments(
   unsigned StackOffset = 4; // Skip 3 ret-addr bytes; first slot at S+4.
   for (const ISD::InputArg &Arg : Ins) {
     MVT VT = Arg.VT;
-    if (VT != MVT::i16 && VT != MVT::i8 && VT != MVT::i32)
-      report_fatal_error("W65816: argument type not yet supported");
+    if (VT != MVT::i16 && VT != MVT::i8 && VT != MVT::i32) {
+      reportUnsupported(DAG, DL,
+                        "unsupported argument type (only i8/i16/i32 halves "
+                        "are representable in the W65816 ABI)");
+      InVals.push_back(DAG.getUNDEF(VT)); // keep InVals aligned with Ins
+      ++ArgIdx;
+      continue;
+    }
 
     if (ArgIdx == 0 && VT == MVT::i32) {
       // Whole-i32 first arg: lo half live-in via $a, hi via $x.
@@ -2159,8 +2194,13 @@ W65816TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   // Up to 4 return halves (i64 split): i8/i16 in A; i32 in A:X;
   // i64 in A:X:Y plus DP $F0..$F1 for the highest half.  See
   // LowerReturn comment for the ABI.
-  if (Ins.size() > 4)
-    report_fatal_error("W65816: return type wider than 64 bits not supported");
+  if (Ins.size() > 4) {
+    reportUnsupported(DAG, DL,
+                      "return type wider than 64 bits is not supported");
+    for (const ISD::InputArg &I : Ins)
+      InVals.push_back(DAG.getUNDEF(I.VT)); // keep InVals aligned with Ins
+    return Chain;
+  }
 
   // Indirect calls (function pointers): redirect through the runtime
   // trampoline `__jsl_indir`.  The 65816 has no JSL-indirect; instead,
@@ -2187,8 +2227,14 @@ W65816TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   }
 
   for (const ISD::OutputArg &O : Outs) {
-    if (O.VT != MVT::i16 && O.VT != MVT::i8 && O.VT != MVT::i32)
-      report_fatal_error("W65816: argument type not yet supported");
+    if (O.VT != MVT::i16 && O.VT != MVT::i8 && O.VT != MVT::i32) {
+      reportUnsupported(DAG, DL,
+                        "unsupported argument type (only i8/i16/i32 halves "
+                        "are representable in the W65816 ABI)");
+      for (const ISD::InputArg &I : Ins)
+        InVals.push_back(DAG.getUNDEF(I.VT)); // keep InVals aligned with Ins
+      return Chain;
+    }
   }
 
   // i32 first-arg ABI.  Two flavors:
@@ -2343,6 +2389,7 @@ W65816TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   // walk it, copying from A, X, Y, DPF0 in order.  Re-assemble i32
   // halves into a Wide32 SDValue at the end.
   SmallVector<MVT, 4> ExpVT;
+  bool BadRet = false;
   for (unsigned i = 0, e = Ins.size(); i != e; ++i) {
     MVT VT = Ins[i].VT;
     if (VT == MVT::i32) {
@@ -2351,11 +2398,22 @@ W65816TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
     } else if (VT == MVT::i16 || VT == MVT::i8) {
       ExpVT.push_back(VT);
     } else {
-      report_fatal_error("W65816: return half must be i8/i16/i32");
+      reportUnsupported(DAG, DL,
+                        "unsupported return value type (only i8/i16/i32 "
+                        "halves are representable in the W65816 ABI)");
+      BadRet = true;
     }
   }
-  if (ExpVT.size() > 4)
-    report_fatal_error("W65816: return type wider than 64 bits not supported");
+  if (!BadRet && ExpVT.size() > 4) {
+    reportUnsupported(DAG, DL,
+                      "return type wider than 64 bits is not supported");
+    BadRet = true;
+  }
+  if (BadRet) {
+    for (const ISD::InputArg &I : Ins)
+      InVals.push_back(DAG.getUNDEF(I.VT)); // keep InVals aligned with Ins
+    return Chain;
+  }
   static constexpr Register RetRegs[4] = {W65816::A, W65816::X, W65816::Y,
                                           W65816::DPF0};
   SmallVector<SDValue, 4> Halves;
@@ -2414,11 +2472,17 @@ SDValue W65816TargetLowering::LowerReturn(
       ExpVT.push_back(VT);
       ExpVals.push_back(OutVals[i]);
     } else {
-      report_fatal_error("W65816: return half must be i8/i16/i32");
+      reportUnsupported(DAG, DL,
+                        "unsupported return value type (only i8/i16/i32 "
+                        "halves are representable in the W65816 ABI)");
+      return DAG.getNode(W65816ISD::RET_GLUE, DL, MVT::Other, Chain);
     }
   }
-  if (ExpVT.size() > 4)
-    report_fatal_error("W65816: return type wider than 64 bits not supported");
+  if (ExpVT.size() > 4) {
+    reportUnsupported(DAG, DL,
+                      "return type wider than 64 bits is not supported");
+    return DAG.getNode(W65816ISD::RET_GLUE, DL, MVT::Other, Chain);
+  }
 
   // Single whole-i32 return: copy directly to AX32 instead of two
   // halves to A and X.  Saves the regalloc/coalescer some work.

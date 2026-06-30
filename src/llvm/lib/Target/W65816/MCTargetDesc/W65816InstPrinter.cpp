@@ -6,9 +6,10 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// This class prints a W65816 MCInst to a .s file.  The skeleton does not yet
-// implement any real instructions so the printer mostly defers to the table-
-// generated routines and reports unimplemented cases with llvm_unreachable.
+// This class prints a W65816 MCInst to a .s file.  Most instructions print
+// via the table-generated routines (printInstruction); this file supplies the
+// custom operand printers (hex immediates with the '$' prefix, addressing-mode
+// operands, PC-relative branch targets).
 //
 //===----------------------------------------------------------------------===//
 

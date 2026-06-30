@@ -136,13 +136,30 @@ fi
 # --disassemble should produce the mnemonic we expect.
 if [ -x "$LLVM_MC" ]; then
     log "check: llvm-mc --disassemble decodes bytes back to mnemonics"
-    disasmOut="$(printf '0xea 0xa9 0x34 0x12 0x85 0x10 0x8d 0x00 0x10 0x6b\n' \
+    disasmOut="$(printf '0xea 0xa9 0x34 0x12 0x85 0x10 0x8d 0x00 0x10 0xfc 0x00 0x10 0x6b\n' \
         | "$LLVM_MC" --disassemble --triple=w65816 2>&1)"
-    for mnem in "nop" "lda	#0x1234" "sta	0x10" "sta	0x1000" "rtl"; do
+    for mnem in "nop" "lda	#0x1234" "sta	0x10" "sta	0x1000" "jsr	(0x1000, x)" "rtl"; do
         if ! printf '%s\n' "$disasmOut" | grep -qF "$mnem"; then
             warn "disassembler missing: $mnem"
             printf '%s\n' "$disasmOut" >&2
             die "disassembler round-trip failed"
+        fi
+    done
+
+    # 5b. M/X mode tracking.  The same immediate-mode opcode (a9 = LDA #)
+    # decodes as a 1-byte immediate after SEP #$20 (M->8) and a 2-byte one
+    # after REP #$20 (M->16); X is tracked independently via SEP/REP #$10.
+    # Without the linear REP/SEP heuristic, the 8-bit LDA would over-read a
+    # byte and desync the rest of the stream.
+    log "check: llvm-mc --disassemble tracks M/X across SEP/REP"
+    # SEP #$20 ; lda #$34 ; ldx #$1234 ; REP #$20 ; lda #$3412 ; SEP #$10 ; ldx #$05
+    mxOut="$(printf '0xe2 0x20 0xa9 0x34 0xa2 0x34 0x12 0xc2 0x20 0xa9 0x12 0x34 0xe2 0x10 0xa2 0x05\n' \
+        | "$LLVM_MC" --disassemble --triple=w65816 2>&1)"
+    for mnem in "lda	#0x34" "ldx	#0x1234" "lda	#0x3412" "ldx	#0x5"; do
+        if ! printf '%s\n' "$mxOut" | grep -qF "$mnem"; then
+            warn "M/X tracking wrong: expected $mnem"
+            printf '%s\n' "$mxOut" >&2
+            die "disassembler M/X tracking failed"
         fi
     done
 fi

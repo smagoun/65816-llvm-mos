@@ -70,6 +70,10 @@ public:
     return Feature == "w65816";
   }
 
+  bool hasBitIntType() const override { return true; }
+
+  size_t getMaxBitIntWidth() const override { return 64; }
+
   ArrayRef<const char *> getGCCRegNames() const override;
 
   ArrayRef<TargetInfo::GCCRegAlias> getGCCRegAliases() const override {

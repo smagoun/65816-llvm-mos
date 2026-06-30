@@ -581,8 +581,11 @@ def ASRA16 : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$src),
 }
 
 // Shifts by small constants — unroll into 2-4 single-bit shifts.
-// Anything beyond 4 bits would benefit from a loop or a XBA-and-mask
-// trick; left for a future peephole.
+// Counts >= 8 use the XBA-and-mask trick via the SHL8A/SRL8A pseudos
+// below, and counts 9..15 chain ASL/LSR after that pseudo (see the
+// SHL8A / SHL15A definitions and the 9..14 Pat blocks); counts 5..7
+// fall out of the generic combiner as ASL/LSR chains.  So every
+// constant shift 0..15 lowers inline (no __ashl/__lshr libcall).
 def : Pat<(shl Acc16:$src, (i16 2)), (ASLA16 (ASLA16 Acc16:$src))>;
 def : Pat<(shl Acc16:$src, (i16 3)),
           (ASLA16 (ASLA16 (ASLA16 Acc16:$src)))>;
@@ -1761,8 +1764,9 @@ def JML_Long       : InstAbsLong<0x5C, "jml">;
 
 //---------------------------------------------------------------- Calls
 let isCall = 1, mayLoad = 0, mayStore = 0 in {
-def JSR_Abs  : InstAbs<0x20, "jsr">;
-def JSL_Long : InstAbsLong<0x22, "jsl">;
+def JSR_Abs     : InstAbs<0x20, "jsr">;
+def JSR_AbsIndX : InstAbsIndX<0xFC, "jsr">;
+def JSL_Long    : InstAbsLong<0x22, "jsl">;
 }
 
 //---------------------------------------------------------------- Returns

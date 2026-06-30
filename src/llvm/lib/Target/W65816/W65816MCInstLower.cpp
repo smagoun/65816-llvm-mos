@@ -7,8 +7,9 @@
 //===----------------------------------------------------------------------===//
 //
 // This file contains code to lower W65816 MachineInstrs to their
-// corresponding MCInst records.  The skeleton follows the MSP430 pattern
-// closely but does not yet understand any target-specific operand flags.
+// corresponding MCInst records, following the MSP430 pattern.  It handles
+// register, immediate, global/external-symbol, block-address, jump-table,
+// and constant-pool operands (see LowerSymbolOperand).
 //
 //===----------------------------------------------------------------------===//
 
