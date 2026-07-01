@@ -21,9 +21,41 @@
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/IR/Function.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 
 using namespace llvm;
+
+// Omit the per-function-entry `REP #$30`.  Every function is required by the
+// C ABI to be entered in M=16/X=16, and the whole toolchain already upholds
+// that invariant: crt0 sets it at startup, compiled code never makes a call
+// or a return while in 8-bit mode (8-bit ops are short, block-local
+// SEP/REP-wrapped windows that contain no calls), and the hand-written
+// runtime relies on it too — libgcc's __mulhi3 / __umulhisi3 / __udivhi3 /
+// __lshrsi3 carry NO entry REP and would already miscompile if any caller
+// were in 8-bit mode.  Given that, the entry REP is redundant; dropping it
+// saves 2 bytes + 3 cycles per function.  Default OFF: it is only sound if
+// the ENTIRE linked program (including every hand-written asm entry point and
+// any interrupt handler) maintains the invariant, so it must be a deliberate
+// whole-program choice.
+//
+// Investigation (2026-06-30): measured gain is ~0.15% .text and ~3 cyc/call
+// (this is the fib 1.06x-Calypsi case; the win is broad but small since it is
+// only the per-call entry REP).  A whole-toolchain smoke build with this forced
+// on was blocked only by asm-grep regression guards that assert the REP's
+// presence as a correctness proxy (e.g. the sgnlt i8-signed-compare guard) --
+// no runtime miscompile was reached, consistent with the invariant holding.
+// This flag has NO per-function safety net: it trusts the invariant globally.
+// Making the elision safe by default needs the design-doc 3.3 REP/SEP dataflow
+// pass, which would prove per-function that mode is 16-bit at every call and
+// return and keep the REP for anything it cannot prove -- that is the real fix
+// and remains deferred (multi-week; the gain does not justify it while the
+// geomean already beats Calypsi 0.62x).
+static cl::opt<bool> OmitEntryRep(
+    "w65816-omit-entry-rep",
+    cl::desc("Omit the per-function-entry REP #$30 (relies on the whole-program "
+             "M=16/X=16 ABI invariant; saves 2 bytes / 3 cycles per function)."),
+    cl::init(false), cl::Hidden);
 
 // (The pure-i8-detection helpers were removed when the prologue went
 // to "always 16-bit M".  See emitPrologue comment.)
@@ -97,7 +129,12 @@ void W65816FrameLowering::emitPrologue(MachineFunction &MF,
   // Caught by tracing inc_g for `char inc_g(void) { g++; return g; }`.
   (void)MRI;
   MF.getInfo<W65816MachineFunctionInfo>()->setUsesAcc8(false);
-  BuildMI(MBB, MBBI, DL, TII.get(W65816::REP)).addImm(0x30);
+  // The entry REP guarantees this function runs in 16-bit M/X even if a
+  // caller somehow left 8-bit mode set.  Under -w65816-omit-entry-rep the
+  // whole program is asserted to already maintain the M=16/X=16 invariant,
+  // so this becomes redundant (see the OmitEntryRep comment above).
+  if (!OmitEntryRep)
+    BuildMI(MBB, MBBI, DL, TII.get(W65816::REP)).addImm(0x30);
 
   // Reserve stack space for locals/spills.
   //

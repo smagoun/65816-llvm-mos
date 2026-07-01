@@ -32,7 +32,6 @@ add_llvm_target(W65816CodeGen
   W65816WidenAcc16.cpp
   W65816SpillToX.cpp
   W65816NegYIndY.cpp
-  W65816PreSpillCrossCall.cpp
   W65816SjLjFinalize.cpp
   W65816LowerWide32.cpp
   W65816I32IncFold.cpp

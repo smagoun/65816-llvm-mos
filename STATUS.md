@@ -347,11 +347,41 @@ which runs correctly under MAME (apple2gs).
   The ~6% gap is the per-call defensive `REP #$30` mode-set our
   FrameLowering emits at every function entry (Calypsi omits it via a
   global M/X=16 invariant) plus a marginally larger stack frame.  Both
-  are deliberate correctness choices; eliding the entry REP safely needs
-  the deferred per-region REP/SEP scheduling pass (design §3.3) -- a
-  naive global elision risks the silent i16-immediate-in-M=1 miscompile
-  documented in W65816FrameLowering.cpp.  Speed is the optimization
-  priority, not size.
+  are deliberate correctness choices; eliding the entry REP safely by
+  default needs the deferred per-region REP/SEP scheduling pass (design
+  §3.3) -- a naive global elision risks the silent i16-immediate-in-M=1
+  miscompile documented in W65816FrameLowering.cpp.  Speed is the
+  optimization priority, not size.
+
+  An opt-in `-mllvm -w65816-omit-entry-rep` flag (default off, hidden)
+  drops the per-function entry `REP #$30` for whole-program builds that
+  are known to maintain the M=16/X=16 invariant everywhere (crt0, all
+  compiled code, and every hand-written asm / interrupt entry point --
+  our runtime does; libgcc's `__mulhi3`/`__umulhisi3`/etc. already rely
+  on it and carry no entry REP).  It has NO per-function safety net -- it
+  trusts the invariant globally, so it is unsound if any linked code
+  (including an interrupt handler) can enter a function in 8-bit mode.
+  Use only for deliberate whole-program builds; the safe-by-default
+  version remains the §3.3 dataflow pass above.
+
+  Measured whole-program win (runtime + demo both built with the flag,
+  final linked `.bin`; `--gc-sections` on so the saving scales with live
+  function count):
+
+  | demo        | base   | omit-rep | saved | %      |
+  |-------------|-------:|---------:|------:|-------:|
+  | helloBeep   |   3611 |     3607 |     4 | 0.11%  |
+  | helloWindow |   5493 |     5487 |     6 | 0.11%  |
+  | frame       |  10492 |    10460 |    32 | 0.30%  |
+  | minicad     |  15311 |    15275 |    36 | 0.24%  |
+  | reversi     |  19425 |    19371 |    54 | 0.28%  |
+  | printfProbe |  36791 |    36771 |    20 | 0.05%  |
+  | **9 demos** | 108588 |   108404 |   184 | 0.17%  |
+
+  So ~0.17% overall (2 bytes per live function + ~3 cyc/call): a small,
+  uniform win, largest where function count is high (reversi/minicad) and
+  smallest where a few big functions dominate (printfProbe).  Confirms
+  the gain does not justify making elision the default.
 
 - `compare/` holds three side-by-side C tests with our asm and
   Calypsi's listing for static-size comparison:
@@ -429,7 +459,8 @@ for the common-case C / minimal-C++ workload.  Priority is speed
 
 - **Layer 1 ptr32 deref-fold (always on)** — Constant offset on a
   ptr32 deref folds into the `[dp],Y` Y register instead of a CLC/ADC
-  carry-chain pre-add.  Plus consecutive-deref CSE that shares the
+  carry-chain pre-add, for both stores (ST_PTR_OFF / STB_PTR_OFF) and
+  loads (LD_PTR_OFF).  Plus consecutive-deref CSE that shares the
   `$E0/$E2` staging across `s->a`, `s->b`, ... accesses with the same
   base.  Always on; saves ~3 instructions per struct-field access.
   See `feedback_ptr32_deref_fold_layer1_landed.md`.

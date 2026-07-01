@@ -56,7 +56,6 @@ LLVMInitializeW65816Target() {
   initializeW65816WidenAcc16Pass(PR);
   initializeW65816SpillToXPass(PR);
   initializeW65816NegYIndYPass(PR);
-  initializeW65816PreSpillCrossCallPass(PR);
   initializeW65816SjLjFinalizePass(PR);
   initializeW65816LowerWide32Pass(PR);
   initializeW65816I32IncFoldPass(PR);
@@ -234,19 +233,17 @@ void W65816PassConfig::addPreRegAlloc() {
   addPass(createW65816ABridgeViaX());
   addPass(createW65816TiedDefSpill());
   addPass(createW65816WidenAcc16());
-  // Pre-spill cross-call Acc16 vregs in high-call functions to
-  // relieve greedy regalloc pressure.  Currently disabled — the
-  // first cut creates too many fresh stack slots and overflows the
-  // stack-relative addressing range (frame > 256 bytes) on
-  // moderately-sized functions like the soft-double routines.
-  // The pass is built and ready, gated behind future tuning of:
-  //   - lower call-count threshold (currently 4)
-  //   - smarter "should we spill THIS vreg" filter
-  //   - stack slot reuse via a real liveness analysis
-  // Until then, the high-pressure failure is worked around with
-  // `__attribute__((noinline))` on the heaviest helper or with
-  // `-mllvm -regalloc=fast` for the affected TU.
-  // addPass(createW65816PreSpillCrossCall());
+  // Note: there is intentionally no cross-call Acc16 pre-spill pass here.
+  // An earlier W65816PreSpillCrossCall pass tried to relieve greedy's
+  // single-accumulator pressure by pre-spilling cross-call vregs, but it
+  // was never enabled (it bloated frames) and, as of 2026-06-30, the
+  // "ran out of registers" deadlock it targeted no longer reproduces on
+  // any TU in the lua + coremark + runtime corpus (the i32 / SepRep /
+  // regalloc codegen fixes resolved it).  Measured cost of enabling it
+  // was +0.17% .text for zero deadlocks fixed, so the pass was removed.
+  // The rare residual greedy failure (if any ever returns) is handled by
+  // scripts/ccRegallocFallback.sh, which retries the one affected TU with
+  // -regalloc=basic.
 }
 
 void W65816PassConfig::addPostRegAlloc() {

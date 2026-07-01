@@ -1188,19 +1188,24 @@ SDValue W65816TargetLowering::LowerLoad(SDValue Op,
   // asserts memvt must be supported; i1 isn't.
   if (MemVT == MVT::i1) MemVT = MVT::i8;
   SDVTList VTs = DAG.getVTList(MVT::i16, MVT::Other);
-  // Try to peel a constant offset from Ptr and route through
-  // LD_PTR_OFF — folds `(ptr + K)` into the Y-register of `[E0],Y`,
-  // saving the i32 ADD's CLC/ADC carry chain.  ~3 instr per access.
+  // Peel a constant offset from Ptr and route through LD_PTR_OFF — folds
+  // `(ptr + K)` into the Y-register of the `[E0],Y` deref, saving the i32
+  // ADD's CLC/ADC carry chain (~3 instr per access).  Mirrors the
+  // LowerStore ST_PTR_OFF / STB_PTR_OFF peel; the `[dp],Y` inserter and
+  // the W65816ldPtrOff tablegen pattern already handle the result.
   // See feedback_ptr32_deref_fold_layer1_mi.md.
-  // LD_PTR_OFF: deferred — the peel fires correctly but the resulting
-  // SDAG breaks the JSON-tokenizer + snprintf smoke tests in ways
-  // bisection didn't isolate.  Stick with LD_PTR (no peel) here; the
-  // LowerStore peel for ST_PTR_OFF / STB_PTR_OFF keeps the store-side
-  // optimization.  Future: route loads through a SDAG combine that
-  // runs post-LegalizeOps so we see the final REG_SEQUENCE shape.
-  SDValue Ops[] = { Chain, Ptr };
-  SDValue LdNode = DAG.getMemIntrinsicNode(W65816ISD::LD_PTR, DL, VTs, Ops,
-                                           MemVT, Ld->getMemOperand());
+  SDValue LdNode;
+  SDValue Base; uint16_t Off = 0;
+  if (peelPtr32Offset(DAG, DL, Ptr, Base, Off)) {
+    SDValue OffN = DAG.getTargetConstant(Off, DL, MVT::i16);
+    SDValue OpsOff[] = { Chain, Base, OffN };
+    LdNode = DAG.getMemIntrinsicNode(W65816ISD::LD_PTR_OFF, DL, VTs, OpsOff,
+                                     MemVT, Ld->getMemOperand());
+  } else {
+    SDValue Ops[] = { Chain, Ptr };
+    LdNode = DAG.getMemIntrinsicNode(W65816ISD::LD_PTR, DL, VTs, Ops,
+                                     MemVT, Ld->getMemOperand());
+  }
   SDValue Val = LdNode;
   // Byte memory access: mask the high byte for zextload, leave anyext.
   // i1 memVT was widened to i8 above; the mask path is the same.
