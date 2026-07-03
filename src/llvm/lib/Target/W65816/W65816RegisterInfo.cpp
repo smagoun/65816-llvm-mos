@@ -428,7 +428,8 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   case W65816::EORfi: NewOpc = W65816::EOR_StackRel; break;
   case W65816::CMPfi: NewOpc = W65816::CMP_StackRel; break;
   case W65816::LDAfi_indY:
-  case W65816::STAfi_indY: {
+  case W65816::STAfi_indY:
+  case W65816::STA8fi_indY: {
     // (d,S),Y indirect via 8-bit d-byte.  If the slot offset fits in
     // 8 bits, fall through to the normal NewOpc-based lowering below.
     // Else we need a fallback: long-indirect the slot read via $F6,
@@ -436,12 +437,31 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     // [dp],Y the actual deref.  Y is the caller's offset value and
     // must be preserved across the slot read; stash it at $FA.
     bool IsLoad = MI.getOpcode() == W65816::LDAfi_indY;
+    // Byte store (STA8fi_indY): the actual (sr,S),Y / [dp],Y store must
+    // run in M=8 (one byte).  We add the SEP/REP wrap HERE, post-RA, so
+    // it stays atomic — the -O0 fast allocator can't insert a 16-bit
+    // reload into the M=8 window (same fix as STB_DPIndLongY / STA8fi).
+    bool IsByte = MI.getOpcode() == W65816::STA8fi_indY;
     int FI = MI.getOperand(FIOperandNum).getIndex();
     int FrameOffset = MFI.getObjectOffset(FI);
     int ImmOffset = MI.getOperand(FIOperandNum + 1).getImm();
     int Offset = FrameOffset + ImmOffset + (int)MFI.getStackSize() + SPAdj;
     if (FrameOffset < 0) Offset += 1;
     if (Offset >= 0 && Offset <= 0xFF && !MFI.hasVarSizedObjects()) {
+      if (IsByte) {
+        // SEP #$20 ; sta (Offset,S),Y ; REP #$20 — only one byte written.
+        MachineBasicBlock &MBB = *MI.getParent();
+        DebugLoc DL = MI.getDebugLoc();
+        BuildMI(MBB, II, DL, TII.get(W65816::SEP)).addImm(0x20)
+            .addReg(W65816::P, RegState::ImplicitDefine);
+        BuildMI(MBB, II, DL, TII.get(W65816::STA_StackRelIndY)).addImm(Offset)
+            .addReg(W65816::A, RegState::Implicit)
+            .addReg(W65816::Y, RegState::Implicit);
+        BuildMI(MBB, II, DL, TII.get(W65816::REP)).addImm(0x20)
+            .addReg(W65816::P, RegState::ImplicitDefine);
+        MI.eraseFromParent();
+        return true;
+      }
       NewOpc = IsLoad ? W65816::LDA_StackRelIndY
                       : W65816::STA_StackRelIndY;
       break;
@@ -494,9 +514,16 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
       // Reload A.
       BuildMI(MBB, II, DL, TII.get(W65816::LDA_DP)).addImm(0xFC)
           .addReg(W65816::A, RegState::ImplicitDefine);
+      // Byte store: wrap the [dp],Y store in SEP/REP (one byte).
+      if (IsByte)
+        BuildMI(MBB, II, DL, TII.get(W65816::SEP)).addImm(0x20)
+            .addReg(W65816::P, RegState::ImplicitDefine);
       BuildMI(MBB, II, DL, TII.get(W65816::STA_DPIndLongY)).addImm(0xE0)
           .addReg(W65816::A, RegState::Implicit)
           .addReg(W65816::Y, RegState::Implicit);
+      if (IsByte)
+        BuildMI(MBB, II, DL, TII.get(W65816::REP)).addImm(0x20)
+            .addReg(W65816::P, RegState::ImplicitDefine);
     }
     MI.eraseFromParent();
     return true;

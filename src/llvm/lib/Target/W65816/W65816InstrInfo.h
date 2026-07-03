@@ -96,6 +96,14 @@ public:
   // rematerializable — that loads a computed value.
   bool isReMaterializableImpl(const MachineInstr &MI) const override;
 
+  // Post-RA expansion of STB_DPIndLongY (atomic i8-store-through-[dp],Y)
+  // into SEP #$20 ; sta [dp],y ; REP #$20.  Kept as one pseudo through
+  // register allocation so the -O0 fast allocator cannot insert a 16-bit
+  // reload inside the M=8 window; expanded here (post-RA, before
+  // SepRepCleanup and the AsmPrinter) into real MIs so both the SEP/REP
+  // coalescer and the AsmPrinter's mode-tracking see normal instructions.
+  bool expandPostRAPseudo(MachineInstr &MI) const override;
+
   // Tell the framework which pseudos are direct stack-slot loads/stores.
   // MachineCSE, machine-licm, and peephole-opt use these hooks to elide
   // redundant store/load pairs and to hoist invariants.  Without them,

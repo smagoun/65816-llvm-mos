@@ -3115,14 +3115,16 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
               TII.get(TargetOpcode::COPY), W65816::A).addReg(Val);
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(W65816::LDY_Imm16)).addImm(0);
+      // Byte store: one atomic STB_DPIndLongY pseudo (AsmPrinter expands
+      // to SEP #$20 ; sta [dp],y ; REP #$20).  See STB_DPIndLongY in the
+      // .td: emitting SEP/STA/REP as three MIs let the -O0 fast RA wedge
+      // a 16-bit reload into the M=8 window, truncating a live value.
       if (IsByteStore)
         BuildMI(*BB, MI.getIterator(), DL,
-                TII.get(W65816::SEP)).addImm(0x20);
-      BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(W65816::STA_DPIndLongY)).addImm(0xE0);
-      if (IsByteStore)
+                TII.get(W65816::STB_DPIndLongY)).addImm(0xE0);
+      else
         BuildMI(*BB, MI.getIterator(), DL,
-                TII.get(W65816::REP)).addImm(0x20);
+                TII.get(W65816::STA_DPIndLongY)).addImm(0xE0);
     }
     MI.eraseFromParent();
     return BB;
@@ -3385,14 +3387,14 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
         Register Val = MI.getOperand(0).getReg();
         BuildMI(*BB, MI.getIterator(), DL,
                 TII.get(TargetOpcode::COPY), W65816::A).addReg(Val);
-        if (IsByteStore)
-          BuildMI(*BB, MI.getIterator(), DL,
-                  TII.get(W65816::SEP)).addImm(0x20);
-        BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::STAfi_indY))
+        // Byte store: one atomic STA8fi_indY pseudo (eliminateFrameIndex
+        // adds the SEP/REP wrap post-RA) — see STA8fi_indY in the .td.
+        // Emitting SEP/STAfi_indY/REP as three MIs let the -O0 fast RA
+        // wedge a 16-bit reload into the M=8 window.
+        BuildMI(*BB, MI.getIterator(), DL,
+                TII.get(IsByteStore ? W65816::STA8fi_indY
+                                    : W65816::STAfi_indY))
             .addReg(W65816::A).addFrameIndex(FILo).addImm(0);
-        if (IsByteStore)
-          BuildMI(*BB, MI.getIterator(), DL,
-                  TII.get(W65816::REP)).addImm(0x20);
       }
       MI.eraseFromParent();
       if (DeadPtrDef) DeadPtrDef->eraseFromParent();
@@ -3609,14 +3611,16 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
               TII.get(TargetOpcode::COPY), W65816::A).addReg(Val);
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(W65816::LDY_Imm16)).addImm(PeelOff);
+      // Byte store: one atomic STB_DPIndLongY pseudo (AsmPrinter expands
+      // to SEP #$20 ; sta [dp],y ; REP #$20).  See STB_DPIndLongY in the
+      // .td: emitting SEP/STA/REP as three MIs let the -O0 fast RA wedge
+      // a 16-bit reload into the M=8 window, truncating a live value.
       if (IsByteStore)
         BuildMI(*BB, MI.getIterator(), DL,
-                TII.get(W65816::SEP)).addImm(0x20);
-      BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(W65816::STA_DPIndLongY)).addImm(0xE0);
-      if (IsByteStore)
+                TII.get(W65816::STB_DPIndLongY)).addImm(0xE0);
+      else
         BuildMI(*BB, MI.getIterator(), DL,
-                TII.get(W65816::REP)).addImm(0x20);
+                TII.get(W65816::STA_DPIndLongY)).addImm(0xE0);
     }
     MI.eraseFromParent();
     if (DeadPtrDef) DeadPtrDef->eraseFromParent();
@@ -3699,14 +3703,16 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
               TII.get(TargetOpcode::COPY), W65816::A).addReg(Val);
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(W65816::LDY_Imm16)).addImm(Off);
+      // Byte store: one atomic STB_DPIndLongY pseudo (AsmPrinter expands
+      // to SEP #$20 ; sta [dp],y ; REP #$20).  See STB_DPIndLongY in the
+      // .td: emitting SEP/STA/REP as three MIs let the -O0 fast RA wedge
+      // a 16-bit reload into the M=8 window, truncating a live value.
       if (IsByteStore)
         BuildMI(*BB, MI.getIterator(), DL,
-                TII.get(W65816::SEP)).addImm(0x20);
-      BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(W65816::STA_DPIndLongY)).addImm(0xE0);
-      if (IsByteStore)
+                TII.get(W65816::STB_DPIndLongY)).addImm(0xE0);
+      else
         BuildMI(*BB, MI.getIterator(), DL,
-                TII.get(W65816::REP)).addImm(0x20);
+                TII.get(W65816::STA_DPIndLongY)).addImm(0xE0);
     }
     MI.eraseFromParent();
     return BB;
@@ -3773,14 +3779,16 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
               TII.get(TargetOpcode::COPY), W65816::A).addReg(Val);
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(W65816::LDY_Imm16)).addImm(0);
+      // Byte store: one atomic STB_DPIndLongY pseudo (AsmPrinter expands
+      // to SEP #$20 ; sta [dp],y ; REP #$20).  See STB_DPIndLongY in the
+      // .td: emitting SEP/STA/REP as three MIs let the -O0 fast RA wedge
+      // a 16-bit reload into the M=8 window, truncating a live value.
       if (IsByteStore)
         BuildMI(*BB, MI.getIterator(), DL,
-                TII.get(W65816::SEP)).addImm(0x20);
-      BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(W65816::STA_DPIndLongY)).addImm(0xE0);
-      if (IsByteStore)
+                TII.get(W65816::STB_DPIndLongY)).addImm(0xE0);
+      else
         BuildMI(*BB, MI.getIterator(), DL,
-                TII.get(W65816::REP)).addImm(0x20);
+                TII.get(W65816::STA_DPIndLongY)).addImm(0xE0);
     }
     MI.eraseFromParent();
     return BB;
@@ -3885,14 +3893,16 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
               TII.get(TargetOpcode::COPY), W65816::A).addReg(Val);
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(W65816::LDY_Imm16)).addImm(0);
+      // Byte store: one atomic STB_DPIndLongY pseudo (AsmPrinter expands
+      // to SEP #$20 ; sta [dp],y ; REP #$20).  See STB_DPIndLongY in the
+      // .td: emitting SEP/STA/REP as three MIs let the -O0 fast RA wedge
+      // a 16-bit reload into the M=8 window, truncating a live value.
       if (IsByteStore)
         BuildMI(*BB, MI.getIterator(), DL,
-                TII.get(W65816::SEP)).addImm(0x20);
-      BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(W65816::STA_DPIndLongY)).addImm(0xE0);
-      if (IsByteStore)
+                TII.get(W65816::STB_DPIndLongY)).addImm(0xE0);
+      else
         BuildMI(*BB, MI.getIterator(), DL,
-                TII.get(W65816::REP)).addImm(0x20);
+                TII.get(W65816::STA_DPIndLongY)).addImm(0xE0);
     }
     MI.eraseFromParent();
     return BB;

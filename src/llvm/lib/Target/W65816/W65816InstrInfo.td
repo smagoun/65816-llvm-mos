@@ -1162,6 +1162,17 @@ def STAfi_indY : W65816Pseudo<(outs), (ins Acc16:$src, memfi:$addr),
                               "# STAfi_indY $src, $addr", []>;
 }
 
+// Atomic i8 (byte) variant of STAfi_indY.  Emitted by the STBptr32S
+// inserter for Layer-2 (d,S),Y byte stores; eliminateFrameIndex expands
+// it with a SEP #$20 / REP #$20 wrap so only one byte is written.  Kept a
+// single pseudo through register allocation (same reason as STB_DPIndLongY
+// / STA8fi): the -O0 fast allocator must not insert a 16-bit reload into
+// the M=8 window.  Defs P because SEP/REP toggle the M bit.
+let mayStore = 1, hasSideEffects = 1, mayLoad = 0, Uses = [Y], Defs = [P] in {
+def STA8fi_indY : W65816Pseudo<(outs), (ins Acc16:$src, memfi:$addr),
+                               "# STA8fi_indY $src, $addr", []>;
+}
+
 // i8 truncating store via Acc16 pointer.  Same shape as STAptr but
 // custom inserter wraps the actual STA in SEP/REP so the M-bit is 8
 // across the store and only one byte is written.  Without the wrap the
@@ -1173,6 +1184,20 @@ let usesCustomInserter = 1, hasSideEffects = 1, mayStore = 1,
 def STBptr : W65816Pseudo<(outs), (ins Acc16:$val, Wide16:$ptr),
                           "# STBptr $val, $ptr",
                           [(truncstorei8 Acc16:$val, Wide16:$ptr)]>;
+}
+
+// Atomic i8-store-through-[dp],Y.  The STBptr custom inserter emits THIS
+// single pseudo (NOT three separate SEP / STA_DPIndLongY / REP MIs) so
+// register allocation — especially the -O0 fast allocator, which spills
+// everything and reloads before each use — cannot wedge a 16-bit reload
+// between the SEP #$20 and REP #$20.  Such a reload would run in M=8 and
+// load only the low byte of a 16-bit value (it corrupted `px + 1`'s
+// pointer reload in the reported -O0 miscompile).  The AsmPrinter
+// expands this to `SEP #$20 ; sta [dp],y ; REP #$20`.  Uses A (value) +
+// Y (index 0); Defs P because SEP/REP toggle the M bit.
+let mayStore = 1, hasSideEffects = 1, Uses = [A, Y], Defs = [P] in {
+def STB_DPIndLongY : W65816Pseudo<(outs), (ins addrDP:$addr),
+                                  "# STB_DPIndLongY [${addr}], y", []>;
 }
 
 // Pointer access with constant offset.  `(load (add ptr, $off))` and

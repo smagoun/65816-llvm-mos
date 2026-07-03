@@ -298,7 +298,7 @@ which runs correctly under MAME (apple2gs).
   insns) disassemble fully coherent.
 - `runtime/build.sh` builds crt0, libc, soft-float, soft-double,
   libgcc into linkable objects.
-- `scripts/smokeTest.sh` runs 148 end-to-end checks at -O2:
+- `scripts/smokeTest.sh` runs ~175 end-to-end checks at -O2:
   scalar ops, control flow, calling conventions, MAME execution
   regressions, link816 bss-base safety + weak-symbol resolution +
   heap_end-vs-heap_start sanity, iigs/toolbox.h compile + link,
@@ -455,6 +455,60 @@ Work is now optimization-focused; the toolchain is feature-complete
 for the common-case C / minimal-C++ workload.  Priority is speed
 (cycle counts), not size.
 
+**Recently landed (2026-07-03):**
+
+- **StackSlotCleanup flag-wrap correctness fix** — a conditional branch
+  reads its flags from a real `CMP` (`Defs=[P]`); the pure-logic ops
+  `AND`/`ORA`/`EOR` set N/Z but are not modeled `Defs=[P]`.  When the
+  scheduler placed one (a loop-invariant `x ^ 0x8000` signed-compare
+  bias) between a loop-guard `CMP` and its branch, `W65816StackSlotClean`
+  `up`'s PHP/PLP flag-preservation wrap failed to bracket it — its
+  corruptor set omitted those opcodes — so the branch saw the `eor`'s Z
+  instead of the `CMP`'s.  A zero-trip loop's guard then *entered* the
+  loop and spun ~65536 iterations reading out of bounds (a hang / garbage
+  return).  Reported by the external SNES user as a follow-up to the
+  `caeb78e` SepRepCleanup fix — same *class* (a flag-affecting op the
+  wrap missed) but a different, sibling pass.  Fix: add `AND`/`ORA`/`EOR`
+  (immediate + absolute forms) to the corruptor set; the `*fi`/`ADC`/
+  `SBC` forms do model `Defs=[P]` and are correctly excluded.  Scheduling-
+  independent regression `tests/regress/flagWrapLoopGuard.mir` (a
+  `-run-pass=w65816-stack-slot-cleanup` unit test) in the smoke suite;
+  full suite green.  A separate `-Oz`-only greedy register-allocator
+  crash on the same function (1-register `Acc16` recoloring deadlock) is
+  a known limitation — use `-Os` or `-mllvm -regalloc=basic`; real code
+  compiles fine at `-Oz`.  See `feedback_stackslotcleanup_flagwrap.md`.
+
+- **`-O0` i8-store-through-pointer wrap made atomic** — an `unsigned
+  char` value carried across a call and packed via `<< 16` returned
+  garbage at `-O0` only (same external SNES reporter).  Root cause: the
+  byte store's `SEP #$20 ; sta [dp],y ; REP #$20` wrap was emitted as
+  three separate pre-RA instructions, so the `-O0` fast register
+  allocator (which reloads before every use) could insert a 16-bit
+  reload *inside* the `M=8` window — loading only the low byte of a
+  16-bit pointer and corrupting the deref.  Fix: emit a single atomic
+  pseudo (`STB_DPIndLongY` for `[dp],Y`; `STA8fi_indY` for the Layer-2
+  `(d,S),Y` form) that stays opaque to register allocation and expands
+  to real `SEP/STA/REP` MIs post-RA (via `expandPostRAPseudo` /
+  `eliminateFrameIndex`), mirroring the already-safe frame-index
+  `STA8fi`.  New `-O0` regression `tests/regress/byteStoreO0.c` in the
+  smoke suite; full suite green.  See `feedback_o0_byte_store_wrap.md`.
+
+**Recently landed (2026-07-02):**
+
+- **SepRepCleanup PHI-copy-hoist correctness fix** — the hoist's
+  gap conflict check treated only `LDA_StackRel` as a slot read, so
+  it could sink a `STA slot` above an `AND/ORA/EOR/ADC/SBC/CMP_
+  StackRel` read of that slot.  This silently miscompiled a
+  shared-condition select at every optimized -O level (`best`
+  clobbered with the select's true value), reported by an external
+  user building this toolchain to target the **SNES** (the 5A22 is a
+  WDC 65816).  One-site fix in `W65816SepRepCleanup.cpp`; new
+  regression test `tests/regress/boolSelectHoist.c` in the smoke
+  suite; full suite green.  A separate `-O0`-only miscompile of a
+  `char` value carried across a call + `<<16` pack was found to be
+  pre-existing (fixed the next day — see the 2026-07-03 entry above).
+  See `feedback_boolselect_ssc_miscompile.md`.
+
 **Recently landed (2026-05-25):**
 
 - **Layer 1 ptr32 deref-fold (always on)** — Constant offset on a
@@ -597,8 +651,20 @@ for the common-case C / minimal-C++ workload.  Priority is speed
   `#LDAs(Block) == #STAs(Block) + #STAs(Trailing)`; an extra LDA
   is a memory-to-register PHI value live-out at the back-edge
   (consumed by the loop top's first STA), and hoisting would
-  clobber A.  Saves 2 inst / 8 cyc per occurrence.  sumOfSquares
-  19096 → 18755 (-1.8%), popcount 3683 → 3478 (-5.6%).
+  clobber A.  (3) **gap conflict check** — walking back to the
+  insertion point, bail if any in-gap op reads a slot the hoist
+  writes or writes a slot the hoist reads (using post-unbump
+  effective offsets).  **Correctness fix 2026-07-02:** the "reads a
+  slot we write" arm originally recognized only `LDA_StackRel` as a
+  slot read; `AND/ORA/EOR/ADC/SBC/CMP_StackRel` all read op0 as a
+  slot too, so a `STA slot` could be hoisted above an `AND_StackRel
+  slot` — silently feeding the AND the just-hoisted value.  This
+  miscompiled a shared-condition select (`best` clobbered with the
+  select's true value `y`) at all optimized -O levels; reported by
+  an external user targeting the SNES.  Regression test:
+  `tests/regress/boolSelectHoist.c`.  Saves 2 inst / 8 cyc per
+  occurrence.  sumOfSquares 19096 → 18755 (-1.8%), popcount 3683 →
+  3478 (-5.6%).
 
 - **More peephole / libcall opportunities.**  __mulsi3 just gained
   early-exit when the multiplier shifts to 0; dotProduct dropped

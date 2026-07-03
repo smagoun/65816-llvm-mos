@@ -878,6 +878,25 @@ EOF
         die "i32 shift-by-1 regression"
     fi
 
+    # W65816StackSlotCleanup must bracket a flag-corrupting AND/ORA/EOR that sits
+    # between a loop-guard CMP and its branch in PHP/PLP, so the branch reads the
+    # CMP's flags.  Its corruptor set (isLdaLike) once omitted the pure-logic
+    # NZ-setters, so an `eor #0x8000` signed-compare bias hoisted into a zero-trip
+    # loop's preheader trampled the guard's Z: the guard entered the loop and spun
+    # ~65536 iterations reading out of bounds (the caeb78e follow-up
+    # course_floor_piece hang, reported by the external SNES user).  The pass
+    # inserts a PHP only when it wraps -- greping for it distinguishes fixed from
+    # buggy on a scheduling-independent MIR input.
+    log "check: W65816StackSlotCleanup wraps a flag-corrupting EOR before a guard branch"
+    ssMirOut="$(mktemp --suffix=.mir)"
+    "$LLC" -march=w65816 -run-pass=w65816-stack-slot-cleanup \
+        "$PROJECT_ROOT/tests/regress/flagWrapLoopGuard.mir" -o "$ssMirOut" 2>/dev/null
+    if ! grep -qE '^[[:space:]]*PHP$' "$ssMirOut"; then
+        cat "$ssMirOut" >&2
+        die "StackSlotCleanup did not wrap the flag corruptor (flag-wrap regression)"
+    fi
+    rm -f "$ssMirOut"
+
     # Varargs (<stdarg.h>): LowerFormalArguments creates a fixed FI
     # for the first vararg slot when IsVarArg; LowerVASTART stores
     # its address to the va_list pointer.  VAARG/VACOPY/VAEND use
@@ -1634,7 +1653,27 @@ EOF
               0x025000=7fff 0x025002=0003 >/dev/null 2>&1; then
         die "MAME: boolSelectHoist best != 0x7FFF (SepRepCleanup hoist regression)"
     fi
-    rm -f "$oBshFile" "$binBshFile" "$oCrt0File"
+    rm -f "$oBshFile" "$binBshFile"
+
+    # Regression: -O0 i8-store-through-pointer must keep its SEP/REP wrap
+    # atomic.  Before the fix, the byte store's SEP/STA/REP were three
+    # separate MIs and the -O0 fast register allocator wedged a 16-bit
+    # reload into the M=8 window, truncating a live value carried across
+    # a call.  Fix = single STB_DPIndLongY / STA8fi_indY pseudo expanded
+    # post-RA.  MUST compile at -O0 (the bug does not occur at -O1+).
+    # caller(34) returns 35 + 2 = 37 = 0x0025.
+    log "check: MAME runs byteStoreO0 regression (-O0 atomic i8-store wrap)"
+    oBso="$(mktemp --suffix=.o)"
+    binBso="$(mktemp --suffix=.bin)"
+    "$CLANG" --target=w65816 -O0 -ffunction-sections -c \
+        "$PROJECT_ROOT/tests/regress/byteStoreO0.c" -o "$oBso"
+    "$PROJECT_ROOT/tools/link816" -o "$binBso" --text-base 0x1000 \
+        "$oCrt0File" "$oBso" "$oLibgccFile" 2>/dev/null
+    if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binBso" --check \
+              0x025000=0025 >/dev/null 2>&1; then
+        die "MAME: byteStoreO0 != 0x0025 (-O0 byte-store wrap regression)"
+    fi
+    rm -f "$oBso" "$binBso" "$oCrt0File"
     fi
 
     # Fuzzer: generate 20 small random C programs and verify all compile.

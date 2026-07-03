@@ -906,6 +906,29 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
              // Pseudo wrappers that lower to LDA #imm.
              Opc == W65816::LDAfi ||
              Opc == W65816::LDAfi_indY ||
+             // Pure-logic NZ-setters: AND / ORA / EOR against an immediate
+             // or absolute operand.  These physically set N/Z but
+             // deliberately do NOT model Defs=[P] (see W65816InstrInfo.td:
+             // the bitwise ops "don't read/write the carry flag"), so a
+             // conditional branch can NEVER take its modeled $p from one of
+             // them — at this pass's point every branch's flags come from a
+             // real CMP (Defs=[P]); the CMP-vs-AND/ORA fold that drops the
+             // `cmp #0` runs later.  So when one of these is scheduled
+             // BETWEEN a loop-guard CMP and its branch (e.g. a loop-
+             // invariant signed-compare bias `contactY ^ 0x8000` hoisted
+             // into a zero-trip loop's preheader), it silently tramples the
+             // CMP's Z: the guard then branches on the wrong value, enters a
+             // should-be-skipped loop, and spins ~65536 iterations reading
+             // out-of-bounds data (the reported course_support_piece hang).
+             // Treating them as corruption walks the wrap past them to the
+             // real CMP.  NOTE: the *fi variants (ANDfi/ORAfi/EORfi) and
+             // ADC/SBC DO model Defs=[P] and can legitimately be the branch's
+             // flag source, so they are handled by $p liveness and are NOT
+             // listed here; same for INA/DEA and the shifts, which the DEC/
+             // INC and shift-carry idioms may read directly.
+             Opc == W65816::EORi16imm || Opc == W65816::EORabs ||
+             Opc == W65816::ANDi16imm || Opc == W65816::ANDabs ||
+             Opc == W65816::ORAi16imm || Opc == W65816::ORAabs ||
              // Register transfers — TAX/TXA/TAY/TYA/TXY/TYX update N/Z
              // based on the transferred value.  They're "data movement"
              // not "comparison"; treat as corruption so the wrap pass
