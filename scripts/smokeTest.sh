@@ -1612,7 +1612,29 @@ EOF
               >/dev/null 2>&1; then
         die "soft-double MAME: 1.5+2.5 != 4.0 (bit pattern wrong)"
     fi
-    rm -f "$cDblMame" "$oDblMame" "$oSdMame" "$binDblMame" "$oCrt0File"
+    rm -f "$cDblMame" "$oDblMame" "$oSdMame" "$binDblMame"
+
+    # Regression: W65816SepRepCleanup's PHI-copy hoist must not move a
+    # `STA slot` above an `AND/ORA/EOR/ADC/SBC/CMP_StackRel slot` read in
+    # the gap.  Before the fix (gap check only guarded LDA_StackRel),
+    # course_support_piece miscompiled `best` to `y` at every optimized
+    # -O level: the hoisted STA staged a select's TRUE value into the
+    # slot that a predicate AND then read.  Reported by an external SNES
+    # user (gist gingerbeardman/74e25c6a).  course_support_piece is
+    # external + called twice so it stays out-of-line (a single inlined
+    # call site hides the bug).  Must return 0x00037FFF.
+    log "check: MAME runs boolSelectHoist regression (SepRepCleanup gap check)"
+    oBshFile="$(mktemp --suffix=.o)"
+    binBshFile="$(mktemp --suffix=.bin)"
+    "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+        "$PROJECT_ROOT/tests/regress/boolSelectHoist.c" -o "$oBshFile"
+    "$PROJECT_ROOT/tools/link816" -o "$binBshFile" --text-base 0x1000 \
+        "$oCrt0File" "$oBshFile" "$oLibgccFile" 2>/dev/null
+    if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binBshFile" --check \
+              0x025000=7fff 0x025002=0003 >/dev/null 2>&1; then
+        die "MAME: boolSelectHoist best != 0x7FFF (SepRepCleanup hoist regression)"
+    fi
+    rm -f "$oBshFile" "$binBshFile" "$oCrt0File"
     fi
 
     # Fuzzer: generate 20 small random C programs and verify all compile.

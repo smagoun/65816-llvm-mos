@@ -605,7 +605,22 @@ bool W65816SepRepCleanup::runOnMachineFunction(MachineFunction &MF) {
             int64_t off = Back->getOperand(0).getImm();
             if (ReadSlots.count(off)) { gapOK = false; break; }
           }
-          if (BO == W65816::LDA_StackRel &&
+          // Any *_StackRel that READS its slot operand — not just LDA.
+          // AND/ORA/EOR/ADC/SBC/CMP_StackRel all take op0 as a stack
+          // slot and read it.  Hoisting a Block/Trailing STA above such
+          // a read of a WriteSlot makes the read observe the hoisted NEW
+          // value instead of the value live at its original position.
+          // This was the course_support_piece miscompile: an
+          // `AND_StackRel 47` (the boolean operand of a select predicate)
+          // sat in the gap while the wrap's trailing `STA_StackRel 47`
+          // staged the best-select TRUE value; hoisting that STA above
+          // the AND fed the AND the true value (y) instead of the
+          // boolean, so `best` wrongly became y at all optimized -O
+          // levels.  (Previously only LDA_StackRel was checked here.)
+          if ((BO == W65816::LDA_StackRel || BO == W65816::AND_StackRel ||
+               BO == W65816::ORA_StackRel || BO == W65816::EOR_StackRel ||
+               BO == W65816::ADC_StackRel || BO == W65816::SBC_StackRel ||
+               BO == W65816::CMP_StackRel) &&
               Back->getNumOperands() >= 1 && Back->getOperand(0).isImm()) {
             int64_t off = Back->getOperand(0).getImm();
             if (WriteSlots.count(off)) { gapOK = false; break; }
