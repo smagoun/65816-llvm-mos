@@ -92,6 +92,21 @@ __start:
 .Lbss_done:
 	rep #0x20                ; restore M=16
 
+	; Back the C malloc heap with a locked Memory-Manager handle so the
+	; heap span is MM-owned -- otherwise a later NewHandle (ours or the
+	; system's) can place a block on top of live malloc data (JoeyLib
+	; item 5, heap channel).  MMStartUp ($0202) returns our Memory-Manager
+	; user ID in A; pass it as arg0 to __heapInitMM (strong impl in libc.o;
+	; weak no-op in libgcc.s for programs that don't link libc).  crt0.s /
+	; crt0Gno.s do NOT do this -- bare-metal has no Memory Manager and GNO
+	; manages its own heap; both keep malloc's link-time window.
+	rep #0x30
+	pha                      ; MMStartUp result space (word)
+	ldx #0x0202              ; MMStartUp call number
+	jsl 0xe10000             ; Tool Locator dispatch -> A = our MM user ID
+	pla
+	jsl __heapInitMM         ; __heapInitMM(userID); arg0 in A
+
 	; Walk .init_array (C++ ctors).  The `jsl __jsl_indir` and the
 	; `jsl main` below are relocated by the GS/OS Loader: omfEmit emits
 	; a cRELOC (0xF5) IMM24 site for each intra-segment JSL, so the

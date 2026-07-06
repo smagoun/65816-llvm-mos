@@ -2175,16 +2175,32 @@ struct Linker {
                 it->second < seg.base + seg.body.size()) {
                 entryOff = it->second - seg.base;
             }
+            // BSS attribution: link() places ALL of rodata/bss/init_array
+            // in segment 1's bank (see the layout comment near link() —
+            // "Other sections ... stay in segment 1's bank").  So the
+            // whole merged BSS span belongs to segment 1 (segments[0]);
+            // every other segment carries no BSS.  Emit bss_start (the
+            // absolute link address of BSS) and bss_size so omfEmit can
+            // embed the span as LCONST zeros — giving the GS/OS Loader's
+            // per-segment NewHandle coverage of BSS.  Without this the BSS
+            // is phantom RAM the Memory Manager can hand to a later
+            // NewHandle (segment/heap overlap corruption), and it is never
+            // zeroed under GS/OS (crt0Gsos relies on the Loader LCONST-fill).
+            uint32_t segBssStart = (k == 0) ? lastLayout.bssBase : 0u;
+            uint32_t segBssSize  = (k == 0) ? lastLayout.bssSize : 0u;
             std::snprintf(buf, sizeof(buf),
                 "    {\n"
                 "      \"num\": %u,\n"
                 "      \"name\": \"SEG%u\",\n"
                 "      \"base\": \"0x%06x\",\n"
                 "      \"size\": %zu,\n"
+                "      \"bss_start\": \"0x%06x\",\n"
+                "      \"bss_size\": %u,\n"
                 "      \"image\": \"%s\",\n"
                 "      \"entry_offset\": \"0x%04x\"\n"
                 "    }%s\n",
                 seg.segNum, seg.segNum, seg.base, seg.body.size(),
+                segBssStart, segBssSize,
                 imgPath.c_str(), entryOff,
                 (k + 1 < lastLayout.segments.size()) ? "," : "");
             mf << buf;

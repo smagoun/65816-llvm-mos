@@ -115,6 +115,20 @@ __srandInitFromTime:
 	rtl
 
 ; --------------------------------------------------------------------
+; __heapInitMM — weak no-op fallback.
+;
+; crt0Gsos calls `jsl __heapInitMM` (Memory-Manager user ID in A) before
+; .init_array to back the malloc heap with a locked MM handle.  GS/OS
+; programs that don't link libc.o (bare probes / link tests) must still
+; resolve the symbol; the no-op leaves malloc on its link-time
+; [__heap_start,__heap_end) window.  libc.o overrides with the strong
+; version.  A is ignored.
+; --------------------------------------------------------------------
+	.weak __heapInitMM
+__heapInitMM:
+	rtl
+
+; --------------------------------------------------------------------
 ; __mulhi3 — 16-bit multiply.  A * (4,S) -> A.
 ; Signed and unsigned share an implementation: only the low 16 bits of
 ; the product are returned, which is identical for both.  Uses

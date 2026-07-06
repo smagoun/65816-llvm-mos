@@ -5643,7 +5643,11 @@ while pos < len(data):
     kind    = struct.unpack_from('<H', data, pos+20)[0]
     ok_kinds.append(kind)
     pos += bytecnt
-expected = [0x8001, 0x1000, 0x1000]
+# Root user seg (seg 2 of the OMF) carries the DYNAMIC bit (0x1100 =
+# CODE|PRIV|DYNAMIC); non-root user segs stay 0x1000.  Real GS/OS
+# rejects a multi-seg file whose root lacks DYNAMIC (see omfEmit
+# segKind logic) -- an earlier stale expectation here was [.,0x1000,.].
+expected = [0x8001, 0x1100, 0x1000]
 print('OK' if ok_kinds == expected else 'BAD ' + str(ok_kinds))
 ")
         if [ "$nPhCSeg" != "OK" ]; then

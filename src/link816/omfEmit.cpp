@@ -815,6 +815,8 @@ struct ManifestSeg {
     uint32_t num = 0;
     uint32_t base = 0;
     uint32_t entryOff = 0;
+    uint32_t bssStart = 0;   // absolute link addr of this seg's BSS (0 = none)
+    uint32_t bssSize = 0;    // BSS span size in bytes (embedded as LCONST zeros)
     std::string image;
     std::string name;
 };
@@ -887,6 +889,8 @@ static std::vector<ManifestSeg> parseManifest(const std::string &path) {
         seg.num      = extractNumberField(block, "num");
         seg.base     = extractNumberField(block, "base");
         seg.entryOff = extractNumberField(block, "entry_offset");
+        seg.bssStart = extractNumberField(block, "bss_start");  // 0 if absent
+        seg.bssSize  = extractNumberField(block, "bss_size");   // 0 if absent
         seg.image    = extractStringField(block, "image");
         seg.name     = extractStringField(block, "name");
         if (seg.image.empty()) die("manifest segment missing 'image'");
@@ -1048,6 +1052,21 @@ int main(int argc, char **argv) {
                 u.image = readFile(s.image);
                 u.entryOffset = (k == 0) ? s.entryOff : 0;
                 u.name = s.name;
+                // Embed this segment's BSS as trailing LCONST zeros so the
+                // GS/OS Loader's per-segment NewHandle covers the BSS span
+                // (otherwise it is phantom RAM the Memory Manager can hand
+                // to a later NewHandle -> corruption; it is also never
+                // zeroed since crt0Gsos relies on the Loader's LCONST fill).
+                // Same computation as the single-seg path: bss_gap pads
+                // from image-end up to the link-layout BSS address.
+                if (s.bssSize > 0) {
+                    u.bssSize = s.bssSize;
+                    if (s.bssStart >= s.base) {
+                        uint32_t bssOff = s.bssStart - s.base;
+                        if (bssOff > u.image.size())
+                            u.bssGap = bssOff - (uint32_t)u.image.size();
+                    }
+                }
                 if (!relocFile.empty()) {
                     char perSegPath[512];
                     std::snprintf(perSegPath, sizeof(perSegPath),

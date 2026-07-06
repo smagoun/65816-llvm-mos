@@ -4,6 +4,14 @@ Drop this into a new Claude Code session and say "read SESSION_STATE.md and
 continue where we left off." Pairs with `LLVM_65816_DESIGN.md` (the design
 doc — read that second).
 
+> **INCOMING ASK (2026-07-05, from the JoeyLib session):** see
+> `JOEYLIB-ASKS.md` in this directory — loader/crt0 must MM-reserve
+> segment BSS spans (their item 5, CRITICAL). New evidence: an app-side
+> claim recipe that WORKS for reading the spans (DATA32 table over the
+> `__bss_seg*` symbols) but a successful NewHandle claim over the app's
+> own BSS kills the app — so the reservation has to happen loader-side.
+> Blocks JoeyLib's IIgs sprite codegen and the Space Taxi port.
+
 ---
 
 ## 1. Project in one sentence

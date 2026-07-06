@@ -537,6 +537,62 @@ static void mallocInitOnce(void) {
     freeList = (FreeBlk *)0;
 }
 
+// GS/OS: back the malloc heap with a locked Memory-Manager handle so the
+// heap span is owned by the MM and no later NewHandle (ours or the
+// system's) can land on top of live malloc data.  crt0Gsos calls this with
+// our MM user ID in A, before .init_array.  crt0.s (bare-metal, no Memory
+// Manager) and crt0Gno.s do NOT call it, so -ffunction-sections GC drops
+// this function -- and its NewHandle reference -- from those links.  A weak
+// no-op __heapInitMM in libgcc.s resolves crt0Gsos's `jsl` for GS/OS
+// programs that don't link libc.o.
+//
+// On any failure -- NewHandle returns 0, a null master pointer, or a block
+// that straddles a bank boundary -- it returns without setting bumpPtr, so
+// mallocInitOnce falls back to the link-time [__heap_start,__heap_end)
+// window.  A tight-memory machine is therefore never worse off than before.
+extern void *NewHandle(unsigned long size, unsigned short userID,
+                       unsigned short attr, void *loc);
+extern void  DisposeHandle(void *h);
+void __heapInitMM(unsigned short userID) {
+    if (bumpPtr) {
+        return;                             // already initialised
+    }
+    // Heap size: keep the link-time window when it is in a sane range,
+    // else a 32 KB default.  The window is bank-0-bounded, so it never
+    // spans more than a single bank.
+    unsigned long want = (unsigned long)(void *)__heap_end
+                       - (unsigned long)(void *)__heap_start;
+    if (want < 0x2000UL || want > 0xC000UL) {
+        want = 0x8000UL;                    // 32 KB
+    }
+    // attr 0x8014 = attrLocked | attrNoCross | attrPage.  Every bit here is
+    // set in the proven-good desktop.c DP-block value 0xC015, minus
+    // attrFixed and attrBank -- so the MM is free to place the block in any
+    // bank and then pin it.  attrLocked keeps the master pointer stable,
+    // which malloc relies on (it hands out raw pointers into the block).
+    void *h = NewHandle(want, userID, (unsigned short)0x8014, (void *)0);
+    if (!h) {
+        return;                             // fall back to link-time window
+    }
+    char *base = *(char **)h;
+    if (!base) {
+        DisposeHandle(h);
+        return;
+    }
+    // The allocator does flat pointer arithmetic and assumes a single bank;
+    // reject (rather than corrupt on) a straddling block.  This also makes
+    // correctness independent of the attrNoCross bit guess above.
+    unsigned long lo = (unsigned long)(void *)base;
+    unsigned long hi = lo + want - 1UL;
+    if ((lo & 0xFF0000UL) != (hi & 0xFF0000UL)) {
+        DisposeHandle(h);
+        return;
+    }
+    bumpPtr  = base;
+    heapEnd  = base + want;
+    freeList = (FreeBlk *)0;
+}
+
 void *malloc(size_t n0) {
     mallocInitOnce();
     // Heap ceiling is ~32KB so anything > 0x7FF0 is unsatisfiable.
