@@ -115,10 +115,10 @@ $LUA_CHECKS
 end)
 EOF
 
-OUT=$(timeout 30 mame apple2gs \
+OUT=$(SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 30 mame apple2gs \
     -rompath "$PROJECT_ROOT/tools/mame/roms" \
     -plugins -autoboot_script "$LUA_PATH" \
-    -window -sound none -nothrottle -seconds_to_run "$SECS" 2>&1 | grep "^MAME-")
+    -video none -sound none -nothrottle -seconds_to_run "$SECS" 2>&1 | grep "^MAME-")
 
 echo "$OUT"
 mapfile -t GOT_LIST < <(printf '%s\n' "$OUT" | grep -oE 'val=0x[0-9a-f]+' | sed 's/val=0x//')

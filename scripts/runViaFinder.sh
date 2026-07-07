@@ -158,8 +158,8 @@ emu.register_frame_done(function()
 end)
 LUA
 
-OUT=$(timeout 150 mame apple2gs -rompath "$PROJECT_ROOT/tools/mame/roms" \
-    -window -nothrottle -sound none \
+OUT=$(SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 150 mame apple2gs -rompath "$PROJECT_ROOT/tools/mame/roms" \
+    -video none -nothrottle -sound none \
     -seconds_to_run 130 -flop3 "$WORK/disk.po" -flop4 "$WORK/data.po" \
     -autoboot_script "$WORK/finder.lua" </dev/null 2>&1)
 

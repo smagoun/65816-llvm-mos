@@ -111,11 +111,11 @@ RAMSIZE_ARG=()
 if [ -n "${MAME_RAMSIZE:-}" ]; then
     RAMSIZE_ARG=(-ramsize "$MAME_RAMSIZE")
 fi
-OUT=$(timeout "${MAME_TIMEOUT:-30}" mame apple2gs \
+OUT=$(SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout "${MAME_TIMEOUT:-30}" mame apple2gs \
     "${RAMSIZE_ARG[@]}" \
     -rompath "$PROJECT_ROOT/tools/mame/roms" \
     -plugins -autoboot_script "$LUA_PATH" \
-    -window -sound none -nothrottle -seconds_to_run "$SECS" 2>&1 | /usr/bin/grep -E "^(MAME-|SEG-)")
+    -video none -sound none -nothrottle -seconds_to_run "$SECS" 2>&1 | /usr/bin/grep -E "^(MAME-|SEG-)")
 
 echo "$OUT"
 mapfile -t GOT_LIST < <(printf '%s\n' "$OUT" | /usr/bin/grep -oE 'val=0x[0-9a-f]+' | sed 's/val=0x//')

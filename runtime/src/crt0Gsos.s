@@ -90,7 +90,8 @@ __start:
 	; Loader already did it.
 	; See feedback_gsos_fopen_partial_diagnosis (root-caused this session).
 .Lbss_done:
-	rep #0x20                ; restore M=16
+	; (M is already 16-bit; the heap-init block below re-asserts rep #0x30
+	; before it needs a 16-bit index, so no width fixup is needed here.)
 
 	; Back the C malloc heap with a locked Memory-Manager handle so the
 	; heap span is MM-owned -- otherwise a later NewHandle (ours or the
@@ -133,12 +134,14 @@ __start:
 	bra .Linit_loop
 .Linit_done:
 
-	; NOTE: do NOT add TLStartUp/MMStartUp here.  The GS/OS Loader has
-	; already initialised the Tool Locator before transferring control to
-	; __start (helloBeep proves this — it does a SysBeep JSL $E10000 with
-	; zero init code).  Per-process tool init (MM/QD/EM/WM) is the
-	; program's responsibility; the desktop demos use startdesk(640)
-	; from runtime/include/iigs/desktop.h.
+	; NOTE: do NOT add per-process TOOL startup here (TLStartUp, or a full
+	; MM/QD/EM/WM StartUp chain).  The GS/OS Loader has already initialised
+	; the Tool Locator before transferring control to __start (helloBeep
+	; proves this — it does a SysBeep JSL $E10000 with zero init code), and
+	; per-process tool init is the program's responsibility (the desktop
+	; demos use startdesk(640) from runtime/include/iigs/desktop.h).  The
+	; bare MMStartUp above is NOT that: it only fetches our existing MM user
+	; ID for __heapInitMM and starts no tool set.
 
 	; Seed rand() from the IIgs RTC via ReadTimeHex ($0D03).  Without
 	; this, srand defaults to seed=1 and every run produces an identical

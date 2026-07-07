@@ -2148,7 +2148,9 @@ struct Linker {
         if (mfPath.empty()) return;
         std::ofstream mf(mfPath);
         if (!mf) die("cannot open '" + mfPath + "' for writing");
-        char buf[512];
+        // Sized for the per-segment block below plus a long image path; the
+        // block's fixed text is ~250 bytes, leaving generous path headroom.
+        char buf[1024];
         std::snprintf(buf, sizeof(buf),
             "{\n"
             "  \"version\": 1,\n"
@@ -2188,6 +2190,19 @@ struct Linker {
             // zeroed under GS/OS (crt0Gsos relies on the Loader LCONST-fill).
             uint32_t segBssStart = (k == 0) ? lastLayout.bssBase : 0u;
             uint32_t segBssSize  = (k == 0) ? lastLayout.bssSize : 0u;
+            // omfEmit embeds this segment's BSS as trailing LCONST zeros, so
+            // BSS must live in THIS segment's bank.  Multi-bank BSS
+            // (--bss-base in a higher bank) cannot be embedded here, and
+            // crt0Gsos relies on the Loader's LCONST fill (it runs no
+            // bank-by-bank STZ clear like the bare-metal/GNO path), so the
+            // out-of-bank BSS would be neither reserved nor zeroed.  Reject
+            // the combination loudly rather than emit a broken file.
+            if (segBssSize > 0u &&
+                (segBssStart & 0xFF0000u) != (seg.base & 0xFF0000u)) {
+                die("multi-segment ExpressLoad build has BSS outside the "
+                    "text segment's bank; multi-bank BSS + --manifest is not "
+                    "supported (BSS cannot be embedded or zeroed for GS/OS)");
+            }
             std::snprintf(buf, sizeof(buf),
                 "    {\n"
                 "      \"num\": %u,\n"

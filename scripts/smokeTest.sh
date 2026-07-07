@@ -5622,8 +5622,11 @@ EOF
 __attribute__((section(".text.seg2"), noinline))
 int pinnedFn(int x) { return x * 7 + 3; }
 volatile int gIn = 11;
+static volatile int gBss[16];  // zero-init -> .bss; exercises Stage A embed
 int main(void) {
-    *(volatile unsigned short *)0x025000 = (unsigned short)pinnedFn(gIn);
+    gBss[gIn & 15] = 0;  // touch BSS so it is retained (stays 0)
+    *(volatile unsigned short *)0x025000 =
+        (unsigned short)(pinnedFn(gIn) + gBss[0]);
     while (1) {}
 }
 EOF
@@ -5635,20 +5638,33 @@ EOF
             --output "$omfPhC" >/dev/null 2>&1
         # Verify exactly 3 segments and correct KINDs.
         nPhCSeg=$(python3 -c "
-import struct
+import struct, re
 data = open('$omfPhC','rb').read()
-pos = 0; ok_kinds = []
+mf   = open('$mfPhC').read()
+# Stage A must now wire a non-zero bss_size for the text segment into the
+# manifest, and omfEmit must embed it so the root user seg's OMF LENGTH
+# covers the BSS span.
+bssVals = [int(x) for x in re.findall(r'\"bss_size\"\s*:\s*(\d+)', mf)]
+bss = max(bssVals) if bssVals else 0
+pos = 0; ok_kinds = []; rootLen = None
 while pos < len(data):
     bytecnt = struct.unpack_from('<I', data, pos)[0]
+    length  = struct.unpack_from('<I', data, pos+8)[0]
     kind    = struct.unpack_from('<H', data, pos+20)[0]
     ok_kinds.append(kind)
+    if kind == 0x1100:
+        rootLen = length
     pos += bytecnt
 # Root user seg (seg 2 of the OMF) carries the DYNAMIC bit (0x1100 =
 # CODE|PRIV|DYNAMIC); non-root user segs stay 0x1000.  Real GS/OS
 # rejects a multi-seg file whose root lacks DYNAMIC (see omfEmit
 # segKind logic) -- an earlier stale expectation here was [.,0x1000,.].
+# Stage A: bss_size wired in (bss>0) AND embedded zeros reach the OMF
+# (root seg LENGTH covers the BSS span).
 expected = [0x8001, 0x1100, 0x1000]
-print('OK' if ok_kinds == expected else 'BAD ' + str(ok_kinds))
+ok = ((ok_kinds == expected) and (bss > 0) and
+      (rootLen is not None and rootLen >= bss))
+print('OK' if ok else 'BAD kinds=%s bss=%s rootLen=%s' % (ok_kinds, bss, rootLen))
 ")
         if [ "$nPhCSeg" != "OK" ]; then
             die "Phase C.1: ExpressLoad-multi-seg KIND sequence wrong (got $nPhCSeg)"

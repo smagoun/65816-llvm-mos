@@ -530,11 +530,23 @@ typedef struct FreeBlk {
 static FreeBlk      *freeList = (FreeBlk *)0;
 static char         *bumpPtr  = (char *)0;
 static char         *heapEnd  = (char *)0;
+
+
+// Point the allocator at a fresh [start, end) window: bump pointer at the
+// bottom, ceiling at the top, empty free list.  Shared by mallocInitOnce
+// (the link-time window) and __heapInitMM (the Memory-Manager-backed
+// window) so the three heap-state fields are only ever set in one place.
+static void heapSetWindow(char *start, char *end) {
+    bumpPtr  = start;
+    heapEnd  = end;
+    freeList = (FreeBlk *)0;
+}
+
+
 static void mallocInitOnce(void) {
     if (bumpPtr) return;
-    bumpPtr = __heap_start ? __heap_start : HEAP_DEFAULT_START;
-    heapEnd = __heap_end   ? __heap_end   : HEAP_DEFAULT_END;
-    freeList = (FreeBlk *)0;
+    heapSetWindow(__heap_start ? __heap_start : HEAP_DEFAULT_START,
+                  __heap_end   ? __heap_end   : HEAP_DEFAULT_END);
 }
 
 // GS/OS: back the malloc heap with a locked Memory-Manager handle so the
@@ -546,16 +558,24 @@ static void mallocInitOnce(void) {
 // no-op __heapInitMM in libgcc.s resolves crt0Gsos's `jsl` for GS/OS
 // programs that don't link libc.o.
 //
-// On any failure -- NewHandle returns 0, a null master pointer, or a block
-// that straddles a bank boundary -- it returns without setting bumpPtr, so
+// This reservation is deliberately eager (done once at startup, before any
+// malloc) so the Memory Manager cannot hand the heap span to another
+// allocation first; it therefore costs the locked window's worth of RAM for
+// the whole process lifetime even if the program never mallocs.  On any
+// failure -- NewHandle returns 0, a null master pointer, or a block that
+// straddles a bank boundary -- it returns without setting bumpPtr, so
 // mallocInitOnce falls back to the link-time [__heap_start,__heap_end)
-// window.  A tight-memory machine is therefore never worse off than before.
-extern void *NewHandle(unsigned long size, unsigned short userID,
-                       unsigned short attr, void *loc);
+// window; on that fallback path a tight-memory machine is no worse off than
+// before.
+extern void *NewHandle(unsigned long size, unsigned short userID, unsigned short attr, void *loc);
 extern void  DisposeHandle(void *h);
 void __heapInitMM(unsigned short userID) {
+    // Idempotency guard: keep the first window that was installed.  The sole
+    // caller (crt0Gsos) invokes this once before any malloc, but this keeps
+    // a second call -- or a future reorder -- from stomping a heap that is
+    // already serving allocations.
     if (bumpPtr) {
-        return;                             // already initialised
+        return;
     }
     // Heap size: keep the link-time window when it is in a sane range,
     // else a 32 KB default.  The window is bank-0-bounded, so it never
@@ -579,18 +599,26 @@ void __heapInitMM(unsigned short userID) {
         DisposeHandle(h);
         return;
     }
-    // The allocator does flat pointer arithmetic and assumes a single bank;
-    // reject (rather than corrupt on) a straddling block.  This also makes
-    // correctness independent of the attrNoCross bit guess above.
+    // The allocator does flat, intra-bank (16-bit) pointer arithmetic and
+    // assumes a single bank; reject (rather than corrupt on) a straddling
+    // block.  This also makes correctness independent of the attrNoCross
+    // bit guess above.
     unsigned long lo = (unsigned long)(void *)base;
     unsigned long hi = lo + want - 1UL;
     if ((lo & 0xFF0000UL) != (hi & 0xFF0000UL)) {
         DisposeHandle(h);
         return;
     }
-    bumpPtr  = base;
-    heapEnd  = base + want;
-    freeList = (FreeBlk *)0;
+    // heapEnd is one-PAST-end.  A block flush against the bank top (last
+    // byte 0xXXFFFF) passes the straddle check above (its last byte is
+    // in-bank), but base+want is then 0xXX0000 of the NEXT bank -- and since
+    // pointer arithmetic does not carry into the bank byte, heapEnd would
+    // wrap to the bank base, below bumpPtr, wedging every malloc.  Give up
+    // the top byte so the exclusive end stays inside base's bank.
+    if (((lo + want) & 0xFFFFUL) == 0UL) {
+        want -= 1UL;
+    }
+    heapSetWindow(base, base + want);
 }
 
 void *malloc(size_t n0) {
@@ -636,13 +664,18 @@ void *malloc(size_t n0) {
     // straight from the GS/OS Memory Manager, not malloc.  (There is no
     // "halBigAlloc" routing -- an older comment here described one that was
     // never implemented; oversized requests simply hit the 0x7FF0 cap and
-    // return NULL.)  The `p + HDR_SZ + n > heapEnd` compare is correct and
-    // is covered by smoke check #176.  The historical "over-heap" failures
-    // were the W65816BranchExpand/SepRepCleanup live-in bug (since fixed),
-    // not an i32 miscompile; `heapEnd - p` is equally correct now, MAME-
-    // verified -- the addition form is kept only because it is the tested one.
+    // return NULL.)
+    //
+    // Ceiling test compares bytes-needed against bytes-remaining rather than
+    // the obvious `p + HDR_SZ + n > heapEnd`: that sum can wrap past a bank
+    // boundary under the target's intra-bank (16-bit) pointer arithmetic
+    // when the heap sits high in a bank (an MM-backed heap can land at
+    // $xx8000..$xxFFFF), spuriously passing the test and running off the
+    // heap.  heapEnd - p stays in-bank -- __heapInitMM guarantees heapEnd
+    // and every p share a bank and heapEnd >= p -- so it is a small
+    // non-negative remaining-byte count.  Covered by smoke check #176.
     char *p = bumpPtr;
-    if (p + HDR_SZ + n > heapEnd) return (void *)0;
+    if ((size_t)(HDR_SZ + n) > (size_t)(heapEnd - p)) return (void *)0;
     *(u16 *)p = (u16)n;
     bumpPtr = p + HDR_SZ + n;
     return p + HDR_SZ;

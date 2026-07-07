@@ -646,13 +646,13 @@ static std::vector<uint8_t> emitOmfExpressLoad(
     // N = total segments in the file (including ExpressLoad).  For a
     // 1-user-seg layout count=0 (N=2) or count=1 (N=3 with DP/Stack);
     // for K user segs count = K - 1 (+ 1 if DP/Stack).
-    // NOTE 2026-06-26: tried count=nSegs and count=0 -- neither makes a
-    // multi-seg ExpressLoad OMF load under real GS/OS (the Loader rejects
-    // the whole file regardless of count). The real blocker is upstream:
-    // the multi-seg segments carry NO cRELOC/cINTERSEG records and NO
-    // embedded BSS (the --manifest path never wires link816's reloc/inter
-    // sites or bssSize into the UserSegs), unlike the single-seg --relocs
-    // path. Completing that pipeline is the open multi-seg work.
+    // History: multi-seg ExpressLoad OMFs once would not load under real
+    // GS/OS because the --manifest path emitted UserSegs with no
+    // cRELOC/cINTERSEG records and no embedded BSS.  That pipeline is now
+    // complete -- parseManifest wires per-seg reloc/inter sites (the
+    // .segN.reloc read) and bss_start/bss_size (embedded as LCONST zeros via
+    // computeBssGap) -- and such OMFs load under GS/OS 6.0.4.  (count below
+    // is unrelated: it is the segment total, tuned empirically.)
     put32(elData, 0);                              // reserved
     put16(elData, (uint16_t)(nSegs - 1));           // count = N-2 = nSegs-1
 
@@ -860,6 +860,24 @@ static uint32_t extractNumberField(const std::string &block,
                                              nullptr, 0));
 }
 
+// Bytes of zero padding to insert between a segment's image and its embedded
+// BSS-as-zeros so the BSS lands at its link-layout address.  Zero when BSS
+// abuts or overlaps the image end, or when bssStart precedes base (a
+// malformed layout -- callers guard the multi-bank case upstream).  Shared
+// by the single-seg and multi-seg emit paths so the boundary rule lives in
+// one place.
+static uint32_t computeBssGap(uint32_t bssStart, uint32_t base, size_t imageSize) {
+    if (bssStart < base) {
+        return 0;
+    }
+    uint32_t bssOff = bssStart - base;
+    if (bssOff > (uint32_t)imageSize) {
+        return bssOff - (uint32_t)imageSize;
+    }
+    return 0;
+}
+
+
 static std::vector<ManifestSeg> parseManifest(const std::string &path) {
     std::ifstream f(path);
     if (!f) die("cannot open '" + path + "' for reading");
@@ -1061,11 +1079,7 @@ int main(int argc, char **argv) {
                 // from image-end up to the link-layout BSS address.
                 if (s.bssSize > 0) {
                     u.bssSize = s.bssSize;
-                    if (s.bssStart >= s.base) {
-                        uint32_t bssOff = s.bssStart - s.base;
-                        if (bssOff > u.image.size())
-                            u.bssGap = bssOff - (uint32_t)u.image.size();
-                    }
+                    u.bssGap  = computeBssGap(s.bssStart, s.base, u.image.size());
                 }
                 if (!relocFile.empty()) {
                     char perSegPath[512];
@@ -1159,6 +1173,11 @@ int main(int argc, char **argv) {
             // to a specific bank.  CODE is the default (type 0).
             const uint16_t kind = OMF_KIND_CODE_STATIC_ABSBANK;
             uint32_t entryOff = (k == 0) ? s.entryOff : 0;
+            // BSS is intentionally NOT embedded on this STATIC|ABSBANK
+            // multi-seg path: real GS/OS rejects a multi-seg file whose root
+            // lacks the DYNAMIC bit, so this format is a debug/inspection
+            // artifact that is never loaded.  The ExpressLoad path is the one
+            // that embeds BSS (via s.bssSize / computeBssGap).
             auto seg = emitOneSeg(img, entryOff, s.base,
                                    static_cast<uint16_t>(s.num),
                                    kind, s.name);
@@ -1208,11 +1227,7 @@ int main(int argc, char **argv) {
     auto bssStartIt = syms.find("__bss_start");
     if (bssSizeIt != syms.end())  bssSize  = bssSizeIt->second;
     if (bssStartIt != syms.end()) bssStart = bssStartIt->second;
-    if (bssStart >= base) {
-        uint32_t bssOffInImage = bssStart - base;
-        if (bssOffInImage > image.size())
-            bssGap = bssOffInImage - (uint32_t)image.size();
-    }
+    bssGap = computeBssGap(bssStart, base, image.size());
 
     auto blob = expressload
         ? emitOmfExpressLoad(image, entryOff, name, stackSize, bssSize, bssGap)

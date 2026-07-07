@@ -156,7 +156,14 @@ void enddesk(unsigned short userId) {
     EMShutDown();
     QDShutDown();
     DisposeHandle(gDpHandle);
-    MMShutDown(userId);
+    // Do NOT call MMShutDown(userId) here.  MMShutDown disposes EVERY handle
+    // owned by the app's user ID -- including the locked handle that backs
+    // the C malloc heap (crt0Gsos/__heapInitMM allocate it under this same
+    // ID).  Tearing that down while the program keeps running, or holds
+    // malloc'd data past enddesk(), dangles every malloc pointer.  An app
+    // need not call MMShutDown at all: GS/OS disposes all of the app's
+    // memory when it QUITs.
+    (void)userId;
 }
 
 
