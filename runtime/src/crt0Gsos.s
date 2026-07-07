@@ -98,9 +98,11 @@ __start:
 	; system's) can place a block on top of live malloc data (JoeyLib
 	; item 5, heap channel).  MMStartUp ($0202) returns our Memory-Manager
 	; user ID in A; pass it as arg0 to __heapInitMM (strong impl in libc.o;
-	; weak no-op in libgcc.s for programs that don't link libc).  crt0.s /
-	; crt0Gno.s do NOT do this -- bare-metal has no Memory Manager and GNO
-	; manages its own heap; both keep malloc's link-time window.
+	; weak no-op in libgcc.s for programs that don't link libc).  crt0Gno.s
+	; does the SAME (it reuses the MM user ID GNO hands it in A -- stashed at
+	; DP $B6 -- instead of calling MMStartUp, since GNO already started the
+	; Memory Manager).  Only crt0.s (bare-metal, no Memory Manager) skips this
+	; and keeps malloc's link-time window.
 	rep #0x30
 	pha                      ; MMStartUp result space (word)
 	ldx #0x0202              ; MMStartUp call number

@@ -3,12 +3,17 @@
 ; Use this INSTEAD OF crt0.s / crt0Gsos.s when building an OMF intended
 ; to run as a GNO shell command (filetype $B5 EXE, aux 0).
 ;
-; GNO/ME entry contract for a shell command (per ORCA's ~GNO_COMMAND):
+; GNO/ME entry contract for a shell command (per ORCA's ~GNO_COMMAND,
+; verified against tools/gno/src-repo/lib/libc/gno/gnocmd.asm: it does
+; `sta ~USER_ID` / `sty ~COMMANDLINE` / `stx ~COMMANDLINE+2`):
 ;   E=0 (native), M=0 (16-bit accumulator), X=0 (16-bit index)
-;   A:X  = command line pointer (32-bit; A=low word, X=high word)
-;   Y    = user ID (currently unused by us)
+;   A    = user ID
+;   Y:X  = command line pointer (32-bit; Y=low word, X=high word)
 ;   DBR  = bank of our entry segment (set by GS/OS Loader)
-;   DP   = pointer to a Memory-Manager-allocated DP page
+;   DP   = a Memory-Manager-allocated, PER-PROCESS direct page.  We HONOR
+;          it (do NOT force DP=0) so codegen's DP slots are process-private
+;          under GNO's preemptive multitasking — see the __start body.
+;          (~GNO_COMMAND itself keeps this DP and stores argv/argc in it.)
 ;   The GS/OS Loader's launch frame on the stack is discarded by Quit.
 ;
 ; Differences from crt0Gsos.s:
@@ -23,42 +28,51 @@
 
 	.globl __start
 __start:
-	; GNO entry contract (from kern ~GNO_COMMAND, lib/libc/gno/gnocmd.asm):
-	;   A   = user ID
-	;   Y:X = command-line pointer (Y = low word, X = high word) — a
-	;         NUL-terminated C string of the invocation command line.
-	; Stash the cmdline pointer (Y:X) to bank-0 scratch $00:00B0..B3
-	; and the user ID (A) to $00:00B6, BEFORE we switch to DP=0.
-	; Bank-explicit `sta long` (force-long `>` prefix) so we don't depend
-	; on DP/DBR here.
+	; MULTITASKING: HONOR GNO's per-process direct page -- do NOT force
+	; DP=0.  GNO is preemptive.  Every codegen DP slot (the __jsl_indir
+	; vector at $B8, the PBR stash at $BE, the libcall scratch at
+	; $E0..$FF) and our own cmdline/user-ID stash at $B0..$B7 below are
+	; DP-relative, so keeping DP at GNO's per-process page makes them all
+	; PROCESS-PRIVATE.  Forcing DP=0 (as this crt used to) put every one
+	; of them on the shared bank-0 zero page -- so two of our binaries run
+	; concurrently (e.g. a `a | b` pipeline that gsh forks) aliased each
+	; other's saved DP / pointer bank / scratch -> silent cross-process
+	; corruption.  This mirrors crt0Gsos.s honoring the Loader DP; the
+	; backend has no DP=0 requirement (it addresses every scratch slot
+	; DP-relative).  (GNO's GS/OS interceptor identifies the caller by
+	; curProcInd -- scheduler state, not DP -- and StackGSOS saves/restores
+	; the caller's DP itself, so honoring GNO's DP is purely about keeping our
+	; own scratch process-private, not about being identified -- see
+	; gnoGsos.s.)
+	;
+	; Stash cmdline (Y:X) at DP $B0..$B3 and user ID (A) at $B6, DP-form so
+	; they land in our private page.  DP addressing uses D (valid on entry)
+	; and ignores DBR, so this is safe before the phk/plb below.
 	rep #0x30
-	sta >$0000B6                    ; sta long $00:00B6 (user ID)
+	sta 0xb6                       ; DP $B6 = user ID (per-process)
 	tya
-	sta >$0000B0                    ; sta long $00:00B0 (cmdline low word = Y)
+	sta 0xb0                       ; DP $B0 = cmdline low word (= Y)
 	txa
-	sta >$0000B2                    ; sta long $00:00B2 (cmdline high word = X)
+	sta 0xb2                       ; DP $B2 = cmdline high word (= X)
 
 	; Set DBR := PBR (our entry-segment bank) — same Loader-contract
 	; mitigation as crt0Gsos.s.
 	phk
 	plb
 
-	; Save GNO's per-process direct page BEFORE zeroing it.  GNO's
-	; GS/OS-call interceptor uses the caller's DP to identify the
-	; calling process (and find its fd table).  Our codegen needs
-	; DP=0, so we stash GNO's DP at $00:00B4 and restore it around
-	; GS/OS calls (see __gnoSaveDP / gsosWrite-under-GNO path).
+	; Point the libgcc __jsl_indir trampoline's JMP-(abs) operand at
+	; (DP + $B8) so indirect dispatch reads its target from our private DP
+	; page instead of bank-0 $00B8.  Identical to crt0Gsos.s and REQUIRED
+	; now that DP is non-zero (the trampoline operand defaults to $00B8).
 	rep #0x30
-	tdc                            ; A = current (GNO) DP
-	sta >$0000B4                   ; sta long $00:00B4 (stash GNO DP word)
-
-	; Set DP=0 — backend assumes DP=0 for `sta dp` / `[dp],y` etc.
-	lda #0
-	tcd
+	tdc
+	clc
+	adc #0xb8
+	sta __jsl_indir_op
 
 	; Persistent "current data bank" byte at DP $BE = PBR (our bank).
-	; See crt0.s comment for rationale (codegen reads this for the
-	; bank half of `&symbol` 32-bit pointers).
+	; See crt0.s comment (codegen reads DP $BE for the bank half of
+	; `&symbol` 32-bit pointers).  DP-form -> per-process.
 	sep #0x20
 	phk
 	pla
@@ -66,20 +80,42 @@ __start:
 	stz 0xbf      ; pad so `lda 0xbe` in 16-bit M reads $00PBR
 	rep #0x20
 
-	; BSS zero-init (DBR-relative byte stores).  M is held at 8 across
-	; the whole loop while X stays 16-bit, so we don't flip SEP/REP per
-	; byte (llvm-mc still encodes cpx/ldx as 16-bit X-immediates in M=8).
-	rep #0x30                ; M=16, X=16
-	sep #0x20                ; M=8 for the byte stores; X remains 16-bit
-	ldx #__bss_start
-.Lbss_loop:
-	cpx #__bss_end
-	bcs .Lbss_done
-	stz 0x0000, x            ; 1-byte store (M=8)
-	inx
-	bra .Lbss_loop
-.Lbss_done:
-	rep #0x20                ; restore M=16
+	; BSS zero-init: NOT NEEDED under GNO -- and actively harmful.  omfEmit
+	; embeds the BSS region as LCONST zeros inside the code segment (seg1
+	; LENGTH covers [text .. __bss_end], RESSPC=0), so the GS/OS InitialLoad
+	; that GNO's exec uses fills BSS with zeros at load time -- BSS is
+	; already zero when __start runs (verified: cxxChronoProbe's zero-init
+	; clock statics read correctly with this loop gone).
+	;
+	; The old DBR-relative `stz $0000,X` loop over [__bss_start, __bss_end]
+	; was redundant AND corrupted GNO's heartbeat task queue: once BSS grew
+	; large (cxxChronoProbe, ~6 KB BSS, __bss_end ~0xB74C) the clear reached
+	; the kernel's bank-0 heartbeat block (alarmHB), and the next VBL tick
+	; hit SysFailMgr $0308 "Damaged heartbeat queue" -> system halt BEFORE
+	; main.  A non-chrono probe with an equally large BSS reproduced it, so
+	; it is a pure BSS-ceiling collision, not a chrono bug.  Small programs
+	; (BSS below ~0xB100) escaped, which is why it went unnoticed.  This is
+	; the same fix crt0Gsos.s already applied for the analogous GS/OS
+	; Memory-Manager corruption -- see feedback_gsos_fopen_partial_diagnosis.
+
+	; Back the C malloc heap with an MM-owned handle -- the SAME fix
+	; crt0Gsos.s applies.  crt0Gno historically kept malloc on link816's
+	; fixed link-time window [__bss_end, 0xBF00) in BANK 0, but that span is
+	; PHANTOM memory the Memory Manager never reserved for us: it runs
+	; straight through GNO's high-bank-0 kernel region (the heartbeat block
+	; alarmHB ~0xB7xx), so any GNO program that mallocs a few KB reproduces
+	; the same SysFailMgr $0308 halt the BSS clear did.  __heapInitMM
+	; NewHandles a locked block in MM-owned (safe-bank) memory and repoints
+	; malloc at it.  Our GNO process MM user ID was handed to __start in A and
+	; stashed at $00:00B6; GNO already started the Memory Manager (see NOTE
+	; below), so -- unlike crt0Gsos -- we must NOT call MMStartUp, we reuse
+	; the handed-in ID (read DP-relative from our private page).  NewHandle
+	; keys ownership off the userID PARAMETER, not DP.  On NewHandle failure
+	; __heapInitMM leaves malloc on the link-time window (no worse than
+	; before).  crt0.s (bare-metal, no MM) still does not do this.
+	rep #0x30
+	lda 0xb6                 ; DP $B6 = our GNO process MM user ID (per-process)
+	jsl __heapInitMM         ; __heapInitMM(userID); arg0 in A
 
 	; Walk .init_array (C++ ctors).  Inlined from crt0Gsos.s.  The
 	; `jsl __jsl_indir` and `jsl main` operands are relocated by the
@@ -119,12 +155,12 @@ __start:
 	rep #0x30
 	jsl __srandInitFromTime
 
-	; Reload cmdline ptr from $00:00B0..$00:00B3 into A:X.
-	; Use bank-explicit `lda long` so we don't depend on DBR.
+	; Reload cmdline ptr from our private DP page ($B0..$B3) into A:X.
+	; DP-form (not `lda long`) so we read the per-process copy.
 	rep #0x30
-	.byte 0xaf, 0xb0, 0x00, 0x00   ; lda long $00:00B0 -> A (cmdline lo word)
+	lda 0xb0                       ; DP $B0 -> A (cmdline lo word)
 	pha                            ; stash A on stack briefly
-	.byte 0xaf, 0xb2, 0x00, 0x00   ; lda long $00:00B2 -> A (cmdline hi word)
+	lda 0xb2                       ; DP $B2 -> A (cmdline hi word)
 	tax                            ; X = cmdline hi
 	pla                            ; A = cmdline lo
 

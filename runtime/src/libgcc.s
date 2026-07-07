@@ -43,17 +43,19 @@
 ; C ABI) survive the indirection unmodified.
 ;
 ; Why the SMC dispatch instead of a fixed `jmp ($00B8)`:
-;   Under bare-metal (crt0.s) and GNO/ME (crt0Gno.s) the runtime sets
-;   DP=0, so the patched operand stays $00B8 and the dispatch is byte-
-;   identical to the legacy fixed form.  Under the GS/OS Loader
-;   (crt0Gsos.s) we now keep DP at the Loader-allocated value rather
-;   than forcing DP=0 — that keeps every codegen scratch slot (the
+;   Under bare-metal (crt0.s) the runtime leaves DP=0, so the patched
+;   operand stays $00B8 and the dispatch is byte-identical to the legacy
+;   fixed form.  Under the GS/OS Loader (crt0Gsos.s) AND GNO/ME
+;   (crt0Gno.s) we keep DP at a non-zero value -- the Loader-allocated
+;   page under GS/OS, GNO's per-process page under GNO -- and patch the
+;   operand to (DP + $B8).  That keeps every codegen scratch slot (the
 ;   indirect-call anchor at $B8, the PBR stash at $BE, the libcall
-;   scratch at $E0..$FF) in Loader-reserved bank-0 memory instead of
-;   on top of system zero page that ROM IRQ handlers and GS/OS
-;   dispatcher state freely scribble.  Forcing DP=0 was making clang-
-;   built S16 apps with C++ ctors crash during the init_array
-;   indirect-dispatch loop for exactly that reason.
+;   scratch at $E0..$FF) in reserved / process-private bank-0 memory
+;   instead of on top of system zero page that ROM IRQ handlers and
+;   GS/OS dispatcher state freely scribble (and, under GNO's preemptive
+;   multitasking, that a concurrent second copy of ours would alias).
+;   Forcing DP=0 was making clang-built S16 apps with C++ ctors crash
+;   during the init_array indirect-dispatch loop for exactly that reason.
 ;
 ; Constraint preserved: the long-indirect anchor must be in bank 0 (the
 ; 65816 JML [abs] opcode 0xDC reads its 24-bit PC vector from bank-0
@@ -87,8 +89,9 @@ __jsl_indir:
 	.globl __jsl_indir_op
 __jsl_indir_op:
 	.byte 0xb8, 0x00   ; operand: bank-0 address of the target slot.
-	                   ; Patched at startup by crt0 to (DP + $B8); default
-	                   ; $00B8 is correct when DP=0 (bare-metal, GNO).
+	                   ; Patched at startup by crt0 to (DP + $B8).  The
+	                   ; default $00B8 is correct only under bare-metal
+	                   ; DP=0; GS/OS and GNO patch it to their non-zero DP.
 
 ; --------------------------------------------------------------------
 ; __run_cxa_atexit — weak no-op fallback.

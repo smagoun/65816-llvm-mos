@@ -549,14 +549,16 @@ static void mallocInitOnce(void) {
                   __heap_end   ? __heap_end   : HEAP_DEFAULT_END);
 }
 
-// GS/OS: back the malloc heap with a locked Memory-Manager handle so the
-// heap span is owned by the MM and no later NewHandle (ours or the
-// system's) can land on top of live malloc data.  crt0Gsos calls this with
-// our MM user ID in A, before .init_array.  crt0.s (bare-metal, no Memory
-// Manager) and crt0Gno.s do NOT call it, so -ffunction-sections GC drops
-// this function -- and its NewHandle reference -- from those links.  A weak
-// no-op __heapInitMM in libgcc.s resolves crt0Gsos's `jsl` for GS/OS
-// programs that don't link libc.o.
+// GS/OS and GNO: back the malloc heap with a locked Memory-Manager handle
+// so the heap span is owned by the MM and no later NewHandle (ours or the
+// system's) can land on top of live malloc data.  crt0Gsos and crt0Gno both
+// call this with our MM user ID in A, before .init_array -- crt0Gsos runs
+// MMStartUp first to fetch the ID; crt0Gno reuses the ID GNO hands __start
+// (GNO already started the Memory Manager).  Only crt0.s (bare-metal, no
+// Memory Manager) does NOT call it, so -ffunction-sections GC drops this
+// function -- and its NewHandle reference -- from bare-metal links alone.  A
+// weak no-op __heapInitMM in libgcc.s resolves the `jsl` for GS/OS programs
+// that don't link libc.o.
 //
 // This reservation is deliberately eager (done once at startup, before any
 // malloc) so the Memory Manager cannot hand the heap span to another
@@ -570,10 +572,10 @@ static void mallocInitOnce(void) {
 extern void *NewHandle(unsigned long size, unsigned short userID, unsigned short attr, void *loc);
 extern void  DisposeHandle(void *h);
 void __heapInitMM(unsigned short userID) {
-    // Idempotency guard: keep the first window that was installed.  The sole
-    // caller (crt0Gsos) invokes this once before any malloc, but this keeps
-    // a second call -- or a future reorder -- from stomping a heap that is
-    // already serving allocations.
+    // Idempotency guard: keep the first window that was installed.  Each
+    // entry crt (crt0Gsos for GS/OS, crt0Gno for GNO) invokes this once
+    // before any malloc, but this keeps a second call -- or a future reorder
+    // -- from stomping a heap that is already serving allocations.
     if (bumpPtr) {
         return;
     }
@@ -1367,6 +1369,8 @@ void __assert_fail(const char *expr, const char *file, unsigned int line,
 }
 
 // ---- abort ----
+// Weak: a GNO link (libcGno.o) overrides with a raise(SIGABRT)-based abort.
+__attribute__((weak))
 void abort(void) {
     exit(127);
 }
@@ -1410,9 +1414,11 @@ int at_quick_exit(AtexitFn fn) {
 
 // ---- getenv / system ----
 //
-// GS/OS has no environment.  getenv always returns NULL.  system
-// always returns 0 (no command shell available).  These exist to
-// keep portable code compiling.
+// Bare GS/OS has no environment.  This WEAK getenv returns NULL; a GNO link
+// (libcGno.o) overrides it with a shell-variable-table-backed getenv.  system
+// always returns 0 (no command shell available).  These keep portable code
+// compiling.
+char *getenv(const char *name) __attribute__((weak));
 char *getenv(const char *name) { (void)name; return (char *)0; }
 int   system(const char *cmd)  { (void)cmd;  return 0;          }
 
@@ -2223,6 +2229,9 @@ typedef void (*__sighandler_t)(int);
 #define _NSIG 16
 static __sighandler_t __sigHandlers[_NSIG];
 
+// Weak: a GNO link (libcGno.o) overrides with a kernel-backed signal() that
+// routes real handlers through __sigTrampoline.
+__attribute__((weak))
 __sighandler_t signal(int sig, __sighandler_t handler) {
     if (sig < 0 || sig >= _NSIG) return _SIG_ERR;
     __sighandler_t prev = __sigHandlers[sig];
@@ -2231,6 +2240,7 @@ __sighandler_t signal(int sig, __sighandler_t handler) {
     return prev;
 }
 
+__attribute__((weak))
 int raise(int sig) {
     if (sig < 0 || sig >= _NSIG) return -1;
     __sighandler_t h = __sigHandlers[sig];

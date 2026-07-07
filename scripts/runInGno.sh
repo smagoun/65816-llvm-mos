@@ -72,6 +72,13 @@ cp "$PROG" "$WORK/${NAME}#B50100"
 cp "$PROG" "$WORK/HELLO#B50100"
 "$CADIUS" ADDFILE "$DATA" /GNO.BOOT/bin "$WORK/${NAME}#B50100" >/dev/null
 "$CADIUS" ADDFILE "$DATA" /GNO.BOOT     "$WORK/HELLO#B50100"   >/dev/null
+# Optional second executable for concurrency tests: added to /bin so gsh
+# can run e.g. GNO_RUNCMD="proga & progb".  Backward-compatible (unset -> no-op).
+if [ -n "${GNO_PROG2:-}" ] && [ -f "${GNO_PROG2}" ]; then
+    NAME2=$(basename "$GNO_PROG2" | sed 's/\.[^.]*$//' | tr '[:upper:]' '[:lower:]' | cut -c1-15)
+    cp "$GNO_PROG2" "$WORK/${NAME2}#B50100"
+    "$CADIUS" ADDFILE "$DATA" /GNO.BOOT/bin "$WORK/${NAME2}#B50100" >/dev/null
+fi
 # Optional: drop an extra TXT file in /home/root (the login cwd) for
 # stdin-redirect tests.  Reference it relatively or as /home/root/<name>.
 if [ -n "${GNO_ADDFILE:-}" ] && [ -f "${GNO_ADDFILE}" ]; then

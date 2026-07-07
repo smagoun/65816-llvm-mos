@@ -103,7 +103,7 @@ fi
     "$RT/libcxxabi.o" "$RT/libcxxabiSjlj.o" "$RT/libunwindStub.o"
 
 echo "OMF: -> $OUTBASE.omf"
-# Declare a dedicated DP/Stack (OMF KIND=0x1012) segment.  Without it GNO
+# Declare a dedicated DP/Stack (OMF KIND=0x4012) segment.  Without it GNO
 # falls back to a 4 KB default stack shared with DP and placed low in bank 0,
 # which is too small / mis-placed for GS/OS file I/O: GNO's GS/OS interceptor
 # (StackGSOS) carves its direct-page work area off the caller's S and the FST
@@ -111,10 +111,20 @@ echo "OMF: -> $OUTBASE.omf"
 # A sized $12 segment makes the Loader allocate a larger bank-0 block (S set
 # high in it), giving headroom and moving stack buffers off the collision.
 # This is the idiomatic ORCA/GNO mechanism (== #pragma stacksize).
+#
+# Size ceiling for exec-into: KERNexecve loads the NEW program via GS/OS
+# InitialLoad2 BEFORE freeing the outgoing image (kern/gno/sys.c:762 vs 912),
+# so during an execve() BOTH the caller's and the callee's DP/Stack segments
+# occupy bank 0 at once.  Bank 0 has ~48 KB usable for stacks, so a 16 KB
+# default (== 32 KB transient across an exec) overflows and InitialLoad2 fails
+# with a Memory Manager error that GNO maps to errno EIO -- exec-into never
+# transfers control.  8 KB (16 KB transient) fits with margin and still gives
+# ample GS/OS file-I/O headroom.  Verified: 8 KB and 4 KB exec cleanly, 16 KB
+# does not (demos/gnoExecProbe -> gnoExeced under real GNO/MAME).
 "$OMF" --input "$BIN" --map "$MAP" \
     --base 0x1000 --entry __start --output "$OUT" \
     --name "$(echo "$OUTBASE" | tr '[:lower:]' '[:upper:]' | cut -c1-8)" \
-    --expressload --relocs "$RELOC" --stack-size "${GNO_STACK_SIZE:-0x4000}"
+    --expressload --relocs "$RELOC" --stack-size "${GNO_STACK_SIZE:-0x2000}"
 
 ls -la "$OUT"
 if [ "$DEBUG" = 1 ]; then

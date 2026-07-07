@@ -369,7 +369,7 @@ static std::vector<uint8_t> emitDpStackSeg(uint32_t length, uint16_t segNum) {
     // bss-as-zeros approach used for the user CODE seg — the Loader's
     // ExpressLoad fast path can't be trusted to honor RESSPC).
     const uint32_t RESSPC   = 0;
-    const uint32_t BANKSIZE = 0;                    // DP/Stack lives in bank 0
+    const uint32_t BANKSIZE = 0x10000;              // must fit within one bank (bank 0).  BANKSIZE=0 means "may cross banks", which the GS/OS Loader's InitialLoad2 path (used by GNO execve) rejects for a DP/Stack seg; a real GNO ~_STACK uses 0x10000.
     const uint32_t ALIGN    = 0x100;                // page-aligned per spec
     const uint16_t KIND     = OMF_KIND_DPSTACK;     // DP/Stack | RELOAD
 

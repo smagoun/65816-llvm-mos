@@ -45,6 +45,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
@@ -72,6 +73,7 @@ public:
 
   void getAnalysisUsage(AnalysisUsage &AU) const override {
     AU.addRequired<LoopInfoWrapperPass>();
+    AU.addRequired<DominatorTreeWrapperPass>();
     AU.setPreservesCFG();
   }
 
@@ -79,7 +81,7 @@ public:
 
 private:
   bool processLoop(Loop *L);
-  bool processCounterToPtrPHIs(Loop *L);
+  bool processCounterToPtrPHIs(Loop *L, DominatorTree &DT);
 };
 
 } // namespace
@@ -89,6 +91,7 @@ char W65816UnLSR::ID = 0;
 INITIALIZE_PASS_BEGIN(W65816UnLSR, DEBUG_TYPE,
                       "W65816 undo LSR for global-array", false, false)
 INITIALIZE_PASS_DEPENDENCY(LoopInfoWrapperPass)
+INITIALIZE_PASS_DEPENDENCY(DominatorTreeWrapperPass)
 INITIALIZE_PASS_END(W65816UnLSR, DEBUG_TYPE,
                     "W65816 undo LSR for global-array", false, false)
 
@@ -98,15 +101,16 @@ bool W65816UnLSR::runOnFunction(Function &F) {
   if (F.hasOptNone())
     return false;
   LoopInfo &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
+  DominatorTree &DT = getAnalysis<DominatorTreeWrapperPass>().getDomTree();
   bool Changed = false;
   for (Loop *L : LI) {
     Changed |= processLoop(L);
-    Changed |= processCounterToPtrPHIs(L);
+    Changed |= processCounterToPtrPHIs(L, DT);
     SmallVector<Loop *, 4> Worklist(L->begin(), L->end());
     while (!Worklist.empty()) {
       Loop *Sub = Worklist.pop_back_val();
       Changed |= processLoop(Sub);
-      Changed |= processCounterToPtrPHIs(Sub);
+      Changed |= processCounterToPtrPHIs(Sub, DT);
       Worklist.append(Sub->begin(), Sub->end());
     }
   }
@@ -131,7 +135,7 @@ bool W65816UnLSR::runOnFunction(Function &F) {
 // Rewrite: for each base_i, introduce a pointer PHI that strides by 1
 // per iter.  Replace %scevgep_i with the new pointer PHI.  If counter
 // has no other uses, eliminate it.
-bool W65816UnLSR::processCounterToPtrPHIs(Loop *L) {
+bool W65816UnLSR::processCounterToPtrPHIs(Loop *L, DominatorTree &DT) {
   BasicBlock *Header = L->getHeader();
   BasicBlock *Latch = L->getLoopLatch();
   BasicBlock *Preheader = L->getLoopPreheader();
@@ -179,8 +183,17 @@ bool W65816UnLSR::processCounterToPtrPHIs(Loop *L) {
     Value *Base = GEP->getPointerOperand();
     // base must be loop-invariant.  Instructions inside the loop fail;
     // arguments and globals are always invariant.
-    if (auto *BaseI = dyn_cast<Instruction>(Base))
+    if (auto *BaseI = dyn_cast<Instruction>(Base)) {
       if (L->contains(BaseI)) return false;
+      // Base becomes the pointer-PHI's preheader incoming value, so it must
+      // dominate the preheader's terminator (the edge into the header).  A
+      // value merely OUTSIDE the loop is not guaranteed to: a compound loop
+      // guard (a && b) can define an invariant GEP on a sibling path that
+      // reaches the preheader without dominating it.  Emitting a PHI with a
+      // non-dominating incoming there fails the verifier ("Instruction does
+      // not dominate all uses"), so skip the transform for this loop instead.
+      if (!DT.dominates(BaseI, Preheader->getTerminator())) return false;
+    }
     if (!Base->getType()->isPointerTy()) return false;
     // Only handle the i8 element type (byte stride).  Other strides
     // would need different ptr-PHI step values.

@@ -61,10 +61,15 @@ typedef void (*__atexit_fn)(void);
 int    atexit(__atexit_fn fn);
 int    at_quick_exit(__atexit_fn fn);
 
-// No environment under GS/OS — `getenv` always returns NULL,
-// `system` always returns 0 (no shell to invoke).  These exist for
-// portable-code compile compatibility.
+// Environment: bare GS/OS has none, so libc.c's weak `getenv` returns NULL and
+// `system` returns 0.  Under GNO (libcGno.o linked) getenv/setenv/putenv/
+// unsetenv are backed by the kernel shell-variable table.  `environ` stays NULL
+// in that thin port -- use the accessors, not environ[] directly.
 char  *getenv(const char *name);
+int    setenv(const char *name, const char *value, int overwrite);
+int    unsetenv(const char *name);
+int    putenv(const char *str);
+extern char **environ;
 int    system(const char *cmd);
 
 #define EXIT_SUCCESS 0

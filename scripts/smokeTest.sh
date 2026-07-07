@@ -6977,6 +6977,177 @@ else
     }
     log "OK: cxxChronoProbe steady_clock monotonic + i32 rep verified under GNO"
 
+    # Phase 5.3b heap: gnoHeapProbe -- regression for the bank-0 malloc-heap
+    # collision.  crt0Gno now backs malloc with an MM-owned handle
+    # (__heapInitMM); before that, malloc bumped the fixed bank-0 link-time
+    # window [__bss_end,0xBF00) into GNO's kernel heartbeat block -> SysFailMgr
+    # $0308.  This mallocs 8 KB (past the old collision point) and verifies
+    # every block survives intact.
+    log "check: gnoHeapProbe (MM-backed malloc heap, 8 KB) runs under GNO"
+    bash "$PROJECT_ROOT/demos/buildGno.sh" gnoHeapProbe >/tmp/gnoHeapBuildOut 2>&1 || {
+        cat /tmp/gnoHeapBuildOut >&2
+        die "buildGno.sh gnoHeapProbe failed"
+    }
+    bash "$PROJECT_ROOT/scripts/runInGno.sh" "$PROJECT_ROOT/demos/gnoHeapProbe.omf" \
+        --check 0x025010=BEEF --check 0x025012=0001 --check 0x025000=C0DE \
+        >/tmp/gnoHeapRunOut 2>&1 || {
+        cat /tmp/gnoHeapRunOut >&2
+        die "gnoHeapProbe failed: malloc-heap bank-0/heartbeat collision or marker 0xC0DE not reached"
+    }
+    log "OK: gnoHeapProbe MM-backed heap survived 8 KB of allocations under GNO"
+
+    # Phase 5.3c large-BSS: gnoBigBssProbe -- regression for the crt0Gno
+    # BSS-clear heartbeat clobber.  A ~6 KB zero-init BSS array pushes
+    # __bss_end past the old ~0xB100 corruption threshold; crt0Gno no longer
+    # clears BSS (the loader fills the embedded zeros), so the program must
+    # run AND read the array back as all-zero.
+    log "check: gnoBigBssProbe (large zero-init BSS) runs under GNO"
+    bash "$PROJECT_ROOT/demos/buildGno.sh" gnoBigBssProbe >/tmp/gnoBigBssBuildOut 2>&1 || {
+        cat /tmp/gnoBigBssBuildOut >&2
+        die "buildGno.sh gnoBigBssProbe failed"
+    }
+    bash "$PROJECT_ROOT/scripts/runInGno.sh" "$PROJECT_ROOT/demos/gnoBigBssProbe.omf" \
+        --check 0x025010=BEEF --check 0x025012=0001 --check 0x025000=C0DE \
+        >/tmp/gnoBigBssRunOut 2>&1 || {
+        cat /tmp/gnoBigBssRunOut >&2
+        die "gnoBigBssProbe failed: large-BSS heartbeat clobber regressed or BSS not zero-filled"
+    }
+    log "OK: gnoBigBssProbe large BSS zero-filled + no heartbeat clobber under GNO"
+
+    # Phase 5.3d process lifecycle: gnoForkWaitProbe -- the FIRST exercise of the
+    # GNO kernel syscall surface (K* toolset $03).  Regression for two fixed bugs:
+    # (1) gnoKernel.s dispatched every K* call via $E10000 (the GS/OS Tool Locator,
+    # where toolset $03 is Misc Tools) instead of GNO's udispatch vector $E10008,
+    # so any kernel call hung -- latent because nothing exercised a K* primitive
+    # until now.  (2) _exit recorded 0x2029 as the exit code (__gnoGsosCall left
+    # A = the QUIT callNum at the trap, which StackGSOS stashes as exitCode), so
+    # wait() decoded WEXITSTATUS = 41; __gnoQuit now leaves A = status.  This
+    # fork()s a leaf child that _exit(42)s and asserts the parent's wait() reaps
+    # the same pid with WEXITSTATUS == 42 (0x2A), guarding the old 41 (0x29).
+    log "check: gnoForkWaitProbe (fork thread-spawn + wait + _exit status) under GNO"
+    bash "$PROJECT_ROOT/demos/buildGno.sh" gnoForkWaitProbe >/tmp/gnoForkWaitBuildOut 2>&1 || {
+        cat /tmp/gnoForkWaitBuildOut >&2
+        die "buildGno.sh gnoForkWaitProbe failed"
+    }
+    bash "$PROJECT_ROOT/scripts/runInGno.sh" "$PROJECT_ROOT/demos/gnoForkWaitProbe.omf" \
+        --check 0x025000=C0DE --check 0x025010=C41D --check 0x025014=002A \
+        --check 0x025016=0001 --check 0x025018=600D \
+        >/tmp/gnoForkWaitRunOut 2>&1 || {
+        cat /tmp/gnoForkWaitRunOut >&2
+        die "gnoForkWaitProbe failed: K* dispatch vector, fork thread-spawn, or _exit status regressed"
+    }
+    log "OK: gnoForkWaitProbe fork/wait + _exit status (WEXITSTATUS=42) green under GNO"
+
+    # Phase 5.3e..5.3k POSIX syscall surface (punch-list items 4-12): the GNO
+    # kernel toolset-$03 wrappers (waitpid/stat/isatty/uid/gid/job-control/env/
+    # fd layer/exec/signals) now wired into libc via libcGno.c.  Each probe
+    # exercises one subsystem end-to-end under real GNO/MAME.  (These all depend
+    # on the $E10008 kernel-dispatch fix -- see Phase 5.3d.)
+    for gnoProbeSpec in \
+        "gnoWaitpidTimesProbe|waitpid + times|0x025000=C0DE 0x025010=C41D 0x025014=0025 0x025016=0001 0x025018=0001" \
+        "gnoStatProbe|stat/fstat/isatty|0x025000=C0DE 0x025010=0001 0x025012=0001 0x025014=0001 0x025016=0001 0x025018=0001" \
+        "gnoIdProbe|uid/gid + job control|0x025000=C0DE 0x025010=0001 0x025012=0001 0x025014=0001 0x025016=0001" \
+        "gnoEnvProbe|environment setenv/getenv|0x025000=C0DE 0x025012=0001 0x025002=0001" \
+        "gnoFdProbe|POSIX fd layer|0x025000=C0DE 0x025002=0001 0x025004=0001 0x025006=0001 0x025008=0001 0x02500A=0001 0x02500C=0001 0x02500E=0001" \
+        "gnoSignalProbe|signal + __sigTrampoline SIGALRM|0x025000=C0DE 0x025010=C41D 0x025012=0001" \
+    ; do
+        gnoProbe="${gnoProbeSpec%%|*}"
+        gnoRest="${gnoProbeSpec#*|}"
+        gnoDesc="${gnoRest%%|*}"
+        gnoChecks="${gnoRest##*|}"
+        gnoCheckArgs=""
+        for gnoChk in $gnoChecks; do
+            gnoCheckArgs="$gnoCheckArgs --check $gnoChk"
+        done
+        log "check: $gnoProbe ($gnoDesc) under GNO"
+        bash "$PROJECT_ROOT/demos/buildGno.sh" "$gnoProbe" >/tmp/gnoSyscallBuildOut 2>&1 || {
+            cat /tmp/gnoSyscallBuildOut >&2
+            die "buildGno.sh $gnoProbe failed"
+        }
+        bash "$PROJECT_ROOT/scripts/runInGno.sh" "$PROJECT_ROOT/demos/$gnoProbe.omf" $gnoCheckArgs \
+            >/tmp/gnoSyscallRunOut 2>&1 || {
+            cat /tmp/gnoSyscallRunOut >&2
+            die "$gnoProbe failed: GNO POSIX syscall wrapper regression ($gnoDesc)"
+        }
+        log "OK: $gnoProbe ($gnoDesc) green under GNO"
+    done
+
+    # Phase 5.3l exec-INTO: gnoExecProbe run WITH a second program deployed on
+    # /bin (GNO_PROG2), so its final execvp("gnoexeced") actually replaces the
+    # process image via GS/OS InitialLoad2.  This is the exec keystone the
+    # generic loop above cannot cover (it needs a companion binary on the disk).
+    #
+    # Half-1 markers (02/04/08/0A) come from prog1: access() over Kstat + a
+    # failed $PATH-resolved execvp.  The exec-INTO markers are the payoff:
+    #   0x025010 = E0EC  gnoExeced ran (K_execve transferred control)
+    #   0x025000 = C0DE  reached end, set BY the exec'd 2nd program
+    # Regression guard for the DP/Stack size ceiling: a program's ~Direct $12
+    # segment must be small enough that the caller's AND callee's copies fit in
+    # bank 0 at once during InitialLoad2 (see demos/buildGno.sh --stack-size
+    # note).  A 16 KB stack regresses this to EIO / no transfer.
+    log "check: gnoExecProbe exec-INTO (execvp replaces image with gnoExeced) under GNO"
+    bash "$PROJECT_ROOT/demos/buildGno.sh" gnoExeced >/tmp/gnoExecedBuildOut 2>&1 || {
+        cat /tmp/gnoExecedBuildOut >&2
+        die "buildGno.sh gnoExeced failed"
+    }
+    bash "$PROJECT_ROOT/demos/buildGno.sh" gnoExecProbe >/tmp/gnoExecBuildOut 2>&1 || {
+        cat /tmp/gnoExecBuildOut >&2
+        die "buildGno.sh gnoExecProbe failed"
+    }
+    GNO_PROG2="$PROJECT_ROOT/demos/gnoExeced.omf" \
+    bash "$PROJECT_ROOT/scripts/runInGno.sh" "$PROJECT_ROOT/demos/gnoExecProbe.omf" \
+        --check 0x025000=C0DE --check 0x025002=0001 --check 0x025004=0001 \
+        --check 0x025008=0001 --check 0x02500A=0001 --check 0x025010=E0EC \
+        >/tmp/gnoExecRunOut 2>&1 || {
+        cat /tmp/gnoExecRunOut >&2
+        die "gnoExecProbe exec-into failed: K_execve did not transfer control (DP/Stack size ceiling? see buildGno.sh)"
+    }
+    log "OK: gnoExecProbe exec-INTO transferred control to gnoExeced under GNO"
+
+    # Phase 5.3m errno-space consistency: GNO numbers its kernel errno differently
+    # from our <errno.h> (GNO ENOENT=4 vs our 2).  The fd layer maps GS/OS errors
+    # via _mapErr; the stat/access/process wrappers translate the RAW kernel errno
+    # via gnoToPosixErrno (libcGno.c).  This probe triggers a missing-file error
+    # through open/stat/unlink/access and asserts all four report POSIX ENOENT
+    # (0x02503C=0001) -- guards against the raw GNO errno leaking back through.
+    log "check: gnoErrnoProbe (errno-space: stat/access map GNO errno -> POSIX) under GNO"
+    bash "$PROJECT_ROOT/demos/buildGno.sh" gnoErrnoProbe >/tmp/gnoErrnoBuildOut 2>&1 || {
+        cat /tmp/gnoErrnoBuildOut >&2
+        die "buildGno.sh gnoErrnoProbe failed"
+    }
+    bash "$PROJECT_ROOT/scripts/runInGno.sh" "$PROJECT_ROOT/demos/gnoErrnoProbe.omf" \
+        --check 0x025030=0002 --check 0x025032=0002 --check 0x025034=0002 \
+        --check 0x025036=0002 --check 0x025038=0002 --check 0x02503A=0001 \
+        --check 0x02503C=0001 --check 0x025000=C0DE \
+        >/tmp/gnoErrnoRunOut 2>&1 || {
+        cat /tmp/gnoErrnoRunOut >&2
+        die "gnoErrnoProbe failed: stat/access errno not mapped to POSIX ENOENT (gnoToPosixErrno regression)"
+    }
+    log "OK: gnoErrnoProbe (stat/access errno == POSIX ENOENT) under GNO"
+
+    # Phase 5.3n composite: ONE process that chains env + file I/O + stat + fork/
+    # waitpid + signals + times + exec-into, in an order that stresses the cross-
+    # subsystem interactions the isolated probes miss (fork AFTER file I/O, signals
+    # AFTER fork, exec AFTER all of it).  The end-to-end "real program" smoke: if a
+    # future change breaks an INTERACTION the per-subsystem probes still pass but
+    # this one catches it.  (gnoExeced.omf was built by the exec-INTO stage above.)
+    log "check: gnoComposite (env+file+stat+fork+signal+times+exec in one process) under GNO"
+    bash "$PROJECT_ROOT/demos/buildGno.sh" gnoComposite >/tmp/gnoCompositeBuildOut 2>&1 || {
+        cat /tmp/gnoCompositeBuildOut >&2
+        die "buildGno.sh gnoComposite failed"
+    }
+    GNO_PROG2="$PROJECT_ROOT/demos/gnoExeced.omf" \
+    bash "$PROJECT_ROOT/scripts/runInGno.sh" "$PROJECT_ROOT/demos/gnoComposite.omf" \
+        --check 0x025002=0007 --check 0x025020=0001 --check 0x025022=0001 \
+        --check 0x025024=0001 --check 0x025026=0001 --check 0x025028=0001 \
+        --check 0x02502A=0001 --check 0x02502E=C41D --check 0x025010=E0EC \
+        --check 0x025000=C0DE \
+        >/tmp/gnoCompositeRunOut 2>&1 || {
+        cat /tmp/gnoCompositeRunOut >&2
+        die "gnoComposite failed: cross-subsystem composition regression under GNO"
+    }
+    log "OK: gnoComposite (7 subsystems composed in one process) green under GNO"
+
     # Phase 5.4 cxxstream+format+path: build cxxStreamProbe and run under
     # GNO/MAME.  Verifies:
     #   - etl::string_stream<<int produces the expected "x=42" — the
