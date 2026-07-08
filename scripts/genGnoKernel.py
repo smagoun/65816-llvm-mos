@@ -48,6 +48,11 @@ SYSCALLS = [
     (0x1B03, "Ksigsetmask",   4, [4, 4]),              # (mask, *errno) -> longword
     (0x1C03, "Ksigblock",     4, [4, 4]),              # (mask, *errno) -> longword
 
+    # ---- semaphores (binary-mutex + handshake for thread-safe malloc/fork) ----
+    (0x0F03, "Kscreate",      2, [2, 4]),              # (count, *errno) -> sem id
+    (0x0D03, "Kswait",        2, [2, 4]),              # (sem, *errno) -> int  (P / lock)
+    (0x0E03, "Kssignal",      2, [2, 4]),              # (sem, *errno) -> int  (V / unlock)
+
     # ---- File descriptors ----
     (0x2203, "Kdup",          2, [2, 4]),              # (oldfd, *errno) -> int
     (0x2303, "Kdup2",         2, [2, 2, 4]),           # (oldfd, newfd, *errno) -> int

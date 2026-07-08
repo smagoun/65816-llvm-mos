@@ -6765,15 +6765,16 @@ EOF
           "${binPhc2%.bin}".seg*.bin "${relPhc2}".seg*.reloc
 fi
 
-# crt0Gsos indirect-dispatch regression: ensure the __jsl_indir SMC patch
-# (`tdc; clc; adc #$B8; sta __jsl_indir_op` in crt0Gsos.s) lets a clang-
-# built S16 app survive an init_array-style indirect call under the
-# real GS/OS Loader.  Before the fix, crt0Gsos forced DP=0 and the
-# indirect dispatcher hard-coded $00B8 — but bank-0 zero page is
-# scribbled by ROM IRQ handlers + GS/OS dispatcher state, so the first
-# indirect call (C++ static ctor, etc.) raced and crashed.  The probe
-# below uses a function-pointer table to force the codegen indirect
-# path through __jsl_indir.  Marker $70 = 0x0B = twice(7) + neg(3).
+# crt0Gsos indirect-dispatch regression: ensure a clang-built S16 app
+# survives an init_array-style indirect call under the real GS/OS Loader.
+# crt0Gsos keeps DP at the Loader's non-zero page and __jsl_indir reads
+# its 24-bit target DP-RELATIVE ($B8/$BA), so the indirect anchor stays in
+# the Loader-reserved page.  An earlier form forced DP=0, putting the
+# anchor at $00B8 on bank-0 zero page -- scribbled by ROM IRQ handlers +
+# GS/OS dispatcher state -- so the first indirect call (C++ static ctor,
+# etc.) raced and crashed.  The probe below uses a function-pointer table
+# to force the codegen indirect path through __jsl_indir.  Marker
+# $70 = 0x0B = twice(7) + neg(3).
 if [ "${SMOKE_SKIP_GSOSINDIR:-0}" != "1" ] \
     && [ -x "$CLANG" ] && [ -x "$CADIUS" ] && [ -f "$SYSDISK" ] \
     && command -v mame >/dev/null 2>&1; then
@@ -7037,6 +7038,52 @@ else
         die "gnoForkWaitProbe failed: K* dispatch vector, fork thread-spawn, or _exit status regressed"
     }
     log "OK: gnoForkWaitProbe fork/wait + _exit status (WEXITSTATUS=42) green under GNO"
+
+    # Phase 5.3d.2 CONCURRENCY: a forked child is a full-capability concurrent
+    # thread, not a leaf.  Three guards:
+    #  - gnoConcurFork: parent+child ping-pong a shared turn word ROUNDS times
+    #    each (0x025050=0x14) -- only completes if GNO preemptively time-slices
+    #    them; sequential execution would deadlock.  Proves preemptive multitasking.
+    #  - gnoForkGlobal: a child dereferences a &global 32-bit pointer (reads
+    #    0x1234); needs __gnoForkThunk to seed the child's per-thread $BE bank
+    #    byte -- a fresh fork DP has garbage there.
+    #  - gnoConcurFnptr: parent AND child dispatch function pointers WHILE
+    #    interleaved (0x025072=5050 + 0x025074=CCCC).  Guards the reentrant
+    #    __jsl_indir: the old shared self-modified operand made a child's indirect
+    #    call wild-jump through the parent's direct page.
+    #  - gnoForkRace: parent forks FOUR distinct children back-to-back; each runs
+    #    its intended function only if the fork mutex + consumption handshake
+    #    close the __gnoPendingChildFn stash race.
+    #  - gnoHeapConcur: parent + child both hammer malloc/free on the shared heap
+    #    120x each with pattern checks -- passes only if __heapLock (GNO semaphore
+    #    mutex) serializes the free-list critical section.
+    for concSpec in \
+        "gnoConcurFork|preemptive ping-pong|0x025050=0014 0x025052=5050 0x025054=CCCC" \
+        "gnoForkGlobal|child &global via thunk \$BE|0x025062=1234 0x025064=E0DD 0x025066=5050" \
+        "gnoConcurFnptr|concurrent fnptr dispatch|0x025070=0014 0x025072=5050 0x025074=CCCC" \
+        "gnoForkRace|rapid multi-fork stash handoff|0x025090=AAAA 0x025092=BBBB 0x025094=CCCC 0x025096=DDDD 0x025098=E0DD" \
+        "gnoHeapConcur|concurrent malloc/free heap mutex|0x025082=AAAA 0x025084=CCCC 0x025086=E0DD" \
+    ; do
+        concProbe="${concSpec%%|*}"
+        concRest="${concSpec#*|}"
+        concDesc="${concRest%%|*}"
+        concChecks="${concRest##*|}"
+        concArgs=""
+        for concChk in $concChecks; do
+            concArgs="$concArgs --check $concChk"
+        done
+        log "check: $concProbe ($concDesc) under GNO"
+        bash "$PROJECT_ROOT/demos/buildGno.sh" "$concProbe" >/tmp/gnoConcBuildOut 2>&1 || {
+            cat /tmp/gnoConcBuildOut >&2
+            die "buildGno.sh $concProbe failed"
+        }
+        bash "$PROJECT_ROOT/scripts/runInGno.sh" "$PROJECT_ROOT/demos/$concProbe.omf" $concArgs \
+            >/tmp/gnoConcRunOut 2>&1 || {
+            cat /tmp/gnoConcRunOut >&2
+            die "$concProbe failed: GNO concurrency regression ($concDesc)"
+        }
+        log "OK: $concProbe ($concDesc) green under GNO"
+    done
 
     # Phase 5.3e..5.3k POSIX syscall surface (punch-list items 4-12): the GNO
     # kernel toolset-$03 wrappers (waitpid/stat/isatty/uid/gid/job-control/env/

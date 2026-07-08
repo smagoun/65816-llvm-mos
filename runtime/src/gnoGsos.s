@@ -154,6 +154,30 @@ __gnoCaptureDP:
 	rtl
 
 
+; __gnoForkThunk -- fork() child entry shim.  fork() passes THIS as the spawn
+; target, not the user's function directly.  GNO's createProc starts the child
+; here with DBR=PBR=program bank and a FRESH direct page whose scratch bytes are
+; uninitialized.  We seed the one per-thread scratch byte codegen depends on --
+; $BE, the bank half of &global 32-bit pointers (crt0 sets it for the main thread;
+; a fresh child page holds garbage) -- then hand off to __gnoChildStart (libcGno.c),
+; which reads the stashed child entry, signals the parent's fork() handshake, and
+; runs the child.  ($B8/$BA indirect target + $E0-$FF libcall scratch are written-
+; before-read per use, so a fresh page needs no init; the reentrant __jsl_indir
+; reads THIS child's own DP.)  __gnoChildStart _exit()s the child; the tail _exit
+; is belt-and-suspenders in case it ever returns.
+	.globl __gnoForkThunk
+__gnoForkThunk:
+	sep #0x20
+	phk
+	pla                        ; A = PBR (program bank)
+	sta 0xbe                   ; DP $BE = program bank (per-thread &global bank byte)
+	stz 0xbf                   ; pad so 16-bit `lda $BE` reads $00:PBR
+	rep #0x30
+	jsl __gnoChildStart        ; C: read stash, signal parent handshake, run child
+	lda #0
+	jsl _exit
+
+
 	.data
 	.globl __gnoProcDP
 __gnoProcDP:

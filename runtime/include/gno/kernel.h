@@ -22,6 +22,9 @@ extern unsigned long Kalarm10(void * a0, void * a1);  // 0x4203
 extern int Ksigpause(void * a0, void * a1);  // 0x2103
 extern unsigned long Ksigsetmask(void * a0, void * a1);  // 0x1B03
 extern unsigned long Ksigblock(void * a0, void * a1);  // 0x1C03
+extern int Kscreate(int a0, void * a1);  // 0x0F03
+extern int Kswait(int a0, void * a1);  // 0x0D03
+extern int Kssignal(int a0, void * a1);  // 0x0E03
 extern int Kdup(int a0, void * a1);  // 0x2203
 extern int Kdup2(int a0, int a1, void * a2);  // 0x2303
 extern int Kpipe(void * a0, void * a1);  // 0x2403

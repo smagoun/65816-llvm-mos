@@ -321,6 +321,72 @@ Ksigblock:
 	plx              ; result hi -> X
 	rtl
 
+; Kscreate(i16, i32) -> i16
+; toolset 3, func 0x0F03
+	.section .text.Kscreate,"ax"
+	.globl Kscreate
+Kscreate:
+	; --- stash arg0 (in A) ---
+	sta 0xE0
+	; --- result space (2 bytes) ---
+	pea 0
+	; --- arg0 ---
+	lda 0xE0
+	pha
+	; --- arg1 (4B) ---
+	lda 10, s
+	pha
+	lda 10, s
+	pha
+	ldx #0x0F03
+	jsl 0xe10008
+	pla              ; result lo -> A
+	rtl
+
+; Kswait(i16, i32) -> i16
+; toolset 3, func 0x0D03
+	.section .text.Kswait,"ax"
+	.globl Kswait
+Kswait:
+	; --- stash arg0 (in A) ---
+	sta 0xE0
+	; --- result space (2 bytes) ---
+	pea 0
+	; --- arg0 ---
+	lda 0xE0
+	pha
+	; --- arg1 (4B) ---
+	lda 10, s
+	pha
+	lda 10, s
+	pha
+	ldx #0x0D03
+	jsl 0xe10008
+	pla              ; result lo -> A
+	rtl
+
+; Kssignal(i16, i32) -> i16
+; toolset 3, func 0x0E03
+	.section .text.Kssignal,"ax"
+	.globl Kssignal
+Kssignal:
+	; --- stash arg0 (in A) ---
+	sta 0xE0
+	; --- result space (2 bytes) ---
+	pea 0
+	; --- arg0 ---
+	lda 0xE0
+	pha
+	; --- arg1 (4B) ---
+	lda 10, s
+	pha
+	lda 10, s
+	pha
+	ldx #0x0E03
+	jsl 0xe10008
+	pla              ; result lo -> A
+	rtl
+
 ; Kdup(i16, i32) -> i16
 ; toolset 3, func 0x2203
 	.section .text.Kdup,"ax"

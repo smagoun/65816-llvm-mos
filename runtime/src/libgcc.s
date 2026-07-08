@@ -22,56 +22,44 @@
 	.text
 
 ; --------------------------------------------------------------------
-; Indirect-call trampoline.  An indirect call (function pointer) stores
-; the target's 16-bit address to __indirTarget before JSL'ing here.
-; This routine does a JMP indirect through that variable: control
-; transfers to the target with the original caller's JSL frame still
-; on the stack, so target's RTL returns to the original caller (one
-; frame, no double-RTL).
+; Indirect-call trampoline (REENTRANT).  An indirect call (function
+; pointer) stores its 24-bit target -- 16-bit offset to __indirTarget
+; ($B8/$B9) and bank byte to $BA -- then JSLs here.  __jsl_indir reads
+; that target DP-RELATIVE and RTL-jumps to it with the original caller's
+; JSL frame still on the stack, so the target's own RTL returns straight
+; back to the caller (one frame, no double-RTL).  The instruction-level
+; idiom is documented at the __jsl_indir label below.
 ;
 ; Caller emit sequence in W65816ISelLowering::LowerCall:
-;   sta __indirTarget    ; store ptr (must precede any A clobber for args)
-;   ... arg pushes ...
+;   sta __indirTarget    ; store ptr offset (must precede any A clobber for args)
+;   ...store target bank to $BA, arg pushes...
 ;   jsl __jsl_indir
 ;
-; __indirTarget is a DP-relative slot at offset $B8.  Callers store the
-; target's 16-bit address with `sta $B8` (DP-form, writes to (DP+$B8)
-; in bank 0).  The trampoline below is a JMP (abs) whose operand has
-; been patched by the crt0 variant at startup to point at the runtime
-; DP+$B8 anchor; the JSL → JMP → target flow then takes a single CPU
-; instruction past the JSL, so A and X (which hold arg0 for the 65816
-; C ABI) survive the indirection unmodified.
+; No self-modified operand:  the target is read from the caller's OWN
+; direct page ($B8/$B9 offset + $BA bank), and DP is per-thread -- GNO
+; context-switches it every task swap, and both the GS/OS Loader and GNO
+; keep DP at a non-zero, process-private page (never bank-0 zero page).
+; So each thread dispatches through ITS OWN target, and a fork()ed child's
+; function pointer no longer wild-jumps through the parent thread's page.
+; (An earlier form JMP'd through a single global operand that crt0 self-
+; modified to the main thread's DP+$B8; it aliased under preemptive multi-
+; tasking and is gone -- there is no __jsl_indir_op now, and the crt0
+; variants no longer patch anything.)
 ;
-; Why the SMC dispatch instead of a fixed `jmp ($00B8)`:
-;   Under bare-metal (crt0.s) the runtime leaves DP=0, so the patched
-;   operand stays $00B8 and the dispatch is byte-identical to the legacy
-;   fixed form.  Under the GS/OS Loader (crt0Gsos.s) AND GNO/ME
-;   (crt0Gno.s) we keep DP at a non-zero value -- the Loader-allocated
-;   page under GS/OS, GNO's per-process page under GNO -- and patch the
-;   operand to (DP + $B8).  That keeps every codegen scratch slot (the
-;   indirect-call anchor at $B8, the PBR stash at $BE, the libcall
-;   scratch at $E0..$FF) in reserved / process-private bank-0 memory
-;   instead of on top of system zero page that ROM IRQ handlers and
-;   GS/OS dispatcher state freely scribble (and, under GNO's preemptive
-;   multitasking, that a concurrent second copy of ours would alias).
-;   Forcing DP=0 was making clang-built S16 apps with C++ ctors crash
-;   during the init_array indirect-dispatch loop for exactly that reason.
+; Keeping DP non-zero also parks every codegen scratch slot (indirect-call
+; anchor $B8, PBR stash $BE, libcall scratch $E0..$FF) in reserved /
+; process-private bank-0 memory instead of on system zero page that ROM
+; IRQ handlers and GS/OS dispatcher state freely scribble.  Forcing DP=0
+; used to crash clang-built S16 apps with C++ ctors in the init_array
+; indirect-dispatch loop for exactly that reason.  DP is always in bank 0
+; on the 65816, so the $B8/$BA reads resolve to bank 0 regardless of DP --
+; bare-metal (crt0.s) keeps DP=0 and the same reads land at $00B8/$00BA,
+; needing no patch.
 ;
-; Constraint preserved: the long-indirect anchor must be in bank 0 (the
-; 65816 JML [abs] opcode 0xDC reads its 24-bit PC vector from bank-0
-; unconditionally).  DP is always in bank 0 on the 65816, so
-; (DP+$B8) is automatically a bank-0 address.  The fetched 24-bit
-; pointer (offset $B8-$B9 + bank $BA, both stored by clang at the call
-; site) is honored BANK-EXPLICIT, so a cross-bank function pointer --
-; e.g. &func of a function the linker placed in a different segment/
-; bank, redirected through a seg1 JML trampoline -- lands in the
-; correct bank.  When bank==PBR (single-segment) this is byte-for-byte
-; equivalent to the old 0x6C/16-bit dispatch.
-;
-; SMC patch site: crt0 variants compute (DP + $B8) at startup with
-;   tdc ; clc ; adc #0xb8 ; sta __jsl_indir_op
-; The default operand below is $00B8 so a program that links without
-; patching (e.g. an asm-only test) still works under DP=0.
+; The fetched pointer is honored BANK-EXPLICIT via the $BA bank byte, so a
+; cross-bank function pointer -- e.g. &func the linker placed in a
+; different segment/bank and redirected through a seg1 JML trampoline --
+; lands in the correct bank.
 ; --------------------------------------------------------------------
 	.globl __indirTarget
 __indirTarget = 0xb8
@@ -79,19 +67,26 @@ __indirTarget = 0xb8
 	.text
 	.globl __jsl_indir
 __jsl_indir:
-	.byte 0xdc         ; JML [abs] opcode -- 24-bit LONG indirect. Reads a
-	                   ; 24-bit pointer (offset $B8-$B9 + bank $BA) from
-	                   ; bank-0:operand and jumps BANK-EXPLICIT, so a
-	                   ; cross-bank function pointer lands in the right bank.
-	                   ; (Was 0x6C JMP(abs), 16-bit/PBR-local; clang already
-	                   ; stores the pointer's bank byte to $BA, so this just
-	                   ; honors it. Identical to the old form when bank==PBR.)
-	.globl __jsl_indir_op
-__jsl_indir_op:
-	.byte 0xb8, 0x00   ; operand: bank-0 address of the target slot.
-	                   ; Patched at startup by crt0 to (DP + $B8).  The
-	                   ; default $00B8 is correct only under bare-metal
-	                   ; DP=0; GS/OS and GNO patch it to their non-zero DP.
+	; REENTRANT dispatch: read the 24-bit target DP-RELATIVE (offset $B8-$B9,
+	; bank $BA -- both stored by clang at the call site) and RTL to it, with NO
+	; self-modified global operand.  DP is per-thread (context-switched by GNO
+	; every task swap; process-private under GS/OS), so each caller reads ITS
+	; OWN target -- a fork()ed child dispatching a function pointer no longer
+	; wild-jumps through the parent thread's page.  Preserves A/X/Y (C-ABI arg
+	; regs) and the caller's JSL frame (the target's RTL returns to the JSL
+	; site).  $BC is a per-thread DP temp to free A; assumes the 16-bit native
+	; call state (M=0/X=0) every clang indirect call + the ctor loop use.  RTL
+	; adds 1 to the pulled 16-bit PC, hence offset-1.
+	sta 0xbc           ; save arg0 (A) to a per-thread DP temp
+	sep #0x20          ; 8-bit A for the 1-byte bank push
+	lda 0xba           ; target bank
+	pha                ; push PBR
+	rep #0x20          ; back to 16-bit A
+	lda 0xb8           ; target offset (16-bit)
+	dec a              ; offset-1 (RTL adds 1 to the pulled PC)
+	pha                ; push PCH:PCL
+	lda 0xbc           ; restore arg0 (A)
+	rtl                ; -> bank:offset; caller's RTL frame remains below
 
 ; --------------------------------------------------------------------
 ; __run_cxa_atexit — weak no-op fallback.
@@ -103,6 +98,21 @@ __jsl_indir_op:
 ; --------------------------------------------------------------------
 	.weak __run_cxa_atexit
 __run_cxa_atexit:
+	rtl
+
+; --------------------------------------------------------------------
+; __heapLock / __heapUnlock -- weak no-op heap-serialization hooks.
+;
+; malloc()/free() (libc.c) bracket their free-list critical sections with these.
+; Single-threaded runtimes (bare-metal crt0.s, GS/OS crt0Gsos.s) keep the no-op:
+; there are no concurrent threads to serialize.  libcGno.c overrides both with a
+; GNO binary-semaphore mutex so malloc/free are safe across preemptive threads.
+; --------------------------------------------------------------------
+	.weak __heapLock
+__heapLock:
+	rtl
+	.weak __heapUnlock
+__heapUnlock:
 	rtl
 
 ; --------------------------------------------------------------------

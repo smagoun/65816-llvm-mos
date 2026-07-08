@@ -47,17 +47,11 @@ __start:
 	; with C++ ctors crashed in the init_array indirect-dispatch loop
 	; for exactly that reason.
 	;
-	; The fix: keep DP at the Loader's allocation (no `tcd #0` here),
-	; AND patch `__jsl_indir_op` (the operand of the JMP (abs) inside
-	; libgcc's __jsl_indir trampoline) to (DP + $B8) so the trampoline
-	; reads the indirect target from the right bank-0 slot.  See
-	; libgcc.s commentary on the SMC anchor.  Every codegen DP slot
-	; now lands in Loader-reserved memory that no system code touches.
-	rep #0x30
-	tdc
-	clc
-	adc #0xb8
-	sta __jsl_indir_op
+	; The fix: keep DP at the Loader's allocation (no `tcd #0` here).
+	; libgcc's __jsl_indir trampoline reads its indirect target DP-relative
+	; ($B8/$BA), so NO operand patch is needed (it used to self-modify a
+	; global operand to DP+$B8, which was not concurrency-safe).  Every
+	; codegen DP slot lands in Loader-reserved memory no system code touches.
 
 	; Persistent "current data bank" byte at DP $BE.  Set to PBR
 	; (= our load bank) so the LDAptr/STAptr/STBptr inserters'

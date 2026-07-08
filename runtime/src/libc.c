@@ -623,6 +623,12 @@ void __heapInitMM(unsigned short userID) {
     heapSetWindow(base, base + want);
 }
 
+// Heap serialization hooks -- weak no-ops (libgcc.s) for single-threaded
+// runtimes; libcGno.c overrides them with a GNO binary-semaphore mutex so
+// malloc/free are safe across preemptive threads.
+extern void __heapLock(void);
+extern void __heapUnlock(void);
+
 void *malloc(size_t n0) {
     mallocInitOnce();
     // Heap ceiling is ~32KB so anything > 0x7FF0 is unsatisfiable.
@@ -639,7 +645,10 @@ void *malloc(size_t n0) {
     n = (u16)((n + 1) & ~(u16)1);
     if (n < (u16)(FREE_NODE_SZ - HDR_SZ))
         n = (u16)(FREE_NODE_SZ - HDR_SZ);
-    // First-fit on free list.
+    // First-fit on free list.  __heapLock/__heapUnlock serialize this free-list
+    // critical section against concurrent threads (a GNO semaphore mutex under
+    // libcGno.c; a no-op single-threaded).
+    __heapLock();
     FreeBlk **link = &freeList;
     FreeBlk  *cur  = freeList;
     while (cur) {
@@ -655,6 +664,7 @@ void *malloc(size_t n0) {
             } else {
                 *link = cur->next;
             }
+            __heapUnlock();
             return (char *)cur + HDR_SZ;
         }
         link = &cur->next;
@@ -677,14 +687,19 @@ void *malloc(size_t n0) {
     // and every p share a bank and heapEnd >= p -- so it is a small
     // non-negative remaining-byte count.  Covered by smoke check #176.
     char *p = bumpPtr;
-    if ((size_t)(HDR_SZ + n) > (size_t)(heapEnd - p)) return (void *)0;
+    if ((size_t)(HDR_SZ + n) > (size_t)(heapEnd - p)) {
+        __heapUnlock();
+        return (void *)0;
+    }
     *(u16 *)p = (u16)n;
     bumpPtr = p + HDR_SZ + n;
+    __heapUnlock();
     return p + HDR_SZ;
 }
 
 void free(void *p) {
     if (!p) return;
+    __heapLock();
     FreeBlk *blk = (FreeBlk *)((char *)p - HDR_SZ);
     blk->next = freeList;
     freeList = blk;
@@ -731,6 +746,7 @@ void free(void *p) {
             a      = a->next;
         }
     }
+    __heapUnlock();
 }
 
 void *calloc(size_t nmemb, size_t size) {

@@ -306,27 +306,117 @@ static int gnoToPosixErrno(int e) {
 
 
 // fork: GNO thread-spawn -- NOT Unix copy-fork.  `subr` is the 24-bit address of
-// a function that runs in the CHILD on a fresh stack + direct page; the parent
-// gets the child pid, the child never returns to the call site.  GNO's createProc
-// (kern/gno/sys.c) starts the child at subr with DBR=PBR=subr's bank (= our
-// program bank, since &func is loader-relocated) but a FRESH direct page -- so the
-// crt0-initialized DP scratch ($B8 __jsl_indir vector, $BE &global bank byte,
-// $E0-$FF libcall scratch) is ABSENT.  `subr` must therefore point at a LEAF that
-// uses only absolute-long addressing and ends in _exit()/exec*(): no function
-// pointers, no i32/i64 libcalls, no &global 32-bit pointers, and it must not
-// return.  (A future __gnoForkThunk could relax this, but the single shared
-// __jsl_indir_op operand caps how far an intra-image child can go regardless.)
+// a function that runs in the CHILD as a concurrent thread on a fresh stack +
+// direct page; the parent gets the child pid.  GNO's createProc (kern/gno/sys.c)
+// starts the child with DBR=PBR=program bank but a FRESH direct page whose codegen
+// scratch is uninitialized.  We spawn __gnoForkThunk (gnoGsos.s) instead of subr
+// directly: it seeds the child's per-thread $BE (the &global bank byte crt0 sets
+// for the main thread) and then dispatches to subr.  Together with the reentrant
+// __jsl_indir (per-thread indirect-call dispatch, no shared self-modified
+// operand), a forked child is now a FULL-CAPABILITY thread -- function calls,
+// i32/i64 libcalls, &global pointers, function pointers, and syscalls all work,
+// concurrently with the parent.  ($E0-$FF libcall scratch and $B8/$BA per-call
+// indirect target are written-before-read, so a fresh page needs no init for
+// them.)  The child may return (the thunk _exit(0)s it) or _exit/exec itself.
 //
-// `subr` is typed void* (matching GNO's own `int fork(void *subr)` and Kfork's
-// arg type), NOT a function-pointer type: the callee-side lowering of a
-// function-pointer PARAMETER currently drops the value (it saves only the low
-// word and never reloads it, so Kfork sees subr==0), whereas the ptr32 data
-// path carries the full 24-bit address.  Callers pass (void *)&fn.
+// Not yet concurrency-safe: the malloc heap is shared with the parent and its
+// allocator is not serialized, so a child doing heavy allocation must not race
+// the parent's; and __gnoPendingChildFn is a single global, so forking a second
+// child before the first is scheduled would race (GNO programs fork one at a time).
+//
+// `subr` is typed void* (matching GNO's own `int fork(void *subr)`), NOT a
+// function-pointer type: the callee-side lowering of a function-pointer PARAMETER
+// currently drops the value (saves only the low word, never reloads it), whereas
+// the ptr32 data path carries the full 24-bit address.  Callers pass (void *)&fn.
+void *__gnoPendingChildFn;             // subr for the current child; read by __gnoChildStart
+extern void __gnoForkThunk(void);
+
+// Fork serialization + stash handoff.  __forkMutex serializes concurrent fork()
+// calls; __forkDone lets the child signal that it has read __gnoPendingChildFn, so
+// the parent can release the mutex and let the next fork proceed.  Without it a
+// rapid second fork could overwrite the stash before the first child read it.
+// Both are GNO binary semaphores, lazily created on the first fork (the program
+// is single-threaded until the first child spawns).
+// Concurrency state, all lazily set up by the FIRST fork() (which runs while the
+// program is still single-threaded).  __gnoThreaded gates both the fork
+// serialization AND the heap lock: before any fork there is only one thread, so
+// malloc/free need no locking and pay nothing -- no semaphore syscall.
+static int __forkMutex   = 0;   // serialize concurrent fork() calls
+static int __forkDone    = 0;   // child -> parent "stash consumed" handshake
+static int __heapSem     = 0;   // malloc/free free-list mutex (see __heapLock)
+static int __gnoThreaded = 0;   // 0 until the first fork(); gates all of the above
+
 int fork(void *subr) {
     int err = 0;
-    int r = Kfork(subr, &err);
-    if (r < 0) errno = gnoToPosixErrno(err);
+    int r;
+    if (__gnoThreaded == 0) {
+        // First fork(): lazily create the concurrency semaphores while the
+        // program is still single-threaded.  All three gate concurrency
+        // safety (fork serialization + heap locking), so commit to threaded
+        // mode ONLY if every create succeeds -- latching __gnoThreaded on a
+        // failed create would silently disable every guard.  On failure (e.g.
+        // the system semaphore table is exhausted) K* returns -1 with err set;
+        // fail the fork with errno and stay single-threaded so malloc/free
+        // keep their safe single-threaded early-out.
+        __forkMutex = Kscreate(1, &err);      // serialize forks
+        __forkDone  = Kscreate(0, &err);      // fork handshake
+        __heapSem   = Kscreate(1, &err);      // heap mutex
+        if (__forkMutex < 0 || __forkDone < 0 || __heapSem < 0) {
+            errno = gnoToPosixErrno(err);
+            return -1;
+        }
+        __gnoThreaded = 1;                     // enable locking from here on
+    }
+    Kswait(__forkMutex, &err);                // serialize against other fork()s
+    __gnoPendingChildFn = subr;
+    r = Kfork((void *)__gnoForkThunk, &err);
+    if (r < 0) {
+        Kssignal(__forkMutex, &err);
+        errno = gnoToPosixErrno(err);
+        return r;
+    }
+    Kswait(__forkDone, &err);                 // block until the child consumes the stash
+    Kssignal(__forkMutex, &err);              // release; the next fork may proceed
     return r;
+}
+
+
+// __gnoChildStart: runs on the CHILD thread, called by __gnoForkThunk (gnoGsos.s)
+// after it seeds the child's per-thread $BE.  Reads the stashed child entry,
+// signals the parent's fork() that the stash is consumed (so the next fork may
+// proceed), then runs the child.  The indirect call goes through the reentrant
+// __jsl_indir on this child's OWN direct page, so the child is a full-capability
+// concurrent thread.  If the child returns, _exit(0).
+void __gnoChildStart(void) {
+    void (*fn)(void);
+    int   err = 0;
+    fn = (void (*)(void))__gnoPendingChildFn;
+    Kssignal(__forkDone, &err);               // stash consumed -> unblock parent fork()
+    fn();                                      // run the real child concurrently
+    _exit(0);
+}
+
+
+// __heapLock / __heapUnlock: GNO override of the weak no-ops in libgcc.s.  The
+// binary-semaphore mutex __heapSem (created by the first fork) serializes
+// malloc/free's free-list critical section across preemptive threads.  Until the
+// first fork the program is single-threaded, so both are a cheap early-out -- a
+// single-threaded GNO program pays no semaphore syscall per malloc/free.
+void __heapLock(void) {
+    int err = 0;
+    if (__gnoThreaded == 0) {
+        return;
+    }
+    Kswait(__heapSem, &err);
+}
+
+
+void __heapUnlock(void) {
+    int err = 0;
+    if (__gnoThreaded == 0) {
+        return;
+    }
+    Kssignal(__heapSem, &err);
 }
 
 

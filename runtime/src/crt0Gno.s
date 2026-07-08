@@ -60,15 +60,10 @@ __start:
 	phk
 	plb
 
-	; Point the libgcc __jsl_indir trampoline's JMP-(abs) operand at
-	; (DP + $B8) so indirect dispatch reads its target from our private DP
-	; page instead of bank-0 $00B8.  Identical to crt0Gsos.s and REQUIRED
-	; now that DP is non-zero (the trampoline operand defaults to $00B8).
-	rep #0x30
-	tdc
-	clc
-	adc #0xb8
-	sta __jsl_indir_op
+	; No __jsl_indir operand patch: the trampoline reads its indirect target
+	; DP-relative ($B8/$BA), so it works on any thread's per-process DP with no
+	; self-modified global operand (which used to alias across concurrent
+	; threads -- see the reentrant __jsl_indir in libgcc.s).
 
 	; Persistent "current data bank" byte at DP $BE = PBR (our bank).
 	; See crt0.s comment (codegen reads DP $BE for the bank half of
