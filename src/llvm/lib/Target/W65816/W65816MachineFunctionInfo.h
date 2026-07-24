@@ -48,6 +48,13 @@ class W65816MachineFunctionInfo : public MachineFunctionInfo {
   /// exceeds 0xFF through `(F6),Y` indirect-indexed addressing.
   bool UsesDpFP = false;
 
+  /// FrameIndex of a 2-byte slot reserved (VLA functions only) to
+  /// callee-save the caller's DP $F4/$F5 (the VLA entry-SP pointer).
+  /// A nested VLA callee overwrites $F4 in its own prologue; without
+  /// this save/restore the caller's epilogue SP-restore and $F6
+  /// recompute would read a stale $F4.  -1 when unused.
+  int F4SaveFrameIndex = -1;
+
 
 public:
   W65816MachineFunctionInfo() = default;
@@ -77,6 +84,9 @@ public:
 
   bool getUsesDpFP() const { return UsesDpFP; }
   void setUsesDpFP(bool V) { UsesDpFP = V; }
+
+  int getF4SaveFrameIndex() const { return F4SaveFrameIndex; }
+  void setF4SaveFrameIndex(int Index) { F4SaveFrameIndex = Index; }
 };
 
 } // namespace llvm

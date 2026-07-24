@@ -1155,7 +1155,13 @@ typedef struct __sFILE {
     unsigned short refNum;     // GS/OS file reference (kind=GSOS only)
 } FILE;
 
-#define MFS_MAX_FILES 8
+// Slots 0-2 are stdin/stdout/stderr; 3..MFS_MAX_FILES-1 are usable FILE*
+// slots (both GS/OS and memory files draw from this table -- see fopen).
+// At 8 that left only 5 concurrent opens, which starved apps that keep
+// several files open at once (e.g. AGI holds one FILE* per game VOL.x
+// archive). Each slot is a ~30-byte FILE plus a 24-byte tmpfile-name row,
+// so 24 slots (21 usable) costs well under 1.5 KB of BSS.
+#define MFS_MAX_FILES 24
 
 // Per-FILE-slot tmpfile name storage.  Parallel to __mfs[] so an
 // auto-delete FILE can own its name without the caller having to pass
