@@ -1017,12 +1017,93 @@ struct Linker {
     // helper of the same name don't collide on insertion.
     std::map<std::string, uint32_t>  localSyms;
 
+    // Load one ELF object or, when `path` is a Unix `ar` archive, every object
+    // member it holds.  Archive support lets JoeyLib examples link against a
+    // real libjoey.a exactly like the other ports; --gc-sections then drops
+    // whatever the image doesn't reference, matching classic member selection.
     void addObject(const std::string &path) {
+        std::vector<uint8_t> data = readFile(path);
+        static const unsigned char AR_MAGIC[8] =
+            {'!', '<', 'a', 'r', 'c', 'h', '>', '\n'};
+        if (data.size() >= 8 && std::memcmp(data.data(), AR_MAGIC, 8) == 0) {
+            addArchive(path, data);
+            return;
+        }
         auto o = std::make_unique<InputObject>();
         o->path = path;
-        o->raw  = readFile(path);
+        o->raw  = std::move(data);
         o->parse();
         objs.push_back(std::move(o));
+    }
+
+    // Split a GNU-format `ar` archive into its object members and load each as
+    // its own InputObject (path "archive.a(member)", so the file-static
+    // local-symbol key name@basename stays unique per member).  Skips the
+    // symbol index ("/") and long-name string table ("//").
+    void addArchive(const std::string &path,
+                    const std::vector<uint8_t> &data) {
+        size_t      pos = 8;                  // past "!<arch>\n"
+        std::string longNames;                // "//" GNU long-name table
+        size_t      members = 0;
+
+        while (pos + 60 <= data.size()) {
+            const char *hdr = reinterpret_cast<const char *>(&data[pos]);
+            if (hdr[58] != '`' || hdr[59] != '\n')
+                die("'" + path + "': corrupt archive member header");
+
+            char sizeField[11];
+            std::memcpy(sizeField, hdr + 48, 10);
+            sizeField[10] = '\0';
+            long msize = std::strtol(sizeField, nullptr, 10);
+            if (msize < 0)
+                die("'" + path + "': bad archive member size");
+            size_t dataOff = pos + 60;
+            if (dataOff + static_cast<size_t>(msize) > data.size())
+                die("'" + path + "': archive member overruns file");
+
+            char nameField[17];
+            std::memcpy(nameField, hdr, 16);
+            nameField[16] = '\0';
+            std::string name(nameField);
+            while (!name.empty() && name.back() == ' ') name.pop_back();
+
+            bool isObject = true;
+            if (name == "/" || name == "/SYM64/" ||
+                name == "__.SYMDEF" || name == "__.SYMDEF SORTED") {
+                isObject = false;             // archive symbol index
+            } else if (name == "//") {
+                longNames.assign(reinterpret_cast<const char *>(&data[dataOff]),
+                                 static_cast<size_t>(msize));
+                isObject = false;             // GNU long-name string table
+            } else if (name.size() >= 2 && name[0] == '/' &&
+                       std::isdigit((unsigned char)name[1])) {
+                size_t off = static_cast<size_t>(
+                    std::strtoul(name.c_str() + 1, nullptr, 10));
+                name.clear();                 // "/<offset>" -> resolve in "//"
+                for (size_t i = off; i < longNames.size() &&
+                                     longNames[i] != '\n' && longNames[i] != '/';
+                     ++i)
+                    name.push_back(longNames[i]);
+            } else if (!name.empty() && name.back() == '/') {
+                name.pop_back();              // GNU short name "foo.o/"
+            }
+
+            if (isObject) {
+                auto o = std::make_unique<InputObject>();
+                o->path = path + "(" + name + ")";
+                o->raw.assign(data.begin() + dataOff,
+                              data.begin() + dataOff +
+                                  static_cast<size_t>(msize));
+                o->parse();
+                objs.push_back(std::move(o));
+                ++members;
+            }
+
+            pos = dataOff + static_cast<size_t>(msize);
+            if (pos & 1) ++pos;               // members are 2-byte aligned
+        }
+        if (members == 0)
+            die("'" + path + "': archive holds no object members");
     }
 
     // Resolve a reloc to (target, name) using the symbol table and the

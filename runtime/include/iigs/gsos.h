@@ -21,6 +21,7 @@
 //   $2001 Create
 //   $2002 Destroy
 //   $2004 ChangePath
+//   $2008 Volume
 //   $2010 Open
 //   $2012 Read
 //   $2013 Write
@@ -29,6 +30,8 @@
 //   $2017 GetMark
 //   $2018 SetEOF
 //   $2019 GetEOF
+//   $2020 GetDevNumber
+//   $202C DInfo
 //   $2029 Quit (special — no return)
 // See "GS/OS Reference" for the full ~50 calls and parm-block layouts.
 
@@ -165,6 +168,61 @@ typedef struct {
     unsigned long  resourceBlocks;// [out]
 } DirEntryRecGS;
 
+// Class-1 Create parm block ($2001).  Set pCount=5 to create a file or a
+// directory: pathname + access + fileType + auxType + storageType.
+// storageType 13 ($0D) = directory (use fileType $0F); 1 = seedling file.
+typedef struct {
+    unsigned short pCount;       // 5 (or up to 7 with eof / resourceEOF)
+    void          *pathname;     // [in] GSString *
+    unsigned short access;       // [in]
+    unsigned short fileType;     // [in]
+    unsigned long  auxType;      // [in]
+    unsigned short storageType;  // [in] 13 = directory
+    unsigned long  eof;          // [in] (pCount >= 6)
+    unsigned long  resourceEOF;  // [in] (pCount >= 7)
+} CreateRecGS;
+
+// Class-1 Volume parm block ($2008).  Given a device or volume name in
+// devName, returns block counts + block size; free bytes = freeBlocks *
+// blockSize.  volName must point to a caller-allocated ResultBuf (the OS
+// writes the volume name there), so pCount is at least 2 whenever freeBlocks
+// (pCount>=4) is wanted.
+typedef struct {
+    unsigned short pCount;       // 6 for free-space (through blockSize)
+    void          *devName;      // [in] GSString *
+    void          *volName;      // [out] ResultBuf *
+    unsigned long  totalBlocks;  // [out]
+    unsigned long  freeBlocks;   // [out]
+    unsigned short fileSysID;    // [out]
+    unsigned short blockSize;    // [out]
+} VolumeRecGS;
+
+// Class-1 GetDevNumber parm block ($2020).  Maps a device OR volume name to a
+// device number (used to bridge a volume name to a DInfo call).
+typedef struct {
+    unsigned short pCount;       // 2
+    void          *devName;      // [in] GSString *  (device or volume name)
+    unsigned short devNum;       // [out]
+} DevNumRecGS;
+
+// Class-1 DInfo parm block ($202C).  Given a device number, returns the device
+// NAME (which is what the Volume call wants) among other characteristics.
+// pCount=2 fills only devName.
+typedef struct {
+    unsigned short pCount;          // 2 (devNum in, devName out) .. up to 12
+    unsigned short devNum;          // [in]
+    void          *devName;         // [out] ResultBuf *
+    unsigned short characteristics; // [out]
+    unsigned long  totalBlocks;     // [out]
+    unsigned short slotNum;         // [out]
+    unsigned short unitNum;         // [out]
+    unsigned short version;         // [out]
+    unsigned short deviceID;        // [out]
+    unsigned short headLink;        // [out]
+    unsigned short forwardLink;     // [out]
+    void          *extendedDIBPtr;  // [out]
+} DInfoRecGS;
+
 // Open / Read / Write / Close wrappers.  Each returns 0 on success or
 // a non-zero GS/OS error code (see gsos.h reference for codes).  The
 // parm block lives on the caller's stack; you set the input fields
@@ -186,6 +244,10 @@ extern unsigned short gsosChangePath(ChangePathRecGS *p);
 extern unsigned short gsosGetPrefix  (PrefixRecGS    *p);
 extern unsigned short gsosGetFileInfo(FileInfoRecGS  *p);
 extern unsigned short gsosGetDirEntry(DirEntryRecGS  *p);
+extern unsigned short gsosCreate      (CreateRecGS   *p);
+extern unsigned short gsosVolume      (VolumeRecGS   *p);
+extern unsigned short gsosGetDevNumber(DevNumRecGS   *p);
+extern unsigned short gsosDInfo       (DInfoRecGS    *p);
 
 // Returns 1 when a real GS/OS dispatch surface is linked (either
 // iigsGsos.o for bare-metal or libcGno.o for GNO/ME), 0 when only

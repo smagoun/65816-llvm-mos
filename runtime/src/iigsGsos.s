@@ -60,6 +60,9 @@
 	.globl gsosGetFileInfo
 	.globl gsosGetDirEntry
 	.globl gsosCreate
+	.globl gsosVolume
+	.globl gsosGetDevNumber
+	.globl gsosDInfo
 
 ; __gsosIsRealImpl — sentinel that distinguishes a REAL GS/OS dispatch
 ; surface from the universal-success stub in iigsGsosStub.s.  Both
@@ -103,6 +106,15 @@ __gsosIsRealImpl:
 
 gsosCreate:
 	gsosDispatch 0x2001, __gsosCreatePb
+
+gsosVolume:
+	gsosDispatch 0x2008, __gsosVolumePb
+
+gsosGetDevNumber:
+	gsosDispatch 0x2020, __gsosGetDevNumberPb
+
+gsosDInfo:
+	gsosDispatch 0x202c, __gsosDInfoPb
 
 gsosOpen:
 	gsosDispatch 0x2010, __gsosOpenPb
