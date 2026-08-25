@@ -1,0 +1,94 @@
+# Pin: an ADDframe (LEA of a stack slot) scheduled between a CMP and the
+# branch that consumes it must be PHP/PLP-wrapped by the stack-slot-cleanup
+# pass (Pass -2.5), and its ImmOffset bumped by one for PHP's S decrement.
+#
+# ADDframe expands at PEI to `TSC; CLC; ADC #disp`, which rewrites N/Z, C
+# and V.  It carries no Defs=[P] and is rematerializable, so Machine Copy
+# Propagation legitimately placed one between `cmp #3` and `bne` in
+# RetroNet's rnClient.c - the `act.kind == RN_WA_SUBMIT` test then branched
+# on (SP+disp) != 0 and the form was never submitted.  The wrap pass used
+# to treat ADDframe as the flag-DEFINING test and decline to wrap.
+#
+# The BCC case pins the second half of the fix: ADDframe corrupts C, so a
+# carry branch needs the wrap too (LDA-like ops never did, and still don't).
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-cleanup -o - %s | FileCheck %s
+--- |
+  target triple = "w65816"
+  define void @nz() { ret void }
+  define void @carry() { ret void }
+  define void @lda_under_carry() { ret void }
+...
+---
+# CHECK-LABEL: name: nz
+# CHECK:      CMPi16imm killed $a, 3, implicit-def $p
+# CHECK-NEXT: PHP
+# CHECK-NEXT: $a = ADDframe %stack.1, 1
+# CHECK-NEXT: PLP
+# CHECK-NEXT: BEQ %bb.1, implicit $p
+name: nz
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+  - { id: 1, size: 6, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 3, implicit-def $p
+    $a = ADDframe %stack.1, 0
+    BEQ %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...
+---
+# CHECK-LABEL: name: carry
+# CHECK:      CMPi16imm killed $a, 3, implicit-def $p
+# CHECK-NEXT: PHP
+# CHECK-NEXT: $a = ADDframe %stack.1, 1
+# CHECK-NEXT: PLP
+# CHECK-NEXT: BCC %bb.1, implicit $p
+name: carry
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+  - { id: 1, size: 6, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 3, implicit-def $p
+    $a = ADDframe %stack.1, 0
+    BCC %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...
+---
+# An N/Z-only corrupter under a carry branch stays unwrapped (no size cost).
+# CHECK-LABEL: name: lda_under_carry
+# CHECK:      CMPi16imm killed $a, 3, implicit-def $p
+# CHECK-NEXT: $a = LDAi16imm 7
+# CHECK-NEXT: BCC %bb.1, implicit $p
+name: lda_under_carry
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 3, implicit-def $p
+    $a = LDAi16imm 7
+    BCC %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...

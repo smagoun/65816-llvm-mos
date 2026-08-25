@@ -379,6 +379,15 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     case W65816::IMG15: srcDP = 0xCE; break;
     default: break;
     }
+    // BYTE-SLOT STORE HAZARD.  M=16 is the default mode, so `sta d,s` writes TWO bytes.  When the target
+    // frame object is only 1 byte (an i8 spill / i8 arg-save), the second byte overflows the slot.  For
+    // the TOP slot of a frame that overflow byte is the caller's saved RETURN ADDRESS low byte: the
+    // callee's RTL then jumps into hyperspace (observed live: rnClientOnFileRecord saving its uint8_t
+    // `op` clobbered its return 0x80->0x01, wedging the RetroNet IIgs DISPLAY walk).  Wrap the store in
+    // SEP #$20 / REP #$20 so a 1-byte slot gets a genuine 8-bit store.  Only the STORE is a hazard - a
+    // 16-bit load of the extra byte is a harmless read (the high byte of an i8 value is ignored), so
+    // LDAfi is left 16-bit.  The load side never corrupts anything.
+    bool ByteSlot = MFI.getObjectSize(FI) == 1;
     if (srcDP >= 0 || Src == W65816::X || Src == W65816::Y) {
       // STAfi with non-A source: must clobber A to land the value in
       // A and then `sta d,s`.  PHA-bracket so A's incoming value is
@@ -400,18 +409,26 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
         unsigned XferOp = (Src == W65816::X) ? W65816::TXA : W65816::TYA;
         BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(XferOp));
       }
+      if (ByteSlot)
+        BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(W65816::SEP)).addImm(0x20);
       BuildMI(*MI.getParent(), II, MI.getDebugLoc(),
               TII.get(W65816::STA_StackRel))
           .addImm(Offset + 2)  // PHA shifted SP by 2
           .addReg(W65816::A, RegState::Implicit);
+      if (ByteSlot)
+        BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(W65816::REP)).addImm(0x20);
       BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(W65816::PLA));
     } else {
       // Direct A source: simple sta d,s — A is the source, A is fine
       // afterward (no implicit clobber).
+      if (ByteSlot)
+        BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(W65816::SEP)).addImm(0x20);
       BuildMI(*MI.getParent(), II, MI.getDebugLoc(),
               TII.get(W65816::STA_StackRel))
           .addImm(Offset)
           .addReg(W65816::A, RegState::Implicit);
+      if (ByteSlot)
+        BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(W65816::REP)).addImm(0x20);
     }
     MI.eraseFromParent();
     return true;

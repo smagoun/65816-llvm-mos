@@ -1155,6 +1155,26 @@ typedef struct __sFILE {
     unsigned short refNum;     // GS/OS file reference (kind=GSOS only)
 } FILE;
 
+// Diagnostic latch: the last FAILING GS/OS call made by this stdio bridge.
+// Zero-cost when nothing fails; lets an app report WHY a write/read died
+// (fwrite itself can only say "short") without a debugger on the target.
+// __gsosLastOp values: 1=Open 2=Create 3=Read 4=Write 5=SetEOF 6=SetMark
+// 7=Close 8=GetEOF 9=GetMark.
+u16 __gsosLastErr;
+u16 __gsosLastOp;
+u16 __gsosLastRefNum;
+unsigned long __gsosLastReq;
+unsigned long __gsosLastXfer;
+
+
+static void __gsosLatch(u16 op, u16 err, u16 refNum, unsigned long req, unsigned long xfer) {
+    __gsosLastOp     = op;
+    __gsosLastErr    = err;
+    __gsosLastRefNum = refNum;
+    __gsosLastReq    = req;
+    __gsosLastXfer   = xfer;
+}
+
 // Slots 0-2 are stdin/stdout/stderr; 3..MFS_MAX_FILES-1 are usable FILE*
 // slots (both GS/OS and memory files draw from this table -- see fopen).
 // At 8 that left only 5 concurrent opens, which starved apps that keep
@@ -1574,7 +1594,8 @@ FILE *fopen(const char *path, const char *mode) {
     // "default values".
     u16 access = (u16)(wantWrite ? (wantRead ? 3 : 2) : 1);
     __GsosOpenParm op = { 3, 0, &__gsosPathBuf, access };
-    if (gsosOpen(&op) != 0) return (FILE *)0;
+    u16 orc = gsosOpen(&op);
+    if (orc != 0) { __gsosLatch(1, orc, 0, 0, 0); return (FILE *)0; }
 
     f->kind     = FILE_KIND_GSOS;
     f->writable = (u8)(wantWrite ? 1 : 0);
@@ -1591,7 +1612,8 @@ FILE *fopen(const char *path, const char *mode) {
     if (truncate) {
         // "w" / "w+" — truncate to zero length.
         __GsosSetPosRecGS e = { 3, op.refNum, 0, 0 };
-        if (gsosSetEOF(&e) != 0) f->err = 1;
+        u16 erc = gsosSetEOF(&e);
+        if (erc != 0) { f->err = 1; __gsosLatch(5, erc, op.refNum, 0, 0); }
     }
     if (append) {
         // "a" / "a+" — position at end-of-file.
@@ -1630,7 +1652,7 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
         unsigned long got = offset + r.transferCount;
         if (rc != 0 || r.transferCount < total - offset) {
             stream->eof = 1;
-            if (rc != 0 && rc != 0x4C) stream->err = 1;  // 0x4C = eofErr
+            if (rc != 0 && rc != 0x4C) { stream->err = 1; __gsosLatch(3, rc, stream->refNum, total - offset, r.transferCount); }
         }
         return (size_t)(got / size);
     }
@@ -1678,9 +1700,14 @@ size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
         if (!stream->writable) { stream->err = 1; return 0; }
         unsigned long total = (unsigned long)size * (unsigned long)nmemb;
         __GsosIORecGS r = { 4, stream->refNum, (void *)in, total, 0 };
-        if (gsosWrite(&r) != 0) {
+        u16 wrc = gsosWrite(&r);
+        if (wrc != 0) {
             stream->err = 1;
+            __gsosLatch(4, wrc, stream->refNum, total, r.transferCount);
             return (size_t)(r.transferCount / size);
+        }
+        if (r.transferCount < total) {
+            __gsosLatch(4, 0, stream->refNum, total, r.transferCount);
         }
         return (size_t)(r.transferCount / size);
     }

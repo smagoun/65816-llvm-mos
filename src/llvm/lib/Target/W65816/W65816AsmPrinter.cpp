@@ -1113,11 +1113,27 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     return;
   }
   case W65816::NEGA8: {
-    // EOR #$FF; INC A — same idea as NEGA16 but in 8-bit M.
-    // The function context is already 8-bit M when an i8-only path
-    // is selected, so no SEP/REP wrap is needed here.
+    // SEP #$20 ; EOR #$FF ; INC A ; REP #$20 — same idea as NEGA16 but
+    // through an explicit 8-bit M window, like LDA8absX/STA8absX.
+    //
+    // The wrap is REQUIRED, not belt-and-braces.  NEGA8 is selected for
+    // i8 subexpressions inside ordinary 16-bit-M functions (e.g. an i8
+    // negate feeding a sign-extended array index), and the previous
+    // unwrapped expansion assumed 8-bit M: in 16-bit M the CPU decodes
+    // the 2-byte `EOR #imm8` as a 3-byte `EOR #imm16`, swallowing the
+    // following INA opcode ($1A) as the immediate's high byte.  The
+    // stream re-synchronizes, so nothing crashes — but the +1 of the
+    // two's-complement negate never executes and -x silently becomes ~x
+    // (RetroNet's IIgs SipHash corruption: every sealed frame's MAC came
+    // out one low in the rotate's first peeled iteration).
+    //
+    // Safe unconditionally: SepRepCleanup's isMNeutral whitelist does
+    // not include NEGA8, so no coalesced M=8 window ever spans this
+    // pseudo — the ambient mode here is always 16-bit M.
+    emitSepM();
     emitOpImm(W65816::EOR_Imm8, 0xFF);
     emitOp(W65816::INA);
+    emitRepM();
     return;
   }
   case W65816::NEGC16: {

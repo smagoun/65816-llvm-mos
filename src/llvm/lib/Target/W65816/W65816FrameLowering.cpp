@@ -467,6 +467,17 @@ MachineBasicBlock::iterator W65816FrameLowering::eliminateCallFramePseudoInstr(
         } else {
           BuildMI(MBB, I, DL, TII.get(W65816::STA_DP)).addImm(0xF6);
         }
+        // Re-zero the BANK byte too, not just the 16-bit pointer.  The
+        // [$F6],Y far-frame access reads a 24-bit pointer at $F6/$F7/$F8,
+        // and $F8 sits inside the libcall scratch range ($E0..$FF):
+        // libgcc's __muldi3 / __udivmoddi_core / __umulhisi3_qsq all
+        // store live values there.  With only the prologue's STZ, the
+        // first mul/div anywhere in a callee chain left $F8 nonzero and
+        // every later FP-relative access in the caller silently read and
+        // wrote another bank -- the RetroNet IIgs corruption family
+        // (record-walk losing records, spilled call args arriving as
+        // garbage, wild jumps), whose victim moved with frame layout.
+        BuildMI(MBB, I, DL, TII.get(W65816::STZ_DP)).addImm(0xF8);
       };
       bool YLive = false;
       bool XLive = false;

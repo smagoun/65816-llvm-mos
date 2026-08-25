@@ -3849,6 +3849,67 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
 
     Register Ptr = MI.getOperand(1).getReg();
 
+    // PROVENANCE FIX: a deref of a MATERIALISED GLOBAL ADDRESS is exactly a
+    // DBR-relative absolute access to that global -- the same thing a direct
+    // `global` reference compiles to (LDAabs / STAabs).  Detect it (the pointer
+    // traces, through COPYs, to an LDAi16imm of a global/external symbol) and
+    // emit the abs form, skipping the [dp],Y pointer deref entirely.  The deref
+    // path forces the bank byte to 0 (STZ $E2), which is correct for a stack
+    // pointer (the 65816 stack is always bank 0) but WRONG for a global: under
+    // the GS/OS Loader a global lives in DBR's bank, not bank 0, and abs is
+    // DBR-relative so it lands in the right bank.  Without this, a global whose
+    // address gets spilled/reloaded under register pressure (losing its Wrapper
+    // node, so it selects LDAptr instead of LDAabs) reads bank-0 garbage --
+    // observed live as RetroNet's gX.id read via a spilled global pointer
+    // returning 0xAD, so its FILE_REQUEST carried a junk transfer id.  Note we
+    // canNOT just source the bank from $BE: $BE is the code segment's PBR, and
+    // in a multi-segment program the data (BSS) segment is a DIFFERENT bank, so
+    // only DBR (via abs) is correct.  Only globals take this path; stack/heap
+    // pointers keep the deref.  va_arg (ForceBank0) is a stack pointer, never a
+    // global, but gate on it anyway for clarity.
+    if (!ForceBank0) {
+      MachineRegisterInfo &MRI = MF->getRegInfo();
+      const MachineOperand *GlobalMO = nullptr;
+      Register P = Ptr;
+      for (int hops = 0; hops < 4 && P.isVirtual(); ++hops) {
+        MachineInstr *Def = MRI.getVRegDef(P);
+        if (!Def)
+          break;
+        unsigned DOp = Def->getOpcode();
+        if (DOp == W65816::LDAi16imm && Def->getNumOperands() >= 2 &&
+            (Def->getOperand(1).isGlobal() || Def->getOperand(1).isSymbol())) {
+          GlobalMO = &Def->getOperand(1);
+          break;
+        }
+        if (DOp == TargetOpcode::COPY && Def->getOperand(1).isReg() &&
+            Def->getOperand(1).getReg().isVirtual()) {
+          P = Def->getOperand(1).getReg();
+          continue;
+        }
+        break;
+      }
+      if (GlobalMO) {
+        MachineOperand G = *GlobalMO;
+        if (IsLoad) {
+          Register Dst = MI.getOperand(0).getReg();
+          BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAabs), Dst)
+              .add(G);
+        } else if (IsByteStore) {
+          Register Val = MI.getOperand(0).getReg();
+          BuildMI(*BB, MI.getIterator(), DL, TII.get(TargetOpcode::COPY),
+                  W65816::A).addReg(Val);
+          BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::STA8abs))
+              .addReg(W65816::A).add(G);
+        } else {
+          Register Val = MI.getOperand(0).getReg();
+          BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::STAabs))
+              .addReg(Val).add(G);
+        }
+        MI.eraseFromParent();
+        return BB;
+      }
+    }
+
     // Why we spill the pointer to a fresh stack slot first:
     // a direct `COPY $a = ptr_vreg ; STA $E0` lets RA elide the COPY
     // when ptr_vreg is already allocated to A.  In a loop body where

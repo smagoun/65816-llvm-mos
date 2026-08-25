@@ -810,8 +810,14 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
     SmallVector<MachineInstr *, 4> Branches;
     for (MachineInstr &MI : MBB) {
       unsigned Opc = MI.getOpcode();
+      // BCC/BCS/BVC/BVS are collected too, but ONLY for the carry/overflow
+      // corrupters (isCarryCorrupting below): an LDA-like op between a CMP
+      // and a BCC leaves C alone and needs no wrap, which is why they were
+      // never listed here before.  ADDframe is different - see its note.
       if (Opc == W65816::BEQ || Opc == W65816::BNE ||
-          Opc == W65816::BMI || Opc == W65816::BPL)
+          Opc == W65816::BMI || Opc == W65816::BPL ||
+          Opc == W65816::BCC || Opc == W65816::BCS ||
+          Opc == W65816::BVC || Opc == W65816::BVS)
         Branches.push_back(&MI);
     }
     auto isFlagPreserving = [VLAFunc](unsigned Opc) {
@@ -878,6 +884,17 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
       // COPY in the corrupting set forces the pass to walk past these
       // PHI-elim copies to find the real test (a CMP).
       if (Opc == TargetOpcode::COPY) return true;
+      // ADDframe (the LEA of a stack slot) expands at PEI to `TSC; CLC;
+      // ADC #disp`, which rewrites N/Z (TSC, ADC), C (CLC, ADC) and V
+      // (ADC).  It has no Defs=[P] (deliberately, like the loads above)
+      // and isReMaterializable, so post-RA passes are free to place it
+      // between a CMP and its Bxx - which Machine Copy Propagation did
+      // in RetroNet's rnClient.c: `cmp #3; tsc; clc; adc #0xc1; bne`
+      // made an `act.kind == RN_WA_SUBMIT` test branch on (SP+0xC1)!=0,
+      // i.e. never true, so the form was never submitted on the IIgs.
+      // Before this line the walk below treated ADDframe as the flag-
+      // DEFINING test (isFlagDefining's default) and declined to wrap.
+      if (Opc == W65816::ADDframe) return true;
       // Pure load / register-transfer instructions: only side effect on
       // flags is N/Z from the loaded/transferred value.  Never a "test"
       // — they just move data.  Treated as corruption when between the
@@ -972,7 +989,16 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
              Opc == W65816::CMPfi ||
              Opc == W65816::ADDframe;
     };
+    // The subset of corrupters that also rewrite C/V, and so must be
+    // wrapped even for a BCC/BCS/BVC/BVS.  Only ADDframe today: every
+    // other entry in isLdaLike touches N/Z alone.
+    auto isCarryCorrupting = [](unsigned Opc) {
+      return Opc == W65816::ADDframe;
+    };
     for (MachineInstr *Br : Branches) {
+      unsigned BrOpc = Br->getOpcode();
+      bool TestsNZ = BrOpc == W65816::BEQ || BrOpc == W65816::BNE ||
+                     BrOpc == W65816::BMI || BrOpc == W65816::BPL;
       // Walk back from Br looking for the pattern:
       //     <test>; (mix of preserving + corrupting ops); Br
       // where <test> is a flag-defining op (CMP/ORA/AND/ADC/...) and
@@ -998,9 +1024,12 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
         if (!MI.isDebugInstr()) {
           if (isFlagPreserving(MI.getOpcode())) {
             // skip
-          } else if (isLdaLike(MI.getOpcode())) {
+          } else if (isCarryCorrupting(MI.getOpcode()) ||
+                     (TestsNZ && isLdaLike(MI.getOpcode()))) {
             if (!LastCorrupt) LastCorrupt = &MI;
             FirstCorrupt = &MI;
+          } else if (isLdaLike(MI.getOpcode())) {
+            // An N/Z-only corrupter under a C/V branch: harmless, walk on.
           } else if (isFlagDefining(MI)) {
             Test = &MI;
             break;
@@ -1056,7 +1085,11 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
         // i32-libcall loops) get their FP-rel pseudos bumped, which
         // shifts reads/writes by one byte and corrupts state at
         // iteration N proportional to the i32-libcall count.
-        if (IsPseudo && UsesFPRel) {
+        // ADDframe has no FP-relative expansion (eliminateFrameIndex always
+        // emits TSC + ADC #disp), so it is SP-relative in EVERY function and
+        // always needs the bump - exempting it here would leave its address
+        // one byte low inside the wrap in a large-frame function.
+        if (IsPseudo && UsesFPRel && Opc != W65816::ADDframe) {
           const MachineFrameInfo &MFI = MF.getFrameInfo();
           if (It->getOperand(1).isFI()) {
             int FI = It->getOperand(1).getIndex();

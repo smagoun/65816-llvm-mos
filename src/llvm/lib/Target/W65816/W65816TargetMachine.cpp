@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <cstdlib>
 #include "W65816TargetMachine.h"
 #include "W65816.h"
 #include "W65816MachineFunctionInfo.h"
@@ -265,9 +266,16 @@ void W65816PassConfig::addPostRegAlloc() {
   // then deletes still-adjacent redundant spills.  A second SpillToX
   // invocation collapses any TAX/TXA pair left adjacent by cleanup
   // (e.g. when an inner copy between bridge endpoints went away).
-  addPass(createW65816SpillToX());
-  addPass(createW65816StackSlotCleanup());
-  addPass(createW65816SpillToX());
+  // Diagnostic lever: W65816_DISABLE_STACKOPT=1 turns off the stack-slot
+  // rewriting passes (SpillToX / StackSlotCleanup / StackSlotMerge /
+  // StackRelToImg) wholesale.  Used to bisect wrong-VALUES corruption in
+  // large inlined frames down to this pass family without per-pass
+  // rebuilds; costs size/speed, never correctness.
+  if (!getenv("W65816_DISABLE_STACKOPT")) {
+    addPass(createW65816SpillToX());
+    addPass(createW65816StackSlotCleanup());
+    addPass(createW65816SpillToX());
+  }
   // Disable MachineCopyPropagation: it eliminates `COPY $img = $a`
   // thinking the IMG dest is dead (no explicit physreg use of $img
   // remains after PEI expands STAfi-with-Img16-source into LDA_DP).
@@ -287,7 +295,9 @@ void W65816PassConfig::addPreEmitPass() {
   // physreg-COPY pseudos into the real TAX/TXA opcodes, adjacent
   // TXA;TAX pairs (which the earlier SpillToX invocations couldn't
   // see in COPY form) become collapsable.
-  addPass(createW65816SpillToX());
+  if (!getenv("W65816_DISABLE_STACKOPT")) {
+    addPass(createW65816SpillToX());
+  }
   // Rewrite negative-Y indirect-Y stack-rel ops.  Must run BEFORE
   // BranchExpand because the rewrite expands one instruction into
   // several and shifts branch distances.  The pass internally checks
@@ -328,8 +338,12 @@ void W65816PassConfig::addPreEmitPass() {
   // Saves 2 inst per PHI-copy occurrence (the memory copy round-trip
   // collapses when X and Y are renamed to the same slot).  See
   // W65816StackSlotMerge.cpp.
-  addPass(createW65816StackSlotMerge());
-  addPass(createW65816StackRelToImg());
+  if (!getenv("W65816_DISABLE_STACKOPT") && !getenv("W65816_DISABLE_SLOTMERGE")) {
+    addPass(createW65816StackSlotMerge());
+  }
+  if (!getenv("W65816_DISABLE_STACKOPT")) {
+    addPass(createW65816StackRelToImg());
+  }
 }
 
 MachineFunctionInfo *W65816TargetMachine::createMachineFunctionInfo(
