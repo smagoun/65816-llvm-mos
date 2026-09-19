@@ -92,10 +92,36 @@ static bool expandFarFI(MachineInstr &MI, int FPOff,
     return true;
   }
   case W65816::STAfi: {
+    // Non-A source: the value has to travel through A to reach the
+    // store, so PHA-bracket it exactly like the stack-relative path in
+    // eliminateFrameIndex below.  STAfi is documented (and relied on)
+    // as A-preserving for every source class -- W65816StackSlotCleanup
+    // walks past a STAfi to a different slot without invalidating its
+    // "A still holds slot N" fact, on the strength of that bracket.
+    // Without it here, an IMG-source STAfi in a >0xFF frame silently
+    // clobbered A and the cleanup then deleted the *following* reload,
+    // so the next `sta $E0` parked the source's value where the caller
+    // wanted something else.  Live symptom: the LDAptr32S inserter
+    // built its far pointer with the pointer's BANK byte in the offset
+    // half, and `lda [$E0],y` read a stray address -- Space Taxi's
+    // stSimTick read a nonzero byte for sim->collisionPhase and never
+    // ran its physics block.
+    //
+    // Unlike the ,s path no offset fixup is needed: the store goes
+    // through the DP frame pointer ($F6), which PHA does not move.
     Register Src = MI.getOperand(0).getReg();
     int srcDP = imgRegToDP(Src);
-    if (srcDP >= 0)
+    bool ViaA = srcDP >= 0 || Src == W65816::X || Src == W65816::Y;
+    if (ViaA)
+      BuildMI(MBB, II, DL, TII.get(W65816::PHA));
+    if (srcDP >= 0) {
       BuildMI(MBB, II, DL, TII.get(W65816::LDA_DP)).addImm(srcDP);
+    } else if (Src == W65816::X) {
+      BuildMI(MBB, II, DL, TII.get(W65816::TXA));
+    } else if (Src == W65816::Y) {
+      // Before the STY_DP/LDY below overwrite Y.
+      BuildMI(MBB, II, DL, TII.get(W65816::TYA));
+    }
     BuildMI(MBB, II, DL, TII.get(W65816::STY_DP)).addImm(0xFA)
         .addReg(W65816::Y, RegState::Implicit | RegState::Undef);
     BuildMI(MBB, II, DL, TII.get(W65816::LDY_Imm16)).addImm(FPOff);
@@ -104,6 +130,8 @@ static bool expandFarFI(MachineInstr &MI, int FPOff,
         .addReg(W65816::A, RegState::Implicit)
         .addReg(W65816::Y, RegState::Implicit);
     BuildMI(MBB, II, DL, TII.get(W65816::LDY_DP)).addImm(0xFA);
+    if (ViaA)
+      BuildMI(MBB, II, DL, TII.get(W65816::PLA));
     return true;
   }
   case W65816::STA8fi: {

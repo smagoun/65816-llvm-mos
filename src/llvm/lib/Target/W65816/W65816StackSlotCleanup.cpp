@@ -946,6 +946,20 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
              Opc == W65816::EORi16imm || Opc == W65816::EORabs ||
              Opc == W65816::ANDi16imm || Opc == W65816::ANDabs ||
              Opc == W65816::ORAi16imm || Opc == W65816::ORAabs ||
+             // ...and the i8 siblings, for exactly the same reason (cf.
+             // LDAi16imm_bank above): none of the six model Defs=[P], so a
+             // branch can never legitimately take its flags from one, and
+             // leaving them out made isFlagDefining's default claim them as
+             // THE test -- the walk stopped early and declined to wrap.
+             // Live symptom: `if (a->f) { if (b & 1) ... }` lowered to
+             // `cmp #0 ; lda n,s ; and #1 ; beq`, where the AND was not a
+             // test at all but the value the successor block consumes. The
+             // BEQ read the AND's Z instead of the CMP's, so the outer test
+             // never fired -- JoeyLib's Space Taxi never cleared its
+             // landed-on-pad latch and the attract demo parked forever.
+             Opc == W65816::EORi8imm ||
+             Opc == W65816::ANDi8imm ||
+             Opc == W65816::ORAi8imm ||
              // Register transfers — TAX/TXA/TAY/TYA/TXY/TYX update N/Z
              // based on the transferred value.  They're "data movement"
              // not "comparison"; treat as corruption so the wrap pass

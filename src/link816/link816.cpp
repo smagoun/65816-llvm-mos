@@ -912,6 +912,13 @@ struct Linker {
     // bytes per text segment; overflow text sections get bank-aligned
     // bases starting at segmentBankBase.
     uint32_t segmentCap        = 0;
+    // Cap for OVERFLOW segments (seg 2+). --segment-cap exists to bound
+    // how much text stays in the ENTRY bank, which also has to hold
+    // rodata, bss and the heap under the $C000 IO window. Overflow banks
+    // carry text ONLY and have the full 64K free, so applying the entry
+    // bank's tiny budget to them wastes ~50K per bank. 0 = same as
+    // segmentCap (the historical behaviour).
+    uint32_t overflowCap       = 0;
     uint32_t segmentBankBase   = 0x040000;
     std::string manifestPath;
     // Phase C.2 — opt-in for ExpressLoad-multi-seg cINTERSEG emission.
@@ -1295,8 +1302,12 @@ struct Linker {
                     while (true) {
                         if (curSeg > segSizes.size()) segSizes.push_back(0);
                         if (segSizes[curSeg - 1] == 0) break;
-                        if (!segmentCap) break;
-                        if (segSizes[curSeg - 1] + sz <= segmentCap) break;
+                        // Entry bank shares its 64K with rodata/bss/heap;
+                        // overflow banks hold text only.
+                        uint32_t capHere = (curSeg == 1 || overflowCap == 0)
+                                               ? segmentCap : overflowCap;
+                        if (!capHere) break;
+                        if (segSizes[curSeg - 1] + sz <= capHere) break;
                         curSeg++;
                     }
                 } else if (curSeg > segSizes.size()) {
@@ -2435,6 +2446,9 @@ int main(int argc, char **argv) {
         } else if (a == "--segment-cap") {
             if (++i >= argc) usage(argv[0]);
             linker.segmentCap = parseInt(argv[i++]);
+        } else if (a == "--overflow-cap") {
+            if (++i >= argc) usage(argv[0]);
+            linker.overflowCap = parseInt(argv[i++]);
         } else if (a == "--segment-bank-base") {
             if (++i >= argc) usage(argv[0]);
             linker.segmentBankBase = parseInt(argv[i++]);

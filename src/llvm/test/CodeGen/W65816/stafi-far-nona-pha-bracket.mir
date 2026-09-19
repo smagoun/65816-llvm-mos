@@ -1,0 +1,79 @@
+# Pin: a STAfi whose source is an IMGn (or X/Y) register must PHA-bracket the
+# transfer through A on BOTH frame paths -- the stack-relative one and the far
+# `($F6),Y` one taken when the slot's offset exceeds 0xFF.
+#
+# STAfi is documented, and relied upon, as A-preserving for every source class:
+# W65816StackSlotCleanup walks past a STAfi to a DIFFERENT slot without
+# invalidating its "A still holds slot N" fact, on the strength of that bracket.
+# The far path used to emit a bare `LDA dp`, so an IMG-source STAfi in a >0xFF
+# frame silently clobbered A and the cleanup then deleted the FOLLOWING reload.
+# Live symptom: the LDAptr32S inserter built its far pointer with the pointer's
+# BANK byte in the offset half, so `lda [$E0],y` read a stray address -- JoeyLib's
+# Space Taxi read a nonzero byte for a zero struct field and never ran its
+# physics.
+#
+# far_img:  offset > 0xFF, IMG source -> PHA / LDA dp / store / PLA.
+# near_img: offset <= 0xFF, IMG source -> the long-standing ,s bracket.
+# far_acc:  offset > 0xFF, A source    -> NO bracket (A is the source; the
+#           +7 cycles would be pure cost).
+#
+# RUN: llc -mtriple=w65816 -run-pass=prologepilog -o - %s | FileCheck %s
+--- |
+  target triple = "w65816"
+  define void @far_img() { ret void }
+  define void @near_img() { ret void }
+  define void @far_acc() { ret void }
+...
+---
+# CHECK-LABEL: name: far_img
+# CHECK:      PHA
+# CHECK-NEXT: LDA_DP 192
+# CHECK-NEXT: STY_DP 250
+# CHECK-NEXT: LDY_Imm16
+# CHECK-NEXT: STA_DPIndLongY 246
+# CHECK-NEXT: LDY_DP 250
+# CHECK-NEXT: PLA
+name: far_img
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+  - { id: 1, size: 768, alignment: 1 }
+body: |
+  bb.0:
+    STAfi $img8, %stack.0, 0, implicit-def $a
+    RTL
+...
+---
+# CHECK-LABEL: name: near_img
+# CHECK:      PHA
+# CHECK-NEXT: LDA_DP 192
+# CHECK-NEXT: STA_StackRel
+# CHECK-NEXT: PLA
+name: near_img
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+  - { id: 1, size: 100, alignment: 1 }
+body: |
+  bb.0:
+    STAfi $img8, %stack.0, 0, implicit-def $a
+    RTL
+...
+---
+# A is already the source, so the far store needs no bracket at all.
+# CHECK-LABEL: name: far_acc
+# CHECK:      STY_DP 250
+# CHECK-NEXT: LDY_Imm16
+# CHECK-NEXT: STA_DPIndLongY 246
+# CHECK-NEXT: LDY_DP 250
+# CHECK-NOT:  PLA
+name: far_acc
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+  - { id: 1, size: 768, alignment: 1 }
+body: |
+  bb.0:
+    STAfi $a, %stack.0, 0, implicit-def $a
+    RTL
+...

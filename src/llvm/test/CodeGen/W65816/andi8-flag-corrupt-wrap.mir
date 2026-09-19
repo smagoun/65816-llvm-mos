@@ -1,0 +1,112 @@
+# Pin: the i8 logic pseudos (ANDi8imm / ORAi8imm / EORi8imm) count as
+# flag CORRUPTION, not as the flag-defining test, in the PHP/PLP wrap
+# (W65816StackSlotCleanup Pass -2.5).
+#
+# None of ANDi8imm/ORAi8imm/EORi8imm model Defs=[P], so a branch can never
+# legitimately take its flags from one -- exactly the argument that already
+# puts their i16 siblings in the corrupter list. While they were missing,
+# isFlagDefining's default claimed them as THE test: the backward walk from
+# the Bxx stopped at the AND, saw nothing corrupting between it and the
+# branch, and declined to wrap. The CMP's flags were then trampled by the
+# reload sitting in front of the AND.
+#
+# Live symptom: `if (a->latch) { if (b & 1) a->latch = 0; }` lowered to
+#   cmp #0 ; lda n,s ; and #1 ; beq
+# where the AND is not a test at all -- it computes the value the successor
+# block consumes. The BEQ read the AND's Z instead of the CMP's, so the outer
+# test never fired. JoeyLib's Space Taxi never cleared its landed-on-pad
+# latch, the cab never took off again, and the attract demo parked on the
+# first pad forever instead of playing its recording out.
+#
+# The compares below use a NON-ZERO immediate on purpose: after an AND or a
+# load, `cmp #0` is redundant (both already set Z) and the pass folds it away,
+# which would make the pin ambiguous about which instruction the branch reads.
+#
+# and_i8:  the reported shape -- reload + ANDi8imm between CMP and BEQ.
+# ora_i8:  same for ORAi8imm.
+# no_corrupt: a bare CMP/BEQ pair still gets no wrap (the wrap costs 8 cycles;
+#          don't pay it where nothing corrupts).
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-cleanup -o - %s | FileCheck %s
+--- |
+  target triple = "w65816"
+  define void @and_i8() { ret void }
+  define void @ora_i8() { ret void }
+  define void @no_corrupt() { ret void }
+...
+---
+# CHECK-LABEL: name: and_i8
+# CHECK:      CMPi16imm killed $a, 3, implicit-def $p
+# CHECK-NEXT: PHP
+# CHECK-NEXT: $a = LDAfi %stack.1, 1
+# CHECK-NEXT: $a = ANDi8imm killed $a, 1
+# CHECK-NEXT: PLP
+# CHECK-NEXT: BEQ %bb.1, implicit $p
+name: and_i8
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+  - { id: 1, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 3, implicit-def $p
+    $a = LDAfi %stack.1, 0
+    $a = ANDi8imm killed $a, 1
+    BEQ %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...
+---
+# CHECK-LABEL: name: ora_i8
+# CHECK:      CMPi16imm killed $a, 5, implicit-def $p
+# CHECK-NEXT: PHP
+# CHECK-NEXT: $a = LDAfi %stack.1, 1
+# CHECK-NEXT: $a = ORAi8imm killed $a, 1
+# CHECK-NEXT: PLP
+# CHECK-NEXT: BNE %bb.1, implicit $p
+name: ora_i8
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+  - { id: 1, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 5, implicit-def $p
+    $a = LDAfi %stack.1, 0
+    $a = ORAi8imm killed $a, 1
+    BNE %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...
+---
+# Nothing corrupting between the test and the branch: no wrap, no cost.
+# CHECK-LABEL: name: no_corrupt
+# CHECK:      CMPi16imm killed $a, 7, implicit-def $p
+# CHECK-NEXT: BEQ %bb.1, implicit $p
+# CHECK-NOT:  PHP
+name: no_corrupt
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 7, implicit-def $p
+    BEQ %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...
