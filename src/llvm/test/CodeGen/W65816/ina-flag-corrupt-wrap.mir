@@ -1,0 +1,100 @@
+# Pin: INC/DEC in every form (INA_PSEUDO / DEA_PSEUDO, their i8 twins, the
+# raw INA/DEA/INX/DEX/INY/DEY and the memory INC/DEC) count as flag
+# CORRUPTION, not as the flag-defining test, in the PHP/PLP wrap
+# (W65816StackSlotCleanup Pass -2.5).
+#
+# None of them models Defs=[P], so at this pass's point no branch can
+# legitimately take its flags from one -- the `dec a / bne` idiom only
+# exists after SepRepCleanup folds ADC #+-1 into INA/DEA and drops the
+# `cmp #0`, both of which run later. While they were missing,
+# isFlagDefining's default claimed a loop's own increment as THE test:
+# the backward walk from the Bxx stopped at the INA and declined to wrap.
+#
+# Live symptom: `for (r = 0; r < 21; r++) { ... }` lowered to
+#   cmp #end ; inc a ; bne loop
+# so the branch read the INC's Z, not the CMP's, and the loop only ended
+# when the counter wrapped through zero. JoeyLib's Space Taxi walked 51
+# rows of a 21-row sprite into the next cel's data and crashed the IIgs
+# attract demo on a landing.
+#
+# ina_i16:  the reported shape -- INA_PSEUDO between CMP and BNE.
+# dea_i8:   DEA_PSEUDO8 between CMP and BEQ.
+# no_test:  an INA_PSEUDO with no test before it gets no wrap (nothing to
+#           preserve, and the wrap costs 8 cycles).
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-cleanup -o - %s | FileCheck %s
+--- |
+  target triple = "w65816"
+  define void @ina_i16() { ret void }
+  define void @dea_i8() { ret void }
+  define void @no_test() { ret void }
+...
+---
+# CHECK-LABEL: name: ina_i16
+# CHECK:      CMPi16imm killed $a, 65506, implicit-def $p
+# CHECK-NEXT: PHP
+# CHECK-NEXT: $a = INA_PSEUDO $a
+# CHECK-NEXT: PLP
+# CHECK-NEXT: BNE %bb.1, implicit $p
+name: ina_i16
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 65506, implicit-def $p
+    $a = INA_PSEUDO $a
+    BNE %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...
+---
+# CHECK-LABEL: name: dea_i8
+# CHECK:      CMPi16imm killed $a, 7, implicit-def $p
+# CHECK-NEXT: PHP
+# CHECK-NEXT: $a = DEA_PSEUDO8 $a
+# CHECK-NEXT: PLP
+# CHECK-NEXT: BEQ %bb.1, implicit $p
+name: dea_i8
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 7, implicit-def $p
+    $a = DEA_PSEUDO8 $a
+    BEQ %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...
+---
+# CHECK-LABEL: name: no_test
+# CHECK-NOT:  PHP
+# CHECK:      $a = INA_PSEUDO $a
+# CHECK-NEXT: BNE %bb.1, implicit $p
+name: no_test
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    $a = INA_PSEUDO $a
+    BNE %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...

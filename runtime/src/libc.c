@@ -590,13 +590,32 @@ void __heapInitMM(unsigned short userID) {
     if (bumpPtr) {
         return;
     }
-    // Heap size: keep the link-time window when it is in a sane range,
-    // else a 32 KB default.  The window is bank-0-bounded, so it never
-    // spans more than a single bank.
+    // Heap size to ask the Memory Manager for.
+    //
+    // The link-time window is the space left in the ENTRY BANK above bss.
+    // That is the right answer for the fallback path below (where malloc
+    // really does run in that window) but it is NOT a statement of how
+    // much heap the program wants: this handle carries no attrBank, so
+    // the MM may place it in any bank and its size is not bounded by what
+    // the entry bank had left. So the window is a floor to beat, not the
+    // request itself -- take whichever of it and the default is larger.
+    //
+    // Using the window directly used to be masked by it being tiny: it
+    // was capped at $BF00 to dodge a bank-0 IO window the program does
+    // not live in, so most programs' windows fell under the old 0x2000
+    // floor and silently got the 32 KB default. Widening the window to
+    // the real top of the bank (link816's __heap_start comment) put those
+    // windows IN range, which SHRANK the request -- AGI went from 32 KB
+    // to 20 KB and stopped drawing. Clamping up instead of down means no
+    // program can ever get a smaller heap than it did before.
+    #define HEAP_MM_DEFAULT 0x8000UL        // 32 KB
+    #define HEAP_MM_MAX     0xC000UL        // 48 KB; must still fit one bank
     unsigned long want = (unsigned long)(void *)__heap_end
                        - (unsigned long)(void *)__heap_start;
-    if (want < 0x2000UL || want > 0xC000UL) {
-        want = 0x8000UL;                    // 32 KB
+    if (want < HEAP_MM_DEFAULT) {
+        want = HEAP_MM_DEFAULT;
+    } else if (want > HEAP_MM_MAX) {
+        want = HEAP_MM_MAX;
     }
     // attr 0x8014 = attrLocked | attrNoCross | attrPage.  Every bit here is
     // set in the proven-good desktop.c DP-block value 0xC015, minus

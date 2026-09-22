@@ -4082,3 +4082,14 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
   }
   }
 }
+
+
+void W65816TargetLowering::computeKnownBitsForFrameIndex(int FIOp,
+                                                         KnownBits &Known,
+                                                         const MachineFunction &MF) const {
+  // See the header: stack objects carry no realised alignment here, so
+  // nothing about the address is known.
+  (void)FIOp;
+  (void)MF;
+  (void)Known;
+}

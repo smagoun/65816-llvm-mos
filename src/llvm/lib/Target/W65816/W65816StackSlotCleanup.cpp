@@ -941,9 +941,29 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
              // real CMP.  NOTE: the *fi variants (ANDfi/ORAfi/EORfi) and
              // ADC/SBC DO model Defs=[P] and can legitimately be the branch's
              // flag source, so they are handled by $p liveness and are NOT
-             // listed here; same for INA/DEA and the shifts, which the DEC/
-             // INC and shift-carry idioms may read directly.
+             // listed here; same for the shifts, which the shift-carry idiom
+             // reads directly.
              Opc == W65816::EORi16imm || Opc == W65816::EORabs ||
+             // INC/DEC in every form. None of them models Defs=[P] either,
+             // so at this pass's point no branch can take its flags from
+             // one: the `dec a / bne` idiom only exists AFTER SepRepCleanup
+             // folds ADC #±1 (Defs=[P]) into INA/DEA and drops the `cmp #0`,
+             // both of which run later. Left out, isFlagDefining's default
+             // made a loop's own `r++` the "test": `for (r = 0; r < 21; r++)`
+             // lowered to `cmp #end ; inc a ; bne loop`, the INA trampled the
+             // CMP's Z, and the loop only stopped when the counter wrapped
+             // through zero -- Space Taxi's cab-vs-background test walked 51
+             // rows of a 21-row sprite into the next cel's data and crashed
+             // the IIgs attract demo on a landing (2026-09-21).
+             Opc == W65816::INA_PSEUDO || Opc == W65816::DEA_PSEUDO ||
+             Opc == W65816::INA_PSEUDO8 || Opc == W65816::DEA_PSEUDO8 ||
+             Opc == W65816::INA || Opc == W65816::DEA ||
+             Opc == W65816::INX || Opc == W65816::DEX ||
+             Opc == W65816::INY || Opc == W65816::DEY ||
+             Opc == W65816::INC_DP || Opc == W65816::INC_Abs ||
+             Opc == W65816::INC_DPX || Opc == W65816::INC_AbsX ||
+             Opc == W65816::DEC_DP || Opc == W65816::DEC_Abs ||
+             Opc == W65816::DEC_DPX || Opc == W65816::DEC_AbsX ||
              Opc == W65816::ANDi16imm || Opc == W65816::ANDabs ||
              Opc == W65816::ORAi16imm || Opc == W65816::ORAabs ||
              // ...and the i8 siblings, for exactly the same reason (cf.

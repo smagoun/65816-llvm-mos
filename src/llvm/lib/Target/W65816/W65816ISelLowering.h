@@ -39,6 +39,16 @@ public:
   SDValue LowerCall(TargetLowering::CallLoweringInfo &CLI,
                     SmallVectorImpl<SDValue> &InVals) const override;
 
+  // A frame index promises NO known-zero low bits: the 65816 stack pointer
+  // is whatever it is (JSL pushes 3 bytes, PHP 1), so a stack object's
+  // alignment is never realised in its address. The default derives known
+  // bits from MachineFrameInfo's object alignment, which let DAGCombine
+  // fold `slot + 1` into `slot | 1` -- a volatile union's byte reads then
+  // hit the wrong byte whenever the frame base was odd (Space Taxi's
+  // collision masks, 2026-09-21).
+  void computeKnownBitsForFrameIndex(int FIOp, KnownBits &Known,
+                                     const MachineFunction &MF) const override;
+
   SDValue LowerReturn(SDValue Chain, CallingConv::ID CallConv, bool IsVarArg,
                       const SmallVectorImpl<ISD::OutputArg> &Outs,
                       const SmallVectorImpl<SDValue> &OutVals, const SDLoc &DL,

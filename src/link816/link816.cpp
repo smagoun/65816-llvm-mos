@@ -919,6 +919,30 @@ struct Linker {
     // bank's tiny budget to them wastes ~50K per bank. 0 = same as
     // segmentCap (the historical behaviour).
     uint32_t overflowCap       = 0;
+
+    // Set by --full-bank: this image owns a whole 64K bank, so there is
+    // no $C000-$CFFF IO window and no $D000+ language card to dodge, and
+    // text / rodata / .init_array / BSS may use the bank right up to the
+    // ceiling.
+    //
+    // That is true of a GS/OS OMF image: the Loader asks the Memory
+    // Manager for each bank-aligned segment and gets whatever is free
+    // (measured under MAME: joeylib's examples run in banks $08-$0B, and
+    // bank $00 appears only in ROM and GS/OS glue). Those banks are plain
+    // RAM throughout.
+    //
+    // It is NOT true of an image raw-loaded into bank 0, which is what
+    // scripts/runInMame.sh does (loads at $00:1000 and jumps) for the
+    // smoke, bench and probe scripts. There the hazards are real and
+    // measured: smoke #86 had string literals read back as IO register
+    // values, and smoke #128 had BSS clearing hit soft switches and crash
+    // MAME.
+    //
+    // DEFAULT OFF, i.e. assume bank-0 hazards. The conservative layout is
+    // merely smaller, while guessing "full bank" for an image that really
+    // does land in bank 0 corrupts it -- so every raw-load consumer keeps
+    // working untouched and only the OMF driver opts in.
+    bool     fullBank          = false;
     uint32_t segmentBankBase   = 0x040000;
     std::string manifestPath;
     // Phase C.2 — opt-in for ExpressLoad-multi-seg cINTERSEG emission.
@@ -1479,9 +1503,15 @@ struct Linker {
                 // below the window).  The small trampoline table may use that
                 // margin; an actual IO-window crossing is still caught here
                 // (and again by the textSize check below).
-                if (segSizes[0] > kIoWindowStart)
-                    die("seg 1 text + cross-segment trampoline table crosses "
-                        "the IIgs IO window 0xC000");
+                uint32_t textCeiling = fullBank ? kBank0Ceiling
+                                                : kIoWindowStart;
+                if (segSizes[0] > textCeiling) {
+                    char msg[160];
+                    std::snprintf(msg, sizeof(msg),
+                        "seg 1 text + cross-segment trampoline table (%u "
+                        "bytes) overruns 0x%X", segSizes[0], textCeiling);
+                    die(msg);
+                }
                 std::fprintf(stderr,
                     "link816: %zu cross-seg function trampolines (%u bytes) "
                     "in seg 1\n", gTrampList.size(),
@@ -1527,7 +1557,7 @@ struct Linker {
         // would fetch instructions from hardware registers.  Programs
         // that grow this big need to split into bank 1 (not currently
         // supported by this linker).
-        if (overlapsIoWindow(L.textBase, L.textSize) &&
+        if (!fullBank && overlapsIoWindow(L.textBase, L.textSize) &&
             L.textBase < kIoWindowStart) {
             char msg[160];
             std::snprintf(msg, sizeof(msg),
@@ -1546,7 +1576,8 @@ struct Linker {
         // returned garbage because the keys read back as IO register
         // values).  Catches both "starts before IO, crosses in" and
         // "starts inside IO" cases.
-        if (!rodataBase && overlapsIoWindow(L.rodataBase, L.rodataSize)) {
+        if (!fullBank && !rodataBase &&
+            overlapsIoWindow(L.rodataBase, L.rodataSize)) {
             // Page-align upward past the IO window.
             L.rodataBase = kIoWindowEnd;
             // Pad the image so the gap between text-end and rodata-
@@ -1559,7 +1590,7 @@ struct Linker {
         L.initSize = curInit;
         // Init_array can also land in IO if rodata ends just before
         // or starts inside.
-        if (overlapsIoWindow(L.initBase, L.initSize)) {
+        if (!fullBank && overlapsIoWindow(L.initBase, L.initSize)) {
             L.initBase = kIoWindowEnd;
         }
         // After all skips, sanity-check we haven't gone past the LC
@@ -1609,7 +1640,8 @@ struct Linker {
             if (L.bssBase < loadEnd) {
                 // Page-align upward for nicer addresses in the map.
                 L.bssBase = (loadEnd + 0xFF) & ~0xFFu;
-                if (L.bssBase >= kIoWindowStart && L.bssBase < kIoWindowEnd) {
+                if (!fullBank && L.bssBase >= kIoWindowStart &&
+                    L.bssBase < kIoWindowEnd) {
                     L.bssBase = kIoWindowEnd;
                 }
             }
@@ -1618,7 +1650,7 @@ struct Linker {
             // BSS writes to the IO range hit soft switches — caught
             // by smoke #128 hex dumper, where ~954-byte BSS pushed
             // past kIoWindowStart and BSS-clear writes crashed MAME.
-            if (overlapsIoWindow(L.bssBase, L.bssSize)) {
+            if (!fullBank && overlapsIoWindow(L.bssBase, L.bssSize)) {
                 L.bssBase = kIoWindowEnd;
             }
             if (L.bssBase + L.bssSize > kBank0Ceiling) {
@@ -1723,48 +1755,46 @@ struct Linker {
                 globalSyms[sizeNames[i]] = 0;
             }
         }
-        // __heap_start / __heap_end: pick the largest contiguous safe
-        // range above bss_end.  Without this, the previous hardcoded
-        // heap_end=$BF00 gave heap_end < heap_start whenever BSS
-        // spilled into LC1 — malloc immediately returned NULL.
-        // If bank-0 heap would be tiny (<512B) push to LC1 (just past
-        // the IO window).
+        // __heap_start / __heap_end: everything from bss_end to the top
+        // of the entry segment's BANK.
         //
-        // Bank-0 heap top sits one page below the IO window so heap
-        // alloc bumps never touch soft switches.  kIoWindowStart - 0x100
-        // = $BF00; encoded here for clarity rather than as a raw
-        // constant.
-        constexpr uint32_t kBank0HeapTop = kIoWindowStart - 0x100;  // $BF00
-        constexpr uint32_t MIN_HEAP = 512;
-        // Prefer a bank-0 heap below the IO window.  Pushing the heap into the
-        // bank-0 LC ($D000-$FFFF) is a LAST RESORT and unreliable: GS/OS uses
-        // that RAM, corrupting heap-resident state (a surface struct landing
-        // there had its palette read back as garbage -- both the $D000-$DFFF
-        // bank-switched half AND the $E000-$FFFF common half are unsafe).  The
-        // driver (clang-build.sh) avoids it by lowering the multi-seg
-        // --segment-cap until rodata + BSS + heap fit below the IO window; this
-        // LC fallback only fires for a program too large for even that.
+        // There is no IO window and no language card to dodge here. Those
+        // exist only in banks $00/$01/$E0/$E1; GS/OS places bank-aligned
+        // OMF segments in free banks (measured under MAME: joeylib's
+        // examples run in $08-$0B, and bank $00 shows up only in ROM and
+        // GS/OS glue), and crt0Gsos points DBR at the entry segment's
+        // bank, so these offsets address plain RAM across the whole 64K.
+        //
+        // The old model capped the heap at $BF00 ("kBank0HeapTop") and
+        // fell back to a bank-0 language-card range, which cost ~16K of
+        // the entry bank and drove clang-build.sh to shrink --segment-cap
+        // to fit rodata + BSS + heap under a window that is not there. It
+        // also justified itself with "crt0's $C083 read-twice enables
+        // read+write", but crt0Gsos.s does no language-card enable at all
+        // ("GS/OS configures memory").
+        //
+        // What this window actually does in a program that links libc:
+        // it is a SIZE REQUEST. libc's __heapInitMM asks the Memory
+        // Manager for (heap_end - heap_start) bytes and malloc runs
+        // inside that handle, wherever the MM places it. The window is
+        // only addressed directly if that allocation fails, and on that
+        // path it is still in the entry bank, so it is still plain RAM.
+        //
+        // 0xFFFE rather than 0x10000: relocation patching at the use site
+        // is 16-bit, so 0x10000 truncates to 0 and malloc would compute
+        // heap_end < heap_start and return NULL for everything.
+        constexpr uint32_t kEntryBankHeapTop = 0xFFFE;
         uint32_t heapStart = L.bssBase + L.bssSize;
-        if (heapStart >= kBank0HeapTop && heapStart < kIoWindowEnd) {
-            heapStart = kIoWindowEnd;        // skip IO window + tiny tail
-        } else if (heapStart < kBank0HeapTop &&
-                   (kBank0HeapTop - heapStart) < MIN_HEAP) {
-            heapStart = kIoWindowEnd;        // bank-0 sliver too small; use LC
+        uint32_t heapEnd   = kEntryBankHeapTop;
+        if (heapStart >= heapEnd) {
+            // BSS filled the bank (it may span several). No link-time
+            // window is possible; libc's __heapInitMM sees a zero-size
+            // request and applies its own 32K default, which is the best
+            // available answer.
+            heapEnd = heapStart;
         }
         globalSyms["__heap_start"] = heapStart;
-        if (heapStart < kIoWindowStart) {
-            globalSyms["__heap_end"] = kBank0HeapTop;
-        } else if (heapStart < kBank0Ceiling) {
-            // Heap in LC area ($D000-$FFFF).  crt0's $C083 read-twice
-            // enables read+write for the whole range.  Cap at 0xFFFE
-            // (not kBank0Ceiling) — relocation patching at the use
-            // site is 16-bit and 0x10000 truncates to 0; malloc would
-            // then think heap_end < heap_start and return NULL.
-            globalSyms["__heap_end"] = 0xFFFE;
-        } else {
-            // Unreachable — bssBase + bssSize > kBank0Ceiling check above.
-            globalSyms["__heap_end"] = heapStart;
-        }
+        globalSyms["__heap_end"]   = heapEnd;
 
         // 2. Build global symbol map.  Honor weak vs strong binding:
         //   - strong def overrides any prior weak def
@@ -2446,6 +2476,9 @@ int main(int argc, char **argv) {
         } else if (a == "--segment-cap") {
             if (++i >= argc) usage(argv[0]);
             linker.segmentCap = parseInt(argv[i++]);
+        } else if (a == "--full-bank") {
+            linker.fullBank = true;
+            i++;
         } else if (a == "--overflow-cap") {
             if (++i >= argc) usage(argv[0]);
             linker.overflowCap = parseInt(argv[i++]);

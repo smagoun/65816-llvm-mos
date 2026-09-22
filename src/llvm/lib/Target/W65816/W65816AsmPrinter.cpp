@@ -509,6 +509,16 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     // non-zero so the null test passes and the direct call uses the
     // symbol's own reloc, not this bank byte).  Defined/normal globals
     // and compiler external symbols (libgcc helpers) keep `lda $BE`.
+    //
+    // CODE symbols in a multi-segment OMF app are NOT an exception, even
+    // though every overflow segment lives in its own bank: link816
+    // redirects the 16-bit half of `&fn` for a function outside the
+    // entry segment to a `JML fn` trampoline it appends to the ENTRY
+    // segment (see the cross-segment function-pointer trampoline table
+    // in link816.cpp), so the entry bank from $BE is exactly right for
+    // that offset.  A per-function bank slot read from .data was tried
+    // on 2026-09-22 and broke every such pointer (bank of the callee +
+    // offset of the trampoline).  Do not resurrect it.
     const MachineOperand &Sym = MI->getOperand(1);
     bool WeakUndef = Sym.isGlobal() &&
                      Sym.getGlobal()->hasExternalWeakLinkage();
