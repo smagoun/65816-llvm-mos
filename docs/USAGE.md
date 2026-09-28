@@ -62,7 +62,6 @@ llvm816/                            ← repo root; everything is contained here
 │   │       ├── llvm-mc             ← standalone assembler
 │   │       ├── llvm-objdump        ← disassembler
 │   │       └── ...
-│   ├── llvm-mos-sdk/               ← prebuilt llvm-mos SDK (~400 MB, mostly unused)
 │   ├── link816                     ← OUR LINKER (single binary, ~120 KB)
 │   ├── omfEmit                     ← turns flat binary → Apple IIgs OMF v2.1
 │   ├── mame/                       ← Apple IIgs ROMs for MAME

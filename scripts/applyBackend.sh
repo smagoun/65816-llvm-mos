@@ -13,7 +13,6 @@
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 
-LLVM_SRC="$TOOLS_DIR/llvm-mos"
 SRC_TREE="$PROJECT_ROOT/src"
 PATCH_DIR="$PROJECT_ROOT/patches"
 

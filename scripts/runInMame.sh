@@ -118,8 +118,10 @@ $LUA_CHECKS
 end)
 EOF
 
-OUT=$(SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 30 mame apple2gs \
-    -rompath "$PROJECT_ROOT/tools/mame/roms" \
+# MAME and MAME_ROMPATH let a client project (joeylib) supply its own
+# patched MAME and ROM set instead of the ones installMame.sh sets up.
+OUT=$(SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 30 "${MAME:-mame}" apple2gs \
+    -rompath "${MAME_ROMPATH:-$PROJECT_ROOT/tools/mame/roms}" \
     -plugins -autoboot_script "$LUA_PATH" \
     -video none -sound none -nothrottle -seconds_to_run "$SECS" 2>&1 | grep "^MAME-")
 

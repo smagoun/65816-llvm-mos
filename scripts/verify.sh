@@ -24,9 +24,10 @@ check "ninja"          ninja --version
 check "clang (host)"   clang --version
 check "git"            git --version
 
-# llvm-mos source + SDK
-check "llvm-mos source tree"   test -d "$TOOLS_DIR/llvm-mos/.git"
-check "llvm-mos-sdk extracted" test -x "$TOOLS_DIR/llvm-mos-sdk/bin/mos-common-clang"
+# llvm-mos source, at the pinned commit
+check "llvm-mos source tree"   test -d "$LLVM_SRC/.git"
+check "llvm-mos at pinned commit ($(llvmMosPinnedCommit | cut -c1-12))" \
+    test "$(git -C "$LLVM_SRC" rev-parse HEAD 2>/dev/null)" = "$(llvmMosPinnedCommit)"
 
 # W65816 backend integration
 check "W65816 source symlinked into llvm-mos" \
@@ -34,6 +35,7 @@ check "W65816 source symlinked into llvm-mos" \
 check "W65816 clang built"          test -x "$TOOLS_DIR/llvm-mos-build/bin/clang"
 check "W65816 llc built"            test -x "$TOOLS_DIR/llvm-mos-build/bin/llc"
 check "W65816 llvm-mc built"        test -x "$TOOLS_DIR/llvm-mos-build/bin/llvm-mc"
+check "llvm-ar built"               test -x "$TOOLS_DIR/llvm-mos-build/bin/llvm-ar"
 check "llc lists w65816 target" \
     bash -c "'$TOOLS_DIR/llvm-mos-build/bin/llc' --version 2>/dev/null | grep -q '^[[:space:]]*w65816[[:space:]]'"
 
@@ -48,11 +50,14 @@ check "runtime/libgcc.o"     test -s "$PROJECT_ROOT/runtime/libgcc.o"
 check "runtime/softFloat.o"  test -s "$PROJECT_ROOT/runtime/softFloat.o"
 check "runtime/softDouble.o" test -s "$PROJECT_ROOT/runtime/softDouble.o"
 
-# MAME + ROMs
-check "mame binary"                 command -v mame
-check "mame Lua console support"    bash -c "mame -showusage 2>&1 | grep -q -- '-console'"
-check "rom: apple2gs.zip"           test -s "$TOOLS_DIR/mame/roms/apple2gs.zip"
-check "rom: apple2gsr1.zip"         test -s "$TOOLS_DIR/mame/roms/apple2gsr1.zip"
+# MAME + ROMs (optional; --skip-mame at install skips this, e.g. when a
+# client project such as joeylib provides its own MAME).
+if [ -d "$TOOLS_DIR/mame" ]; then
+    check "mame binary"                 command -v mame
+    check "mame Lua console support"    bash -c "mame -showusage 2>&1 | grep -q -- '-console'"
+    check "rom: apple2gs.zip"           test -s "$TOOLS_DIR/mame/roms/apple2gs.zip"
+    check "rom: apple2gsr1.zip"         test -s "$TOOLS_DIR/mame/roms/apple2gsr1.zip"
+fi
 
 # Calypsi benchmark (optional; --skip-calypsi at install skips this).
 if [ -d "$TOOLS_DIR/calypsi" ]; then

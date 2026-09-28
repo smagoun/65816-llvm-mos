@@ -21,7 +21,6 @@ After install, the `llvm816/` directory tree contains everything:
 |---|---:|---|
 | `tools/llvm-mos/` | 5.0 GB | LLVM source tree (clone of llvm-mos).  Our backend source is *symlinked* into here at build time. |
 | `tools/llvm-mos-build/` | 1.4 GB | Compiled clang/llc/llvm-mc binaries.  This is where you actually run the compiler from. |
-| `tools/llvm-mos-sdk/` | 400 MB | Prebuilt llvm-mos SDK (the original 6502 distribution).  Mostly unused by us; kept as a reference baseline. |
 | `tools/calypsi/` | 580 MB | Commercial Calypsi 5.16 65816 C compiler — installed for output-quality comparisons in `compare/`. |
 | `tools/nlist/` | 68 KB | Dave Lyons' NiftyList toolbox catalog (`NList.Data.txt`).  Source of truth for the IIgs toolbox bindings auto-generated into `runtime/include/iigs/toolbox.h`. |
 | `tools/gsos/` | 13 MB | Apple GS/OS 6.0.2 / 6.0.4 disk images for booting under MAME. |
@@ -101,7 +100,7 @@ That's it.  `setup.sh` runs five stages in order:
 | Stage | Script | What it does | Time |
 |---|---|---|---|
 | 1/5 | `installDeps.sh` | `sudo apt-get install` the packages listed above. | ~1 min |
-| 2/5 | `installLlvmMos.sh` | Clone `llvm-mos` source (5 GB), download prebuilt llvm-mos SDK (400 MB), **apply our W65816 backend** (symlinks + patches), **build clang/llc/llvm-mc with W65816 target enabled**, **build `link816` + `omfEmit`**, and **build the runtime libraries** (`libc.o`, `crt0.o`, `libgcc.o`, soft-float, etc.).  After this stage you have a working W65816 toolchain end-to-end. | ~30-60 min (first time; LLVM build is the long pole) |
+| 2/5 | `installLlvmMos.sh` | Clone `llvm-mos` source (5 GB) at the commit pinned in `llvmMosCommit.txt`, **apply our W65816 backend** (symlinks + patches), **build clang/llc/llvm-mc/llvm-ar with W65816 target enabled**, **build `link816` + `omfEmit`**, and **build the runtime libraries** (`libc.o`, `crt0.o`, `libgcc.o`, soft-float, etc.).  After this stage you have a working W65816 toolchain end-to-end. | ~30-60 min (first time; LLVM build is the long pole) |
 | 3/5 | `installMame.sh` | Install MAME via apt, download `apple2gs.zip` (ROM 03) and `apple2gsr1.zip` (ROM 01) into `tools/mame/roms/`. | ~30 s |
 | 4/5 | `installCalypsi.sh` | Download Calypsi 5.16 .deb, extract its payload into `tools/calypsi/` (no system-wide install). | ~30 s |
 | 5/5 | `installGno.sh` | Fetch GNO/ME 2.0.6 + GS/OS 6.0.4 disk images for shell-command testing under MAME. | ~30 s |
@@ -176,7 +175,6 @@ llvm816/                            ← your repo checkout
     │       ├── llvm-mc                 ← standalone assembler
     │       ├── llvm-objdump            ← disassembler
     │       └── ...                     (FileCheck, llvm-readobj, opt, etc.)
-    ├── llvm-mos-sdk/                   (400 MB) — prebuilt llvm-mos SDK
     ├── link816                         (~120 KB) — OUR LINKER ⭐
     ├── omfEmit                         (~70 KB) — OMF v2.1 emitter for GS/OS Loader
     ├── cadius/                         — Apple ProDOS / GS/OS disk image tool
@@ -235,8 +233,7 @@ LLVM clone).
 
 ```bash
 bash scripts/installDeps.sh           # apt packages
-bash scripts/installLlvmMos.sh        # llvm-mos clone + prebuilt SDK
-bash scripts/installLlvmMos.sh --build  # also build clang/llc (slow)
+bash scripts/installLlvmMos.sh        # pinned llvm-mos clone + clang/llc build + link816 + runtime
 bash scripts/installMame.sh           # MAME + apple2gs ROMs
 bash scripts/installCalypsi.sh        # reference compiler (optional)
 bash scripts/verify.sh                # sanity-check everything
@@ -248,8 +245,8 @@ If you only want to *build* C programs (no benchmarks, no comparisons),
 ### Building W65816 clang from source
 
 `setup.sh` always builds clang from source — that's the only way to
-get a `clang` that actually targets W65816 (the prebuilt llvm-mos SDK
-in `tools/llvm-mos-sdk/` only knows about the 6502 MOS target).  The
+get a `clang` that actually targets W65816 (a stock llvm-mos release
+only knows about the 6502 MOS target).  The
 initial build takes 30-60 minutes depending on core count; after that
 incremental rebuilds are ~30 seconds:
 
@@ -368,9 +365,9 @@ causes:
    ninja -C tools/llvm-mos-build llc clang
    ```
 
-3. You're using the prebuilt SDK (`tools/llvm-mos-sdk/bin/...`).  That's
-   the original llvm-mos SDK; our W65816 target lives only in our
-   *source build* at `tools/llvm-mos-build/bin/`.
+3. You're using a stock llvm-mos clang (for example a `tools/llvm-mos-sdk/`
+   left by an older install, or a system llvm-mos).  Our W65816 target
+   lives only in our *source build* at `tools/llvm-mos-build/bin/`.
 
 ### `linkage error: missing __umulhisi3` / `missing __mulsi3` / similar
 
@@ -403,18 +400,19 @@ flags.
 
 ### `git: refusing to fetch into ...` for llvm-mos
 
-`installLlvmMos.sh` refuses to refresh the LLVM clone if it has local
-modifications or is on a non-`main` branch — because our backend
-symlinks are stitched into the clone and a destructive refresh would
-stomp them.
+The llvm-mos clone is pinned to the commit in `llvmMosCommit.txt`.
+`installLlvmMos.sh` only ever moves the clone to that pin (unapplying our
+backend first), and refuses if the clone is on a non-`main` branch or has
+changes other than our backend.
 
-If you really want to refresh from upstream:
+To move to the latest upstream:
 
 ```bash
 bash scripts/updateLlvmMos.sh
 ```
 
-That script handles the symlinks safely.
+That script handles the symlinks safely and rewrites `llvmMosCommit.txt`.
+Rebuild, run the W65816 tests, then commit the pin file.
 
 ### Disk fills up during the LLVM build
 
