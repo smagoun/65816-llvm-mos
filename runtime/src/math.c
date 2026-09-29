@@ -136,9 +136,8 @@ float fmodf(float x, float y) {
 // uses the IEEE-754 layout: y0 = bits >> 1 + bias_shift.  Then ~6
 // Newton iterations land within ~1 ULP for double precision.
 //
-// We dodge the snprintf-style libcall pitfalls by NOT comparing
-// double-to-double via `<`/`>=`; instead we test the IEEE-754
-// sign bit and exponent directly.
+// The sign and zero tests read the IEEE-754 bits directly: cheaper than
+// a `<` / `>=` libcall compare.
 double sqrt(double x) {
     uint64_t b;
     __builtin_memcpy(&b, &x, sizeof(b));

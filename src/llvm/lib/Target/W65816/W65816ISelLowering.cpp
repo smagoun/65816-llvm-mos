@@ -528,13 +528,41 @@ static void promoteI8Cmp(SDValue &LHS, SDValue &RHS, ISD::CondCode CC,
 static W65816CC::CondCode normalizeCC(SDValue &LHS, SDValue &RHS,
                                       ISD::CondCode &CC, SelectionDAG &DAG,
                                       const SDLoc &DL) {
-  promoteI8Cmp(LHS, RHS, CC, DAG, DL);
   // CMP wants the comparand (constant or memory) on the right.  If a DAG
   // pre-pass put the constant on the left, swap and flip the condition.
   if (isa<ConstantSDNode>(LHS) && !isa<ConstantSDNode>(RHS)) {
     std::swap(LHS, RHS);
     CC = ISD::getSetCCSwappedOperands(CC);
   }
+
+  // Sign tests: x < 0 and x >= 0, and the x <= -1 / x > -1 forms instcombine
+  // canonicalises some of them to.  The sign is a single bit, so no ordered
+  // compare is needed: an i16 is `cmp #0 ; bmi/bpl` (StackSlotCleanup then
+  // drops the cmp when the op that produced x already set N), 6 cycles less
+  // than the sign-bias XOR below; an i8's sign is bit 7, so it is
+  // `and #$80 ; bne/beq` instead of an 11-cycle sign extension.
+  if (auto *KC = dyn_cast<ConstantSDNode>(RHS)) {
+    int64_t K = KC->getSExtValue();
+    bool Negative =
+        (CC == ISD::SETLT && K == 0) || (CC == ISD::SETLE && K == -1);
+    bool NonNegative =
+        (CC == ISD::SETGE && K == 0) || (CC == ISD::SETGT && K == -1);
+    EVT VT = LHS.getValueType();
+    if ((Negative || NonNegative) && (VT == MVT::i16 || VT == MVT::i8)) {
+      RHS = DAG.getConstant(0, DL, MVT::i16);
+      if (VT == MVT::i8) {
+        SDValue Wide = DAG.getNode(ISD::ANY_EXTEND, DL, MVT::i16, LHS);
+        LHS = DAG.getNode(ISD::AND, DL, MVT::i16, Wide,
+                          DAG.getConstant(0x80, DL, MVT::i16));
+        CC = Negative ? ISD::SETNE : ISD::SETEQ;
+        return Negative ? W65816CC::COND_NE : W65816CC::COND_EQ;
+      }
+      CC = Negative ? ISD::SETLT : ISD::SETGE;
+      return Negative ? W65816CC::COND_MI : W65816CC::COND_PL;
+    }
+  }
+
+  promoteI8Cmp(LHS, RHS, CC, DAG, DL);
 
   // Signed compare via "EOR with sign bit then unsigned compare":
   //   a < b (signed)  iff  (a ^ 0x8000) < (b ^ 0x8000) (unsigned)
@@ -2001,6 +2029,34 @@ SDValue W65816TargetLowering::LowerShift(SDValue Op, SelectionDAG &DAG) const {
           SDValue LoSrl  = DAG.getNode(ISD::SRL, DL, MVT::i16, Lo, ShN);
           SDValue NewLo  = DAG.getNode(ISD::OR,  DL, MVT::i16, LoSrl, LoTop);
           return buildWide32(DAG, DL, NewLo, NewHi);
+        }
+      }
+      // By 16 or more one half moves into the other and the rest is at most
+      // an i16 shift, which the i16 patterns do inline for 1..15 (SRA only
+      // for 15, its sign fill).  `(u16)(x >> 16)`, the high word, was a
+      // __lshrsi3 call; now it is the high half itself.
+      if (N >= 16 && N <= 31) {
+        SDLoc DL(Op);
+        SDValue X = Op.getOperand(0);
+        SDValue Zero = DAG.getConstant(0, DL, MVT::i16);
+        SDValue ShN = DAG.getConstant(N - 16, DL, MVT::i16);
+        if (Op0 == ISD::SHL) {
+          SDValue Lo = extractWide32Lo(DAG, DL, X);
+          SDValue NewHi =
+              N == 16 ? Lo : DAG.getNode(ISD::SHL, DL, MVT::i16, Lo, ShN);
+          return buildWide32(DAG, DL, Zero, NewHi);
+        }
+        if (Op0 == ISD::SRL) {
+          SDValue Hi = extractWide32Hi(DAG, DL, X);
+          SDValue NewLo =
+              N == 16 ? Hi : DAG.getNode(ISD::SRL, DL, MVT::i16, Hi, ShN);
+          return buildWide32(DAG, DL, NewLo, Zero);
+        }
+        if (Op0 == ISD::SRA && (N == 16 || N == 31)) {
+          SDValue Hi = extractWide32Hi(DAG, DL, X);
+          SDValue Fill = DAG.getNode(ISD::SRA, DL, MVT::i16, Hi,
+                                     DAG.getConstant(15, DL, MVT::i16));
+          return buildWide32(DAG, DL, N == 16 ? Hi : Fill, Fill);
         }
       }
     }

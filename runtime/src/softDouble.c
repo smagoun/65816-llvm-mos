@@ -305,12 +305,20 @@ s16 __unorddf2(u64 a, u64 b) {
     return 0;
 }
 
+// LLVM's soft-float lowering tests each helper's result against zero with
+// the comparison's own operator: a < b is __ltdf2(a, b) < 0, a <= b is
+// __ledf2(a, b) <= 0, a >= b is __gedf2(a, b) >= 0.  So the ordered helpers
+// return the three-way order, as softFloat.c's do.  They used to return C
+// booleans, which made every double `<` false, `>=` always true and `<=`
+// inverted (CoreMark's "must run 10 s" check, fmod of a negative quotient
+// and asin all went wrong).  eq/ne are tested with == 0 / != 0, for which
+// "nonzero when different" is enough.
 s16 __eqdf2(u64 a, u64 b) { return __cmpdf2(a, b) != 0; }
 s16 __nedf2(u64 a, u64 b) { return __cmpdf2(a, b) != 0; }
-s16 __ltdf2(u64 a, u64 b) { return __cmpdf2(a, b) <  0; }
-s16 __ledf2(u64 a, u64 b) { return __cmpdf2(a, b) <= 0; }
-s16 __gtdf2(u64 a, u64 b) { return __cmpdf2(a, b) >  0; }
-s16 __gedf2(u64 a, u64 b) { return __cmpdf2(a, b) >= 0; }
+s16 __ltdf2(u64 a, u64 b) { return __cmpdf2(a, b); }
+s16 __ledf2(u64 a, u64 b) { return __cmpdf2(a, b); }
+s16 __gtdf2(u64 a, u64 b) { return __cmpdf2(a, b); }
+s16 __gedf2(u64 a, u64 b) { return __cmpdf2(a, b); }
 
 // double <-> float conversions.
 u64 __extendsfdf2(u32 x) {

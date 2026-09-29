@@ -125,6 +125,12 @@ FunctionPass *createW65816SjLjFinalize();
 // zext that a SDAG-level combine would key off.  See W65816NarrowI32Mul.cpp.
 FunctionPass *createW65816NarrowI32Mul();
 
+// IR pass before ISel: loop tests on the incremented counter (`V < C` as
+// `V+1 < C+1` when V+1 is already computed), and i32 == / != feeding a
+// branch split into per-half i16 compares SelectionDAGBuilder branches on
+// one at a time.  See W65816CmpPrepare.cpp.
+FunctionPass *createW65816CmpPrepare();
+
 // Post-LSR IR pass: detect pointer-walking loops over GlobalAddress
 // bases and rewrite to forward-counter + indexed GEP form.  LSR's
 // transform is faster for pointer-arg loops (single ptr increment per
@@ -213,6 +219,7 @@ void initializeW65816SjLjFinalizePass(PassRegistry &);
 void initializeW65816LowerWide32Pass(PassRegistry &);
 void initializeW65816ImgCalleeSavePass(PassRegistry &);
 void initializeW65816NarrowI32MulPass(PassRegistry &);
+void initializeW65816CmpPreparePass(PassRegistry &);
 void initializeW65816PromoteFiToImgPass(PassRegistry &);
 void initializeW65816StackSlotMergePass(PassRegistry &);
 void initializeW65816StackRelToImgPass(PassRegistry &);

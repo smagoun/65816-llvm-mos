@@ -493,10 +493,8 @@ static void emitDouble(double v, int prec, char spec, const Spec *s) {
     if (prec > 9) {
         prec = 9;
     }
-    // Avoid `if (v < 0)` (which calls __ltdf2) — the W65816 codegen
-    // for that comparison passes its double arg with a missing word,
-    // and the test silently returns false for negatives.  Read the
-    // IEEE-754 sign bit and clear it inline instead.
+    // Read and clear the IEEE-754 sign bit inline rather than `v < 0`:
+    // cheaper than the __ltdf2 libcall, and it also handles -0.0.
     unsigned long long bits;
     __builtin_memcpy(&bits, &v, 8);
     if (bits & ((unsigned long long)1 << 63)) {

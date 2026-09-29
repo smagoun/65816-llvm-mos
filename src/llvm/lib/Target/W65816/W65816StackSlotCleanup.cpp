@@ -1085,6 +1085,27 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
         if (It == MBB.begin()) break;
       }
       if (!Test || !FirstCorrupt) continue;
+      // A sign test needs no wrap: `cmp #0 ; bmi` is `cmp #$8000 ; bcs`
+      // (A >= $8000 unsigned exactly when bit 15 is set), and C survives
+      // the N/Z-only corrupters, typically a PHI copy of a constant.  The
+      // CMP costs the same, the wrap's 7 cycles go.
+      if ((BrOpc == W65816::BMI || BrOpc == W65816::BPL) &&
+          Test->getOpcode() == W65816::CMPi16imm &&
+          Test->getOperand(1).isImm() && Test->getOperand(1).getImm() == 0) {
+        bool CarryClobbered = false;
+        for (auto It = FirstCorrupt->getIterator();
+             It != std::next(LastCorrupt->getIterator()); ++It)
+          if (!It->isDebugInstr() && isCarryCorrupting(It->getOpcode()))
+            CarryClobbered = true;
+        if (!CarryClobbered) {
+          const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
+          Test->getOperand(1).setImm(0x8000);
+          Br->setDesc(
+              TII->get(BrOpc == W65816::BMI ? W65816::BCS : W65816::BCC));
+          Changed = true;
+          continue;
+        }
+      }
       // Stack-relative ops inside the wrap need one more byte of
       // displacement to compensate for PHP's S decrement.  Without it,
       // `lda 5,s` between PHP and PLP reads at (orig_S-1)+5 = orig_S+4,
@@ -1590,20 +1611,42 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
       return false;
     }
   };
-  // Returns true iff walking back from `Start` (exclusive) finds an
-  // A-modifier as the first non-skip op.  Skips debug ops and
+  // Returns the A-modifier, if walking back from `Start` (exclusive) finds
+  // one as the first non-skip op, else null.  Skips debug ops and
   // A-transparent stores; stops at the first real op.  Templated to
   // accept either iterator or const_iterator (Cmps came from a non-
   // const iteration; predecessors are walked via const_iterator).
-  auto walkbackBefore = [&](auto Start, auto Begin) -> bool {
+  auto aWriterBefore = [&](auto Start, auto Begin) -> const MachineInstr * {
     auto It = Start;
     while (It != Begin) {
       --It;
       if (It->isDebugInstr()) continue;
       if (isATransparent(*It)) continue;
-      return It->modifiesRegister(W65816::A, TRI);
+      return It->modifiesRegister(W65816::A, TRI) ? &*It : nullptr;
     }
-    return false;
+    return nullptr;
+  };
+  // BMI / BPL read N, which the A-writer sets from bit 15 of A only when it
+  // is a full 16-bit op: an 8-bit op sets it from bit 7 and XBA from the new
+  // low byte.  (Z, all BEQ / BNE read, comes out of the same instruction as
+  // N, so for the 16-bit writers the two are equally trustworthy.)  Keep the
+  // `cmp #0` unless the writer defines the 16-bit accumulator class, or is a
+  // 16-bit copy or pull.
+  auto setsSign16 = [](const MachineInstr &W) {
+    switch (W.getOpcode()) {
+    case TargetOpcode::COPY:
+    case W65816::TXA:
+    case W65816::TYA:
+    case W65816::PLA:
+      return true;
+    case W65816::XBA16:
+      return false;
+    default:
+      break;
+    }
+    const MCInstrDesc &D = W.getDesc();
+    return D.getNumDefs() > 0 &&
+           D.operands()[0].RegClass == W65816::Acc16RegClassID;
   };
   // Pass 1c can only eliminate CMPi16imm $a, 0 if the preceding
   // A-modifier reliably sets N/Z to reflect A's final value.  LDAfi
@@ -1626,8 +1669,9 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
           !Cmp->getOperand(1).isImm() ||
           Cmp->getOperand(1).getImm() != 0)
         continue;
-      bool Found = walkbackBefore(Cmp->getIterator(), MBB.begin());
-      if (!Found) continue;
+      const MachineInstr *Writer =
+          aWriterBefore(Cmp->getIterator(), MBB.begin());
+      if (!Writer) continue;
       // Only eliminate if there are NO LdaLike instructions between
       // this CMP and the next Bxx (or end of MBB).  Otherwise the
       // CMP is the only flag-setting marker between the test value
@@ -1652,6 +1696,9 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
           unsigned BrOpc = It->getOpcode();
           if (BrOpc == W65816::BCC || BrOpc == W65816::BCS ||
               BrOpc == W65816::BVC || BrOpc == W65816::BVS)
+            SafeToErase = false;
+          if ((BrOpc == W65816::BMI || BrOpc == W65816::BPL) &&
+              !setsSign16(*Writer))
             SafeToErase = false;
           break;
         }

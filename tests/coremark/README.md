@@ -38,16 +38,14 @@ array memory).  It is optional: CoreMark plus the runtime it pulls in
 Lua test (`--segment-cap`, extra segments at bank 4+) and runs it through
 `scripts/runMultiSeg.sh`.
 
-Default iteration count is 1 (smallest valid run).  Override for
-publishable scores:
+Default iteration count is 3.  CoreMark only validates a run of at
+least 10 seconds, and one iteration takes about 10.8 s of emulated time
+(2026-09), so 3 leaves room for the compiler to get faster.  Override
+for longer runs:
 
 ```bash
-ITERATIONS=5 bash tests/coremark/build.sh --layer2
+ITERATIONS=10 bash tests/coremark/runCoreMark.sh
 ```
-
-CoreMark spec recommends >= 10 seconds of runtime.  At ~1 MHz, expect
-roughly one iteration per second of in-IIgs time — so iteration counts
-of 10–60 give a representative score.
 
 ## Running
 
@@ -55,8 +53,18 @@ of 10–60 give a representative score.
 bash tests/coremark/runCoreMark.sh --layer2
 ```
 
-The run terminates with `0xC0DE` written to `$025000` on success.
-Elapsed VBL ticks (60 Hz) are stored at `$025002` (low/hi halves).
+This is a correctness gate, not just a benchmark.  core_portme.c sends
+CoreMark's console output to `$02:6000` and takes its clock from a
+millisecond counter at `$02:5010` that the MAME harness
+(`scripts/runMultiSeg.sh`) updates every frame; bare metal runs with
+IRQs off, so libc's VBL `clock()` never moves.  The script fails unless
+CoreMark reports "Correct operation validated" (its own CRC checks plus
+the 10-second rule) and the seed, list, matrix, state and final CRCs
+match the values a host build of the same sources prints.  CoreMark's
+own "Total time" and "Iterations/Sec" are the score.
+
+The run ends with `0xC0DE` written to `$025000` (`0xBEEF` there means
+it started but never finished); elapsed ticks are at `$025002`.
 
 **Note:** running CoreMark under MAME inside this project's restricted
 shell crashes MAME (same SIGSEGV as Lua's full interpreter run —

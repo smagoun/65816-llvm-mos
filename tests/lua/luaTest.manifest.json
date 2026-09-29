@@ -7,7 +7,7 @@
       "num": 1,
       "name": "SEG1",
       "base": "0x001000",
-      "size": 44548,
+      "size": 43790,
       "bss_start": "0x00e200",
       "bss_size": 4248,
       "image": "luaTest.bin",

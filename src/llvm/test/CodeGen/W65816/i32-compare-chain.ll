@@ -8,10 +8,11 @@
 ; bias folds: 0x1234 -> sbc #0x9234).  x <= K / x > K become x < K+1 /
 ; x >= K+1; reg/reg <= and > swap operands.  A constant whose low half is
 ; 0 reduces to an i16 compare of the high halves (x < 0x10000 is hi < 1,
-; signed x < 0 is hi < 0).
+; signed x < 0 is hi < 0, which is just `lda hi ; bmi`).
 ;
-; eq / ne:  (lo ^ rhs.lo) | (hi ^ rhs.hi) tested against 0, and against a
-; constant 0 just lo | hi.
+; eq / ne feeding a branch (W65816CmpPrepare): the low halves, bne, then
+; the high halves, bne.  Against 0 (or a constant with a zero half) it stays
+; the branch-free lo | hi, (lo ^ K) | hi, ... tested against 0.
 ;
 ; The old lowering built (hiLT | (hiEQ & loLT)) from three i16 setcc
 ; diamonds and branched on the OR: every `i < n` in a 32-bit loop paid for
@@ -23,14 +24,16 @@ target datalayout = "e-m:e-p:32:16-i16:16-i32:16-i64:16-f32:16-f64:16-a:8-n8:16-
 
 @sink = global i16 0
 
+; a.hi arrives in X: it must be loaded into A for the second compare.
 define void @br_eq(i32 %a, i32 %b) {
 ; CHECK-LABEL: br_eq:
 ; CHECK-NOT:   php
-; CHECK:       eor 0xa, s
-; CHECK:       eor 0x8, s
-; CHECK-NEXT:  sta
-; CHECK-NEXT:  ora
-; CHECK-NEXT:  bne
+; CHECK:       stx 0xd0
+; CHECK-NEXT:  cmp 0x4, s
+; CHECK-NEXT:  bne [[F:.LBB[0-9_]+]]
+; CHECK:       lda 0xd0
+; CHECK-NEXT:  cmp 0x6, s
+; CHECK-NEXT:  bne [[F]]
 ; CHECK:       rtl
 entry:
   %c = icmp eq i32 %a, %b
@@ -46,11 +49,12 @@ f:
 define void @br_ne(i32 %a, i32 %b) {
 ; CHECK-LABEL: br_ne:
 ; CHECK-NOT:   php
-; CHECK:       eor 0xa, s
-; CHECK:       eor 0x8, s
-; CHECK-NEXT:  sta
-; CHECK-NEXT:  ora
-; CHECK-NEXT:  beq
+; CHECK:       stx 0xd0
+; CHECK-NEXT:  cmp 0x4, s
+; CHECK-NEXT:  bne [[T:.LBB[0-9_]+]]
+; CHECK:       lda 0xd0
+; CHECK-NEXT:  cmp 0x6, s
+; CHECK-NEXT:  bne [[T]]
 ; CHECK:       rtl
 entry:
   %c = icmp ne i32 %a, %b
@@ -236,11 +240,11 @@ f:
 define void @brk_eq(i32 %a) {
 ; CHECK-LABEL: brk_eq:
 ; CHECK-NOT:   php
-; CHECK:       eor #0x1234
-; CHECK:       eor #0x5678
-; CHECK-NEXT:  sta
-; CHECK-NEXT:  ora
-; CHECK-NEXT:  bne
+; CHECK:       cmp #0x5678
+; CHECK-NEXT:  bne [[F:.LBB[0-9_]+]]
+; CHECK:       lda 0xd0
+; CHECK-NEXT:  cmp #0x1234
+; CHECK-NEXT:  bne [[F]]
 ; CHECK:       rtl
 entry:
   %c = icmp eq i32 %a, 305419896
@@ -256,11 +260,11 @@ f:
 define void @brk_ne(i32 %a) {
 ; CHECK-LABEL: brk_ne:
 ; CHECK-NOT:   php
-; CHECK:       eor #0x1234
-; CHECK:       eor #0x5678
-; CHECK-NEXT:  sta
-; CHECK-NEXT:  ora
-; CHECK-NEXT:  beq
+; CHECK:       cmp #0x5678
+; CHECK-NEXT:  bne [[T:.LBB[0-9_]+]]
+; CHECK:       lda 0xd0
+; CHECK-NEXT:  cmp #0x1234
+; CHECK-NEXT:  bne [[T]]
 ; CHECK:       rtl
 entry:
   %c = icmp ne i32 %a, 305419896
@@ -452,9 +456,7 @@ define void @brk_slt0(i32 %a) {
 ; CHECK-LABEL: brk_slt0:
 ; CHECK-NOT:   sbc
 ; CHECK:       lda 0xd0
-; CHECK-NEXT:  eor #0x8000
-; CHECK-NEXT:  cmp #0x8000
-; CHECK-NEXT:  bcc
+; CHECK-NEXT:  bmi
 ; CHECK:       rtl
 entry:
   %c = icmp slt i32 %a, 0
@@ -472,9 +474,7 @@ define void @brk_sgtm1(i32 %a) {
 ; CHECK-LABEL: brk_sgtm1:
 ; CHECK-NOT:   sbc
 ; CHECK:       lda 0xd0
-; CHECK-NEXT:  eor #0x8000
-; CHECK-NEXT:  cmp #0x8000
-; CHECK-NEXT:  bcc
+; CHECK-NEXT:  bmi
 ; CHECK:       rtl
 entry:
   %c = icmp sgt i32 %a, -1

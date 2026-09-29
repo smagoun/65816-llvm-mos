@@ -264,6 +264,51 @@ bool W65816LowerWide32::runOnMachineFunction(MachineFunction &MF) {
 
   // Pass 3: rewrite uses.
   SmallVector<MachineInstr *, 32> useToErase;
+  // Hand a half to the users of the vreg projected out of the pair, Dst.
+  // A user whose operand class does not take the half's own class gets a
+  // COPY of it into that class right before it, as TwoAddress does for a
+  // tied operand (so tied uses are left to it).  Replacing unconditionally
+  // gave an Img16 half (an argument's high word arrives in X and lives in a
+  // DP slot) to CMP, whose register operand is implicitly A: the compare
+  // read whatever A held.  The COPY goes at the user rather than at the
+  // projection so that A, a single register, is held only across the use.
+  //
+  // wideMap was filled in Pass 2 and is not updated by the replacements.  A
+  // pair's half can itself be projected out of another pair (`%h = COPY
+  // %p.sub_hi`, then `%q = REG_SEQUENCE %h, ...`, as an i32 shift by 16
+  // builds); once %h is replaced and its COPY erased, handing out %h for
+  // %q's half would leave uses with no def.  So every half read from
+  // wideMap goes through `current`, which follows the replacements.
+  const TargetRegisterInfo *TRI = STI.getRegisterInfo();
+  DenseMap<Register, Register> forwarded;
+  auto current = [&](Register R) {
+    for (auto It = forwarded.find(R); It != forwarded.end();
+         It = forwarded.find(R))
+      R = It->second;
+    return R;
+  };
+  auto forwardHalf = [&](MachineInstr *MI, Register Dst, Register Half) {
+    Half = current(Half);
+    const TargetRegisterClass *HalfRC = MRI.getRegClass(Half);
+    for (MachineOperand &MO :
+         make_early_inc_range(MRI.use_nodbg_operands(Dst))) {
+      MachineInstr *User = MO.getParent();
+      unsigned OpNo = User->getOperandNo(&MO);
+      const TargetRegisterClass *Need =
+          User->getRegClassConstraint(OpNo, &TII, TRI);
+      if (!Need || Need->hasSubClassEq(HalfRC) ||
+          User->isRegTiedToDefOperand(OpNo))
+        continue;
+      Register Fit = MRI.createVirtualRegister(Need);
+      BuildMI(*User->getParent(), User, User->getDebugLoc(),
+              TII.get(TargetOpcode::COPY), Fit)
+          .addReg(Half);
+      MO.setReg(Fit);
+    }
+    MRI.replaceRegWith(Dst, Half);
+    forwarded[Dst] = Half;
+    useToErase.push_back(MI);
+  };
   for (MachineBasicBlock &MBB : MF) {
     for (MachineBasicBlock::iterator It = MBB.begin(); It != MBB.end();) {
       MachineInstr *MI = &*It++;
@@ -276,9 +321,7 @@ bool W65816LowerWide32::runOnMachineFunction(MachineFunction &MF) {
           unsigned SubIdx = MI->getOperand(2).getImm();
           auto [Lo, Hi] = wideMap[Src];
           Register Half = (SubIdx == llvm::sub_lo) ? Lo : Hi;
-          Register Dst = MI->getOperand(0).getReg();
-          MRI.replaceRegWith(Dst, Half);
-          useToErase.push_back(MI);
+          forwardHalf(MI, MI->getOperand(0).getReg(), Half);
           continue;
         }
       }
@@ -299,8 +342,7 @@ bool W65816LowerWide32::runOnMachineFunction(MachineFunction &MF) {
           unsigned SubIdx = SrcOp.getSubReg();
           auto [Lo, Hi] = wideMap[SrcOp.getReg()];
           Register Half = (SubIdx == llvm::sub_lo) ? Lo : Hi;
-          MRI.replaceRegWith(DstOp.getReg(), Half);
-          useToErase.push_back(MI);
+          forwardHalf(MI, DstOp.getReg(), Half);
           continue;
         }
       }
@@ -313,7 +355,8 @@ bool W65816LowerWide32::runOnMachineFunction(MachineFunction &MF) {
       if (isPtrOp) {
         Register Ptr = MI->getOperand(1).getReg();
         if (Ptr.isVirtual() && wideMap.count(Ptr)) {
-          auto [Lo, Hi] = wideMap[Ptr];
+          Register Lo = current(wideMap[Ptr].first);
+          Register Hi = current(wideMap[Ptr].second);
           unsigned NewOpc = (Opc == W65816::LDAptr32) ? W65816::LDAptr32S
                           : (Opc == W65816::STAptr32) ? W65816::STAptr32S
                                                       : W65816::STBptr32S;

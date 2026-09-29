@@ -63,6 +63,7 @@ LLVMInitializeW65816Target() {
   initializeW65816I32IncFoldPass(PR);
   initializeW65816ImgCalleeSavePass(PR);
   initializeW65816NarrowI32MulPass(PR);
+  initializeW65816CmpPreparePass(PR);
   initializeW65816PromoteFiToImgPass(PR);
   initializeW65816StackSlotMergePass(PR);
   initializeW65816StackRelToImgPass(PR);
@@ -204,6 +205,11 @@ void W65816PassConfig::addISelPrepare() {
   // operands are zero.  Catches the sumSquares-style `(u32)i * i`
   // pattern that SDAG-level analysis can't see across BB boundaries.
   addPass(createW65816NarrowI32Mul());
+  // Compare shaping (post-increment loop tests, i32 == / != as a branch
+  // pair).  After CodeGenPrepare so nothing re-merges the compares, and
+  // only when optimizing: -O0 keeps the straight lowering.
+  if (getOptLevel() != CodeGenOptLevel::None)
+    addPass(createW65816CmpPrepare());
   TargetPassConfig::addISelPrepare();
 }
 

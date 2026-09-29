@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Build CoreMark for W65816.  Compiles the 5 core .c files plus our
 # porting layer (core_portme.c).  Iteration count baked at compile
-# time via -DITERATIONS=N (default 1 — runs ~1 sec at 1 MHz IIgs).
+# time via -DITERATIONS=N.  The default of 3 runs about 32 s of emulated
+# time (2026-09): CoreMark only validates a run of at least 10 s, so this
+# leaves room for the compiler to get 3x faster before the count must grow.
 #
 # Output: build/*.o for each TU.
 #
@@ -18,7 +20,7 @@ CLANG="$PROJECT_ROOT/tools/llvm-mos-build/bin/clang"
 # instead of hard-failing the build -- see scripts/ccRegallocFallback.sh.
 CC="$PROJECT_ROOT/scripts/ccRegallocFallback.sh"
 
-ITERATIONS="${ITERATIONS:-1}"
+ITERATIONS="${ITERATIONS:-3}"
 
 LAYER2=()
 for arg in "$@"; do

@@ -67,6 +67,15 @@ public:
     return TargetLoweringBase::getScalarShiftAmountTy(DL, LHSTy);
   }
 
+  // The soft-float compare helpers (__ltsf2, __gedf2, __unorddf2, ...)
+  // return C `int`, which is 16 bits here: the result is in A alone.  The
+  // i32 default read the i32 return pair A:X and tested the sign of X, a
+  // register the helper never sets, so float and double `<`, `<=`, `>`
+  // and `>=` answered with whatever X happened to hold.
+  MVT::SimpleValueType getCmpLibcallReturnType() const override {
+    return MVT::i16;
+  }
+
   // ptr32-mode hook: with patches/0007-targetlowering-virtual-
   // gettypeconversion making the base function virtual, this can be
   // overridden to force i64 to expand directly to i16 halves rather

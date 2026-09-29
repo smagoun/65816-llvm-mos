@@ -1,7 +1,8 @@
 // CoreMark porting layer for the W65816 / Apple IIgs target.
 // Adapts the barebones template:
-//   - clock() via VBL counter at 60 Hz (CLOCKS_PER_SEC=60)
-//   - printf via our libc
+//   - time from a millisecond counter runCoreMark.sh's MAME harness keeps
+//     (bare metal runs with interrupts off, so libc's VBL clock() is 0)
+//   - printf via our libc, captured by the harness (see core_portme.c)
 //   - MEM_STATIC (heap-free)
 //   - HAS_FLOAT=1 (soft-double; needed for the score calc)
 //   - Single-threaded (MULTITHREAD=1)
@@ -10,8 +11,8 @@
 #define CORE_PORTME_H
 
 #define HAS_FLOAT      1
-#define HAS_TIME_H     1
-#define USE_CLOCK      1
+#define HAS_TIME_H     0
+#define USE_CLOCK      0
 #define HAS_STDIO      1
 #define HAS_PRINTF     1
 
@@ -33,16 +34,14 @@ typedef unsigned long  ee_size_t;
 
 #define align_mem(x) (void *)(4 + (((ee_ptr_int)(x)-1) & ~3))
 
-// ITERATIONS — keep small for the 1 MHz IIgs.  CoreMark spec wants
-// >= 10 sec of runtime; at this clock that's order-of-magnitude
-// 100 iterations.  Run with ITERATIONS=1 first to validate, then
-// scale up.  The user can pass -DITERATIONS=N to override.
+// ITERATIONS: build.sh passes -DITERATIONS (see its default).  One
+// iteration takes about 10.8 s of emulated time at -O2 (2026-09), and
+// CoreMark only validates a run of at least 10 s.
 #ifndef ITERATIONS
-#define ITERATIONS 1
+#define ITERATIONS 3
 #endif
 
-// Timing.  CLOCKS_PER_SEC = 60 (VBL).  Use TIMER_RES_DIVIDER=1 since
-// 60 Hz is already coarse.
+// Timing: emulated milliseconds, updated once per video frame.
 #define CORETIMETYPE       ee_u32
 typedef ee_u32             CORE_TICKS;
 typedef double             secs_ret;

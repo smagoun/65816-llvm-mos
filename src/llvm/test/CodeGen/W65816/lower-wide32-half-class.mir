@@ -1,0 +1,98 @@
+# Pin: W65816LowerWide32 hands a pair's half to the users of the vreg
+# projected out of it (`%d = COPY %pair.sub_lo`) only when the half's class
+# can serve them.  An i32 argument's high word arrives in X and lives in an
+# Img16 DP slot; CMP's operand is implicitly A (Acc16).  Replacing %d with
+# the Img16 half unconditionally made the compare read whatever A held: an
+# i32 `a != b` split into per-half compares tested a.lo against b.hi.
+#
+# img_half:  the classes are disjoint, so a plain COPY into Acc16 stays.
+# acc_half:  the half is already Acc16 and replaces %d.
+# chained:   a half that is itself projected out of another pair (an i32
+#            shift by 16 builds `%h = COPY %p.sub_hi ; %q = REG_SEQUENCE %h,
+#            ...`).  Once %h is replaced and its COPY erased, %q's half must
+#            be what replaced it, not %h: that left uses with no def and
+#            crashed LiveVariables on JoeyLib's UBER.
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-lower-wide32 -verify-machineinstrs -o - %s | FileCheck %s
+--- |
+  target triple = "w65816"
+  define void @img_half() { ret void }
+  define void @acc_half() { ret void }
+  define void @chained() { ret void }
+...
+---
+# CHECK-LABEL: name: img_half
+# CHECK:      [[H:%[0-9]+]]:img16 = COPY $x
+# CHECK:      [[D:%[0-9]+]]:acc16 = COPY [[H]]
+# CHECK-NEXT: CMPfi [[D]], %stack.0, 0, implicit-def $p
+name: img_half
+tracksRegLiveness: true
+stack:
+  - { id: 0, size: 2, alignment: 2 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $a, $x
+    %1:img16 = COPY $x
+    %4:acc16 = LDAi16imm 0
+    %5:wide32 = REG_SEQUENCE %1:img16, %subreg.sub_lo, %4:acc16, %subreg.sub_hi
+    %2:acc16 = COPY %5.sub_lo:wide32
+    CMPfi %2:acc16, %stack.0, 0, implicit-def $p
+    BNE %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...
+---
+# CHECK-LABEL: name: acc_half
+# CHECK:      [[H:%[0-9]+]]:acc16 = LDAfi %stack.0, 0
+# CHECK-NOT:  COPY
+# CHECK:      CMPfi [[H]], %stack.0, 0, implicit-def $p
+name: acc_half
+tracksRegLiveness: true
+stack:
+  - { id: 0, size: 2, alignment: 2 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    %1:acc16 = LDAfi %stack.0, 0
+    %4:acc16 = LDAi16imm 0
+    %5:wide32 = REG_SEQUENCE %1:acc16, %subreg.sub_lo, %4:acc16, %subreg.sub_hi
+    %2:acc16 = COPY %5.sub_lo:wide32
+    CMPfi %2:acc16, %stack.0, 0, implicit-def $p
+    BNE %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...
+---
+# CHECK-LABEL: name: chained
+# CHECK:      [[HI:%[0-9]+]]:acc16 = LDAfi %stack.0, 2
+# CHECK-NOT:  COPY
+# CHECK:      CMPfi [[HI]], %stack.0, 0, implicit-def $p
+name: chained
+tracksRegLiveness: true
+stack:
+  - { id: 0, size: 4, alignment: 2 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    %1:acc16 = LDAfi %stack.0, 0
+    %2:acc16 = LDAfi %stack.0, 2
+    %4:acc16 = LDAi16imm 0
+    %5:wide32 = REG_SEQUENCE %1:acc16, %subreg.sub_lo, %2:acc16, %subreg.sub_hi
+    %6:acc16 = COPY %5.sub_hi:wide32
+    %7:wide32 = REG_SEQUENCE %6:acc16, %subreg.sub_lo, %4:acc16, %subreg.sub_hi
+    %8:acc16 = COPY %7.sub_lo:wide32
+    CMPfi %8:acc16, %stack.0, 0, implicit-def $p
+    BNE %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...

@@ -1,0 +1,131 @@
+# Pin: the i16 sign test `x < 0` / `x >= 0` is `cmp #0 ; bmi/bpl`, and
+# W65816StackSlotCleanup looks after its flags:
+#
+# carry_bmi / carry_bpl:  a PHI copy (here `lda #0`) between the CMP and the
+#     branch clobbers N.  Rather than wrap it in PHP/PLP (7 cycles), the test
+#     becomes `cmp #$8000 ; bcs/bcc`: A >= $8000 unsigned exactly when bit 15
+#     is set, and the copy leaves C alone.
+# keep_wrap:  an ADDframe in the span rewrites C too, so it keeps the wrap
+#     (and Pass 1c then drops the `cmp #0`: the wrap carries the LDA's N).
+# drop_after_lda:  nothing in between: Pass 1c drops the `cmp #0`, since the
+#     16-bit LDA already set N from bit 15.
+# keep_after_8bit:  an 8-bit op sets N from bit 7, so the `cmp #0` stays.
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-cleanup -o - %s | FileCheck %s
+--- |
+  target triple = "w65816"
+  define void @carry_bmi() { ret void }
+  define void @carry_bpl() { ret void }
+  define void @keep_wrap() { ret void }
+  define void @drop_after_lda() { ret void }
+  define void @keep_after_8bit() { ret void }
+...
+---
+# CHECK-LABEL: name: carry_bmi
+# CHECK:      CMPi16imm killed $a, 32768, implicit-def $p
+# CHECK-NEXT: $a = LDAi16imm 0
+# CHECK-NEXT: BCS %bb.1, implicit $p
+# CHECK-NOT:  PHP
+name: carry_bmi
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 0, implicit-def $p
+    $a = LDAi16imm 0
+    BMI %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...
+---
+# CHECK-LABEL: name: carry_bpl
+# CHECK:      CMPi16imm killed $a, 32768, implicit-def $p
+# CHECK-NEXT: $a = LDAi16imm 1
+# CHECK-NEXT: BCC %bb.1, implicit $p
+# CHECK-NOT:  PHP
+name: carry_bpl
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 0, implicit-def $p
+    $a = LDAi16imm 1
+    BPL %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...
+---
+# CHECK-LABEL: name: keep_wrap
+# CHECK:      $a = LDAfi %stack.0, 0
+# CHECK-NEXT: PHP
+# CHECK-NEXT: $a = ADDframe %stack.0, 0
+# CHECK-NEXT: PLP
+# CHECK-NEXT: BMI %bb.1, implicit $p
+name: keep_wrap
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 0, implicit-def $p
+    $a = ADDframe %stack.0, 0
+    BMI %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...
+---
+# CHECK-LABEL: name: drop_after_lda
+# CHECK:      $a = LDAfi %stack.0, 0
+# CHECK-NEXT: BMI %bb.1, implicit $p
+name: drop_after_lda
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 0, implicit-def $p
+    BMI %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...
+---
+# CHECK-LABEL: name: keep_after_8bit
+# CHECK:      $a = LDAi8imm 128
+# CHECK-NEXT: CMPi16imm killed $a, 0, implicit-def $p
+# CHECK-NEXT: BMI %bb.1, implicit $p
+name: keep_after_8bit
+tracksRegLiveness: false
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAi8imm 128
+    CMPi16imm killed $a, 0, implicit-def $p
+    BMI %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...
