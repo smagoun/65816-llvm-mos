@@ -6713,6 +6713,68 @@ EOF
           "$omfGsf" "$testFileGsf"
 fi
 
+# GS/OS program exit: returning from main is exit(main's value), which must
+# run the atexit handlers (last registered first), then the C++ dtors, then
+# QUIT back to the Finder.  crt0Gsos used to issue QUIT with the pointer
+# pushed onto the stack at the INLINE entry $E100A8, so GS/OS misread the
+# call and returned into the middle of the following code: every program
+# that returned from main crashed into the monitor (text mode), and the
+# atexit handlers never ran at all.  Three handlers fold their ids into $70
+# (LIFO gives 0x39); main marks $71; NEWVIDEO ($C029) reads 0xC1 only if
+# the Finder's Super Hi-Res desktop is back (the monitor leaves 0x01).
+# Skips under SMOKE_SKIP_GSOSEXIT=1.
+if [ "${SMOKE_SKIP_GSOSEXIT:-0}" != "1" ] \
+    && [ -x "$CLANG" ] && [ -x "$CADIUS" ] && [ -f "$SYSDISK" ] \
+    && command -v mame >/dev/null 2>&1; then
+    log "check: GS/OS exit runs atexit handlers LIFO and QUITs to the Finder"
+    cGsx="$(mktemp --suffix=.c)"
+    oGsx="$(mktemp --suffix=.o)"
+    binGsx="$(mktemp --suffix=.bin)"
+    mapGsx="$(mktemp --suffix=.map)"
+    relGsx="$(mktemp --suffix=.reloc)"
+    omfGsx="$(mktemp --suffix=.omf)"
+    cat > "$cGsx" <<'EOF'
+#include <stdlib.h>
+#define MB ((volatile unsigned char *)0x70)
+static void a(void) { MB[0] = (unsigned char)((MB[0] << 2) | 1u); }
+static void b(void) { MB[0] = (unsigned char)((MB[0] << 2) | 2u); }
+static void c(void) { MB[0] = (unsigned char)((MB[0] << 2) | 3u); }
+int main(void) {
+    MB[0] = 0u;
+    atexit(a);
+    atexit(b);
+    atexit(c);
+    MB[1] = 0xA5u;
+    return 0;
+}
+EOF
+    "$CLANG" --target=w65816 -I"$PROJECT_ROOT/runtime/include" -O2 -ffunction-sections -c \
+        "$cGsx" -o "$oGsx"
+    "$PROJECT_ROOT/tools/link816" -o "$binGsx" --text-base 0x1000 \
+        --map "$mapGsx" --reloc-out "$relGsx" \
+        "$PROJECT_ROOT/runtime/crt0Gsos.o" "$oGsx" \
+        "$PROJECT_ROOT/runtime/libc.o" \
+        "$PROJECT_ROOT/runtime/snprintf.o" \
+        "$PROJECT_ROOT/runtime/extras.o" \
+        "$PROJECT_ROOT/runtime/softFloat.o" \
+        "$PROJECT_ROOT/runtime/softDouble.o" \
+        "$PROJECT_ROOT/runtime/iigsGsos.o" \
+        "$PROJECT_ROOT/runtime/iigsToolbox.o" "$PROJECT_ROOT/runtime/iigsToolboxExtra.o" \
+        "$PROJECT_ROOT/runtime/libgcc.o" >/dev/null \
+        || die "GS/OS exit smoke: link failed"
+    "$PROJECT_ROOT/tools/omfEmit" --input "$binGsx" --map "$mapGsx" \
+        --base 0x1000 --entry __start --output "$omfGsx" \
+        --name HELLO --expressload --relocs "$relGsx" >/dev/null 2>&1
+    [ -s "$omfGsx" ] || die "GS/OS exit smoke: omfEmit produced empty/missing OMF"
+    if ! bash "$PROJECT_ROOT/scripts/runViaFinder.sh" "$omfGsx" \
+              --check 0x70=0x39 --check 0x71=0xa5 --check 0xc029=0xc1 >/dev/null 2>&1; then
+        bash "$PROJECT_ROOT/scripts/runViaFinder.sh" "$omfGsx" \
+              --check 0x70=0x39 --check 0x71=0xa5 --check 0xc029=0xc1 2>&1 | tail -5 >&2
+        die "GS/OS exit smoke FAILED (atexit order / QUIT to the Finder)"
+    fi
+    rm -f "$cGsx" "$oGsx" "$binGsx" "$mapGsx" "$relGsx" "$omfGsx"
+fi
+
 # Phase C.2: cINTERSEG cross-segment JSL under real GS/OS Loader.
 # Links a 2-user-seg program (main in seg 1, pinnedFn in seg 2 via
 # __attribute__((section(".text.seg2")))), uses --multi-seg-expressload

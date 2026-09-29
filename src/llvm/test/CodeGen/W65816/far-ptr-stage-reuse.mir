@@ -1,0 +1,465 @@
+# Pin W65816FarPtrStageReuse (pre-emit): the far-pointer staging into DP
+# $E0 (224, low word) / $E2 (226, bank word) is deleted only when both words
+# provably already hold the value being stored, and the loads, transfers and
+# stack temporaries that fed a deleted staging go with it.
+#
+# The staging shape is the one the LDAptr32 inserter leaves after RA:
+#   LDA_DP lo ; TAX ; LDA_DP bank ; STA_StackRel t ; TXA ; STA_DP 224 ;
+#   LDA_StackRel t ; STA_DP 226
+#
+# reuse_diamond:      staged in the entry block, re-staged in both arms and
+#                     at the join -> only the entry staging survives.
+# kept_after_call:    a call forgets everything -> re-staging kept.
+# kept_other_ptr:     a different source word -> kept.
+# kept_src_rewritten: the source word is stored in between -> kept.
+# kept_dpx_store:     a DP-indexed store may hit any DP word -> kept.
+# loop_invariant:     pointer not written in the loop -> the in-loop staging
+#                     goes (the preheader's still holds on the back edge).
+# loop_variant:       low word bumped every iteration -> its staging kept,
+#                     the bank word's goes.
+# nz_live:            a load of the value A already holds stays when a
+#                     branch reads its N/Z.
+# stale_liveness:     a redundant load at the top of the successor goes, and
+#                     the definition in the predecessor that now reaches its
+#                     user must stay (deleting both used to be one step).
+# dse_dead_slot:      a stack temporary nothing reads is deleted; a read one
+#                     is kept.
+# dse_escape:         TSX takes a stack address -> no stack store is touched.
+# ret_void:           RTL reads only its implicit uses: a staging leftover
+#                     (LDA ; TAX) before a void return is dead.
+# ret_i32:            RTL implicit $a, implicit $x: X is the high word, kept.
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-farptr-reuse -o - %s | FileCheck %s
+--- |
+  target triple = "w65816"
+  declare void @g()
+  define void @reuse_diamond() { ret void }
+  define void @kept_after_call() { ret void }
+  define void @kept_other_ptr() { ret void }
+  define void @kept_src_rewritten() { ret void }
+  define void @kept_dpx_store() { ret void }
+  define void @loop_invariant() { ret void }
+  define void @loop_variant() { ret void }
+  define void @nz_live() { ret void }
+  define void @stale_liveness() { ret void }
+  define void @dse_dead_slot() { ret void }
+  define void @dse_escape() { ret void }
+  define void @ret_void() { ret void }
+  define void @ret_i32() { ret void }
+...
+---
+# CHECK-LABEL: name: reuse_diamond
+# CHECK:       bb.0:
+# CHECK:       STA_DP 224
+# CHECK:       STA_DP 226
+# CHECK:       bb.1:
+# CHECK-NEXT:  successors
+# CHECK-NEXT:  {{^ *$}}
+# CHECK-NEXT:  LDY_Imm16 2
+# CHECK-NEXT:  LDA_DPIndLongY 224
+# CHECK:       bb.2:
+# CHECK-NEXT:  successors
+# CHECK-NEXT:  {{^ *$}}
+# CHECK-NEXT:  LDY_Imm16 4
+# CHECK-NEXT:  LDA_DPIndLongY 224
+# CHECK:       bb.3:
+# CHECK-NEXT:  STA_DP 214
+# CHECK-NEXT:  LDY_Imm16 6
+# CHECK-NEXT:  LDA_DPIndLongY 224
+name: reuse_diamond
+tracksRegLiveness: false
+body: |
+  bb.0:
+    successors: %bb.2, %bb.1
+    REP 48
+    TSC
+    SEC
+    SBC_Imm16 16
+    TCS
+    LDA_DP 210
+    TAX implicit-def $x, implicit $a
+    LDA_DP 208
+    STA_StackRel 17
+    TXA implicit-def $a, implicit $x
+    STA_DP 224
+    LDA_StackRel 17
+    STA_DP 226
+    LDY_Imm16 0, implicit-def $y
+    LDA_DPIndLongY 224, implicit-def $a, implicit $y
+    STA_DP 212
+    LDA_DP 200
+    BEQ %bb.2, implicit $p
+
+  bb.1:
+    successors: %bb.3
+    LDA_DP 210
+    TAX implicit-def $x, implicit $a
+    LDA_DP 208
+    STA_StackRel 13
+    TXA implicit-def $a, implicit $x
+    STA_DP 224
+    LDA_StackRel 13
+    STA_DP 226
+    LDY_Imm16 2, implicit-def $y
+    LDA_DPIndLongY 224, implicit-def $a, implicit $y
+    CLC
+    ADC_DP 212
+    BRA %bb.3
+
+  bb.2:
+    successors: %bb.3
+    LDA_DP 210
+    TAX implicit-def $x, implicit $a
+    LDA_DP 208
+    STA_StackRel 11
+    TXA implicit-def $a, implicit $x
+    STA_DP 224
+    LDA_StackRel 11
+    STA_DP 226
+    LDY_Imm16 4, implicit-def $y
+    LDA_DPIndLongY 224, implicit-def $a, implicit $y
+    SEC
+    SBC_DP 212
+
+  bb.3:
+    STA_DP 214
+    LDA_DP 210
+    TAX implicit-def $x, implicit $a
+    LDA_DP 208
+    STA_StackRel 7
+    TXA implicit-def $a, implicit $x
+    STA_DP 224
+    LDA_StackRel 7
+    STA_DP 226
+    LDY_Imm16 6, implicit-def $y
+    LDA_DPIndLongY 224, implicit-def $a, implicit $y
+    CLC
+    ADC_DP 214
+    TAY implicit-def $y, implicit $a
+    TSC
+    CLC
+    ADC_Imm16 16
+    TCS
+    TYA implicit-def $a, implicit $y
+    RTL
+...
+---
+# CHECK-LABEL: name: kept_after_call
+# CHECK:       JSLpseudo32
+# CHECK-NEXT:  REP 48
+# CHECK-NEXT:  LDA_DP 210
+# CHECK-NEXT:  STA_DP 224
+# CHECK-NEXT:  LDA_DP 208
+# CHECK-NEXT:  STA_DP 226
+name: kept_after_call
+tracksRegLiveness: false
+body: |
+  bb.0:
+    REP 48
+    LDA_DP 210
+    STA_DP 224
+    LDA_DP 208
+    STA_DP 226
+    LDY_Imm16 0, implicit-def $y
+    LDA_DPIndLongY 224, implicit-def $a, implicit $y
+    STA_DP 212
+    JSLpseudo32 @g
+    REP 48
+    LDA_DP 210
+    STA_DP 224
+    LDA_DP 208
+    STA_DP 226
+    LDY_Imm16 2, implicit-def $y
+    LDA_DPIndLongY 224, implicit-def $a, implicit $y
+    RTL
+...
+---
+# The low word changes and is re-staged; the bank word does not.
+# CHECK-LABEL: name: kept_other_ptr
+# CHECK:       LDY_Imm16 0
+# CHECK:       LDA_DP 216
+# CHECK-NEXT:  STA_DP 224
+# CHECK-NEXT:  LDY_Imm16 2
+name: kept_other_ptr
+tracksRegLiveness: false
+body: |
+  bb.0:
+    REP 48
+    LDA_DP 210
+    STA_DP 224
+    LDA_DP 208
+    STA_DP 226
+    LDY_Imm16 0, implicit-def $y
+    LDA_DPIndLongY 224, implicit-def $a, implicit $y
+    STA_DP 212
+    LDA_DP 216
+    STA_DP 224
+    LDA_DP 208
+    STA_DP 226
+    LDY_Imm16 2, implicit-def $y
+    LDA_DPIndLongY 224, implicit-def $a, implicit $y
+    RTL
+...
+---
+# A already holds what was just stored to 210, so the reload goes too.
+# CHECK-LABEL: name: kept_src_rewritten
+# CHECK:       STA_DP 210
+# CHECK-NEXT:  STA_DP 224
+# CHECK-NEXT:  LDY_Imm16 2
+name: kept_src_rewritten
+tracksRegLiveness: false
+body: |
+  bb.0:
+    REP 48
+    LDA_DP 210
+    STA_DP 224
+    LDA_DP 208
+    STA_DP 226
+    LDY_Imm16 0, implicit-def $y
+    LDA_DPIndLongY 224, implicit-def $a, implicit $y
+    STA_DP 210
+    LDA_DP 210
+    STA_DP 224
+    LDA_DP 208
+    STA_DP 226
+    LDY_Imm16 2, implicit-def $y
+    LDA_DPIndLongY 224, implicit-def $a, implicit $y
+    RTL
+...
+---
+# CHECK-LABEL: name: kept_dpx_store
+# CHECK:       STA_DPX 0
+# CHECK-NEXT:  LDA_DP 210
+# CHECK-NEXT:  STA_DP 224
+# CHECK-NEXT:  LDA_DP 208
+# CHECK-NEXT:  STA_DP 226
+name: kept_dpx_store
+tracksRegLiveness: false
+body: |
+  bb.0:
+    REP 48
+    LDA_DP 210
+    STA_DP 224
+    LDA_DP 208
+    STA_DP 226
+    LDY_Imm16 0, implicit-def $y
+    LDA_DPIndLongY 224, implicit-def $a, implicit $y
+    LDX_DP 218
+    STA_DPX 0, implicit $a, implicit $x
+    LDA_DP 210
+    STA_DP 224
+    LDA_DP 208
+    STA_DP 226
+    LDY_Imm16 2, implicit-def $y
+    LDA_DPIndLongY 224, implicit-def $a, implicit $y
+    RTL
+...
+---
+# CHECK-LABEL: name: loop_invariant
+# CHECK:       bb.1:
+# CHECK-NEXT:  successors
+# CHECK-NEXT:  {{^ *$}}
+# CHECK-NEXT:  LDY_Imm16 0
+# CHECK-NEXT:  LDA_DPIndLongY 224
+name: loop_invariant
+tracksRegLiveness: false
+body: |
+  bb.0:
+    successors: %bb.1
+    REP 48
+    LDA_DP 210
+    STA_DP 224
+    LDA_DP 208
+    STA_DP 226
+
+  bb.1:
+    successors: %bb.1, %bb.2
+    LDA_DP 210
+    STA_DP 224
+    LDA_DP 208
+    STA_DP 226
+    LDY_Imm16 0, implicit-def $y
+    LDA_DPIndLongY 224, implicit-def $a, implicit $y
+    STA_DP 212
+    DEC_DP 214
+    BNE %bb.1, implicit $p
+
+  bb.2:
+    RTL
+...
+---
+# The low word is bumped with CLC ; ADC #2 (ADC_Imm16 carries TableGen's
+# default mayStore, which must not end the bank word's reuse).
+# CHECK-LABEL: name: loop_variant
+# CHECK:       bb.1:
+# CHECK-NEXT:  successors
+# CHECK-NEXT:  {{^ *$}}
+# CHECK-NEXT:  LDA_DP 210
+# CHECK-NEXT:  STA_DP 224
+# CHECK-NEXT:  LDY_Imm16 0
+name: loop_variant
+tracksRegLiveness: false
+body: |
+  bb.0:
+    successors: %bb.1
+    REP 48
+    LDA_DP 210
+    STA_DP 224
+    LDA_DP 208
+    STA_DP 226
+
+  bb.1:
+    successors: %bb.1, %bb.2
+    LDA_DP 210
+    STA_DP 224
+    LDA_DP 208
+    STA_DP 226
+    LDY_Imm16 0, implicit-def $y
+    LDA_DPIndLongY 224, implicit-def $a, implicit $y
+    STA_DP 212
+    LDA_DP 210
+    CLC
+    ADC_Imm16 2
+    STA_DP 210
+    DEC_DP 214
+    BNE %bb.1, implicit $p
+
+  bb.2:
+    RTL
+...
+---
+# CHECK-LABEL: name: nz_live
+# CHECK:       LDA_DP 210
+# CHECK-NEXT:  STA_DP 212
+# CHECK-NEXT:  LDA_DP 210
+# CHECK-NEXT:  BEQ
+name: nz_live
+tracksRegLiveness: false
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    REP 48
+    LDA_DP 210
+    STA_DP 212
+    LDA_DP 210
+    BEQ %bb.2, implicit $p
+
+  bb.1:
+    successors: %bb.2
+    STA_DP 214
+
+  bb.2:
+    LDA_Imm16 0, implicit-def $a
+    RTL
+...
+---
+# CHECK-LABEL: name: stale_liveness
+# CHECK:       bb.0:
+# CHECK:       LDA_DP 210
+# CHECK-NEXT:  BRA %bb.1
+# CHECK:       bb.1:
+# CHECK-NEXT:  STA_DP 212
+name: stale_liveness
+tracksRegLiveness: false
+body: |
+  bb.0:
+    successors: %bb.1
+    REP 48
+    LDA_DP 210
+    BRA %bb.1
+
+  bb.1:
+    LDA_DP 210
+    STA_DP 212
+    LDA_DP 216
+    RTL
+...
+---
+# CHECK-LABEL: name: dse_dead_slot
+# CHECK:       LDA_DP 210
+# CHECK-NEXT:  STA_StackRel 3
+# CHECK-NEXT:  LDA_DP 216
+# CHECK-NEXT:  STA_DP 214
+# CHECK-NEXT:  LDA_StackRel 3
+name: dse_dead_slot
+tracksRegLiveness: false
+body: |
+  bb.0:
+    REP 48
+    TSC
+    SEC
+    SBC_Imm16 4
+    TCS
+    LDA_DP 210
+    STA_StackRel 1
+    STA_StackRel 3
+    LDA_DP 216
+    STA_DP 214
+    LDA_StackRel 3
+    STA_DP 212
+    TSC
+    CLC
+    ADC_Imm16 4
+    TCS
+    RTL
+...
+---
+# CHECK-LABEL: name: dse_escape
+# CHECK:       LDA_DP 210
+# CHECK-NEXT:  STA_StackRel 1
+# CHECK-NEXT:  STA_StackRel 3
+name: dse_escape
+tracksRegLiveness: false
+body: |
+  bb.0:
+    REP 48
+    TSC
+    SEC
+    SBC_Imm16 4
+    TCS
+    LDA_DP 210
+    STA_StackRel 1
+    STA_StackRel 3
+    LDA_DP 216
+    STA_DP 214
+    LDA_StackRel 3
+    STA_DP 212
+    TSX implicit-def $x, implicit $sp
+    STX_DP 218
+    TSC
+    CLC
+    ADC_Imm16 4
+    TCS
+    RTL
+...
+---
+# CHECK-LABEL: name: ret_void
+# CHECK:       REP 48
+# CHECK-NEXT:  STA_DP 212
+# CHECK-NEXT:  RTL
+name: ret_void
+tracksRegLiveness: false
+body: |
+  bb.0:
+    REP 48
+    STA_DP 212
+    LDA_DP 210
+    TAX implicit-def $x, implicit $a
+    RTL
+...
+---
+# CHECK-LABEL: name: ret_i32
+# CHECK:       LDA_DP 210
+# CHECK-NEXT:  TAX
+# CHECK-NEXT:  LDA_DP 208
+# CHECK-NEXT:  RTL implicit $a, implicit $x
+name: ret_i32
+tracksRegLiveness: false
+body: |
+  bb.0:
+    REP 48
+    LDA_DP 210
+    TAX implicit-def $x, implicit $a
+    LDA_DP 208
+    RTL implicit $a, implicit $x
+...

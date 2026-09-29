@@ -1,0 +1,112 @@
+# Pin: the byte-move pseudos (SRL8A / SHL8A, which expand to XBA ; AND #imm)
+# and every load form count as flag CORRUPTION, not as the flag-defining
+# test, in the PHP/PLP wrap (W65816StackSlotCleanup Pass -2.5).
+#
+# None of them models Defs=[P], so a branch can never take its modelled $p
+# from one; while they were missing from the corrupter list, isFlagDefining's
+# default claimed them as THE test, the backward walk stopped there and the
+# pass declined to wrap.  Same family as andi8-flag-corrupt-wrap.mir.
+#
+# Live symptom: a loop's `if (started && ...) break` lowered to
+#   cmp #1 ; lda n,s ; xba ; and #$ff ; sta m,s ; (x5) ; bne
+# -- five inlined `(uint8_t)(v >> 8)` mailbox byte splits scheduled between
+# the compare and its branch.  The BNE read the last AND's Z instead of the
+# CMP's, so the break never fired (JoeyLib's IIgs serial-loss probe).
+#
+# srl8a:     the reported shape: reload + SRL8A + spill between CMP and BNE.
+#            The spill after the last corrupter stays outside the wrap.
+# shl8a:     same for SHL8A.
+# far_load:  the far-pointer load the LDAptr32 inserter emits (a real
+#            LDA_DPIndLongY, not a pseudo) between CMP and BEQ; the wrap
+#            starts at the index load in front of it.
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-cleanup -o - %s | FileCheck %s
+--- |
+  target triple = "w65816"
+  define void @srl8a() { ret void }
+  define void @shl8a() { ret void }
+  define void @far_load() { ret void }
+...
+---
+# CHECK-LABEL: name: srl8a
+# CHECK:      CMPi16imm killed $a, 3, implicit-def $p
+# CHECK-NEXT: PHP
+# CHECK-NEXT: $a = LDAfi %stack.1, 1
+# CHECK-NEXT: $a = SRL8A killed $a
+# CHECK-NEXT: PLP
+# CHECK-NEXT: STAfi killed $a, %stack.2, 0
+# CHECK-NEXT: BNE %bb.1, implicit $p
+name: srl8a
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+  - { id: 1, size: 2, alignment: 1 }
+  - { id: 2, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 3, implicit-def $p
+    $a = LDAfi %stack.1, 0
+    $a = SRL8A killed $a
+    STAfi killed $a, %stack.2, 0, implicit-def $a
+    BNE %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...
+---
+# CHECK-LABEL: name: shl8a
+# CHECK:      CMPi16imm killed $a, 5, implicit-def $p
+# CHECK-NEXT: PHP
+# CHECK-NEXT: $a = LDAfi %stack.1, 1
+# CHECK-NEXT: $a = SHL8A killed $a
+# CHECK-NEXT: PLP
+# CHECK-NEXT: BEQ %bb.1, implicit $p
+name: shl8a
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+  - { id: 1, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 5, implicit-def $p
+    $a = LDAfi %stack.1, 0
+    $a = SHL8A killed $a
+    BEQ %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...
+---
+# CHECK-LABEL: name: far_load
+# CHECK:      CMPi16imm killed $a, 7, implicit-def $p
+# CHECK-NEXT: PHP
+# CHECK-NEXT: LDY_Imm16 2
+# CHECK-NEXT: LDA_DPIndLongY 224
+# CHECK-NEXT: PLP
+# CHECK-NEXT: BEQ %bb.1, implicit $p
+name: far_load
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 7, implicit-def $p
+    LDY_Imm16 2, implicit-def $y
+    LDA_DPIndLongY 224, implicit-def $a, implicit $y
+    BEQ %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...

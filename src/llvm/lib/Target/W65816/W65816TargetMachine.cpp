@@ -50,6 +50,7 @@ LLVMInitializeW65816Target() {
   initializeW65816DAGToDAGISelLegacyPass(PR);
   initializeW65816StackSlotCleanupPass(PR);
   initializeW65816SepRepCleanupPass(PR);
+  initializeW65816FarPtrStageReusePass(PR);
   initializeW65816BranchExpandPass(PR);
   initializeW65816TiedDefSpillPass(PR);
   initializeW65816ABridgeViaXPass(PR);
@@ -344,6 +345,10 @@ void W65816PassConfig::addPreEmitPass() {
   if (!getenv("W65816_DISABLE_STACKOPT")) {
     addPass(createW65816StackRelToImg());
   }
+  // Last: only now is every instruction concrete (far frames decided,
+  // stack slots promoted), so the far-pointer staging into $E0..$E3 can be
+  // tracked across the whole function.  Branch distances only shrink.
+  addPass(createW65816FarPtrStageReuse());
 }
 
 MachineFunctionInfo *W65816TargetMachine::createMachineFunctionInfo(

@@ -38,14 +38,20 @@ discussion in [`../../LLVM_65816_DESIGN.md`](../../LLVM_65816_DESIGN.md).
 
 ## Runtime execution status
 
-The compiled binary loads under MAME and reaches its entry point
-(verified via direct `mame` invocation showing `MAME-READY pc=0x001000`).
-Wrapping the run inside `scripts/runMultiSeg.sh` from the agent shell
-crashes with SIGSEGV before producing output — this is sandbox-related,
-not a code defect.  The Lua API smoke test (push 3 ints, sum, check
-strings, close state) compiles and links to 5 segments (~200 KB) so a
-full Lua interpreter session is feasible if the harness is run in a
-plain shell.
+`runLuaTest.sh` passes: the API smoke test (create a state, push three
+integers, sum them, check a string, pop, close) writes the `0xC0DE`
+sentinel under MAME.
+
+It used to crash, and not because of any sandbox.  The link is
+multi-segment (`--segment-cap`, five segments), and clang forms a
+function pointer as a 16-bit offset plus the bank in DP `$BE` -- bank 0.
+link816 only redirected pointers to seg2+ functions through bank-0 `JML`
+trampolines for GS/OS ExpressLoad links, so here Lua's allocator (the
+first thing `lua_newstate` calls, through a pointer) was called in bank 0,
+landed in `vfprintf`, and the machine ran wild; MAME itself then died of
+the I/O the runaway stack wrote.  link816 now builds the trampolines for
+every multi-segment link (fixed bank bases: the absolute target is baked
+in).
 
 ## Files
 

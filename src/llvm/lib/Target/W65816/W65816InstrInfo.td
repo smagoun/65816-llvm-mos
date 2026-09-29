@@ -1200,6 +1200,18 @@ def STB_DPIndLongY : W65816Pseudo<(outs), (ins addrDP:$addr),
                                   "# STB_DPIndLongY [${addr}], y", []>;
 }
 
+// Atomic i8-load-through-[dp],Y for VOLATILE byte loads, expanded post-RA
+// to `SEP #$20 ; lda [dp],y ; REP #$20` for the same reason as the store
+// above.  A byte load is otherwise a 16-bit `lda [dp],y` + mask, which also
+// reads address+1: harmless for memory, but for I/O it is a phantom read of
+// the neighbouring register (an IIgs SCC data read at $C03A popped channel
+// A's receive FIFO at $C03B).  A's high byte is left as it was: zextload
+// still masks, anyext does not care.
+let mayLoad = 1, hasSideEffects = 1, Uses = [Y], Defs = [A, P] in {
+def LDB_DPIndLongY : W65816Pseudo<(outs), (ins addrDP:$addr),
+                                  "# LDB_DPIndLongY [${addr}], y", []>;
+}
+
 // Pointer access with constant offset.  `(load (add ptr, $off))` and
 // `(store val, (add ptr, $off))` come up for struct field access and
 // array indexing with small constant offsets.  Without these patterns,

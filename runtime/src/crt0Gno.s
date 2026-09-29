@@ -165,15 +165,10 @@ __start:
 	;   3. returns whatever main returned.
 	jsl __gnoStartup
 
-	; Run global dtors registered via __cxa_atexit (LIFO order) before
-	; QUIT.  A holds main()'s return value (exit status), which _exit
-	; consumes — preserve it across the call.
-	pha
-	jsl __run_cxa_atexit
-	pla
-
-	; ---- Terminate via _exit (libcGno.c) ----
-	; __gnoStartup returned with A = main()'s exit status.  _exit issues
+	; ---- Terminate via exit -> _exit (libcGno.c) ----
+	; __gnoStartup returned with A = main()'s exit status.  exit() (libc.c)
+	; runs the atexit handlers, then the C++ dtors registered through
+	; __cxa_atexit, then _exit, which issues
 	; GS/OS QUIT through GNO's INLINE dispatch (__gnoGsosCall), which is
 	; REQUIRED under GNO: the old stack-based QUIT here (ldx #$2029 ;
 	; jsl $e100a8 with the pblock pushed) was misread by GNO's OurGSOS
@@ -181,9 +176,9 @@ __start:
 	; bytes after the jsl, not the stack — so the QUIT was mis-dispatched,
 	; the process was left restartable, and GNO RE-RAN main() a second
 	; time (silently draining redirected stdin on the first pass).
-	jsl _exit
+	jsl exit
 
-	; _exit does not return.  If it ever does, spin rather than fall
+	; exit does not return.  If it ever does, spin rather than fall
 	; into a BRK (headless MAME mis-vectors BRK to $0000, which looks
 	; like a wild crash) or off the end of the segment.
 .Lhang:

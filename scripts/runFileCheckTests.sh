@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # runFileCheckTests.sh - run W65816 backend regression tests.
 #
-# Walks src/llvm/test/CodeGen/W65816/*.ll and for each:
-#   - reads RUN: lines from the test header (lit-compatible syntax)
+# Walks src/llvm/test/CodeGen/W65816/*.ll and *.mir and for each:
+#   - reads RUN: lines from the test header (lit-compatible syntax; `;`
+#     comments in .ll files, `#` comments in .mir files)
 #   - executes them with %s -> the test path
 #   - any non-zero exit fails the run.
 #
@@ -32,7 +33,7 @@ if [ $# -gt 0 ]; then
         files+=("$TEST_DIR/$f")
     done
 else
-    mapfile -t files < <(find "$TEST_DIR" -maxdepth 1 -name '*.ll' | sort)
+    mapfile -t files < <(find "$TEST_DIR" -maxdepth 1 \( -name '*.ll' -o -name '*.mir' \) | sort)
 fi
 
 pass=0
@@ -42,7 +43,7 @@ for f in "${files[@]}"; do
     [ -f "$f" ] || { echo "skip missing: $f"; continue; }
     name="$(basename "$f")"
 
-    runs=$(grep -E '^[[:space:]]*;[[:space:]]*RUN:' "$f" | sed -E 's/^[[:space:]]*;[[:space:]]*RUN:[[:space:]]*//')
+    runs=$(grep -E '^[[:space:]]*[;#][[:space:]]*RUN:' "$f" | sed -E 's/^[[:space:]]*[;#][[:space:]]*RUN:[[:space:]]*//')
     if [ -z "$runs" ]; then
         echo "SKIP $name (no RUN: line)"
         continue

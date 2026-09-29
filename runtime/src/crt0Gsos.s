@@ -6,9 +6,10 @@
 ;   - No language-card RAM enable (GS/OS configures memory).
 ;   - No stack base reset (GS/OS allocated and set our SP).
 ;   - Honors GS/OS's DBR=our-bank, DP=allocated-page setup.
-;   - On main() return, calls GS/OS QUIT(pcount=0) to return control to
-;     the launching program (Finder / shell / boot chain) — the standard
-;     GS/OS application exit.
+;   - On main() return, calls exit(), which runs the atexit handlers and
+;     C++ dtors and then _exit (below): GS/OS QUIT(pcount=0), returning
+;     control to the launching program (Finder / shell / boot chain) --
+;     the standard GS/OS application exit.
 ;
 ; Entry from the System Loader (per Apple IIgs Toolbox Reference):
 ;   E=0 (native), M=0 (16-bit accumulator), X=0 (16-bit index)
@@ -154,35 +155,51 @@ __start:
 	rep #0x30
 	jsl main
 
-	; Run global dtors registered via __cxa_atexit (LIFO order) before
-	; QUIT.  A holds main()'s return value; QUIT itself doesn't consume
-	; it (we set up the parm block immediately below), but keep the
-	; save/restore for parity with crt0Gno.
-	pha
-	jsl __run_cxa_atexit
-	pla
+	; Returning from main is exit(main's value) (C99 5.1.2.2.3): exit runs
+	; the atexit handlers, then the C++ static dtors registered through
+	; __cxa_atexit, then _exit below.  A holds main()'s return value, which
+	; is exit's argument.
+	jsl exit
 
-	; ---- QUIT (pcount=0): return to the launching program ----------
-	; The standard GS/OS application exit.  A pcount=0 parm block (just
-	; a zero pcount word) tells QUIT to return control to whoever
-	; launched us (Finder, a shell, the boot chain) with default flags
-	; (non-restartable) — no hardcoded chain path needed.  A program
-	; that wants to chain elsewhere can provide its own _exit/crt0.
-	rep #0x30
-	stz 0x80                 ; pcount = 0 (parm block at DP $0080, bank 0)
-	tdc
-	clc
-	adc #0x80
-	pha                      ; parm-block ptr: low 16 (offset)
-	pea 0                    ; parm-block ptr: high 16 (bank 0)
-	ldx #0x2029              ; QUIT class-1 call number
-	jsl 0xe100a8             ; GS/OS dispatcher
-
-	; QUIT only returns on failure.  Clean up the pushed pointer and
-	; spin (don't fall into a BRK, which headless MAME mis-vectors).
-	pla
-	pla
+	; exit does not return.  Spin rather than fall into what follows.
 .Lhang:
 	bra .Lhang
 
 	.size __start, . - __start
+
+; ---------------------------------------------------------------------
+; void _exit(int status) -- GS/OS QUIT (pcount=0): return control to
+; whoever launched us (Finder, a shell, the boot chain) with default
+; flags (non-restartable).  The status is not passed on.
+;
+; GS/OS takes class-1 calls in the INLINE form (see iigsGsos.s): the call
+; number and the parm-block pointer follow the jsl, and the dispatcher
+; returns past them.  This used to push the pointer and load the call
+; number into X for the same $E100A8 entry, so GS/OS read the code after
+; the jsl as the call, failed, and returned into the middle of the next
+; instructions -- every program that returned from main crashed into the
+; monitor (JoeyLib's LLVM816-ASKS #6).  The parm block is a zero pcount
+; word at DP $80 (bank 0); its address is patched into the inline slot,
+; like gsosDispatch does.
+; ---------------------------------------------------------------------
+	.globl _exit
+_exit:
+	rep #0x30
+	phk
+	plb                      ; DBR := PBR: the stores below patch this code
+	stz 0x80                 ; pcount = 0
+	tdc
+	clc
+	adc #0x80
+	sta .Lquit_pb            ; parm-block pointer, low 16
+	stz .Lquit_pb+2          ; bank 0, pad 0
+	jsl 0xe100a8
+	.word 0x2029             ; QUIT
+.Lquit_pb:
+	.long 0
+	; QUIT only returns on failure.  Spin (a BRK is mis-vectored by
+	; headless MAME and reads as a wild crash).
+.Lquit_failed:
+	bra .Lquit_failed
+
+	.size _exit, . - _exit

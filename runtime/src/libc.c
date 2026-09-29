@@ -806,33 +806,33 @@ void *realloc(void *ptr, size_t n) {
 
 // ---- atexit / exit ----
 //
-// Standard exit() halts via BRK after running any registered atexit
-// handler.  Programs running under the IIgs runtime typically would
-// call back into GS/OS Quit; here we just wedge the CPU.  Single-slot
-// atexit (the storage and registration function are below).
+// exit() runs the atexit handlers (last registered first), then the C++
+// static destructors registered through __cxa_atexit, then _exit.
+// Returning from main is the same exit: the GS/OS and GNO crt0s call exit
+// with main's value.  _exit is the platform's way out -- crt0Gsos.s issues
+// GS/OS QUIT, libcGno.c GNO's QUIT, and the weak fallback in libgcc.s
+// halts bare metal (BRK so MAME's debugger catches it, then spin).
 
 typedef void (*AtexitFn)(void);
-static AtexitFn __atexitFn = (AtexitFn)0;
 
-// BRK $00 then spin -- halts a 65816 in BRK so MAME's debugger catches
-// it; the spin loop guards against the (rare) case where BRK returns.
-static void __halt(void) __attribute__((noreturn));
-static void __halt(void) {
-    __asm__ volatile (".byte 0x00, 0x00");
-    while (1) {}
-}
+// C99 7.20.4.2 promises at least 32 registrations.
+#define ATEXIT_MAX 32
+static AtexitFn     __atexitFns[ATEXIT_MAX];
+static unsigned int __atexitCount = 0;
+
+void _exit(int code) __attribute__((noreturn));
+void __run_cxa_atexit(void);
 
 
 void exit(int code) {
-    (void)code;
-    // C99 7.20.4.3: exit() must invoke registered atexit handlers in
-    // reverse-registration order before terminating.
-    if (__atexitFn) {
-        AtexitFn fn = __atexitFn;
-        __atexitFn = (AtexitFn)0;   // prevent re-entry if fn calls exit
-        fn();
+    // Pop before calling, so a handler that registers another one has it
+    // run next and none runs twice.
+    while (__atexitCount > 0) {
+        __atexitCount--;
+        __atexitFns[__atexitCount]();
     }
-    __halt();
+    __run_cxa_atexit();
+    _exit(code);
 }
 
 // ---- errno ----
@@ -1447,10 +1447,11 @@ void abort(void) {
     exit(127);
 }
 
-// ---- atexit (single slot; storage + exit() invocation above) ----
+// ---- atexit (storage + exit() above) ----
 int atexit(AtexitFn fn) {
-    if (__atexitFn) return -1;
-    __atexitFn = fn;
+    if (__atexitCount >= ATEXIT_MAX) return -1;
+    __atexitFns[__atexitCount] = fn;
+    __atexitCount++;
     return 0;
 }
 
@@ -1458,24 +1459,22 @@ int atexit(AtexitFn fn) {
 //
 // _Exit terminates without invoking atexit handlers (unlike exit).
 // quick_exit terminates after invoking at_quick_exit handlers (a
-// separate chain from atexit).  We share the single-slot pattern
-// with atexit — single-shot handler, second registration fails.
+// separate chain from atexit).  at_quick_exit keeps a single slot;
+// a second registration fails.
 
 static AtexitFn __quickFn = (AtexitFn)0;
 
 void _Exit(int code) {
-    (void)code;
-    __halt();
+    _exit(code);
 }
 
 void quick_exit(int code) {
-    (void)code;
     if (__quickFn) {
         AtexitFn fn = __quickFn;
         __quickFn = (AtexitFn)0;
         fn();
     }
-    __halt();
+    _exit(code);
 }
 
 int at_quick_exit(AtexitFn fn) {

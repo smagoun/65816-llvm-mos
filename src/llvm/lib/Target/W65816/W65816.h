@@ -66,6 +66,12 @@ FunctionPass *createW65816StackSlotCleanup();
 // that cancel.  See W65816SepRepCleanup.cpp.
 FunctionPass *createW65816SepRepCleanup();
 
+// Pre-emit pass (last): deletes far-pointer re-staging into DP $E0..$E3
+// when the scratch already holds the same pointer, plus the loads,
+// transfers and stack temporaries that only fed it.  See
+// W65816FarPtrStageReuse.cpp.
+FunctionPass *createW65816FarPtrStageReuse();
+
 // Pre-emit pass: expands long conditional branches into the
 // `INVERTED_Bxx skip ; BRA target ; skip:` pattern when the byte
 // distance to the target exceeds the +/-128 reach of an 8-bit-PCREL
@@ -195,6 +201,7 @@ void initializeW65816DAGToDAGISelLegacyPass(PassRegistry &);
 void initializeW65816StackSlotCleanupPass(PassRegistry &);
 void initializeW65816I32IncFoldPass(PassRegistry &);
 void initializeW65816SepRepCleanupPass(PassRegistry &);
+void initializeW65816FarPtrStageReusePass(PassRegistry &);
 void initializeW65816BranchExpandPass(PassRegistry &);
 void initializeW65816TiedDefSpillPass(PassRegistry &);
 void initializeW65816ABridgeViaXPass(PassRegistry &);

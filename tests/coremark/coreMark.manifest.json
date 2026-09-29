@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "main": "coreMark.bin",
+  "entry": "__start",
+  "segments": [
+    {
+      "num": 1,
+      "name": "SEG1",
+      "base": "0x001000",
+      "size": 44929,
+      "bss_start": "0x00d800",
+      "bss_size": 6268,
+      "image": "coreMark.bin",
+      "entry_offset": "0x0000"
+    },
+    {
+      "num": 2,
+      "name": "SEG2",
+      "base": "0x040000",
+      "size": 16546,
+      "bss_start": "0x000000",
+      "bss_size": 0,
+      "image": "coreMark.seg2.bin",
+      "entry_offset": "0x0000"
+    }
+  ]
+}

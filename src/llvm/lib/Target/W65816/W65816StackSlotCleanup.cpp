@@ -988,7 +988,35 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
              // (t != 0) instead of (i != 0) and runs forever.
              Opc == W65816::TAX || Opc == W65816::TXA ||
              Opc == W65816::TAY || Opc == W65816::TYA ||
-             Opc == W65816::TXY || Opc == W65816::TYX;
+             Opc == W65816::TXY || Opc == W65816::TYX ||
+             Opc == W65816::TSC || Opc == W65816::TDC ||
+             Opc == W65816::TSX ||
+             // The byte-move and negate pseudos, for the same reason as the
+             // i8 logic ops above: all set N/Z, none models Defs=[P].
+             // SRL8A / SHL8A expand to XBA ; AND #imm.  Live symptom: a
+             // loop's `if (started && ...) break` lowered to `cmp #1`, then
+             // five inlined `(uint8_t)(v >> 8)` mailbox byte splits, then
+             // `bne`.  SRL8A was taken as THE test, nothing was wrapped, and
+             // the BNE read the last AND's Z, so the break never fired
+             // (JoeyLib's IIgs serial-loss probe, 2026-09-28).
+             Opc == W65816::SRL8A || Opc == W65816::SHL8A ||
+             Opc == W65816::XBA || Opc == W65816::XBA16 ||
+             Opc == W65816::NEGA16 || Opc == W65816::NEGA8 ||
+             // Every other load, pseudo or already lowered: a load is never
+             // the test here, any more than LDA_DP above.  Custom inserters
+             // emit real addressing modes before this pass runs (the far-
+             // pointer load is LDA_DPIndLongY, or the atomic 8-bit
+             // LDB_DPIndLongY for a volatile byte).
+             Opc == W65816::LDB_DPIndLongY ||
+             Opc == W65816::LDAabs || Opc == W65816::LDA8abs ||
+             Opc == W65816::LDA8absX || Opc == W65816::LDA8long ||
+             Opc == W65816::LDA_AbsX || Opc == W65816::LDA_AbsY ||
+             Opc == W65816::LDA_DPX || Opc == W65816::LDA_DPInd ||
+             Opc == W65816::LDA_DPIndX || Opc == W65816::LDA_DPIndY ||
+             Opc == W65816::LDA_DPIndLong || Opc == W65816::LDA_DPIndLongY ||
+             Opc == W65816::LDA_LongX || Opc == W65816::LDA_Imm16_Bank ||
+             Opc == W65816::LDX_AbsY || Opc == W65816::LDX_DPY ||
+             Opc == W65816::LDY_AbsX || Opc == W65816::LDY_DPX;
     };
     auto isStackRel = [](unsigned Opc) {
       // Stack-relative ops read/write at S+disp.  PHP decrements S by 1,

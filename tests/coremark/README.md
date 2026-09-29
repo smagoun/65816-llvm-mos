@@ -30,10 +30,13 @@ sanity check on our backend's code-quality.
 bash tests/coremark/build.sh --layer2
 ```
 
-`--layer2` enables `-mllvm -w65816-dbr-safe-ptrs`.  This is **required**
-to fit the binary in a single bank; without it, text crosses the IO
-window at `0xC000`.  CoreMark only touches malloc/static-array memory,
-so the dbr-safe-ptrs assumption is correct.
+`--layer2` enables `-mllvm -w65816-dbr-safe-ptrs` (smaller, faster
+pointer code; correct here because CoreMark only touches malloc/static-
+array memory).  It is optional: CoreMark plus the runtime it pulls in
+(printf, soft-float) no longer fits the ~44 KB below the IO window at
+`0xC000` either way, so `runCoreMark.sh` links it multi-segment like the
+Lua test (`--segment-cap`, extra segments at bank 4+) and runs it through
+`scripts/runMultiSeg.sh`.
 
 Default iteration count is 1 (smallest valid run).  Override for
 publishable scores:

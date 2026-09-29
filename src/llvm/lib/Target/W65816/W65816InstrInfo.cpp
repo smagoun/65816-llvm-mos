@@ -25,9 +25,10 @@ using namespace llvm;
 
 void W65816InstrInfo::anchor() {}
 
-// Expand STB_DPIndLongY -> SEP #$20 ; sta [dp],y ; REP #$20.  Runs in the
+// Expand STB_DPIndLongY -> SEP #$20 ; sta [dp],y ; REP #$20 and
+// LDB_DPIndLongY -> SEP #$20 ; lda [dp],y ; REP #$20.  Runs in the
 // post-RA pseudo-expansion pass (after the fast/greedy allocator, before
-// SepRepCleanup and the AsmPrinter).  Keeping the byte store as a single
+// SepRepCleanup and the AsmPrinter).  Keeping the byte access as a single
 // pseudo through register allocation is what fixes the -O0 miscompile: the
 // fast allocator used to wedge a 16-bit reload between a hand-emitted SEP
 // and REP, running it in M=8 and truncating a live value.  Expanding here
@@ -35,13 +36,22 @@ void W65816InstrInfo::anchor() {}
 // REP coalescer and the AsmPrinter's LDAi8imm mode-tracking behave exactly
 // as they did for the old three-instruction form.
 bool W65816InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
-  if (MI.getOpcode() != W65816::STB_DPIndLongY)
+  unsigned Access;
+  switch (MI.getOpcode()) {
+  case W65816::STB_DPIndLongY:
+    Access = W65816::STA_DPIndLongY;
+    break;
+  case W65816::LDB_DPIndLongY:
+    Access = W65816::LDA_DPIndLongY;
+    break;
+  default:
     return false;
+  }
   MachineBasicBlock &MBB = *MI.getParent();
   DebugLoc DL = MI.getDebugLoc();
   int64_t Addr = MI.getOperand(0).getImm();
   BuildMI(MBB, MI, DL, get(W65816::SEP)).addImm(0x20);
-  BuildMI(MBB, MI, DL, get(W65816::STA_DPIndLongY)).addImm(Addr);
+  BuildMI(MBB, MI, DL, get(Access)).addImm(Addr);
   BuildMI(MBB, MI, DL, get(W65816::REP)).addImm(0x20);
   MI.eraseFromParent();
   return true;

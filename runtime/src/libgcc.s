@@ -101,6 +101,29 @@ __run_cxa_atexit:
 	rtl
 
 ; --------------------------------------------------------------------
+; exit / _exit -- weak fallbacks.
+;
+; crt0Gsos.s and crt0Gno.s end a program by calling exit() with main()'s
+; value in A.  libc.c has the real exit (atexit handlers, then C++ dtors,
+; then _exit); this weak one serves programs that link no libc: dtors,
+; then _exit.  _exit is the platform's way out: crt0Gsos.s (GS/OS QUIT)
+; and libcGno.c (GNO QUIT) override the weak halt below, which is bare
+; metal's -- BRK so MAME's debugger catches it, then spin.
+; --------------------------------------------------------------------
+	.weak exit
+exit:
+	pha                ; status
+	jsl __run_cxa_atexit
+	pla
+	jsl _exit          ; does not return
+
+	.weak _exit
+_exit:
+	.byte 0x00, 0x00   ; BRK
+.L_exitSpin:
+	bra .L_exitSpin
+
+; --------------------------------------------------------------------
 ; __heapLock / __heapUnlock -- weak no-op heap-serialization hooks.
 ;
 ; malloc()/free() (libc.c) bracket their free-list critical sections with these.

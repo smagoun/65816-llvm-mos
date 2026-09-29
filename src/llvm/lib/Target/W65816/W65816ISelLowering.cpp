@@ -3018,6 +3018,22 @@ emitRROp(MachineInstr &MI, MachineBasicBlock *BB, unsigned StoreOp,
   return BB;
 }
 
+// The `[dp],Y` access a pointer-load pseudo expands to.  A volatile byte
+// load gets the atomic 8-bit LDB_DPIndLongY: the usual 16-bit load + mask
+// also reads address+1, a phantom read of the next register when the
+// pointer is I/O.  Everything else keeps the cheaper 16-bit LDA.
+static bool isVolatileByteLoad(const MachineInstr &MI) {
+  for (const MachineMemOperand *MMO : MI.memoperands())
+    if (MMO->isLoad() && MMO->isVolatile() &&
+        MMO->getSize() == LocationSize::precise(1))
+      return true;
+  return false;
+}
+static unsigned ptrLoadOpcode(const MachineInstr &MI) {
+  return isVolatileByteLoad(MI) ? W65816::LDB_DPIndLongY
+                                : W65816::LDA_DPIndLongY;
+}
+
 MachineBasicBlock *
 W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
                                                   MachineBasicBlock *BB) const {
@@ -3106,7 +3122,7 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(W65816::LDY_Imm16)).addImm(0);
       BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(W65816::LDA_DPIndLongY)).addImm(0xE0);
+              TII.get(ptrLoadOpcode(MI))).addImm(0xE0);
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(TargetOpcode::COPY), Dst).addReg(W65816::A);
     } else {
@@ -3361,7 +3377,8 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     // a STAfi of sub_lo and an LDAfi_indY/STAfi_indY deref via the
     // 16-bit stack-rel-indirect-Y opcode (0xB3 / 0x93).  ~4 instr per
     // deref saved vs the heavy [dp],Y indirect-long path.
-    if (DbrSafePtrs) {
+    // (Not for a volatile byte load: `lda (sr,s),y` is 16-bit too.)
+    if (DbrSafePtrs && !(IsLoad && isVolatileByteLoad(MI))) {
       Register PtrLo = MRI.createVirtualRegister(&W65816::Wide16RegClass);
       if (PeelOff) {
         BuildMI(*BB, MI.getIterator(), DL, TII.get(TargetOpcode::COPY), PtrLo)
@@ -3602,7 +3619,7 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(W65816::LDY_Imm16)).addImm(PeelOff);
       BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(W65816::LDA_DPIndLongY)).addImm(0xE0);
+              TII.get(ptrLoadOpcode(MI))).addImm(0xE0);
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(TargetOpcode::COPY), Dst).addReg(W65816::A);
     } else {
@@ -3694,7 +3711,7 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(W65816::LDY_Imm16)).addImm(Off);
       BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(W65816::LDA_DPIndLongY)).addImm(0xE0);
+              TII.get(ptrLoadOpcode(MI))).addImm(0xE0);
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(TargetOpcode::COPY), Dst).addReg(W65816::A);
     } else {
@@ -3770,7 +3787,7 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(W65816::LDY_Imm16)).addImm(0);
       BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(W65816::LDA_DPIndLongY)).addImm(0xE0);
+              TII.get(ptrLoadOpcode(MI))).addImm(0xE0);
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(TargetOpcode::COPY), Dst).addReg(W65816::A);
     } else {
@@ -3945,7 +3962,7 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(W65816::LDY_Imm16)).addImm(0);
       BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(W65816::LDA_DPIndLongY)).addImm(0xE0);
+              TII.get(ptrLoadOpcode(MI))).addImm(0xE0);
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(TargetOpcode::COPY), Dst).addReg(W65816::A);
     } else {

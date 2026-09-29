@@ -764,22 +764,7 @@ static void applyTextReloc(std::vector<uint8_t> &buf, uint32_t off,
             break;
         }
     }
-    if (!gMultiSegRelocMode) {
-        applyReloc(buf, off, patchAddr, target, rtype, symName);
-        return;
-    }
-    if (patchSeg == 0 || patchSeg > segments.size()) {
-        applyReloc(buf, off, patchAddr, target, rtype, symName);
-        return;
-    }
-    const TextSeg &pseg = segments[patchSeg - 1];
     uint32_t targetSeg = findSegContaining(target, segments);
-    gDbgTextCalls++;
-    // TEMP TRACE (RetroNet hunt): decisions for the mirror-pack refs.
-    if (symName.find("gRnInPack") != std::string::npos) {
-        std::fprintf(stderr, "TRACE %s rtype=%u patchSeg=%u targetSeg=%u target=0x%X rec=%d\n",
-                     symName.c_str(), rtype, patchSeg, targetSeg, target, (int)gRecordSites);
-    }
     // Cross-segment FUNCTION POINTER (IMM16 &func to a function in seg2+):
     // clang forms the pointer as func's 16-bit offset + the $00BE seg1 bank,
     // which is wrong for a function in another bank.  Redirect the IMM16 to
@@ -790,6 +775,11 @@ static void applyTextReloc(std::vector<uint8_t> &buf, uint32_t off,
     // non-seg1 bank) is the real key.  No cRELOC: the baked value is a seg1
     // offset and seg1 (KIND=0x1000) always bank-aligns, so the low16 is
     // already the runtime offset (matches the --text-base 0 IMM16 contract).
+    // Any multi-segment layout needs this, not just the GS/OS ExpressLoad
+    // one: a bare-metal --segment-cap link (fixed bank bases, no Loader)
+    // forms &func the same way, and without the trampoline a pointer to a
+    // seg2+ function is called in bank 0 (Lua's allocator, the first thing
+    // lua_newstate calls, ran into vfprintf and the machine went wild).
     if (rtype == R_W65816_IMM16 && targetSeg > 1) {
         uint32_t targetOff = target - segments[targetSeg - 1].base;
         auto tIt = gTrampMap.find(TrampKey{targetSeg, targetOff});
@@ -800,6 +790,16 @@ static void applyTextReloc(std::vector<uint8_t> &buf, uint32_t off,
             return;
         }
     }
+    if (!gMultiSegRelocMode) {
+        applyReloc(buf, off, patchAddr, target, rtype, symName);
+        return;
+    }
+    if (patchSeg == 0 || patchSeg > segments.size()) {
+        applyReloc(buf, off, patchAddr, target, rtype, symName);
+        return;
+    }
+    const TextSeg &pseg = segments[patchSeg - 1];
+    gDbgTextCalls++;
     // Non-text target (rodata / bss / init_array / weak-zero) — use
     // the legacy applyReloc path (which records via recordCRelocSite
     // into gImm24Sites for back-compat AND also pushes into the new
@@ -821,11 +821,16 @@ static void applyTextReloc(std::vector<uint8_t> &buf, uint32_t off,
             uint8_t cnt = (rtype == R_W65816_IMM24 || rtype == R_W65816_DATA32) ? 3 : 2;
             for (uint8_t i = 0; i < cnt; ++i)
                 buf[off + i] = 0;
+            // The Loader adds seg 1's load address to an OFFSET within seg 1,
+            // so subtract seg 1's link base.  (Passing the link address only
+            // worked at --text-base 0; at 0x1000 every such data reference
+            // landed 0x1000 past its variable -- smoke Phase C.2 read an
+            // initialised global as 0.)
             InterImm24Site s;
             s.patchSeg  = static_cast<uint16_t>(patchSeg);
             s.patchOff  = static_cast<uint16_t>(patchAddr - pseg.base);
             s.targetSeg = 1;
-            s.targetOff = static_cast<uint16_t>(target);
+            s.targetOff = static_cast<uint16_t>(target - segments[0].base);
             s.byteCnt   = cnt;
             s.bitShift  = (rtype == R_W65816_BANK16) ? 16 : 0;
             gInterImm24Sites.push_back(s);
@@ -1370,7 +1375,7 @@ struct Linker {
             }
         }
 
-        // ---- TRAMPOLINE pre-pass (multi-seg only).  Find every IMM16
+        // ---- TRAMPOLINE pre-pass (multi-segment text only).  Find every IMM16
         // address-take of a function the layout placed in a text seg N>1 (a
         // different bank than seg1, whose bank is what $00BE/&func will use)
         // and reserve one `JML func` trampoline in seg1 per distinct target.
@@ -1382,7 +1387,7 @@ struct Linker {
         gTrampMap.clear();
         gTrampList.clear();
         gTrampBase = 0;
-        if (gMultiSegRelocMode) {
+        if (segSizes.size() > 1) {
             std::map<std::string, TrampKey> symSeg;     // name -> (seg, off)
             std::map<std::string, bool>     symStrong;
             for (size_t fi = 0; fi < objs.size(); ++fi) {
@@ -1902,16 +1907,24 @@ struct Linker {
             }
         }
         // ---- Emit the cross-seg trampoline table at the end of seg 1's text.
-        // Each entry is `JML func` (0x5C + 24-bit target, zeroed); its cINTERSEG
-        // site makes the Loader patch the target to func's runtime bank:offset.
+        // Each entry is `JML func` (0x5C + 24-bit target).  Under ExpressLoad
+        // the target is zeroed and its cINTERSEG site makes the Loader patch
+        // func's runtime bank:offset; a bare-metal link's segment bases are
+        // final, so the absolute target is baked in.
         // segTextBufs[0] holds exactly gTrampBase bytes here (all seg-1 text),
         // so entry i lands at offset gTrampBase + 4*i, and applyTextReloc
         // redirects each cross-seg IMM16 &func to that offset.
         if (!gTrampList.empty()) {
             auto &b0 = segTextBufs[0];
             for (size_t i = 0; i < gTrampList.size(); ++i) {
+                uint32_t tgt = gMultiSegRelocMode
+                             ? 0u
+                             : L.segments[gTrampList[i].seg - 1].base
+                               + gTrampList[i].off;
                 b0.push_back(0x5C);                    // JML abs-long opcode
-                b0.push_back(0); b0.push_back(0); b0.push_back(0);  // 24-bit tgt
+                b0.push_back(static_cast<uint8_t>(tgt & 0xFF));
+                b0.push_back(static_cast<uint8_t>((tgt >> 8) & 0xFF));
+                b0.push_back(static_cast<uint8_t>((tgt >> 16) & 0xFF));
                 if (gRecordSites) {
                     InterImm24Site s;
                     s.patchSeg  = 1;
