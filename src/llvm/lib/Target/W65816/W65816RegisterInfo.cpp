@@ -278,10 +278,40 @@ W65816RegisterInfo::getPointerRegClass(unsigned Kind) const {
   return &W65816::PtrRegsRegClass;
 }
 
+// The PHPs in MI's block before MI that no PLP has closed yet.
+static int openPhpDepth(const MachineInstr &MI) {
+  int Open = 0;
+  int Closed = 0;
+  const MachineBasicBlock &MBB = *MI.getParent();
+  for (auto It = MI.getIterator(); It != MBB.begin();) {
+    --It;
+    if (It->getOpcode() == W65816::PLP) {
+      ++Closed;
+    } else if (It->getOpcode() == W65816::PHP) {
+      if (Closed > 0)
+        --Closed;
+      else
+        ++Open;
+    }
+  }
+  return Open;
+}
+
 bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
                                              int SPAdj, unsigned FIOperandNum,
                                              RegScavenger *RS) const {
   MachineInstr &MI = *II;
+  // Inside a PHP/PLP flag wrap (W65816StackSlotCleanup Pass -2.5) S sits
+  // one byte lower, so a stack-relative access needs one more byte of
+  // displacement.  PEI feeds getSPAdjust() into SPAdj only inside call
+  // sequences, so the wrap's shift is counted here, at the instruction's
+  // final position.  SPAdj only ever reaches the SP-relative forms: the
+  // $F6 frame pointer captured S before any PHP and must not move.  The
+  // wrap pass used to bump the offset itself, before PEI knew the frame
+  // size, and so also bumped $F6-relative loads of incoming arguments in
+  // large frames (CoreMark's core_bench_state read its `memblock`
+  // argument one byte off and XOR-corrupted memory from address 0 up).
+  SPAdj += openPhpDepth(MI);
   MachineFunction &MF = *MI.getParent()->getParent();
   const MachineFrameInfo &MFI = MF.getFrameInfo();
   const W65816InstrInfo &TII = *MF.getSubtarget<W65816Subtarget>().getInstrInfo();

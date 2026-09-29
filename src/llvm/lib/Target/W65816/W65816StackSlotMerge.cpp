@@ -66,6 +66,7 @@
 #include "W65816InstrInfo.h"
 #include "W65816Subtarget.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/MachineDominators.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -468,8 +469,16 @@ bool W65816StackSlotMerge::runOnMachineFunction(MachineFunction &MF) {
   DenseMap<int64_t, SmallVector<MachineInstr *, 4>> Stas;
   DenseMap<int64_t, SmallVector<MachineInstr *, 4>> Ldas;
   DenseMap<int64_t, unsigned> AllRefs;  // STA + LDA + ADC + ... count
+  // Slots an INC_HI_IF_CARRY_StackRel bumps.  That pseudo writes its slot
+  // without being an STA (so the twin check below can't see the write)
+  // and is not a stack-rel MC op (so the rename would skip it): merging
+  // such a slot would leave the carry landing in the abandoned one.
+  DenseSet<int64_t> IncSlots;
   for (MachineBasicBlock &MBB : MF) {
     for (MachineInstr &MI : MBB) {
+      if (MI.getOpcode() == W65816::INC_HI_IF_CARRY_StackRel &&
+          MI.getNumOperands() >= 1 && MI.getOperand(0).isImm())
+        IncSlots.insert(MI.getOperand(0).getImm());
       int64_t Off;
       if (!srAccess(MI, Off)) continue;
       AllRefs[Off]++;
@@ -520,6 +529,7 @@ bool W65816StackSlotMerge::runOnMachineFunction(MachineFunction &MF) {
     if (Renames.count(X) || Renames.count(Y)) continue;
     // Arg-slot guard: skip slots with no STAs (caller-passed args).
     if (Stas[X].empty() || Stas[Y].empty()) continue;
+    if (IncSlots.count(X) || IncSlots.count(Y)) continue;
 
     // Validate that every STA X has a twin STA Y.
     bool allPaired = true;

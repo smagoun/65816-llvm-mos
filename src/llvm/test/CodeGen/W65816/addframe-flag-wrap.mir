@@ -1,6 +1,7 @@
 # Pin: an ADDframe (LEA of a stack slot) scheduled between a CMP and the
 # branch that consumes it must be PHP/PLP-wrapped by the stack-slot-cleanup
-# pass (Pass -2.5), and its ImmOffset bumped by one for PHP's S decrement.
+# pass (Pass -2.5), and after PEI its displacement is one byte larger for
+# PHP's S decrement (eliminateFrameIndex adds it; the PEI prefix below).
 #
 # ADDframe expands at PEI to `TSC; CLC; ADC #disp`, which rewrites N/Z, C
 # and V.  It carries no Defs=[P] and is rematerializable, so Machine Copy
@@ -13,6 +14,7 @@
 # carry branch needs the wrap too (LDA-like ops never did, and still don't).
 #
 # RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-cleanup -o - %s | FileCheck %s
+# RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-cleanup,prologepilog -o - %s | FileCheck %s --check-prefix=PEI
 --- |
   target triple = "w65816"
   define void @nz() { ret void }
@@ -21,9 +23,16 @@
 ...
 ---
 # CHECK-LABEL: name: nz
+# PEI-LABEL:   name: nz
+# PEI:         CMPi16imm killed $a, 3, implicit-def $p
+# PEI-NEXT:    PHP
+# PEI-NEXT:    TSC
+# PEI-NEXT:    CLC
+# PEI-NEXT:    ADC_Imm16 2,
+# PEI-NEXT:    PLP
 # CHECK:      CMPi16imm killed $a, 3, implicit-def $p
 # CHECK-NEXT: PHP
-# CHECK-NEXT: $a = ADDframe %stack.1, 1
+# CHECK-NEXT: $a = ADDframe %stack.1, 0
 # CHECK-NEXT: PLP
 # CHECK-NEXT: BEQ %bb.1, implicit $p
 name: nz
@@ -48,7 +57,7 @@ body: |
 # CHECK-LABEL: name: carry
 # CHECK:      CMPi16imm killed $a, 3, implicit-def $p
 # CHECK-NEXT: PHP
-# CHECK-NEXT: $a = ADDframe %stack.1, 1
+# CHECK-NEXT: $a = ADDframe %stack.1, 0
 # CHECK-NEXT: PLP
 # CHECK-NEXT: BCC %bb.1, implicit $p
 name: carry

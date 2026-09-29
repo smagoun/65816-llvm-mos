@@ -746,6 +746,140 @@ static bool peelPtr32Offset(SelectionDAG &DAG, SDLoc DL, SDValue Ptr,
   return true;
 }
 
+// The integer predicates lowerI32Cmp handles (every one C can produce).
+static bool isI32CmpCC(ISD::CondCode CC) {
+  switch (CC) {
+  case ISD::SETEQ:  case ISD::SETNE:
+  case ISD::SETULT: case ISD::SETULE: case ISD::SETUGT: case ISD::SETUGE:
+  case ISD::SETLT:  case ISD::SETLE:  case ISD::SETGT:  case ISD::SETGE:
+    return true;
+  default:
+    return false;
+  }
+}
+
+// An i32 compare reduced to something one flag test can consume.  Either an
+// equivalent i16 compare (L16 CC16 R16; Glue is null), which the caller feeds
+// back through the i16 BR_CC / SETCC / SELECT_CC paths, or the flags of a
+// CMP/SBC chain (Glue) that the caller tests with TCC.
+struct I32CmpLowering {
+  SDValue L16;
+  SDValue R16;
+  ISD::CondCode CC16 = ISD::SETCC_INVALID;
+  SDValue Glue;
+  W65816CC::CondCode TCC = W65816CC::COND_INVALID;
+};
+
+// Lower an i32 compare without materialising per-half booleans.  The old
+// lowering built (hiLT | (hiEQ & loLT)) out of three i16 setcc diamonds plus
+// an AND and an OR, then branched on the result: ~40 instructions and three
+// stack temporaries for one `i < n`, the dominant cost of every 32-bit loop.
+//
+// Ordered predicates use the classic 65xx multi-precision compare:
+//   lda lhs.lo ; cmp rhs.lo ; lda lhs.hi ; sbc rhs.hi
+// The CMP leaves C = no-borrow of the low halves, the SBC folds that borrow
+// into the high halves, so C ends up as the unsigned 32-bit (lhs >= rhs).
+// No branch, no temporary, one BCC/BCS.  The SBC's result is dead; only its
+// C matters, and neither LDA nor any other N/Z-only op between the two (the
+// reload of lhs.hi) touches C.  Signed predicates bias both high halves by
+// 0x8000 first, which turns signed order into unsigned order (the same trick
+// normalizeCC uses for i16); against a constant the bias folds away.
+//
+// EQ/NE reduce to one i16 test: (lhs.lo ^ rhs.lo) | (lhs.hi ^ rhs.hi) is
+// zero exactly when the halves match, and an XOR with a constant 0 half
+// folds, so `x == 5` is just `lda lo ; eor #5 ; ora hi ; beq`.
+static I32CmpLowering lowerI32Cmp(SelectionDAG &DAG, const SDLoc &DL,
+                                  SDValue LHS, SDValue RHS,
+                                  ISD::CondCode CC) {
+  I32CmpLowering R;
+  // CMP / SBC want the comparand (constant or memory) on the right.
+  if (isa<ConstantSDNode>(LHS) && !isa<ConstantSDNode>(RHS)) {
+    std::swap(LHS, RHS);
+    CC = ISD::getSetCCSwappedOperands(CC);
+  }
+
+  if (CC == ISD::SETEQ || CC == ISD::SETNE) {
+    SDValue Zero = DAG.getConstant(0, DL, MVT::i16);
+    SDValue LL = extractWide32Lo(DAG, DL, LHS);
+    SDValue LH = extractWide32Hi(DAG, DL, LHS);
+    // x == 0 / x != 0 needs no XOR at all: (lo | hi) == 0.  Hot in
+    // `while (x)` and in every count-down loop.
+    if (isNullConstant(RHS)) {
+      R.L16 = DAG.getNode(ISD::OR, DL, MVT::i16, LL, LH);
+    } else {
+      SDValue RL = extractWide32Lo(DAG, DL, RHS);
+      SDValue RH = extractWide32Hi(DAG, DL, RHS);
+      SDValue XLo = DAG.getNode(ISD::XOR, DL, MVT::i16, LL, RL);
+      SDValue XHi = DAG.getNode(ISD::XOR, DL, MVT::i16, LH, RH);
+      R.L16 = DAG.getNode(ISD::OR, DL, MVT::i16, XLo, XHi);
+    }
+    R.R16 = Zero;
+    R.CC16 = CC;
+    return R;
+  }
+
+  // Fold the non-strict forms against a constant into strict ones
+  // (x <= K is x < K+1), unless K+1 would wrap.  Then only the four
+  // predicates the CMP/SBC chain answers directly remain.
+  if (auto *KC = dyn_cast<ConstantSDNode>(RHS)) {
+    uint32_t K = (uint32_t)KC->getZExtValue();
+    bool UMax = K == 0xFFFFFFFFu;
+    bool SMax = K == 0x7FFFFFFFu;
+    ISD::CondCode Strict = ISD::SETCC_INVALID;
+    if (CC == ISD::SETULE && !UMax)
+      Strict = ISD::SETULT;
+    else if (CC == ISD::SETUGT && !UMax)
+      Strict = ISD::SETUGE;
+    else if (CC == ISD::SETLE && !SMax)
+      Strict = ISD::SETLT;
+    else if (CC == ISD::SETGT && !SMax)
+      Strict = ISD::SETGE;
+    if (Strict != ISD::SETCC_INVALID) {
+      CC = Strict;
+      RHS = DAG.getConstant((uint64_t)(K + 1u), DL, MVT::i32);
+    }
+  }
+  // x <= y is y >= x, x > y is y < x: swap rather than add a second branch.
+  switch (CC) {
+  case ISD::SETULE: case ISD::SETUGT: case ISD::SETLE: case ISD::SETGT:
+    std::swap(LHS, RHS);
+    CC = ISD::getSetCCSwappedOperands(CC);
+    break;
+  default:
+    break;
+  }
+
+  SDValue LL = extractWide32Lo(DAG, DL, LHS);
+  SDValue LH = extractWide32Hi(DAG, DL, LHS);
+  SDValue RL = extractWide32Lo(DAG, DL, RHS);
+  SDValue RH = extractWide32Hi(DAG, DL, RHS);
+  // A constant whose low half is 0 makes the low CMP always leave C = 1,
+  // so the SBC is just a CMP of the high halves: the whole compare is the
+  // i16 compare of the high halves with the same predicate (x < 0x30000 is
+  // hi < 3, and signed x < 0 is hi < 0).
+  if (isNullConstant(RL)) {
+    R.L16 = LH;
+    R.R16 = RH;
+    R.CC16 = CC;
+    return R;
+  }
+
+  bool Signed = (CC == ISD::SETLT || CC == ISD::SETGE);
+  if (Signed) {
+    SDValue Bias = DAG.getConstant(0x8000, DL, MVT::i16);
+    LH = DAG.getNode(ISD::XOR, DL, MVT::i16, LH, Bias);
+    RH = DAG.getNode(ISD::XOR, DL, MVT::i16, RH, Bias);
+  }
+  SDValue LoFlags = DAG.getNode(W65816ISD::CMP, DL, MVT::Glue, LL, RL);
+  SDValue HiSub = DAG.getNode(ISD::SUBE, DL,
+                              DAG.getVTList(MVT::i16, MVT::Glue), LH, RH,
+                              LoFlags);
+  R.Glue = HiSub.getValue(1);
+  R.TCC = (CC == ISD::SETULT || CC == ISD::SETLT) ? W65816CC::COND_LO
+                                                  : W65816CC::COND_HS;
+  return R;
+}
+
 SDValue W65816TargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   SDValue Chain  = Op.getOperand(0);
   ISD::CondCode CC = cast<CondCodeSDNode>(Op.getOperand(1))->get();
@@ -754,64 +888,20 @@ SDValue W65816TargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   SDValue Dest   = Op.getOperand(4);
   SDLoc DL(Op);
   EVT VT = LHS.getValueType();
-  // i32 BR_CC: synthesize an i16 boolean from per-half compares, then
-  // branch on (bool != 0).  Avoids the legalizer's generic Expand that
-  // re-enters our SETCC/BR_CC custom paths in an infinite loop.
+  // i32 BR_CC: a CMP/SBC chain feeding one Bxx, or an equivalent i16
+  // compare that re-enters this function (see lowerI32Cmp).
   if (VT == MVT::i32) {
-    SDValue LL = extractWide32Lo(DAG, DL, LHS);
-    SDValue LH = extractWide32Hi(DAG, DL, LHS);
-    SDValue RL = extractWide32Lo(DAG, DL, RHS);
-    SDValue RH = extractWide32Hi(DAG, DL, RHS);
-    // Fast path: i32 == 0 / != 0 → (LL | LH) cmp 0.  Drops two i16
-    // setcc materializations + an AND + (for NE) an XOR; the BR_CC
-    // can branch directly on the OR-test.  Hot in `while (x)` and
-    // any i32-counter loop test.
-    if ((CC == ISD::SETEQ || CC == ISD::SETNE) &&
-        isa<ConstantSDNode>(RHS) &&
-        cast<ConstantSDNode>(RHS)->isZero()) {
-      SDValue Or = DAG.getNode(ISD::OR, DL, MVT::i16, LL, LH);
-      SDValue Z16 = DAG.getConstant(0, DL, MVT::i16);
+    if (!isI32CmpCC(CC)) {
+      reportUnsupported(DAG, DL, "unsupported i32 branch condition code");
+      return Chain; // safe placeholder; the diagnostic fails compilation
+    }
+    I32CmpLowering C = lowerI32Cmp(DAG, DL, LHS, RHS, CC);
+    if (!C.Glue)
       return DAG.getNode(ISD::BR_CC, DL, MVT::Other, Chain,
-                         DAG.getCondCode(CC), Or, Z16, Dest);
-    }
-    SDValue Bool;
-    if (CC == ISD::SETEQ || CC == ISD::SETNE) {
-      SDValue EqLo = DAG.getSetCC(DL, MVT::i16, LL, RL, ISD::SETEQ);
-      SDValue EqHi = DAG.getSetCC(DL, MVT::i16, LH, RH, ISD::SETEQ);
-      Bool = DAG.getNode(ISD::AND, DL, MVT::i16, EqLo, EqHi);
-      if (CC == ISD::SETNE)
-        Bool = DAG.getNode(ISD::XOR, DL, MVT::i16, Bool,
-                           DAG.getConstant(1, DL, MVT::i16));
-    } else {
-      // (a CC b) where CC is ordered:
-      //   = (hi_a HiStrict hi_b)  ||  (hi_a == hi_b && lo_a LoCC lo_b)
-      // HiStrict is the strict variant of CC (LE -> LT etc.) so the
-      // tie-breaker (hi==hi && lo CC lo) handles the equality case
-      // properly.  LoCC is always the unsigned variant of CC because
-      // the low half is unsigned (the high half carries the sign).
-      ISD::CondCode HiCC, LoCCu;
-      switch (CC) {
-      case ISD::SETLT:  HiCC = ISD::SETLT;  LoCCu = ISD::SETULT; break;
-      case ISD::SETLE:  HiCC = ISD::SETLT;  LoCCu = ISD::SETULE; break;
-      case ISD::SETGT:  HiCC = ISD::SETGT;  LoCCu = ISD::SETUGT; break;
-      case ISD::SETGE:  HiCC = ISD::SETGT;  LoCCu = ISD::SETUGE; break;
-      case ISD::SETULT: HiCC = ISD::SETULT; LoCCu = ISD::SETULT; break;
-      case ISD::SETULE: HiCC = ISD::SETULT; LoCCu = ISD::SETULE; break;
-      case ISD::SETUGT: HiCC = ISD::SETUGT; LoCCu = ISD::SETUGT; break;
-      case ISD::SETUGE: HiCC = ISD::SETUGT; LoCCu = ISD::SETUGE; break;
-      default:
-        reportUnsupported(DAG, DL, "unsupported i32 branch condition code");
-        return Chain; // safe placeholder; the diagnostic fails compilation
-      }
-      SDValue HiOk = DAG.getSetCC(DL, MVT::i16, LH, RH, HiCC);
-      SDValue HiEq = DAG.getSetCC(DL, MVT::i16, LH, RH, ISD::SETEQ);
-      SDValue LoOk = DAG.getSetCC(DL, MVT::i16, LL, RL, LoCCu);
-      SDValue Tie  = DAG.getNode(ISD::AND, DL, MVT::i16, HiEq, LoOk);
-      Bool = DAG.getNode(ISD::OR, DL, MVT::i16, HiOk, Tie);
-    }
-    SDValue Zero = DAG.getConstant(0, DL, MVT::i16);
-    return DAG.getNode(ISD::BR_CC, DL, MVT::Other, Chain,
-                       DAG.getCondCode(ISD::SETNE), Bool, Zero, Dest);
+                         DAG.getCondCode(C.CC16), C.L16, C.R16, Dest);
+    SDValue CCOp = DAG.getTargetConstant(C.TCC, DL, MVT::i8);
+    return DAG.getNode(W65816ISD::BR_CC, DL, MVT::Other, Chain, Dest, CCOp,
+                       C.Glue);
   }
 
   W65816CC::CondCode TCC = normalizeCC(LHS, RHS, CC, DAG, DL);
@@ -908,50 +998,27 @@ SDValue W65816TargetLowering::LowerSETCC(SDValue Op, SelectionDAG &DAG) const {
   ISD::CondCode CC = cast<CondCodeSDNode>(Op.getOperand(2))->get();
   SDLoc DL(Op);
   EVT VT = Op.getValueType();
-  // i32 SETCC: split into per-half compares.  Result type is i16 (the
-  // legalizer keeps the boolean result type narrow regardless of LHS
-  // width).
+  // i32 SETCC: one select on the CMP/SBC chain's flags, or the equivalent
+  // i16 SETCC (see lowerI32Cmp).  Result type is i16 (the legalizer keeps
+  // the boolean result type narrow regardless of LHS width).
   if (LHS.getValueType() == MVT::i32) {
-    SDValue LL = extractWide32Lo(DAG, DL, LHS);
-    SDValue LH = extractWide32Hi(DAG, DL, LHS);
-    SDValue RL = extractWide32Lo(DAG, DL, RHS);
-    SDValue RH = extractWide32Hi(DAG, DL, RHS);
-    // Fast path: i32 == 0 / != 0 → (LL | LH) cmp 0.  One i16 OR + one
-    // i16 setcc instead of two setcc + AND (+ XOR for NE).
-    if ((CC == ISD::SETEQ || CC == ISD::SETNE) &&
-        isa<ConstantSDNode>(RHS) &&
-        cast<ConstantSDNode>(RHS)->isZero()) {
-      SDValue Or = DAG.getNode(ISD::OR, DL, MVT::i16, LL, LH);
-      SDValue Z16 = DAG.getConstant(0, DL, MVT::i16);
-      return DAG.getSetCC(DL, VT, Or, Z16, CC);
-    }
-    if (CC == ISD::SETEQ || CC == ISD::SETNE) {
-      SDValue EqLo = DAG.getSetCC(DL, VT, LL, RL, ISD::SETEQ);
-      SDValue EqHi = DAG.getSetCC(DL, VT, LH, RH, ISD::SETEQ);
-      SDValue Eq = DAG.getNode(ISD::AND, DL, VT, EqLo, EqHi);
-      if (CC == ISD::SETNE)
-        Eq = DAG.getNode(ISD::XOR, DL, VT, Eq, DAG.getConstant(1, DL, VT));
-      return Eq;
-    }
-    ISD::CondCode HiCC, LoCCu;
-    switch (CC) {
-    case ISD::SETLT:  HiCC = ISD::SETLT;  LoCCu = ISD::SETULT; break;
-    case ISD::SETLE:  HiCC = ISD::SETLT;  LoCCu = ISD::SETULE; break;
-    case ISD::SETGT:  HiCC = ISD::SETGT;  LoCCu = ISD::SETUGT; break;
-    case ISD::SETGE:  HiCC = ISD::SETGT;  LoCCu = ISD::SETUGE; break;
-    case ISD::SETULT: HiCC = ISD::SETULT; LoCCu = ISD::SETULT; break;
-    case ISD::SETULE: HiCC = ISD::SETULT; LoCCu = ISD::SETULE; break;
-    case ISD::SETUGT: HiCC = ISD::SETUGT; LoCCu = ISD::SETUGT; break;
-    case ISD::SETUGE: HiCC = ISD::SETUGT; LoCCu = ISD::SETUGE; break;
-    default:
+    if (!isI32CmpCC(CC)) {
       reportUnsupported(DAG, DL, "unsupported i32 comparison condition code");
       return DAG.getUNDEF(VT); // safe placeholder
     }
-    SDValue HiOk = DAG.getSetCC(DL, VT, LH, RH, HiCC);
-    SDValue HiEq = DAG.getSetCC(DL, VT, LH, RH, ISD::SETEQ);
-    SDValue LoOk = DAG.getSetCC(DL, VT, LL, RL, LoCCu);
-    SDValue Tie  = DAG.getNode(ISD::AND, DL, VT, HiEq, LoOk);
-    return DAG.getNode(ISD::OR, DL, VT, HiOk, Tie);
+    I32CmpLowering C = lowerI32Cmp(DAG, DL, LHS, RHS, CC);
+    if (!C.Glue)
+      return DAG.getSetCC(DL, VT, C.L16, C.R16, C.CC16);
+    // SELECT_CC16/8 are the only selects on raw flags; an i32 boolean
+    // (the combiner folds a zext into the setcc) is the i16 one widened.
+    EVT SelVT = VT == MVT::i32 ? EVT(MVT::i16) : VT;
+    SDValue CCOp = DAG.getTargetConstant(C.TCC, DL, MVT::i8);
+    SDValue Ops[] = {DAG.getConstant(1, DL, SelVT),
+                     DAG.getConstant(0, DL, SelVT), CCOp, C.Glue};
+    SDValue Bool = DAG.getNode(W65816ISD::SELECT_CC, DL, SelVT, Ops);
+    if (SelVT != VT)
+      Bool = buildWide32(DAG, DL, Bool, DAG.getConstant(0, DL, MVT::i16));
+    return Bool;
   }
   SDValue One  = DAG.getConstant(1, DL, VT);
   SDValue Zero = DAG.getConstant(0, DL, VT);
@@ -968,11 +1035,20 @@ SDValue W65816TargetLowering::LowerSELECT_CC(SDValue Op,
   ISD::CondCode CC = cast<CondCodeSDNode>(Op.getOperand(4))->get();
   SDLoc DL(Op);
 
-  // i32 SELECT_CC: synthesize an i16 boolean from the i32 compare via
-  // LowerSETCC's i32 path, then select between the i32 halves driven
-  // by the boolean.  Avoids creating the i32 W65816::CMP we have no
-  // pattern for.
+  // i32 SELECT_CC.  An i8/i16 result selects straight on the CMP/SBC
+  // chain's flags (or on the equivalent i16 compare).  An i32 result needs
+  // two per-half selects and a glue value has only one consumer, so it
+  // materialises the i16 boolean (LowerSETCC's i32 path) and selects both
+  // halves on that.  Never creates an i32 W65816::CMP (no pattern for it).
   if (LHS.getValueType() == MVT::i32) {
+    if (Op.getValueType() != MVT::i32 && isI32CmpCC(CC)) {
+      I32CmpLowering C = lowerI32Cmp(DAG, DL, LHS, RHS, CC);
+      if (!C.Glue)
+        return DAG.getSelectCC(DL, C.L16, C.R16, TVal, FVal, C.CC16);
+      SDValue CCOp = DAG.getTargetConstant(C.TCC, DL, MVT::i8);
+      SDValue Ops[] = {TVal, FVal, CCOp, C.Glue};
+      return DAG.getNode(W65816ISD::SELECT_CC, DL, Op.getValueType(), Ops);
+    }
     // Materialise the i16 boolean.
     SDValue Bool = DAG.getSetCC(DL, MVT::i16, LHS, RHS, CC);
     SDValue Zero = DAG.getConstant(0, DL, MVT::i16);

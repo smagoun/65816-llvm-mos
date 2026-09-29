@@ -1,0 +1,229 @@
+# Pin: a stack slot bumped by INC_HI_IF_CARRY_StackRel (W65816I32IncFold's
+# carry into the high half of an `i32 += 1`) is never promoted to a DP IMG
+# slot by W65816StackRelToImg, nor renamed by W65816StackSlotMerge.
+#
+# The pseudo reads and writes its slot but is not one of the eight
+# stack-rel MC ops those passes scan.  StackRelToImg promoted the hot
+# high-half slot anyway, rewrote every LDA of it to DP, left the INC
+# bumping the abandoned stack copy, and its dead-INC sweep then saw a slot
+# nothing reads via stack-rel and erased the INC outright.  Every such
+# `i32 += 1` lost its carry: the loop below is the latch of JoeyLib's old
+# sfxCopyUnsigned, whose far pointers stopped crossing their bank and whose
+# 32-bit counter stuck below 64K.  StackSlotMerge had the same blind spot:
+# it renamed the slot everywhere except in the INC.
+#
+# promote_keeps_carry: slots 7 (ptr lo) and 1 (i lo) may go to DP; slots 3
+#                      and 5 (the high halves) must stay on the stack with
+#                      both INC_HI_IF_CARRY_StackRel intact.
+# merge_keeps_carry:   `LDA 3 ; STA 5` and `LDA 5 ; STA 3` make slots 3 and
+#                      5 look like one PHI value, except that slot 3 is
+#                      also bumped by the INC: no rename.
+# sweep_keeps_wrapped: StackRelToImg's dead-INC sweep.  The only read of
+#                      slot 5 sits inside a PHP/PLP wrap, so it is spelled
+#                      `LDA_StackRel 6`; matching raw offsets called slot 5
+#                      unread and erased the INC and the entry STA that
+#                      initialised it (the runtime's strcpy, whose source
+#                      bank word then came from stack garbage).
+# sweep_drops_unread:  a slot nothing reads still loses its INC and STAs.
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-stackrel-to-img -o - %s | FileCheck %s --check-prefix=IMG
+# RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-merge -o - %s | FileCheck %s --check-prefix=MERGE
+--- |
+  target triple = "w65816"
+  define void @promote_keeps_carry() { ret void }
+  define void @merge_keeps_carry() { ret void }
+  define void @sweep_keeps_wrapped() { ret void }
+  define void @sweep_drops_unread() { ret void }
+...
+---
+# IMG-LABEL: name: promote_keeps_carry
+# IMG:       bb.2:
+# IMG:       LDA_StackRel 3
+# IMG:       LDA_StackRel 3
+# IMG:       LDA_StackRel 5
+# IMG:       INC_DP
+# IMG-NEXT:  INC_HI_IF_CARRY_StackRel 3
+# IMG:       INC_DP
+# IMG-NEXT:  INC_HI_IF_CARRY_StackRel 5
+# IMG:       LDA_StackRel 5
+# IMG-NEXT:  SBC_StackRel 14
+# IMG-NEXT:  BCC %bb.2
+name: promote_keeps_carry
+tracksRegLiveness: true
+frameInfo:
+  stackSize: 8
+body: |
+  bb.0:
+    successors: %bb.3, %bb.1
+    liveins: $a, $x
+    STX_DP 208
+    STA_StackRel 7, implicit $a
+    LDA_StackRel 12, implicit-def $a
+    ORA_StackRel 14, implicit $a, implicit-def $a
+    BEQ %bb.3, implicit $p
+
+  bb.1:
+    successors: %bb.2
+    $a = LDAi16imm 0
+    STA_StackRel 5, implicit $a
+    LDA_DP 208
+    STA_StackRel 3, implicit $a
+    $a = LDAi16imm 0
+    STA_StackRel 1, implicit $a
+    LDY_Imm16 0, implicit-def $y
+
+  bb.2:
+    successors: %bb.2, %bb.3
+    liveins: $y
+    LDA_StackRel 7, implicit-def $a
+    STA_DP 224, implicit $a
+    LDA_StackRel 3, implicit-def $a
+    STA_DP 226, implicit $a
+    $a = LDAi16imm 1
+    SEP 32
+    STA_DPIndLongY 224, implicit $a, implicit $y
+    REP 32
+    LDA_StackRel 3, implicit-def $a
+    STA_DP 230, implicit $a
+    LDA_StackRel 5, implicit-def $a
+    STA_DP 232, implicit $a
+    LDA_StackRel 7, implicit-def $a
+    $a = INA_PSEUDO $a
+    STA_StackRel 7, implicit $a
+    INC_HI_IF_CARRY_StackRel 3, implicit-def $a
+    LDA_StackRel 1, implicit-def $a
+    $a = INA_PSEUDO $a
+    STA_StackRel 1, implicit $a
+    INC_HI_IF_CARRY_StackRel 5, implicit-def $a
+    LDA_StackRel 1, implicit-def $a
+    CMP_StackRel 12, implicit $a, implicit-def $p
+    LDA_StackRel 5, implicit-def $a
+    SBC_StackRel 14, implicit $a, implicit-def $a, implicit $p, implicit-def $p
+    BCC %bb.2, implicit $p
+
+  bb.3:
+    RTL
+...
+---
+# MERGE-LABEL: name: merge_keeps_carry
+# MERGE:       bb.1:
+# MERGE:       LDA_StackRel 3
+# MERGE-NEXT:  STA_StackRel 5
+# MERGE:       LDA_StackRel 5
+# MERGE-NEXT:  STA_StackRel 3
+# MERGE:       INC_HI_IF_CARRY_StackRel 3
+# MERGE:       LDA_StackRel 3
+# MERGE-NEXT:  SBC_StackRel 14
+name: merge_keeps_carry
+tracksRegLiveness: true
+frameInfo:
+  stackSize: 8
+body: |
+  bb.0:
+    successors: %bb.1
+    $a = LDAi16imm 0
+    STA_StackRel 3, implicit $a
+    STA_StackRel 5, implicit $a
+    $a = LDAi16imm 0
+    STA_StackRel 1, implicit $a
+
+  bb.1:
+    successors: %bb.1, %bb.2
+    LDA_StackRel 3, implicit-def $a
+    STA_StackRel 5, implicit $a
+    STA_DP 226, implicit $a
+    LDA_StackRel 5, implicit-def $a
+    STA_StackRel 3, implicit $a
+    LDA_StackRel 1, implicit-def $a
+    $a = INA_PSEUDO $a
+    STA_StackRel 1, implicit $a
+    INC_HI_IF_CARRY_StackRel 3, implicit-def $a
+    LDA_StackRel 1, implicit-def $a
+    CMP_StackRel 12, implicit $a, implicit-def $p
+    LDA_StackRel 3, implicit-def $a
+    SBC_StackRel 14, implicit $a, implicit-def $a, implicit $p, implicit-def $p
+    BCC %bb.1, implicit $p
+
+  bb.2:
+    RTL
+...
+---
+# IMG-LABEL: name: sweep_keeps_wrapped
+# IMG:       STA_StackRel 5
+# IMG:       bb.1:
+# IMG:       INC_HI_IF_CARRY_StackRel 5
+# IMG:       PHP
+# IMG-NEXT:  LDA_StackRel 6
+# IMG-NEXT:  PLP
+name: sweep_keeps_wrapped
+tracksRegLiveness: true
+frameInfo:
+  stackSize: 14
+body: |
+  bb.0:
+    successors: %bb.1
+    liveins: $a, $x
+    LDA_StackRel 18, implicit-def $a
+    STA_StackRel 7, implicit $a
+    LDA_StackRel 20, implicit-def $a
+    STA_StackRel 13, implicit $a
+    STA_StackRel 5, implicit $a
+
+  bb.1:
+    successors: %bb.1, %bb.2
+    LDA_StackRel 7, implicit-def $a
+    $a = INA_PSEUDO $a
+    STA_StackRel 7, implicit $a
+    INC_HI_IF_CARRY_StackRel 5, implicit-def $a
+    LDA_StackRel 7, implicit-def $a
+    STA_DP 224, implicit $a
+    LDA_StackRel 13, implicit-def $a
+    STA_DP 226, implicit $a
+    LDY_Imm16 0, implicit-def $y
+    LDA_DPIndLongY 224, implicit-def $a, implicit $y
+    $a = ANDi16imm killed $a, 255
+    PHP
+    LDA_StackRel 6, implicit-def $a
+    PLP
+    STA_StackRel 13, implicit $a
+    BNE %bb.1, implicit $p
+
+  bb.2:
+    RTL
+...
+---
+# IMG-LABEL: name: sweep_drops_unread
+# IMG:       bb.0:
+# IMG-NOT:   StackRel 5
+# IMG:       bb.1:
+# IMG-NOT:   INC_HI_IF_CARRY_StackRel
+# IMG:       RTL
+name: sweep_drops_unread
+tracksRegLiveness: true
+frameInfo:
+  stackSize: 14
+body: |
+  bb.0:
+    successors: %bb.1
+    liveins: $a, $x
+    LDA_StackRel 18, implicit-def $a
+    STA_StackRel 7, implicit $a
+    LDA_StackRel 20, implicit-def $a
+    STA_StackRel 5, implicit $a
+
+  bb.1:
+    successors: %bb.1, %bb.2
+    LDA_StackRel 7, implicit-def $a
+    $a = INA_PSEUDO $a
+    STA_StackRel 7, implicit $a
+    INC_HI_IF_CARRY_StackRel 5, implicit-def $a
+    LDA_StackRel 7, implicit-def $a
+    STA_DP 224, implicit $a
+    LDY_Imm16 0, implicit-def $y
+    LDA_DPIndLongY 224, implicit-def $a, implicit $y
+    $a = ANDi16imm killed $a, 255
+    BNE %bb.1, implicit $p
+
+  bb.2:
+    RTL
+...

@@ -799,10 +799,8 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
   // helpers (broadening it to UsesFPRel broke dadd's i64-ABI libcall
   // flow — the STAfi pseudos in non-VLA large-frame functions don't
   // need to be marked corrupting for the wrap-detection walk).
-  // UsesFPRel: broader FrameLowering-matching predicate used by the
-  // pseudo-bump's offset-routing check (FP-rel ops must NOT be bumped,
-  // SP-rel ops MUST be bumped; we replicate eliminateFrameIndex's
-  // routing decision below to choose).
+  // UsesFPRel: broader FrameLowering-matching predicate (a frame that may
+  // get the $F6 frame pointer); Pass 1c below keys off it.
   bool VLAFunc = MF.getFrameInfo().hasVarSizedObjects();
   bool UsesFPRel = MF.getFrameInfo().hasVarSizedObjects() ||
                    MF.getFrameInfo().estimateStackSize(MF) > 200;
@@ -1018,14 +1016,12 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
              Opc == W65816::LDX_AbsY || Opc == W65816::LDX_DPY ||
              Opc == W65816::LDY_AbsX || Opc == W65816::LDY_DPX;
     };
-    auto isStackRel = [](unsigned Opc) {
-      // Stack-relative ops read/write at S+disp.  PHP decrements S by 1,
-      // so any STA/LDA d,S between PHP and PLP would land at the wrong
-      // address (off by 1).  We must keep these OUTSIDE the wrap.
-      // Includes both the post-lowered MC opcodes (LDA_StackRel etc.)
-      // AND the pseudo *fi opcodes (LDAfi etc.) — eliminateFrameIndex
-      // hasn't run yet when the wrap pass executes, so it's the pseudos
-      // that are actually in the IR.
+    auto isStackRelMC = [](unsigned Opc) {
+      // Already-lowered stack-relative MC ops: they read/write at S+disp,
+      // so inside a PHP/PLP wrap their disp needs one more byte.  The
+      // frame-index pseudos (LDAfi, STAfi, ADDframe, ...) are left to
+      // eliminateFrameIndex, which adds the wrap's byte itself (see the
+      // wrap below).
       return Opc == W65816::STA_StackRel ||
              Opc == W65816::STA_StackRelIndY ||
              Opc == W65816::LDA_StackRel ||
@@ -1035,21 +1031,7 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
              Opc == W65816::AND_StackRel ||
              Opc == W65816::ORA_StackRel ||
              Opc == W65816::EOR_StackRel ||
-             Opc == W65816::CMP_StackRel ||
-             Opc == W65816::LDAfi ||
-             Opc == W65816::LDAfi_indY ||
-             Opc == W65816::STAfi ||
-             Opc == W65816::STAfi_indY ||
-             Opc == W65816::STA8fi ||
-             Opc == W65816::ADCfi ||
-             Opc == W65816::ADCEfi ||
-             Opc == W65816::SBCfi ||
-             Opc == W65816::SBCEfi ||
-             Opc == W65816::ANDfi ||
-             Opc == W65816::ORAfi ||
-             Opc == W65816::EORfi ||
-             Opc == W65816::CMPfi ||
-             Opc == W65816::ADDframe;
+             Opc == W65816::CMP_StackRel;
     };
     // The subset of corrupters that also rewrite C/V, and so must be
     // wrapped even for a BCC/BCS/BVC/BVS.  Only ADDframe today: every
@@ -1103,76 +1085,31 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
         if (It == MBB.begin()) break;
       }
       if (!Test || !FirstCorrupt) continue;
-      // Stack-relative ops inside the wrap need their displacements
-      // bumped by +1 to compensate for PHP's S decrement.  Without
-      // this, `lda 5,s` between PHP and PLP reads at (orig_S-1)+5
-      // = orig_S+4, one byte too low.  The pseudo *fi ops carry an
-      // ImmOffset operand that gets folded into the final disp by
-      // eliminateFrameIndex; bumping ImmOffset by 1 produces the
-      // right post-lowered disp.  For already-lowered MC ops
-      // (LDA_StackRel etc), bump the disp operand directly.
+      // Stack-relative ops inside the wrap need one more byte of
+      // displacement to compensate for PHP's S decrement.  Without it,
+      // `lda 5,s` between PHP and PLP reads at (orig_S-1)+5 = orig_S+4,
+      // one byte too low.  Already-lowered MC ops (LDA_StackRel etc.)
+      // get their disp operand bumped here.
       //
-      // CAVEAT for FP-relative functions (see UsesFPRel declaration above):
-      // FI accesses go through FP-relative addressing (eliminateFrameIndex
-      // routes through expandFarFI when FrameLowering captured FP).  FP
-      // was captured BEFORE PHP, so (FP),Y reads aren't affected by PHP's
-      // S decrement.  Don't bump pseudo *fi ImmOffsets in that case
-      // (already-lowered MC StackRel ops still need the bump — those are
-      // SP-rel).
+      // The frame-index pseudos (LDAfi, STAfi, ADDframe, ...) are NOT:
+      // eliminateFrameIndex adds the open-PHP depth at the instruction's
+      // final position (see openPhpDepth in W65816RegisterInfo.cpp), and
+      // only to the SP-relative forms.  This pass runs before PEI, when
+      // neither the frame size nor the local slots' offsets exist yet, so
+      // it cannot tell which accesses PEI will route through the $F6 frame
+      // pointer (unaffected by PHP); bumping them all put every
+      // $F6-relative access inside a wrap one byte off.  (Replicating the
+      // routing test here with the pre-PEI offsets was tried and
+      // misclassified incoming arguments in large frames.)
       const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
       DebugLoc DL = Test->getDebugLoc();
       BuildMI(MBB, FirstCorrupt->getIterator(), DL, TII->get(W65816::PHP));
       for (auto It = FirstCorrupt->getIterator();
            It != std::next(LastCorrupt->getIterator()); ++It) {
-        if (It->isDebugInstr() || !isStackRel(It->getOpcode())) continue;
-        // Pseudo *fi ops: operand layout is (def, FI, ImmOffset, ...).
-        // Bump the Imm at index 2.  MC StackRel ops: operand 0 is the
-        // disp Imm (set by eliminateFrameIndex); bump that.
-        unsigned Opc = It->getOpcode();
-        bool IsPseudo = Opc == W65816::LDAfi || Opc == W65816::LDAfi_indY ||
-                        Opc == W65816::STAfi || Opc == W65816::STAfi_indY ||
-                        Opc == W65816::STA8fi ||
-                        Opc == W65816::ADCfi || Opc == W65816::ADCEfi ||
-                        Opc == W65816::SBCfi || Opc == W65816::SBCEfi ||
-                        Opc == W65816::ANDfi || Opc == W65816::ORAfi ||
-                        Opc == W65816::EORfi || Opc == W65816::CMPfi ||
-                        Opc == W65816::ADDframe;
-        // For pseudo *fi ops in FP-rel functions: only SOME will end up
-        // SP-rel after PEI (offsets in [0,255]); the rest go through
-        // expandFarFI → `[$F6],Y`.  FP-rel access is unaffected by PHP's
-        // S decrement and must NOT be bumped; SP-rel access IS affected
-        // and MUST be bumped.  Replicate eliminateFrameIndex's offset
-        // calculation here to decide.  Without this, large-frame
-        // functions that mix both addressing modes (e.g. sha256-style
-        // i32-libcall loops) get their FP-rel pseudos bumped, which
-        // shifts reads/writes by one byte and corrupts state at
-        // iteration N proportional to the i32-libcall count.
-        // ADDframe has no FP-relative expansion (eliminateFrameIndex always
-        // emits TSC + ADC #disp), so it is SP-relative in EVERY function and
-        // always needs the bump - exempting it here would leave its address
-        // one byte low inside the wrap in a large-frame function.
-        if (IsPseudo && UsesFPRel && Opc != W65816::ADDframe) {
-          const MachineFrameInfo &MFI = MF.getFrameInfo();
-          if (It->getOperand(1).isFI()) {
-            int FI = It->getOperand(1).getIndex();
-            int FrameOffset = MFI.getObjectOffset(FI);
-            int ImmOffset = It->getOperand(2).isImm()
-                              ? (int)It->getOperand(2).getImm() : 0;
-            int LoweredOff = FrameOffset + ImmOffset +
-                             (int)MFI.getStackSize();
-            if (FrameOffset < 0) LoweredOff += 1;
-            // Out-of-range or VLA → FP-rel → no bump.
-            if (LoweredOff < 0 || LoweredOff > 0xFF ||
-                MFI.hasVarSizedObjects())
-              continue;
-            // Else SP-rel: fall through and bump ImmOffset.
-          }
-        }
-        unsigned ImmIdx = IsPseudo ? 2 : 0;
-        if (ImmIdx < It->getNumOperands() && It->getOperand(ImmIdx).isImm()) {
-          int64_t v = It->getOperand(ImmIdx).getImm();
-          It->getOperand(ImmIdx).setImm(v + 1);
-        }
+        if (It->isDebugInstr() || !isStackRelMC(It->getOpcode())) continue;
+        // Operand 0 is the disp.
+        if (It->getNumOperands() > 0 && It->getOperand(0).isImm())
+          It->getOperand(0).setImm(It->getOperand(0).getImm() + 1);
       }
       BuildMI(MBB, std::next(LastCorrupt->getIterator()), DL,
               TII->get(W65816::PLP));
@@ -1704,7 +1641,20 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
       for (auto It = std::next(Cmp->getIterator());
            It != Cmp->getParent()->end(); ++It) {
         if (It->isDebugInstr()) continue;
-        if (It->isBranch() || It->isReturn()) break;
+        // The earlier A-modifier only stands in for the CMP's N/Z.
+        // `cmp #0` also sets C (always 1) and clears V, so a BCC/BCS
+        // (or BVC/BVS) after it must keep it: without it the branch
+        // reads whatever carry an older op left.  The pre-2026-09-28 i32
+        // compare lowering produced `hi <u 0` as `lda hi ; cmp #0 ; bcc`,
+        // and this erase turned every unsigned `x >= K` / `x < K` with a
+        // 16-bit K into a coin toss on a stale carry.
+        if (It->isBranch() || It->isReturn()) {
+          unsigned BrOpc = It->getOpcode();
+          if (BrOpc == W65816::BCC || BrOpc == W65816::BCS ||
+              BrOpc == W65816::BVC || BrOpc == W65816::BVS)
+            SafeToErase = false;
+          break;
+        }
         // PHP/PLP-wrap-aware: only safe when LDAfi-expansion sets N/Z
         // reliably (SP-rel functions, not FP-rel).
         if (ssCleanupSPRelOnly && It->getOpcode() == W65816::PHP) {

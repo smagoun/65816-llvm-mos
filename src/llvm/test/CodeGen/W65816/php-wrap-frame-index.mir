@@ -1,0 +1,60 @@
+# Pin: inside a PHP/PLP flag wrap (W65816StackSlotCleanup Pass -2.5) a
+# stack-relative frame access gets one more byte of displacement, and a
+# $F6-relative one (large frame) does not.
+#
+# PHP lowers S by one, so `lda d,s` inside the wrap must read d+1.  The $F6
+# frame pointer was captured from S in the prologue, before any PHP, so
+# `lda [$F6],y` must keep its offset.  The wrap pass runs before PEI and used
+# to bump every frame pseudo's offset itself; it could not know which ones
+# PEI would route through $F6 (the frame size and the local offsets do not
+# exist yet), and its guess called incoming arguments of a large frame
+# stack-relative.  CoreMark's core_bench_state then reloaded its `memblock`
+# argument one byte off inside a wrap, started its corruption loop near
+# address 0 and XOR-scribbled memory until the emulator died.  The byte is
+# now added by eliminateFrameIndex from the open PHPs before the access.
+#
+# wrap_fp_arg: 262-byte frame.  The argument (fixed-stack.0) lives at
+#              $F6+266 inside the wrap too; the local stack.1 moves from
+#              `1,s` to `2,s`.
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-cleanup,prologepilog -o - %s | FileCheck %s
+--- |
+  target triple = "w65816"
+  define void @wrap_fp_arg() { ret void }
+...
+---
+# CHECK-LABEL: name: wrap_fp_arg
+# CHECK:       SBC_Imm16 262
+# CHECK:       STA_DP 246
+# CHECK:       LDA_StackRel 1,
+# CHECK-NEXT:  CMPi16imm killed $a, 3, implicit-def $p
+# CHECK-NEXT:  PHP
+# CHECK-NEXT:  STY_DP 250
+# CHECK-NEXT:  LDY_Imm16 266,
+# CHECK-NEXT:  LDA_DPIndLongY 246,
+# CHECK-NEXT:  LDY_DP 250
+# CHECK-NEXT:  LDA_StackRel 2,
+# CHECK-NEXT:  PLP
+# CHECK-NEXT:  BEQ %bb.1
+name: wrap_fp_arg
+tracksRegLiveness: false
+fixedStack:
+  - { id: 0, offset: 4, size: 2, alignment: 1, isImmutable: true }
+stack:
+  - { id: 0, size: 260, alignment: 1 }
+  - { id: 1, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.1, 0
+    CMPi16imm killed $a, 3, implicit-def $p
+    $a = LDAfi %fixed-stack.0, 0
+    $a = LDAfi %stack.1, 0
+    BEQ %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    $a = LDAfi %stack.0, 0
+    RTL
+...

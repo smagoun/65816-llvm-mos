@@ -20,6 +20,9 @@
 #            LDA_DPIndLongY, not a pseudo) between CMP and BEQ; the wrap
 #            starts at the index load in front of it.
 #
+# The wrapped reload keeps its offset: eliminateFrameIndex adds the byte
+# PHP pushed (php-wrap-frame-index.mir).
+#
 # RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-cleanup -o - %s | FileCheck %s
 --- |
   target triple = "w65816"
@@ -31,7 +34,7 @@
 # CHECK-LABEL: name: srl8a
 # CHECK:      CMPi16imm killed $a, 3, implicit-def $p
 # CHECK-NEXT: PHP
-# CHECK-NEXT: $a = LDAfi %stack.1, 1
+# CHECK-NEXT: $a = LDAfi %stack.1, 0
 # CHECK-NEXT: $a = SRL8A killed $a
 # CHECK-NEXT: PLP
 # CHECK-NEXT: STAfi killed $a, %stack.2, 0
@@ -61,7 +64,7 @@ body: |
 # CHECK-LABEL: name: shl8a
 # CHECK:      CMPi16imm killed $a, 5, implicit-def $p
 # CHECK-NEXT: PHP
-# CHECK-NEXT: $a = LDAfi %stack.1, 1
+# CHECK-NEXT: $a = LDAfi %stack.1, 0
 # CHECK-NEXT: $a = SHL8A killed $a
 # CHECK-NEXT: PLP
 # CHECK-NEXT: BEQ %bb.1, implicit $p

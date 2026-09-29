@@ -27,6 +27,9 @@
 # no_corrupt: a bare CMP/BEQ pair still gets no wrap (the wrap costs 8 cycles;
 #          don't pay it where nothing corrupts).
 #
+# The wrapped reload keeps its offset: eliminateFrameIndex adds the byte
+# PHP pushed (php-wrap-frame-index.mir).
+#
 # RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-cleanup -o - %s | FileCheck %s
 --- |
   target triple = "w65816"
@@ -38,7 +41,7 @@
 # CHECK-LABEL: name: and_i8
 # CHECK:      CMPi16imm killed $a, 3, implicit-def $p
 # CHECK-NEXT: PHP
-# CHECK-NEXT: $a = LDAfi %stack.1, 1
+# CHECK-NEXT: $a = LDAfi %stack.1, 0
 # CHECK-NEXT: $a = ANDi8imm killed $a, 1
 # CHECK-NEXT: PLP
 # CHECK-NEXT: BEQ %bb.1, implicit $p
@@ -65,7 +68,7 @@ body: |
 # CHECK-LABEL: name: ora_i8
 # CHECK:      CMPi16imm killed $a, 5, implicit-def $p
 # CHECK-NEXT: PHP
-# CHECK-NEXT: $a = LDAfi %stack.1, 1
+# CHECK-NEXT: $a = LDAfi %stack.1, 0
 # CHECK-NEXT: $a = ORAi8imm killed $a, 1
 # CHECK-NEXT: PLP
 # CHECK-NEXT: BNE %bb.1, implicit $p

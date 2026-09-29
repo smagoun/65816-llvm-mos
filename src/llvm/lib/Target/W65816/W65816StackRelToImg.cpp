@@ -769,13 +769,6 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
   //
   // Per-MBB analysis: walk forward, tracking running SpAdj.
   // Inter-MBB: we require ALL paths to a MBB have the same SpAdj.
-  DenseMap<MachineBasicBlock *, int> MBBEntrySpAdj;
-  DenseMap<MachineBasicBlock *, int> MBBExitSpAdj;
-  MBBEntrySpAdj[&MF.front()] = 0;
-  bool SpAdjValid = true;
-  SmallVector<MachineBasicBlock *, 16> Worklist;
-  Worklist.push_back(&MF.front());
-  SmallPtrSet<MachineBasicBlock *, 16> Visited;
   auto miSpDelta = [](const MachineInstr &MI) -> int {
     switch (MI.getOpcode()) {
     case W65816::PHA: case W65816::PHX: case W65816::PHY:
@@ -794,37 +787,49 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
     // unhandled — they can shift SP arbitrarily.  Caller must bail.
     return 0;
   };
-  while (!Worklist.empty() && SpAdjValid) {
-    MachineBasicBlock *MBB = Worklist.pop_back_val();
-    if (!Visited.insert(MBB).second) continue;
-    int Sp = MBBEntrySpAdj[MBB];
-    for (MachineInstr &MI : *MBB) {
-      // TCS resets SP to the canonical value for the region.  In
-      // well-formed code, the prologue's TCS sets SP for the body
-      // and the epilogue's TCS undoes it.  Since stack-rel accesses
-      // don't span the prologue/epilogue boundaries (the SP-shifts
-      // they imply happen ONLY within prologue or epilogue, not
-      // body), treat TCS as "Sp = 0" (canonical body SP).
-      if (MI.getOpcode() == W65816::TCS) {
-        Sp = 0;
-        continue;
+  // Fills Entry with every reachable MBB's SpAdj on entry; false when two
+  // paths reach a block with different shifts.  A lambda because the dead
+  // INC_HI_IF_CARRY sweep near the end needs the same logical offsets
+  // after the rewrites in between.
+  auto computeEntrySpAdj =
+      [&](DenseMap<MachineBasicBlock *, int> &Entry) -> bool {
+    Entry.clear();
+    Entry[&MF.front()] = 0;
+    SmallVector<MachineBasicBlock *, 16> Worklist;
+    Worklist.push_back(&MF.front());
+    SmallPtrSet<MachineBasicBlock *, 16> Visited;
+    while (!Worklist.empty()) {
+      MachineBasicBlock *MBB = Worklist.pop_back_val();
+      if (!Visited.insert(MBB).second) continue;
+      int Sp = Entry[MBB];
+      for (MachineInstr &MI : *MBB) {
+        // TCS resets SP to the canonical value for the region.  In
+        // well-formed code, the prologue's TCS sets SP for the body
+        // and the epilogue's TCS undoes it.  Since stack-rel accesses
+        // don't span the prologue/epilogue boundaries (the SP-shifts
+        // they imply happen ONLY within prologue or epilogue, not
+        // body), treat TCS as "Sp = 0" (canonical body SP).
+        if (MI.getOpcode() == W65816::TCS) {
+          Sp = 0;
+          continue;
+        }
+        Sp += miSpDelta(MI);
       }
-      Sp += miSpDelta(MI);
-    }
-    MBBExitSpAdj[MBB] = Sp;
-    for (MachineBasicBlock *Succ : MBB->successors()) {
-      auto It = MBBEntrySpAdj.find(Succ);
-      if (It == MBBEntrySpAdj.end()) {
-        MBBEntrySpAdj[Succ] = Sp;
-        Worklist.push_back(Succ);
-      } else if (It->second != Sp) {
-        // Conflicting SP at successor entry → bail.
-        SpAdjValid = false;
-        break;
+      for (MachineBasicBlock *Succ : MBB->successors()) {
+        auto It = Entry.find(Succ);
+        if (It == Entry.end()) {
+          Entry[Succ] = Sp;
+          Worklist.push_back(Succ);
+        } else if (It->second != Sp) {
+          // Conflicting SP at successor entry -> bail.
+          return false;
+        }
       }
     }
-  }
-  if (!SpAdjValid) {
+    return true;
+  };
+  DenseMap<MachineBasicBlock *, int> MBBEntrySpAdj;
+  if (!computeEntrySpAdj(MBBEntrySpAdj)) {
     ChangedEarly |= elideStoreForwarding(MF);
     return ChangedEarly;
   }
@@ -833,10 +838,16 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
   DenseMap<int64_t, unsigned> ReadCount;
   DenseMap<int64_t, unsigned> WriteCount;
   DenseMap<int64_t, SmallVector<MachineInstr *, 8>> AccessSites;
-  // Slots referenced by *_StackRelIndY (ptr32 Layer 2 deref pseudos).
-  // Those uses read the slot as a POINTER via `(d,S),Y` — the addressing
-  // mode REQUIRES stack-rel access; we cannot promote the slot to DP.
-  DenseSet<int64_t> IndYBlocked;
+  // Slots that must stay on the stack.  *_StackRelIndY (ptr32 Layer 2
+  // deref pseudos) read the slot as a POINTER via `(d,S),Y` - the
+  // addressing mode REQUIRES stack-rel access.  INC_HI_IF_CARRY_StackRel
+  // (W65816I32IncFold's carry into an i32's high half) reads and writes
+  // its slot but is not one of the stack-rel MC ops the rewrite below
+  // knows, so promoting its slot left it bumping the abandoned stack copy,
+  // and the dead-INC sweep further down then erased it outright: every
+  // `i32 += 1` whose high half got promoted silently lost its carry (a
+  // counter stuck below 64K, a far pointer that never crossed its bank).
+  DenseSet<int64_t> PromoteBlocked;
   auto isStackRelIndY = [](unsigned Op) {
     switch (Op) {
     case W65816::LDA_StackRelIndY: case W65816::STA_StackRelIndY:
@@ -870,10 +881,11 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
           AccessSites[LogicalOff].push_back(&MI);
           SiteSpAdj[&MI] = Sp;
         }
-      } else if (isStackRelIndY(MI.getOpcode())) {
+      } else if (isStackRelIndY(MI.getOpcode()) ||
+                 MI.getOpcode() == W65816::INC_HI_IF_CARRY_StackRel) {
         if (MI.getNumOperands() >= 1 && MI.getOperand(0).isImm()) {
           int64_t Off = MI.getOperand(0).getImm();
-          IndYBlocked.insert(Off + Sp);
+          PromoteBlocked.insert(Off + Sp);
         }
       }
       Sp += miSpDelta(MI);
@@ -956,9 +968,10 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
     if (OffsetToDp.size() >= kMaxPromote) break;
     // Skip arg slots (offset >= frame_size + 4 from canonical SP).
     if (Off >= ArgSlotMinOff) continue;
-    // Skip slots used as Layer 2 ptr32 deref source: those have
-    // `(d,S),Y` uses that require stack-rel addressing.
-    if (IndYBlocked.count(Off)) continue;
+    // Skip slots used as Layer 2 ptr32 deref source (their `(d,S),Y`
+    // uses require stack-rel addressing) or bumped by an
+    // INC_HI_IF_CARRY_StackRel (see PromoteBlocked).
+    if (PromoteBlocked.count(Off)) continue;
     // Skip already-used DP slots ($D0..$DE).
     while (NextDpIdx < 8 && UsedDp.test(NextDpIdx)) ++NextDpIdx;
     if (NextDpIdx >= 8) break;
@@ -1575,7 +1588,8 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
         if (Fwd->isCall()) { CallIt = Fwd; break; }
         if (isStackRelOp(Fwd->getOpcode())) {
           StackRelOps.push_back(Fwd);
-        } else if (Fwd->getOpcode() == W65816::PHA ||
+        } else if (Fwd->getOpcode() == W65816::INC_HI_IF_CARRY_StackRel ||
+                   Fwd->getOpcode() == W65816::PHA ||
                    Fwd->getOpcode() == W65816::PHX ||
                    Fwd->getOpcode() == W65816::PHY ||
                    Fwd->getOpcode() == W65816::PUSH16 ||
@@ -1583,7 +1597,9 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
                    Fwd->getOpcode() == W65816::PLA ||
                    Fwd->getOpcode() == W65816::PLX ||
                    Fwd->getOpcode() == W65816::PLY) {
-          // Additional stack ops between push and call — bail.
+          // Additional stack ops between push and call - bail.  So does
+          // an INC_HI_IF_CARRY_StackRel: its slot operand would need the
+          // same -2 as the stack-rel ops, which StackRelOps can't hold.
           CallIt = MBB.end();
           break;
         }
@@ -2830,77 +2846,76 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
   //   - LDA_StackRel H, ADC_StackRel H, etc. (any read)
   //   - LDA_StackRelIndY H, STA_StackRelIndY H, etc. (used as pointer)
   // If clean, erase the INC and all STA_StackRel H stores.
+  //
+  // Slots are compared as LOGICAL offsets (raw offset + the SP shift at
+  // that point, step 3's canonical form).  Matching raw offsets missed a
+  // read of H inside a PHP/PLP wrap, which is `lda H+1,s`: the sweep then
+  // erased a live carry AND the store that initialised H, so the runtime's
+  // strcpy walked its source through an uninitialised bank word after the
+  // first byte (it only worked while the previous callee happened to leave
+  // the right bank in that stack byte).  A 16-bit read at L overlaps the
+  // slots at L-1 and L+1 too, so those count as read.  A function that
+  // takes a stack address (TSX, or a TSC that is not a frame adjust) may
+  // read H through a pointer and is left alone.
   {
-    DenseSet<int64_t> SlotsTouched;
+    bool TakesStackAddr = false;
     for (MachineBasicBlock &MBB : MF) {
-      for (MachineInstr &MI : MBB) {
-        if (MI.getOpcode() != W65816::INC_HI_IF_CARRY_StackRel) continue;
-        if (MI.getNumOperands() < 1 || !MI.getOperand(0).isImm()) continue;
-        SlotsTouched.insert(MI.getOperand(0).getImm());
+      for (auto It = MBB.begin(), E = MBB.end(); It != E; ++It) {
+        if (It->getOpcode() == W65816::TSX) {
+          TakesStackAddr = true;
+          break;
+        }
+        if (It->getOpcode() != W65816::TSC) continue;
+        // Frame adjust: TSC ; CLC|SEC ; ADC|SBC #n ; TCS.
+        auto N = std::next(It);
+        bool FrameAdjust =
+            N != E && (N->getOpcode() == W65816::CLC ||
+                       N->getOpcode() == W65816::SEC) &&
+            ++N != E && (N->getOpcode() == W65816::ADC_Imm16 ||
+                         N->getOpcode() == W65816::SBC_Imm16) &&
+            ++N != E && N->getOpcode() == W65816::TCS;
+        if (!FrameAdjust) {
+          TakesStackAddr = true;
+          break;
+        }
       }
+      if (TakesStackAddr) break;
     }
-    for (int64_t H : SlotsTouched) {
-      // Scan the entire function for any READ of slot H or USE of H as
-      // an indirect-Y base.
-      bool readSomewhere = false;
+    DenseMap<MachineBasicBlock *, int> SweepEntrySp;
+    if (!TakesStackAddr && computeEntrySpAdj(SweepEntrySp)) {
+      DenseSet<int64_t> IncSlots;
+      DenseSet<int64_t> ReadSlots;
+      // INC_HI_IF_CARRY_StackRel and STA_StackRel sites, with their
+      // logical slot: the candidates for erasure.
+      SmallVector<std::pair<MachineInstr *, int64_t>, 8> Writes;
       for (MachineBasicBlock &MBB : MF) {
-        for (const MachineInstr &MI : MBB) {
-          unsigned Op = MI.getOpcode();
-          int64_t Imm = -1;
-          if (MI.getNumOperands() >= 1 && MI.getOperand(0).isImm())
-            Imm = MI.getOperand(0).getImm();
-          if (Imm != H) continue;
-          switch (Op) {
-          // Reads of slot H via stack-rel direct.
-          case W65816::LDA_StackRel:
-          case W65816::ADC_StackRel: case W65816::SBC_StackRel:
-          case W65816::AND_StackRel: case W65816::ORA_StackRel:
-          case W65816::EOR_StackRel: case W65816::CMP_StackRel:
-          // Uses of slot H as an indirect-Y base.
-          case W65816::LDA_StackRelIndY: case W65816::STA_StackRelIndY:
-          case W65816::ADC_StackRelIndY: case W65816::SBC_StackRelIndY:
-          case W65816::AND_StackRelIndY: case W65816::ORA_StackRelIndY:
-          case W65816::EOR_StackRelIndY: case W65816::CMP_StackRelIndY:
-            readSomewhere = true;
-            break;
-          default:
-            break;
+        int Sp = SweepEntrySp.lookup(&MBB);
+        for (MachineInstr &MI : MBB) {
+          if (MI.getOpcode() == W65816::TCS) {
+            Sp = 0;
+            continue;
           }
-          // Also catch indirect uses of slot H-1 (the IndY reads 2 bytes
-          // at H-1, H).  Conservative.
-          if (Imm == H - 1) {
-            switch (Op) {
-            case W65816::LDA_StackRelIndY: case W65816::STA_StackRelIndY:
-            case W65816::ADC_StackRelIndY: case W65816::SBC_StackRelIndY:
-            case W65816::AND_StackRelIndY: case W65816::ORA_StackRelIndY:
-            case W65816::EOR_StackRelIndY: case W65816::CMP_StackRelIndY:
-              readSomewhere = true;
-              break;
-            default:
-              break;
+          unsigned Op = MI.getOpcode();
+          if (MI.getNumOperands() >= 1 && MI.getOperand(0).isImm()) {
+            int64_t L = MI.getOperand(0).getImm() + Sp;
+            if (Op == W65816::INC_HI_IF_CARRY_StackRel) {
+              IncSlots.insert(L);
+              Writes.push_back({&MI, L});
+            } else if (Op == W65816::STA_StackRel) {
+              Writes.push_back({&MI, L});
+            } else if (isStackRelOp(Op) || isStackRelIndY(Op)) {
+              ReadSlots.insert(L - 1);
+              ReadSlots.insert(L);
+              ReadSlots.insert(L + 1);
             }
           }
-          if (readSomewhere) break;
-        }
-        if (readSomewhere) break;
-      }
-      if (readSomewhere) continue;
-      // Slot H is dead.  Erase the INC_HI_IF_CARRY and all STA_StackRel
-      // H stores.
-      SmallVector<MachineInstr *, 4> ToErase;
-      for (MachineBasicBlock &MBB : MF) {
-        for (MachineInstr &MI : MBB) {
-          unsigned Op = MI.getOpcode();
-          if (MI.getNumOperands() < 1 || !MI.getOperand(0).isImm()) continue;
-          if (MI.getOperand(0).getImm() != H) continue;
-          if (Op == W65816::INC_HI_IF_CARRY_StackRel ||
-              Op == W65816::STA_StackRel) {
-            ToErase.push_back(&MI);
-          }
+          Sp += miSpDelta(MI);
         }
       }
-      for (MachineInstr *MI : ToErase) {
-        MI->eraseFromParent();
+      for (auto &W : Writes) {
+        if (!IncSlots.count(W.second) || ReadSlots.count(W.second))
+          continue;
+        W.first->eraseFromParent();
         Changed = true;
       }
     }
