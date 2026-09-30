@@ -25,6 +25,18 @@ int __signbit_d (double x);
 #define isfinite(x) __isfinite_d((double)(x))
 #define signbit(x)  __signbit_d((double)(x))
 
+// ---- C99 comparison macros ------------------------------------------
+// False, never an error, when either operand is a NaN.  The soft-float
+// compares raise nothing, so clang's builtins (which LLVM lowers to the
+// ordinary compare helpers, plus __unordsf2 / __unorddf2 for the
+// unordered tests) are all these need to be.
+#define isgreater(x, y)      __builtin_isgreater((x), (y))
+#define isgreaterequal(x, y) __builtin_isgreaterequal((x), (y))
+#define isless(x, y)         __builtin_isless((x), (y))
+#define islessequal(x, y)    __builtin_islessequal((x), (y))
+#define islessgreater(x, y)  __builtin_islessgreater((x), (y))
+#define isunordered(x, y)    __builtin_isunordered((x), (y))
+
 // ---- Absolute / sign ------------------------------------------------
 double fabs    (double x);
 float  fabsf   (float  x);

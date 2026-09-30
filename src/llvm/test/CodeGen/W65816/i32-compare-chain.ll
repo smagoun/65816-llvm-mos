@@ -596,24 +596,24 @@ define i32 @sel32_uge(i32 %a, i32 %b, i32 %x, i32 %y) {
 
 ; The loop shape from JoeyLib's old sfxCopyUnsigned: the latch's i < n is
 ; the chain and one bcc back to the top, and every i32 += 1 keeps the
-; carry into its high half (the bne skips over it).
+; carry into its high half (the bne skips over it).  Both halves of the
+; pointer and of i live in the direct page, the pointer's side by side,
+; so the store goes through it in place (no $E0 / $E2 staging).
 define void @loop_ult(ptr %dst, i32 %n) {
 ; CHECK-LABEL: loop_ult:
 ; CHECK:       [[TOP:.LBB[0-9_]+]]: ; %body
 ; CHECK-NOT:   php
+; CHECK-NOT:   0xe0
+; CHECK:       sta [0xd2], y
 ; CHECK:       inc 0xd2
 ; CHECK-NEXT:  bne
-; CHECK-NEXT:  lda 0x3, s
-; CHECK-NEXT:  inc a
-; CHECK-NEXT:  sta 0x3, s
-; CHECK:       inc 0xd4
+; CHECK-NEXT:  inc 0xd4
+; CHECK:       inc 0xd6
 ; CHECK-NEXT:  bne
-; CHECK-NEXT:  lda 0x5, s
-; CHECK-NEXT:  inc a
-; CHECK-NEXT:  sta 0x5, s
-; CHECK:       lda 0xd4
+; CHECK-NEXT:  inc 0xd8
+; CHECK:       lda 0xd6
 ; CHECK-NEXT:  cmp 0xc, s
-; CHECK-NEXT:  lda 0x5, s
+; CHECK-NEXT:  lda 0xd8
 ; CHECK-NEXT:  sbc 0xe, s
 ; CHECK-NEXT:  bcc [[TOP]]
 ; CHECK:       rtl

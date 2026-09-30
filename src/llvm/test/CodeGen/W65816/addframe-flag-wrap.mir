@@ -13,6 +13,10 @@
 # The BCC case pins the second half of the fix: ADDframe corrupts C, so a
 # carry branch needs the wrap too (LDA-like ops never did, and still don't).
 #
+# The branch targets take X live in, so the wrap cannot be replaced by the
+# TAX ... CPX #k form that StackSlotCleanup uses when X is free (pinned in
+# cmp-via-x.mir); these cases keep testing the PHP / PLP wrap itself.
+#
 # RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-cleanup -o - %s | FileCheck %s
 # RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-cleanup,prologepilog -o - %s | FileCheck %s --check-prefix=PEI
 --- |
@@ -49,8 +53,10 @@ body: |
     BEQ %bb.1, implicit $p
     BRA %bb.2
   bb.1:
+    liveins: $x
     RTL
   bb.2:
+    liveins: $x
     RTL
 ...
 ---
@@ -74,8 +80,10 @@ body: |
     BCC %bb.1, implicit $p
     BRA %bb.2
   bb.1:
+    liveins: $x
     RTL
   bb.2:
+    liveins: $x
     RTL
 ...
 ---
@@ -97,7 +105,9 @@ body: |
     BCC %bb.1, implicit $p
     BRA %bb.2
   bb.1:
+    liveins: $x
     RTL
   bb.2:
+    liveins: $x
     RTL
 ...

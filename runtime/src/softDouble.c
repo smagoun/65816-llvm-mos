@@ -5,6 +5,13 @@
 // Earlier attempts crashed the Register Coalescer; the greedy
 // regalloc landing fixed the underlying register pressure problem.
 // Each routine is broken into small helpers to keep frames shallow.
+//
+// NaN and infinity follow IEEE 754 and compiler-rt's libcall contract,
+// as softFloat.c does: a NaN operand comes back quieted with its payload
+// kept, invalid operations return the default NaN, and comparisons with a
+// NaN are unordered.  Double to integer saturates: NaN converts to 0,
+// +inf and too-large values to the maximum, -inf and too-negative values
+// to the minimum (0 for unsigned).
 
 // Local typedefs (no stdint.h — clang's host stdint pulls glibc).
 typedef unsigned long long u64;
@@ -21,6 +28,19 @@ typedef unsigned char      u8;
 #define DMANT_LEAD 0x0010000000000000ULL
 #define DEXP_SHIFT 52
 #define DEXP_BIAS  1023
+#define DQUIET_BIT  0x0008000000000000ULL  // mantissa MSB: set = quiet NaN
+#define DDEFAULT_NAN 0x7FF8000000000000ULL // what an invalid op returns
+#define DPC_ZERO    0                      // dclass results
+#define DPC_NORMAL  1
+#define DPC_INF     2
+#define DPC_NAN     3
+#define DPC_SPECIAL 2                      // set for inf and NaN only
+// The special-value paths are kept out of line: inlined, they grew the
+// hot functions' frames and the compiler speculated their tests into the
+// normal path.
+#define COLD __attribute__((noinline))
+
+COLD s16 __unorddf2(u64 a, u64 b);
 
 // Pack sign / unbiased-exp / mantissa-with-leading-bit into IEEE-754
 // double.  Returns sign for zero or underflow; sign|inf for overflow.
@@ -45,16 +65,57 @@ static u16 dclass(u64 x, u64 *out_sign, s16 *out_exp, u64 *out_mant) {
     if (e == 0) {
         *out_exp = 0;
         *out_mant = 0;
-        return 0;
+        return DPC_ZERO;
     }
     if (e == 0x7FF) {
         *out_exp = 0x7FF;
         *out_mant = m;
-        return (m == 0) ? 2 : 3;
+        return (m == 0) ? DPC_INF : DPC_NAN;
     }
     *out_exp = e - DEXP_BIAS;
     *out_mant = m | DMANT_LEAD;
-    return 1;
+    return DPC_NORMAL;
+}
+
+// a op b when an operand is a zero, an infinity or a NaN, apart from the
+// zero cases the hot routines answer themselves (op: DSP_ADD / DSP_MUL /
+// DSP_DIV).  One out-of-line routine for all three keeps the rarely used
+// code small, and it reclassifies the operands itself so the call sites
+// stay small: bigger ones perturbed the hot routines' register allocation
+// enough to cost the ordinary path 2-4%.
+#define DSP_ADD 0
+#define DSP_MUL 1
+#define DSP_DIV 2
+static COLD u64 dpSpecial(u16 op, u64 a, u64 b) {
+    u64 sa, sb, ma, mb;
+    s16 ea, eb;
+    u16 ca = dclass(a, &sa, &ea, &ma);
+    u16 cb = dclass(b, &sb, &eb, &mb);
+    // The first NaN operand wins, quieted; keeping its payload lets a
+    // NaN's origin survive arithmetic.
+    if (ca == DPC_NAN) return a | DQUIET_BIT;
+    if (cb == DPC_NAN) return b | DQUIET_BIT;
+    u64 sign = (a ^ b) & DSIGN_BIT;
+    if (op == DSP_ADD) {
+        // Opposite infinities cancel to nothing representable: invalid.
+        if (ca == DPC_INF) return (cb == DPC_INF && sign) ? DDEFAULT_NAN : a;
+        if (cb == DPC_INF) return b;
+        // 0 + 0 is -0 only when both are -0 (round to nearest).
+        if (ca == DPC_ZERO) return (cb == DPC_ZERO) ? (a & b & DSIGN_BIT) : b;
+        return a;  // x + 0
+    }
+    if (op == DSP_MUL) {
+        // 0 * inf has no meaningful magnitude: invalid.
+        if (ca == DPC_INF || cb == DPC_INF) {
+            return (ca == DPC_ZERO || cb == DPC_ZERO) ? DDEFAULT_NAN : (sign | DEXP_MASK);
+        }
+        return sign;  // a zero operand
+    }
+    if (ca == DPC_INF) return (cb == DPC_INF) ? DDEFAULT_NAN : (sign | DEXP_MASK);
+    if (cb == DPC_INF) return sign;  // finite / inf = signed zero
+    // x / 0 is a signed infinity, but 0 / 0 is invalid.
+    if (cb == DPC_ZERO) return (ca == DPC_ZERO) ? DDEFAULT_NAN : (sign | DEXP_MASK);
+    return sign;  // 0 / x
 }
 
 u64 __adddf3(u64 a, u64 b) {
@@ -62,8 +123,11 @@ u64 __adddf3(u64 a, u64 b) {
     s16 ea, eb;
     u16 ca = dclass(a, &sa, &ea, &ma);
     u16 cb = dclass(b, &sb, &eb, &mb);
-    if (ca == 0) return b;
-    if (cb == 0) return a;
+    // x + 0 and 0 + x stay fast; every other zero, infinity or NaN case
+    // goes out of line.
+    if (ca == DPC_ZERO) return (cb == DPC_NORMAL) ? b : dpSpecial(DSP_ADD, a, b);
+    if (cb == DPC_ZERO) return (ca == DPC_NORMAL) ? a : dpSpecial(DSP_ADD, a, b);
+    if (__builtin_expect((ca | cb) & DPC_SPECIAL, 0)) return dpSpecial(DSP_ADD, a, b);
     // Shift mantissas left by 3 to reserve guard / round / sticky bits
     // below position 0.  Lead bit is now at position 55 instead of 52.
     // The sticky bit is preserved by ORing it into the LSB whenever a
@@ -215,7 +279,12 @@ u64 __muldf3(u64 a, u64 b) {
     u16 ca = dclass(a, &sa, &ea, &ma);
     u16 cb = dclass(b, &sb, &eb, &mb);
     u64 sr = sa ^ sb;
-    if (ca == 0 || cb == 0) return sr;
+    // x * 0 and 0 * x stay fast; every other zero, infinity or NaN case
+    // goes out of line.
+    if ((ca == DPC_ZERO && cb == DPC_NORMAL) || (cb == DPC_ZERO && ca == DPC_NORMAL)) {
+        return sr;
+    }
+    if (__builtin_expect(ca != DPC_NORMAL || cb != DPC_NORMAL, 0)) return dpSpecial(DSP_MUL, a, b);
     u16 carry;
     u16 round_bits;
     u64 mr = mulhi64Aligned(ma, mb, &carry, &round_bits);
@@ -239,8 +308,10 @@ u64 __divdf3(u64 a, u64 b) {
     u16 ca = dclass(a, &sa, &ea, &ma);
     u16 cb = dclass(b, &sb, &eb, &mb);
     u64 sr = sa ^ sb;
-    if (ca == 0) return sr;
-    if (cb == 0) return sr | DEXP_MASK;  // div-by-zero → inf
+    // 0 / x stays fast; every other zero, infinity or NaN case goes out of
+    // line.
+    if (ca == DPC_ZERO && cb == DPC_NORMAL) return sr;
+    if (__builtin_expect(ca != DPC_NORMAL || cb != DPC_NORMAL, 0)) return dpSpecial(DSP_DIV, a, b);
     // Long division: handle the leading quotient bit explicitly (since
     // we need to "consume" the dividend's leading 1 by subtracting),
     // then generate 52 more fractional bits by shifting r left and
@@ -283,7 +354,10 @@ u64 __divdf3(u64 a, u64 b) {
     return dpack(sr, er, q);
 }
 
-s16 __cmpdf2(u64 a, u64 b) {
+// Order of a against b: -1, 0 or 1.  Neither may be a NaN.  Infinities
+// need no case of their own: their bit patterns are the largest
+// magnitudes.
+static s16 dorder(u64 a, u64 b) {
     u64 sa = a & DSIGN_BIT;
     u64 sb = b & DSIGN_BIT;
     if (sa != sb) {
@@ -294,6 +368,45 @@ s16 __cmpdf2(u64 a, u64 b) {
     if (a == b) return 0;
     if (sa) return a < b ? 1 : -1;
     return a < b ? -1 : 1;
+}
+
+// 1 when a or b might be a NaN: only an all-ones exponent can be one.
+// With the sign forced on, a top word of 0xFFF0 or more has all exponent
+// bits set.  Spelled as a 16-bit compare because the equivalent mask test
+// is widened by the optimizer into a 64-bit one, several times dearer.
+static u16 dmaybeNan(u64 a, u64 b) {
+    return ((u16)(a >> 48) | 0x8000) >= 0xFFF0 ||
+           ((u16)(b >> 48) | 0x8000) >= 0xFFF0;
+}
+
+// 1 when x is a NaN: its magnitude is above infinity's.
+static u16 disNan(u64 x) {
+    return (x & ~DSIGN_BIT) > DEXP_MASK;
+}
+
+// Order of a against b, or `unord` when either is a NaN.  Forced inline
+// into each helper, and the NaN test kept inline behind the cheap screen:
+// a call anywhere in a helper stops the stack-slot promotion that keeps
+// the ordinary compare fast.
+static inline __attribute__((always_inline)) s16 dcmp(u64 a, u64 b, s16 unord) {
+    if (__builtin_expect(dmaybeNan(a, b), 0) && (disNan(a) || disNan(b))) {
+        return unord;
+    }
+    return dorder(a, b);
+}
+
+// 0 when a == b, else 1 (unordered included).  eq / ne only need that,
+// and it is less than half the code of the three-way order.
+static inline __attribute__((always_inline)) s16 dne(u64 a, u64 b) {
+    if (__builtin_expect(dmaybeNan(a, b), 0) && (disNan(a) || disNan(b))) {
+        return 1;
+    }
+    if (a == b) return 0;
+    return ((a | b) << 1) != 0;  // +0 == -0
+}
+
+s16 __cmpdf2(u64 a, u64 b) {
+    return dcmp(a, b, 1);
 }
 
 s16 __unorddf2(u64 a, u64 b) {
@@ -311,14 +424,19 @@ s16 __unorddf2(u64 a, u64 b) {
 // return the three-way order, as softFloat.c's do.  They used to return C
 // booleans, which made every double `<` false, `>=` always true and `<=`
 // inverted (CoreMark's "must run 10 s" check, fmod of a negative quotient
-// and asin all went wrong).  eq/ne are tested with == 0 / != 0, for which
-// "nonzero when different" is enough.
-s16 __eqdf2(u64 a, u64 b) { return __cmpdf2(a, b) != 0; }
-s16 __nedf2(u64 a, u64 b) { return __cmpdf2(a, b) != 0; }
-s16 __ltdf2(u64 a, u64 b) { return __cmpdf2(a, b); }
-s16 __ledf2(u64 a, u64 b) { return __cmpdf2(a, b); }
-s16 __gtdf2(u64 a, u64 b) { return __cmpdf2(a, b); }
-s16 __gedf2(u64 a, u64 b) { return __cmpdf2(a, b); }
+// and asin all went wrong).  For a NaN operand they follow compiler-rt:
+// the helpers tested with `< 0` / `<= 0` / `== 0` / `!= 0` (lt, le, eq, ne)
+// answer 1, the ones tested with `> 0` / `>= 0` (gt, ge) answer -1, so
+// every ordered predicate is false and its negation true.  The unordered
+// predicates (ult is !(a >= b), ugt is !(a <= b), ...) are lowered to
+// these same helpers with the test inverted, and ueq / one add a
+// __unorddf2 call.
+s16 __eqdf2(u64 a, u64 b) { return dne(a, b); }
+s16 __nedf2(u64 a, u64 b) { return dne(a, b); }
+s16 __ltdf2(u64 a, u64 b) { return dcmp(a, b, 1); }
+s16 __ledf2(u64 a, u64 b) { return dcmp(a, b, 1); }
+s16 __gtdf2(u64 a, u64 b) { return dcmp(a, b, -1); }
+s16 __gedf2(u64 a, u64 b) { return dcmp(a, b, -1); }
 
 // double <-> float conversions.
 u64 __extendsfdf2(u32 x) {
@@ -327,7 +445,12 @@ u64 __extendsfdf2(u32 x) {
     u32 m = x & 0x7FFFFFUL;
     if (e == 0) return sign;
     if (e == 0xFF) {
-        return sign | DEXP_MASK | ((u64)m << 29);
+        // Infinity, or a NaN quieted with its payload moved up to the
+        // top of the wider mantissa (so a float NaN's payload survives a
+        // round trip through double).
+        u64 r = sign | DEXP_MASK | ((u64)m << 29);
+        if (m != 0) r |= DQUIET_BIT;
+        return r;
     }
     s16 unbiased = e - 127;
     return dpack(sign, unbiased, ((u64)m << 29) | DMANT_LEAD);
@@ -339,7 +462,10 @@ u32 __truncdfsf2(u64 x) {
     u64 m = x & DMANT_MASK;
     if (e == 0) return (u32)sign;
     if (e == 0x7FF) {
-        return (u32)sign | 0x7F800000UL | (u32)(m >> 29);
+        // A NaN whose payload lives only in the low 29 bits would lose it
+        // all and become infinity; setting the quiet bit keeps it a NaN.
+        if (m == 0) return (u32)sign | 0x7F800000UL;
+        return (u32)sign | 0x7FC00000UL | (u32)(m >> 29);
     }
     s16 unbiased = e - DEXP_BIAS;
     s16 fexp = unbiased + 127;
@@ -373,7 +499,11 @@ s32 __fixdfsi(u64 x) {
     u64 sign = x & DSIGN_BIT;
     s16 e = (s16)((x >> DEXP_SHIFT) & 0x7FF);
     if (e == 0) return 0;
-    if (e == 0x7FF) return sign ? (s32)0x80000000 : 0x7FFFFFFF;
+    if (e == 0x7FF) {
+        // NaN converts to 0; infinities saturate like overflow.
+        if (x & DMANT_MASK) return 0;
+        return sign ? (s32)0x80000000 : 0x7FFFFFFF;
+    }
     s16 unbiased = e - DEXP_BIAS;
     if (unbiased < 0) return 0;
     if (unbiased > 30) return sign ? (s32)0x80000000 : 0x7FFFFFFF;
@@ -385,13 +515,13 @@ s32 __fixdfsi(u64 x) {
 
 
 // __fixunsdfsi: unsigned double → uint32. Saturates to 0 for negative
-// inputs, to 0xFFFFFFFF for inputs >= 2^32. Used by clang when casting
-// double values to unsigned integer types.
+// inputs and NaN, to 0xFFFFFFFF for inputs >= 2^32 and +inf. Used by clang
+// when casting double values to unsigned integer types.
 u32 __fixunsdfsi(u64 x) {
     if (x & DSIGN_BIT) return 0;                 // negative → 0
     u16 e = (u16)((x >> DEXP_SHIFT) & 0x7FF);
     if (e == 0) return 0;
-    if (e == 0x7FF) return 0xFFFFFFFF;
+    if (e == 0x7FF) return (x & DMANT_MASK) ? 0 : 0xFFFFFFFF;
     s16 unbiased = (s16)e - DEXP_BIAS;
     if (unbiased < 0) return 0;
     if (unbiased > 31) return 0xFFFFFFFF;

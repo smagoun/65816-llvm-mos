@@ -26,11 +26,23 @@
 #undef isinf
 #undef isfinite
 #undef signbit
+#undef isgreater
+#undef isgreaterequal
+#undef isless
+#undef islessequal
+#undef islessgreater
+#undef isunordered
 
 inline bool isnan(double x) { return ::__isnan_d(x) != 0; }
 inline bool isinf(double x) { return ::__isinf_d(x) != 0; }
 inline bool isfinite(double x) { return ::__isfinite_d(x) != 0; }
 inline bool signbit(double x) { return ::__signbit_d(x) != 0; }
+inline bool isgreater(double x, double y) { return __builtin_isgreater(x, y); }
+inline bool isgreaterequal(double x, double y) { return __builtin_isgreaterequal(x, y); }
+inline bool isless(double x, double y) { return __builtin_isless(x, y); }
+inline bool islessequal(double x, double y) { return __builtin_islessequal(x, y); }
+inline bool islessgreater(double x, double y) { return __builtin_islessgreater(x, y); }
+inline bool isunordered(double x, double y) { return __builtin_isunordered(x, y); }
 
 namespace std {
 
@@ -165,6 +177,14 @@ using ::scalblnf;
 
 // ---- Classification (function form) ---------------------------------
 using ::fpclassify;
+
+// ---- Comparison (function form per C++ <cmath>) ---------------------
+using ::isgreater;
+using ::isgreaterequal;
+using ::isless;
+using ::islessequal;
+using ::islessgreater;
+using ::isunordered;
 
 }  // namespace std
 

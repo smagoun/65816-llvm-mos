@@ -53,10 +53,14 @@
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachineLoopInfo.h"
+#include "llvm/InitializePasses.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/Format.h"
 #include <functional>
+#include <map>
+#include <tuple>
 
 using namespace llvm;
 
@@ -73,6 +77,11 @@ public:
   StringRef getPassName() const override {
     return "W65816 stack-rel to IMG DP slot rewrite";
   }
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.addRequired<MachineLoopInfoWrapperPass>();
+    AU.setPreservesCFG();
+    MachineFunctionPass::getAnalysisUsage(AU);
+  }
   bool runOnMachineFunction(MachineFunction &MF) override;
 };
 
@@ -82,9 +91,11 @@ public:
 
 char W65816StackRelToImg::ID = 0;
 
-INITIALIZE_PASS(W65816StackRelToImg, DEBUG_TYPE,
-                "W65816 stack-rel to IMG", false, false)
-
+INITIALIZE_PASS_BEGIN(W65816StackRelToImg, DEBUG_TYPE,
+                      "W65816 stack-rel to IMG", false, false)
+INITIALIZE_PASS_DEPENDENCY(MachineLoopInfoWrapperPass)
+INITIALIZE_PASS_END(W65816StackRelToImg, DEBUG_TYPE,
+                    "W65816 stack-rel to IMG", false, false)
 
 FunctionPass *llvm::createW65816StackRelToImg() {
   return new W65816StackRelToImg();
@@ -101,6 +112,18 @@ static unsigned getDpOpcode(unsigned Opc) {
 
 static bool isStackRelOp(unsigned Opc) {
   return W65816Helpers::isStackRelOpcode(Opc);
+}
+
+
+// The i32 carry / borrow pseudos W65816I32IncFold emits: their _DP form, or
+// 0.  Kept apart from the shared stack-rel table: they read AND write the
+// slot, and the other users of that table take its entries as loads.
+static unsigned carryDpOpcode(unsigned Opc) {
+  switch (Opc) {
+  case W65816::INC_HI_IF_CARRY_StackRel:  return W65816::INC_HI_IF_CARRY_DP;
+  case W65816::DEC_HI_IF_BORROW_StackRel: return W65816::DEC_HI_IF_BORROW_DP;
+  default: return 0;
+  }
 }
 
 
@@ -700,373 +723,82 @@ static bool elideDeadStaCarry(MachineFunction &MF) {
 }
 
 
-bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
-  if (skipFunction(MF.getFunction())) return false;
-  if (MF.getFunction().hasOptNone()) return false;
-
-  // 1. Bail if the function has VLA / FP-rel addressing — offsets would
-  // be from FP not SP and the PHP-wrap +1 adjustment differs.
-  if (MF.getFrameInfo().hasVarSizedObjects()) return false;
-
-  // Always-on peepholes that run even when the main IMG promotion bails.
-  const W65816Subtarget &STIp = MF.getSubtarget<W65816Subtarget>();
-  // Run PLA;PHA collapse FIRST so adjacent brackets merge into a
-  // single multi-pair bracket — lets elidePhaBracket case (c) match
-  // the merged shape.
-  bool ChangedEarly = elidePlaPhaPair(MF);
-  ChangedEarly |= elidePhaBracket(MF, STIp.getInstrInfo());
-  ChangedEarly |= elideCallResultSaveSPReload(MF, STIp.getInstrInfo());
-  ChangedEarly |= elideDeadStaCarry(MF);
-  ChangedEarly |= elideRedundantLdaAfterPha(MF);
-  // elideStoreForwarding only when main IMG promotion would bail —
-  // running it early in non-bailing functions cascades into IMG-slot
-  // reallocation that regresses strcpy 1.63×.  Gated below.
-
-  // 2. Bail if the function has any non-IMG-safe call (would clobber
-  // our IMG0..7 promotions) or is recursive (same).  Tried allowing
-  // IMG8..15 + own-pass save/restore for these cases (today, after
-  // landing W65816LowerWide32 + ImgCalleeSave-writes-only fixes), and
-  // saw: evalAt 498→500 (NET LOSS due to save/restore overhead) AND
-  // qsort #70 regression.  The IMG8..15 path is not currently a win
-  // for our benchmarks; reverted.
-  StringRef SelfName = MF.getName();
-  for (MachineBasicBlock &MBB : MF) {
-    for (MachineInstr &MI : MBB) {
-      if (!MI.isCall()) continue;
-      // Check: recursive self-call first.  Apply stack-rel dead-store
-      // elim here since IMG promotion can't run (recursion clobbers
-      // IMG slots across the inner call).
-      bool isSelfCall = false;
-      for (const MachineOperand &MO : MI.operands()) {
-        StringRef Name;
-        if (MO.isGlobal()) Name = MO.getGlobal()->getName();
-        else if (MO.isSymbol()) Name = MO.getSymbolName();
-        else continue;
-        if (Name == SelfName) { isSelfCall = true; break; }
-      }
-      if (isSelfCall) {
-        ChangedEarly |= elideStackRelDeadStore(MF);
-        ChangedEarly |= elideStoreForwarding(MF);
-        return ChangedEarly;
-      }
-      if (!isImgSafeCall(MI)) {
-        ChangedEarly |= elideStoreForwarding(MF);
-        return ChangedEarly;
-      }
-    }
-  }
-  uint8_t imgBase = 0xD0u;
-
-  // 3. Count stack-rel accesses per offset.  CRITICAL: the stack
-  // pointer shifts during the function due to PHP/PLP (+1 byte) and
-  // PHA/PUSH16/PEA/PLA/PLY/PLX/PHX/PHY (±2 bytes).  ADJCALLSTACK
-  // pseudos and JSL/RTL also shift SP.  An access at numerical offset
-  // O when SP has shifted by K maps to LOGICAL offset (O - K).
-  //
-  // We compute SpAdj at every program point and use it to canonicalize
-  // offsets.  If our dataflow can't determine SpAdj at some MBB entry
-  // (multiple predecessors with different shifts), we bail.
-  //
-  // Per-MBB analysis: walk forward, tracking running SpAdj.
-  // Inter-MBB: we require ALL paths to a MBB have the same SpAdj.
-  auto miSpDelta = [](const MachineInstr &MI) -> int {
-    switch (MI.getOpcode()) {
-    case W65816::PHA: case W65816::PHX: case W65816::PHY:
-    case W65816::PUSH16: case W65816::PEA:
-      return -2;
-    case W65816::PLA: case W65816::PLX: case W65816::PLY:
-      return 2;
-    case W65816::PHP:
-      return -1;
-    case W65816::PLP:
-      return 1;
-    default:
-      break;
-    }
-    // ADJCALLSTACK* / TCS / TSC / SEC...SBC...TCS sequences are
-    // unhandled — they can shift SP arbitrarily.  Caller must bail.
+// The stack pointer's shift across one instruction, in bytes (negative
+// for a push).  ADJCALLSTACK* / TCS / TSC / SEC...SBC...TCS sequences are
+// not modelled -- they can shift SP arbitrarily; entrySpAdj treats TCS as
+// the return to the canonical body SP.
+static int spDelta(const MachineInstr &MI) {
+  switch (MI.getOpcode()) {
+  case W65816::PHA: case W65816::PHX: case W65816::PHY:
+  case W65816::PUSH16: case W65816::PEA:
+    return -2;
+  case W65816::PLA: case W65816::PLX: case W65816::PLY:
+    return 2;
+  case W65816::PHP:
+    return -1;
+  case W65816::PLP:
+    return 1;
+  default:
     return 0;
-  };
-  // Fills Entry with every reachable MBB's SpAdj on entry; false when two
-  // paths reach a block with different shifts.  A lambda because the dead
-  // INC_HI_IF_CARRY sweep near the end needs the same logical offsets
-  // after the rewrites in between.
-  auto computeEntrySpAdj =
-      [&](DenseMap<MachineBasicBlock *, int> &Entry) -> bool {
-    Entry.clear();
-    Entry[&MF.front()] = 0;
-    SmallVector<MachineBasicBlock *, 16> Worklist;
-    Worklist.push_back(&MF.front());
-    SmallPtrSet<MachineBasicBlock *, 16> Visited;
-    while (!Worklist.empty()) {
-      MachineBasicBlock *MBB = Worklist.pop_back_val();
-      if (!Visited.insert(MBB).second) continue;
-      int Sp = Entry[MBB];
-      for (MachineInstr &MI : *MBB) {
-        // TCS resets SP to the canonical value for the region.  In
-        // well-formed code, the prologue's TCS sets SP for the body
-        // and the epilogue's TCS undoes it.  Since stack-rel accesses
-        // don't span the prologue/epilogue boundaries (the SP-shifts
-        // they imply happen ONLY within prologue or epilogue, not
-        // body), treat TCS as "Sp = 0" (canonical body SP).
-        if (MI.getOpcode() == W65816::TCS) {
-          Sp = 0;
-          continue;
-        }
-        Sp += miSpDelta(MI);
-      }
-      for (MachineBasicBlock *Succ : MBB->successors()) {
-        auto It = Entry.find(Succ);
-        if (It == Entry.end()) {
-          Entry[Succ] = Sp;
-          Worklist.push_back(Succ);
-        } else if (It->second != Sp) {
-          // Conflicting SP at successor entry -> bail.
-          return false;
-        }
-      }
-    }
-    return true;
-  };
-  DenseMap<MachineBasicBlock *, int> MBBEntrySpAdj;
-  if (!computeEntrySpAdj(MBBEntrySpAdj)) {
-    ChangedEarly |= elideStoreForwarding(MF);
-    return ChangedEarly;
   }
+}
 
-  DenseMap<int64_t, unsigned> AccessCount;
-  DenseMap<int64_t, unsigned> ReadCount;
-  DenseMap<int64_t, unsigned> WriteCount;
-  DenseMap<int64_t, SmallVector<MachineInstr *, 8>> AccessSites;
-  // Slots that must stay on the stack.  *_StackRelIndY (ptr32 Layer 2
-  // deref pseudos) read the slot as a POINTER via `(d,S),Y` - the
-  // addressing mode REQUIRES stack-rel access.  INC_HI_IF_CARRY_StackRel
-  // (W65816I32IncFold's carry into an i32's high half) reads and writes
-  // its slot but is not one of the stack-rel MC ops the rewrite below
-  // knows, so promoting its slot left it bumping the abandoned stack copy,
-  // and the dead-INC sweep further down then erased it outright: every
-  // `i32 += 1` whose high half got promoted silently lost its carry (a
-  // counter stuck below 64K, a far pointer that never crossed its bank).
-  DenseSet<int64_t> PromoteBlocked;
-  auto isStackRelIndY = [](unsigned Op) {
-    switch (Op) {
-    case W65816::LDA_StackRelIndY: case W65816::STA_StackRelIndY:
-    case W65816::ADC_StackRelIndY: case W65816::SBC_StackRelIndY:
-    case W65816::CMP_StackRelIndY: case W65816::AND_StackRelIndY:
-    case W65816::ORA_StackRelIndY: case W65816::EOR_StackRelIndY:
-      return true;
-    }
-    return false;
-  };
-  // Also need to remember the SpAdj at each access site so the rewrite
-  // can compute the right DP address (DP doesn't shift, but we need
-  // to know which logical slot the access refers to).
-  DenseMap<MachineInstr *, int> SiteSpAdj;
-  for (MachineBasicBlock &MBB : MF) {
-    int Sp = MBBEntrySpAdj[&MBB];
-    for (MachineInstr &MI : MBB) {
+
+// Fills Entry with every reachable MBB's SP shift on entry; false when two
+// paths reach a block with different shifts.  An access at numerical
+// offset O where SP has shifted by K is the LOGICAL slot O + K.
+static bool entrySpAdj(MachineFunction &MF,
+                       DenseMap<MachineBasicBlock *, int> &Entry) {
+  Entry.clear();
+  Entry[&MF.front()] = 0;
+  SmallVector<MachineBasicBlock *, 16> Worklist;
+  Worklist.push_back(&MF.front());
+  SmallPtrSet<MachineBasicBlock *, 16> Visited;
+  while (!Worklist.empty()) {
+    MachineBasicBlock *MBB = Worklist.pop_back_val();
+    if (!Visited.insert(MBB).second) continue;
+    int Sp = Entry[MBB];
+    for (MachineInstr &MI : *MBB) {
+      // TCS resets SP to the canonical value for the region.  In
+      // well-formed code, the prologue's TCS sets SP for the body
+      // and the epilogue's TCS undoes it.  Since stack-rel accesses
+      // don't span the prologue/epilogue boundaries (the SP-shifts
+      // they imply happen ONLY within prologue or epilogue, not
+      // body), treat TCS as "Sp = 0" (canonical body SP).
       if (MI.getOpcode() == W65816::TCS) {
         Sp = 0;
         continue;
       }
-      if (isStackRelOp(MI.getOpcode())) {
-        if (MI.getNumOperands() >= 1 && MI.getOperand(0).isImm()) {
-          int64_t Off = MI.getOperand(0).getImm();
-          int64_t LogicalOff = Off + Sp;  // canonical (SP-adj subtracted)
-          AccessCount[LogicalOff]++;
-          if (MI.getOpcode() == W65816::STA_StackRel)
-            WriteCount[LogicalOff]++;
-          else
-            ReadCount[LogicalOff]++;
-          AccessSites[LogicalOff].push_back(&MI);
-          SiteSpAdj[&MI] = Sp;
-        }
-      } else if (isStackRelIndY(MI.getOpcode()) ||
-                 MI.getOpcode() == W65816::INC_HI_IF_CARRY_StackRel) {
-        if (MI.getNumOperands() >= 1 && MI.getOperand(0).isImm()) {
-          int64_t Off = MI.getOperand(0).getImm();
-          PromoteBlocked.insert(Off + Sp);
-        }
+      Sp += spDelta(MI);
+    }
+    for (MachineBasicBlock *Succ : MBB->successors()) {
+      auto It = Entry.find(Succ);
+      if (It == Entry.end()) {
+        Entry[Succ] = Sp;
+        Worklist.push_back(Succ);
+      } else if (It->second != Sp) {
+        // Conflicting SP at successor entry -> bail.
+        return false;
       }
-      Sp += miSpDelta(MI);
     }
   }
+  return true;
+}
 
-  if (AccessCount.empty()) {
-    ChangedEarly |= elideStoreForwarding(MF);
-    return ChangedEarly;
-  }
 
-  // 3b. Scan for existing DP-immediate usage in [imgBase..imgBase+0xE].
-  // Regalloc / backend may have already used these slots (via STX_DP /
-  // STA_DP / LDA_DP) for spills or COPY-via-DP patterns.  Don't
-  // double-use those slots.
-  auto dpImmInRange = [&](const MachineInstr &MI) -> int {
-    unsigned Op = MI.getOpcode();
-    switch (Op) {
-    case W65816::LDA_DP: case W65816::STA_DP:
-    case W65816::ADC_DP: case W65816::SBC_DP:
-    case W65816::CMP_DP: case W65816::AND_DP:
-    case W65816::ORA_DP: case W65816::EOR_DP:
-    case W65816::STX_DP: case W65816::STY_DP:
-    case W65816::STZ_DP:
-      if (MI.getNumOperands() >= 1 && MI.getOperand(0).isImm()) {
-        int64_t I = MI.getOperand(0).getImm();
-        if (I >= imgBase && I <= imgBase + 0xE && (I & 1) == 0)
-          return static_cast<int>((I - imgBase) / 2);  // 0..7
-      }
-      break;
-    }
-    return -1;
-  };
-  BitVector UsedDp(8, false);
-  for (MachineBasicBlock &MBB : MF) {
-    for (MachineInstr &MI : MBB) {
-      int idx = dpImmInRange(MI);
-      if (idx >= 0) UsedDp.set(idx);
-    }
-  }
-
-  // 4. Sort offsets by access count.  Pick top 2.
-  SmallVector<int64_t, 16> Ordered;
-  for (auto &P : AccessCount) Ordered.push_back(P.first);
-  std::sort(Ordered.begin(), Ordered.end(),
-            [&](int64_t A, int64_t B) {
-              return AccessCount[A] > AccessCount[B];
-            });
-
-  // 5. Promote top 2 offsets to IMG0 / IMG1.
-  //
-  // Heuristic: only promote when the function has FEW (<=4) hot slots.
-  // Functions with many hot slots tend to be using stack slots as
-  // SCRATCH temps; promoting them doesn't help and creates many
-  // STA/LDA pairs to the SAME DP slot that don't optimize well
-  // (bsearch regression observed at 5+ hot slots).  Functions with
-  // 1-4 hot slots tend to have a long-lived accumulator-like value
-  // where promotion IS a win (memcmp/strcpy/sumOfSquares observed
-  // wins at this threshold).
-  const unsigned kThreshold = 3u;
-  const unsigned kMaxPromote = 8u;
-  const unsigned kMaxHotSlots = 16u;
-  unsigned HotCount = 0;
-  for (int64_t Off : Ordered) {
-    if (AccessCount[Off] >= kThreshold) ++HotCount;
-  }
-  if (HotCount > kMaxHotSlots) {
-    ChangedEarly |= elideStoreForwarding(MF);
-    return ChangedEarly;
-  }
-  DenseMap<int64_t, uint8_t> OffsetToDp;  // logical offset -> DP byte
-  unsigned NextDpIdx = 0;
-  // Caller-passed arg slots live ABOVE the return address on the stack;
-  // post-frame-alloc, they're at offsets >= frame_size + 4.  Don't
-  // promote them — caller wrote to the stack location, not to DP.
-  int FrameSize = static_cast<int>(MF.getFrameInfo().getStackSize());
-  int ArgSlotMinOff = FrameSize + 4;
-  for (int64_t Off : Ordered) {
-    if (AccessCount[Off] < kThreshold) break;
-    if (OffsetToDp.size() >= kMaxPromote) break;
-    // Skip arg slots (offset >= frame_size + 4 from canonical SP).
-    if (Off >= ArgSlotMinOff) continue;
-    // Skip slots used as Layer 2 ptr32 deref source (their `(d,S),Y`
-    // uses require stack-rel addressing) or bumped by an
-    // INC_HI_IF_CARRY_StackRel (see PromoteBlocked).
-    if (PromoteBlocked.count(Off)) continue;
-    // Skip already-used DP slots ($D0..$DE).
-    while (NextDpIdx < 8 && UsedDp.test(NextDpIdx)) ++NextDpIdx;
-    if (NextDpIdx >= 8) break;
-    OffsetToDp[Off] = static_cast<uint8_t>(imgBase + 2 * NextDpIdx);
-    ++NextDpIdx;
-  }
-  // 6. Rewrite each access site.  (OffsetToDp may be empty — phases
-  // 2-5 still run as standalone peepholes.)
-  const W65816Subtarget &STI = MF.getSubtarget<W65816Subtarget>();
-  const W65816InstrInfo *TII = STI.getInstrInfo();
-  const TargetRegisterInfo *TRI = STI.getRegisterInfo();
+// After promotion, look for `LDA_DP X ; INA ; STA_DP X`
+// (or with DEA) patterns and fold to `INC_DP X` (DEC_DP X).  These
+// are very common in loop body: `i++` and `counter--` both produce
+// LDA-modify-STA round trips.  INC dp = 6 cyc, 2 bytes; the chain
+// = 10 cyc, 7 bytes.  Saves 4 cyc and 5 bytes per occurrence.
+//
+// Safety: INC/DEC dp set N/Z based on the NEW memory value (same as
+// INA/DEA on A).  Any consumer expecting N/Z still works.  The
+// A-clobber DOES differ: after LDA-INA-STA, A holds the new value;
+// after INC dp, A is unchanged.  So only fire when A is dead after
+// the STA (= next instruction redefines A or A is killed).
+static bool foldDpIncDec(MachineFunction &MF, const TargetInstrInfo *TII) {
   bool Changed = false;
-
-  // DBG_VALUE preservation for stack -> DP promotion.
-  //
-  // Post-PEI, DBG_VALUEs that point at a stack slot use a
-  // <frame-reg, leading-offset-in-DIExpression> form.  After we promote
-  // the slot to a DP address, the stack memory at that offset is no
-  // longer maintained; the live value lives at $00:DpAddr.
-  //
-  // The fully-correct rewrite would replace the DBG_VALUE's location
-  // expression with something like `DW_OP_constu <DpAddr>, DW_OP_deref`
-  // (an absolute-address dereference, since DP addresses live in
-  // bank 0 by definition).  Doing this safely requires DIExpression
-  // re-uniquing and is sensitive to whether the original expression
-  // was direct vs indirect.  Until our DWARF consumer (pc2line.py
-  // expanded to a full DIE walker in Phase 3.2) can evaluate the
-  // resulting expressions, the conservative behaviour is to mark
-  // matching DBG_VALUEs as undef — the variable drops to
-  // <optimized out> at the affected PC range rather than reporting
-  // stale stack memory.
-  //
-  // We collect the renamed offsets here; the actual DBG_VALUE walk
-  // happens once at the end so we don't repeatedly scan for each
-  // promoted slot.
-  for (MachineBasicBlock &MBB : MF) {
-    for (MachineInstr &MI : MBB) {
-      if (!MI.isDebugValue()) continue;
-      const DIExpression *Expr = MI.getDebugExpression();
-      if (!Expr) continue;
-      int64_t LeadingOff = 0;
-      SmallVector<uint64_t, 4> Remaining;
-      if (!Expr->extractLeadingOffset(LeadingOff, Remaining))
-        continue;
-      if (!OffsetToDp.count(LeadingOff)) continue;
-      for (MachineOperand &Op : MI.debug_operands()) {
-        if (Op.isReg()) {
-          Op.setReg(0);
-          Op.setSubReg(0);
-        }
-      }
-    }
-  }
-
-  for (auto &P : OffsetToDp) {
-    int64_t LogicalOff = P.first;
-    uint8_t DpAddr = P.second;
-    for (MachineInstr *MI : AccessSites[LogicalOff]) {
-      unsigned NewOpc = getDpOpcode(MI->getOpcode());
-      if (!NewOpc) continue;
-      MachineBasicBlock *MBB = MI->getParent();
-      DebugLoc DL = MI->getDebugLoc();
-      MachineInstrBuilder NewMI =
-          BuildMI(*MBB, MI, DL, TII->get(NewOpc)).addImm(DpAddr);
-      // Carry implicit operands from the original MI.
-      for (const MachineOperand &MO : MI->operands()) {
-        if (MO.isImm()) continue;  // the offset, already replaced
-        if (MO.isReg() && !MO.isImplicit()) {
-          // shouldn't happen for stack-rel ops (only 1 explicit operand)
-          continue;
-        }
-        if (MO.isReg() && MO.isImplicit()) {
-          RegState Flags = MO.isDef() ? RegState::ImplicitDefine
-                                       : RegState::Implicit;
-          if (MO.isKill()) Flags = Flags | RegState::Kill;
-          if (MO.isDead()) Flags = Flags | RegState::Dead;
-          NewMI.addReg(MO.getReg(), Flags);
-        }
-      }
-      MI->eraseFromParent();
-      Changed = true;
-    }
-  }
-
-  // Phase 2: after promotion, look for `LDA_DP X ; INA ; STA_DP X`
-  // (or with DEA) patterns and fold to `INC_DP X` (DEC_DP X).  These
-  // are very common in loop body: `i++` and `counter--` both produce
-  // LDA-modify-STA round trips.  INC dp = 6 cyc, 2 bytes; the chain
-  // = 10 cyc, 7 bytes.  Saves 4 cyc and 5 bytes per occurrence.
-  //
-  // Safety: INC/DEC dp set N/Z based on the NEW memory value (same as
-  // INA/DEA on A).  Any consumer expecting N/Z still works.  The
-  // A-clobber DOES differ: after LDA-INA-STA, A holds the new value;
-  // after INC dp, A is unchanged.  So only fire when A is dead after
-  // the STA (= next instruction redefines A or A is killed).
   for (MachineBasicBlock &MBB : MF) {
     SmallVector<MachineInstr *, 4> Dead;
     for (auto It = MBB.begin(); It != MBB.end(); ++It) {
@@ -1160,6 +892,768 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
       Changed = true;
     }
   }
+  return Changed;
+}
+
+
+// DP words of the IMG block ($D0..$DE) anything in the function uses.
+// Every direct-page addressing form counts, not just the loads and
+// stores: an INC_DP / DEC_DP, a carry pseudo W65816I32IncFold left on a
+// DP high half, or a `[dp],Y` pointer is as much a use of the word.  A
+// byte access marks the word it falls in, and a 24-bit pointer the word
+// after too (its bank byte).
+static BitVector usedImgWords(MachineFunction &MF, uint8_t ImgBase) {
+  const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
+  BitVector Used(8, false);
+  auto mark = [&](int64_t I) {
+    if (I >= ImgBase && I <= ImgBase + 0xF)
+      Used.set(static_cast<unsigned>((I - ImgBase) / 2));
+  };
+  for (MachineBasicBlock &MBB : MF) {
+    for (MachineInstr &MI : MBB) {
+      StringRef N = TII->getName(MI.getOpcode());
+      if (!N.contains("_DP") || MI.getNumOperands() < 1 ||
+          !MI.getOperand(0).isImm())
+        continue;
+      int64_t I = MI.getOperand(0).getImm();
+      mark(I);
+      if (N.contains("_DPIndLong"))
+        mark(I + 2);
+    }
+  }
+  return Used;
+}
+
+
+// A far pointer staged into $E0 / $E2 from two places: stack slots
+// (logical offsets) or IMG-range DP words.  Weight = staging count.
+struct FarPtrPair {
+  int64_t Lo = 0, Hi = 0;
+  bool LoIsDp = false, HiIsDp = false;
+  unsigned Weight = 0;
+};
+
+
+// Scan the $E0 / $E2 staging stores for the slot or DP word the value in A
+// came from.  Heuristic, and only steers placement: W65816FarPtrStageReuse
+// proves the words equal before it addresses a pointer in place.
+static SmallVector<FarPtrPair, 8>
+collectFarPtrPairs(MachineFunction &MF,
+                   DenseMap<MachineBasicBlock *, int> &EntrySp,
+                   uint8_t ImgBase,
+                   const SmallPtrSetImpl<MachineBasicBlock *> *Only = nullptr) {
+  std::map<std::tuple<int64_t, bool, int64_t, bool>, unsigned> Seen;
+  auto inImg = [&](int64_t D) {
+    return D >= ImgBase && D <= ImgBase + 0xE && (D & 1) == 0;
+  };
+  for (MachineBasicBlock &MBB : MF) {
+    if (Only && !Only->count(&MBB))
+      continue;
+    int Sp = EntrySp.lookup(&MBB);
+    bool AKnown = false, AIsDp = false;
+    int64_t AWhere = 0;
+    bool LoKnown = false, LoIsDp = false;
+    int64_t LoWhere = 0;
+    for (MachineInstr &MI : MBB) {
+      unsigned Opc = MI.getOpcode();
+      int64_t Imm = MI.getNumOperands() >= 1 && MI.getOperand(0).isImm()
+                        ? MI.getOperand(0).getImm()
+                        : -1;
+      if (Opc == W65816::TCS) {
+        Sp = 0;
+        AKnown = LoKnown = false;
+        continue;
+      }
+      if ((Opc == W65816::LDA_StackRel || Opc == W65816::STA_StackRel) &&
+          Imm >= 0) {
+        // A holds (or now also sits in) that slot's word.
+        AKnown = true;
+        AIsDp = false;
+        AWhere = Imm + Sp;
+      } else if ((Opc == W65816::LDA_DP || Opc == W65816::STA_DP) &&
+                 inImg(Imm)) {
+        AKnown = true;
+        AIsDp = true;
+        AWhere = Imm;
+      } else if (Opc == W65816::STA_DP && Imm == 0xE0) {
+        LoKnown = AKnown;
+        LoIsDp = AIsDp;
+        LoWhere = AWhere;
+      } else if (Opc == W65816::STA_DP && Imm == 0xE2) {
+        if (LoKnown && AKnown)
+          ++Seen[{LoWhere, LoIsDp, AWhere, AIsDp}];
+        LoKnown = false;
+      } else if (Opc != W65816::STA_DP && Opc != W65816::STX_DP &&
+                 Opc != W65816::STY_DP && Opc != W65816::STZ_DP &&
+                 Opc != W65816::LDY_Imm16 && Opc != W65816::LDX_Imm16) {
+        // Anything else may change A (the table is short on purpose: a
+        // missed pair costs a staging, a wrong one nothing).
+        AKnown = false;
+      }
+      Sp += spDelta(MI);
+    }
+  }
+  SmallVector<FarPtrPair, 8> Pairs;
+  for (auto &KV : Seen) {
+    FarPtrPair P;
+    std::tie(P.Lo, P.LoIsDp, P.Hi, P.HiIsDp) = KV.first;
+    P.Weight = KV.second;
+    Pairs.push_back(P);
+  }
+  std::stable_sort(Pairs.begin(), Pairs.end(),
+                   [](const FarPtrPair &A, const FarPtrPair &B) {
+                     return A.Weight > B.Weight;
+                   });
+  return Pairs;
+}
+
+
+// Rewrite one stack-relative access (a stack-rel MC op or a carry pseudo)
+// to its direct-page form at DpAddr, carrying its implicit operands.
+static bool rewriteToDp(MachineInstr &MI, uint8_t DpAddr,
+                        const TargetInstrInfo *TII) {
+  unsigned NewOpc = getDpOpcode(MI.getOpcode());
+  if (!NewOpc)
+    NewOpc = carryDpOpcode(MI.getOpcode());
+  if (!NewOpc)
+    return false;
+  MachineBasicBlock *MBB = MI.getParent();
+  MachineInstrBuilder NewMI =
+      BuildMI(*MBB, MI, MI.getDebugLoc(), TII->get(NewOpc)).addImm(DpAddr);
+  for (const MachineOperand &MO : MI.operands()) {
+    // The offset is replaced by the DP address; stack-rel ops have no
+    // other explicit operand.
+    if (!MO.isReg() || !MO.isImplicit())
+      continue;
+    RegState Flags = MO.isDef() ? RegState::ImplicitDefine
+                                : RegState::Implicit;
+    if (MO.isKill()) Flags = Flags | RegState::Kill;
+    if (MO.isDead()) Flags = Flags | RegState::Dead;
+    NewMI.addReg(MO.getReg(), Flags);
+  }
+  MI.eraseFromParent();
+  return true;
+}
+
+
+static bool isStackRelIndYOp(unsigned Op) {
+  switch (Op) {
+  case W65816::LDA_StackRelIndY: case W65816::STA_StackRelIndY:
+  case W65816::ADC_StackRelIndY: case W65816::SBC_StackRelIndY:
+  case W65816::CMP_StackRelIndY: case W65816::AND_StackRelIndY:
+  case W65816::ORA_StackRelIndY: case W65816::EOR_StackRelIndY:
+    return true;
+  default:
+    return false;
+  }
+}
+
+
+// A full 16-bit write of A that reads nothing (in M=16): after one, the
+// old A and the old N / Z are gone.
+static bool isFreshALoad(unsigned Op) {
+  switch (Op) {
+  case W65816::LDA_StackRel: case W65816::LDA_DP: case W65816::LDA_Abs:
+  case W65816::LDA_Long: case W65816::LDA_Imm16: case W65816::LDAi16imm:
+  case W65816::LDAabs: case W65816::LDA_DPIndLongY:
+  case W65816::TXA: case W65816::TYA: case W65816::TSC: case W65816::TDC:
+    return true;
+  default:
+    return false;
+  }
+}
+
+
+// Instructions that neither touch A nor read the flags.
+static bool isANeutral(unsigned Op) {
+  switch (Op) {
+  case W65816::LDX_Imm16: case W65816::LDY_Imm16: case W65816::LDXi16imm:
+  case W65816::STX_DP: case W65816::STY_DP: case W65816::STX_Abs:
+  case W65816::STY_Abs:
+    return true;
+  default:
+    return false;
+  }
+}
+
+
+// True when A and the flags are dead where MBB begins: the first thing
+// that touches either writes A afresh, or is a call that takes nothing in
+// A (a call clobbers both; its argument registers are implicit uses).
+static bool aDeadAtEntry(MachineBasicBlock &MBB) {
+  for (MachineInstr &MI : MBB) {
+    if (MI.isDebugInstr())
+      continue;
+    if (isFreshALoad(MI.getOpcode()) ||
+        (MI.isCall() && !MI.readsRegister(W65816::A, /*TRI=*/nullptr)))
+      return true;
+    if (!isANeutral(MI.getOpcode()))
+      return false;
+  }
+  return false;
+}
+
+
+// Loop-local promotion, for a function the whole-function promotion
+// below cannot touch because it makes calls: any call may clobber
+// IMG0..7.  An innermost loop that makes none can still keep its hottest
+// slots -- far pointers first, into adjacent words -- in IMG words the
+// function never uses: copied in at the end of the preheader, and the
+// ones the loop writes copied back at the start of each exit.  The copies
+// run once per entry into the loop; inside it every such access is a DP
+// one (4 cycles, not 5), a counter's LDA / INA / STA folds to INC dp, and
+// a far pointer in adjacent words is used in place by
+// W65816FarPtrStageReuse instead of being staged into $E0 / $E2 on every
+// access.  (JoeyLib's sfx probe inlines its reference copy loop into
+// main, which calls: the whole-function promotion never reached it.)
+//
+// Conservative throughout: a loop with a preheader and dedicated exits;
+// nothing in it that calls, moves SP by more than a push, addresses the
+// stack as a pointer, or runs in a frame reached through $F6; a slot no
+// neighbour's access overlaps; the copy-in where A is dead and nothing
+// later in the preheader writes the slot; exits whose A and flags are dead
+// on entry.  Anything else leaves the loop alone.
+static bool promoteLoopLocal(MachineFunction &MF, MachineLoopInfo &MLI,
+                             const TargetInstrInfo *TII, uint8_t ImgBase) {
+  // A plain slot pays its copies back at a cycle per access per trip; a
+  // far pointer's pair also drops its staging (about 17 cycles per
+  // access), so pairs go regardless.  Same threshold as the
+  // whole-function promotion below.
+  const unsigned kLoopThreshold = 3u;
+  DenseMap<MachineBasicBlock *, int> EntrySp;
+  if (!entrySpAdj(MF, EntrySp))
+    return false;
+  // Logical slots accessed anywhere (a candidate's neighbours must not
+  // be: a 16-bit access at S +- 1 overlaps S), and the frame-pointer test.
+  DenseSet<int64_t> AllSlots;
+  for (MachineBasicBlock &MBB : MF) {
+    int Sp = EntrySp.lookup(&MBB);
+    for (MachineInstr &MI : MBB) {
+      unsigned Op = MI.getOpcode();
+      if (Op == W65816::TCS) {
+        Sp = 0;
+        continue;
+      }
+      bool HasImm = MI.getNumOperands() >= 1 && MI.getOperand(0).isImm();
+      if (HasImm && TII->getName(Op).contains("_DPInd") &&
+          MI.getOperand(0).getImm() >= 0xF6 &&
+          MI.getOperand(0).getImm() <= 0xF8)
+        return false;  // slots reached through the $F6 frame pointer
+      if (HasImm && (isStackRelOp(Op) || carryDpOpcode(Op) ||
+                     isStackRelIndYOp(Op)))
+        AllSlots.insert(MI.getOperand(0).getImm() + Sp);
+      Sp += spDelta(MI);
+    }
+  }
+  BitVector Used = usedImgWords(MF, ImgBase);
+  SmallVector<MachineLoop *, 8> Worklist(MLI.begin(), MLI.end());
+  SmallVector<MachineLoop *, 8> Innermost;
+  while (!Worklist.empty()) {
+    MachineLoop *L = Worklist.pop_back_val();
+    if (L->getSubLoops().empty())
+      Innermost.push_back(L);
+    else
+      Worklist.append(L->begin(), L->end());
+  }
+  bool Changed = false;
+  for (MachineLoop *L : Innermost) {
+    MachineBasicBlock *Pre = L->getLoopPreheader();
+    if (!Pre || !EntrySp.count(Pre))
+      continue;
+    SmallVector<MachineBasicBlock *, 4> Exits;
+    L->getUniqueExitBlocks(Exits);
+    bool Ok = !Exits.empty();
+    for (MachineBasicBlock *E : Exits) {
+      if (!EntrySp.count(E) || !aDeadAtEntry(*E))
+        Ok = false;
+      for (MachineBasicBlock *P : E->predecessors())
+        if (!L->contains(P))
+          Ok = false;
+    }
+    // The loop's accesses, by logical slot.
+    DenseMap<int64_t, SmallVector<MachineInstr *, 4>> Sites;
+    DenseSet<int64_t> Written;
+    for (MachineBasicBlock *B : L->blocks()) {
+      if (!Ok)
+        break;
+      int Sp = EntrySp.lookup(B);
+      for (MachineInstr &MI : *B) {
+        unsigned Op = MI.getOpcode();
+        if (MI.isCall() || MI.isInlineAsm() || isStackRelIndYOp(Op) ||
+            Op == W65816::TCS || Op == W65816::TSC || Op == W65816::TSX ||
+            Op == W65816::TXS || Op == W65816::TCD || Op == W65816::PLD ||
+            Op == W65816::ADDframe || Op == W65816::ALLOCAfi) {
+          Ok = false;
+          break;
+        }
+        if ((isStackRelOp(Op) || carryDpOpcode(Op)) &&
+            MI.getNumOperands() >= 1 && MI.getOperand(0).isImm()) {
+          int64_t Slot = MI.getOperand(0).getImm() + Sp;
+          Sites[Slot].push_back(&MI);
+          if (Op == W65816::STA_StackRel || carryDpOpcode(Op))
+            Written.insert(Slot);
+        }
+        Sp += spDelta(MI);
+      }
+    }
+    if (!Ok || Sites.empty())
+      continue;
+
+    // The copy-in point: before the preheader's terminators when A is not
+    // live into the header and the preheader does not end on a flag
+    // branch, else right before its last fresh load of A.  Nothing after
+    // it in the preheader may write a slot (checked once homes exist).
+    MachineBasicBlock::iterator InsPt = Pre->getFirstTerminator();
+    bool EndsOnBranch = InsPt != Pre->end() && InsPt->isConditionalBranch();
+    if (EndsOnBranch || !aDeadAtEntry(*L->getHeader())) {
+      InsPt = Pre->end();
+      for (auto It = Pre->getFirstTerminator(); It != Pre->begin();) {
+        --It;
+        // Logical offsets are measured from the body's SP, which a TCS
+        // (the prologue's, in the entry block) establishes: never go
+        // above one.
+        if (It->getOpcode() == W65816::TCS)
+          break;
+        if (isFreshALoad(It->getOpcode())) {
+          InsPt = It;
+          break;
+        }
+      }
+      if (InsPt == Pre->end())
+        continue;
+    }
+    // SP shift and M width at the copy-in point.
+    int SpIns = EntrySp.lookup(Pre);
+    bool M16 = true;
+    for (auto It = Pre->begin(); It != InsPt; ++It) {
+      if ((It->getOpcode() == W65816::SEP || It->getOpcode() == W65816::REP) &&
+          It->getOperand(0).isImm() && (It->getOperand(0).getImm() & 0x20))
+        M16 = It->getOpcode() == W65816::REP;
+      if (It->getOpcode() == W65816::TCS)
+        SpIns = 0;  // as entrySpAdj: the body's SP from here on
+      else
+        SpIns += spDelta(*It);
+    }
+    if (!M16)
+      continue;
+
+    // Homes: far-pointer pairs first, side by side, then the hottest
+    // slots.  A home is taken for the loop only: innermost loops never
+    // overlap in time and each copies its own homes in and out, so the
+    // next loop may use the same words (an exit's copy-out sits at the
+    // start of its block, before any copy-in a following loop puts there).
+    DenseMap<int64_t, uint8_t> Home;
+    BitVector Taken = Used;
+    auto usable = [&](int64_t S) {
+      if (!Sites.count(S) || Home.count(S) || AllSlots.count(S - 1) ||
+          AllSlots.count(S + 1))
+        return false;
+      return true;
+    };
+    SmallPtrSet<MachineBasicBlock *, 8> Blocks(L->block_begin(),
+                                              L->block_end());
+    for (const FarPtrPair &FP : collectFarPtrPairs(MF, EntrySp, ImgBase,
+                                                   &Blocks)) {
+      if (FP.LoIsDp || FP.HiIsDp || FP.Lo == FP.Hi || !usable(FP.Lo) ||
+          !usable(FP.Hi))
+        continue;
+      for (unsigned Idx = 0; Idx + 1 < 8; ++Idx) {
+        if (!Taken.test(Idx) && !Taken.test(Idx + 1)) {
+          Home[FP.Lo] = static_cast<uint8_t>(ImgBase + 2 * Idx);
+          Home[FP.Hi] = static_cast<uint8_t>(ImgBase + 2 * Idx + 2);
+          Taken.set(Idx);
+          Taken.set(Idx + 1);
+          break;
+        }
+      }
+    }
+    SmallVector<int64_t, 8> Hot;
+    for (auto &KV : Sites)
+      if (KV.second.size() >= kLoopThreshold)
+        Hot.push_back(KV.first);
+    llvm::sort(Hot, [&](int64_t A, int64_t B) {
+      if (Sites[A].size() != Sites[B].size())
+        return Sites[A].size() > Sites[B].size();
+      return A < B;
+    });
+    for (int64_t S : Hot) {
+      if (!usable(S))
+        continue;
+      int Idx = Taken.find_first_unset();
+      if (Idx < 0)
+        break;
+      Home[S] = static_cast<uint8_t>(ImgBase + 2 * Idx);
+      Taken.set(Idx);
+    }
+    // Nothing after the copy-in point may write a home's slot.
+    int Sp = SpIns;
+    for (auto It = InsPt; It != Pre->end(); ++It) {
+      if (It->getOpcode() == W65816::STA_StackRel &&
+          It->getOperand(0).isImm() &&
+          Home.count(It->getOperand(0).getImm() + Sp))
+        Home.clear();
+      Sp = It->getOpcode() == W65816::TCS ? 0 : Sp + spDelta(*It);
+    }
+    // The copies address the slots from where they sit: the offsets must
+    // fit stack-relative addressing there.
+    for (auto &KV : Home) {
+      int64_t Off = KV.first - SpIns;
+      bool Fits = Off >= 0 && Off <= 0xFF;
+      for (MachineBasicBlock *E : Exits) {
+        int64_t OffE = KV.first - EntrySp.lookup(E);
+        if (Written.count(KV.first) && (OffE < 0 || OffE > 0xFF))
+          Fits = false;
+      }
+      if (!Fits)
+        Home.clear();
+    }
+    if (Home.empty())
+      continue;
+
+    // Copy in, rewrite the loop, copy back.
+    DebugLoc DL;
+    for (auto &KV : Home) {
+      BuildMI(*Pre, InsPt, DL, TII->get(W65816::LDA_StackRel))
+          .addImm(KV.first - SpIns)
+          .addReg(W65816::A, RegState::ImplicitDefine);
+      BuildMI(*Pre, InsPt, DL, TII->get(W65816::STA_DP))
+          .addImm(KV.second)
+          .addReg(W65816::A, RegState::Implicit);
+    }
+    for (auto &KV : Home)
+      for (MachineInstr *MI : Sites[KV.first])
+        rewriteToDp(*MI, KV.second, TII);
+    for (MachineBasicBlock *E : Exits) {
+      int SpE = EntrySp.lookup(E);
+      auto At = E->begin();
+      for (auto &KV : Home) {
+        if (!Written.count(KV.first))
+          continue;
+        BuildMI(*E, At, DL, TII->get(W65816::LDA_DP))
+            .addImm(KV.second)
+            .addReg(W65816::A, RegState::ImplicitDefine);
+        BuildMI(*E, At, DL, TII->get(W65816::STA_StackRel))
+            .addImm(KV.first - SpE)
+            .addReg(W65816::A, RegState::Implicit);
+      }
+    }
+    // Debug values in the loop that name a promoted slot would read the
+    // stale stack copy: drop their location, as the whole-function
+    // promotion does.
+    for (MachineBasicBlock *B : L->blocks())
+      for (MachineInstr &MI : *B) {
+        if (!MI.isDebugValue())
+          continue;
+        const DIExpression *Expr = MI.getDebugExpression();
+        int64_t Lead = 0;
+        SmallVector<uint64_t, 4> Rest;
+        if (!Expr || !Expr->extractLeadingOffset(Lead, Rest) ||
+            !Home.count(Lead))
+          continue;
+        for (MachineOperand &Op : MI.debug_operands())
+          if (Op.isReg()) {
+            Op.setReg(0);
+            Op.setSubReg(0);
+          }
+      }
+    Changed = true;
+  }
+  if (Changed)
+    foldDpIncDec(MF, TII);
+  return Changed;
+}
+
+
+bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
+  if (skipFunction(MF.getFunction())) return false;
+  if (MF.getFunction().hasOptNone()) return false;
+
+  // 1. Bail if the function has VLA / FP-rel addressing — offsets would
+  // be from FP not SP and the PHP-wrap +1 adjustment differs.
+  if (MF.getFrameInfo().hasVarSizedObjects()) return false;
+
+  // Always-on peepholes that run even when the main IMG promotion bails.
+  const W65816Subtarget &STIp = MF.getSubtarget<W65816Subtarget>();
+  // Run PLA;PHA collapse FIRST so adjacent brackets merge into a
+  // single multi-pair bracket — lets elidePhaBracket case (c) match
+  // the merged shape.
+  bool ChangedEarly = elidePlaPhaPair(MF);
+  ChangedEarly |= elidePhaBracket(MF, STIp.getInstrInfo());
+  ChangedEarly |= elideCallResultSaveSPReload(MF, STIp.getInstrInfo());
+  ChangedEarly |= elideDeadStaCarry(MF);
+  ChangedEarly |= elideRedundantLdaAfterPha(MF);
+  // elideStoreForwarding only when main IMG promotion would bail —
+  // running it early in non-bailing functions cascades into IMG-slot
+  // reallocation that regresses strcpy 1.63×.  Gated below.
+
+  // 2. Bail if the function has any non-IMG-safe call (would clobber
+  // our IMG0..7 promotions) or is recursive (same).  Tried allowing
+  // IMG8..15 + own-pass save/restore for these cases (today, after
+  // landing W65816LowerWide32 + ImgCalleeSave-writes-only fixes), and
+  // saw: evalAt 498→500 (NET LOSS due to save/restore overhead) AND
+  // qsort #70 regression.  The IMG8..15 path is not currently a win
+  // for our benchmarks; reverted.
+  StringRef SelfName = MF.getName();
+  for (MachineBasicBlock &MBB : MF) {
+    for (MachineInstr &MI : MBB) {
+      if (!MI.isCall()) continue;
+      // Check: recursive self-call first.  Apply stack-rel dead-store
+      // elim here since IMG promotion can't run (recursion clobbers
+      // IMG slots across the inner call).
+      bool isSelfCall = false;
+      for (const MachineOperand &MO : MI.operands()) {
+        StringRef Name;
+        if (MO.isGlobal()) Name = MO.getGlobal()->getName();
+        else if (MO.isSymbol()) Name = MO.getSymbolName();
+        else continue;
+        if (Name == SelfName) { isSelfCall = true; break; }
+      }
+      MachineLoopInfo &MLI =
+          getAnalysis<MachineLoopInfoWrapperPass>().getLI();
+      if (isSelfCall) {
+        ChangedEarly |= elideStackRelDeadStore(MF);
+        ChangedEarly |= elideStoreForwarding(MF);
+        ChangedEarly |= promoteLoopLocal(MF, MLI, STIp.getInstrInfo(), 0xD0u);
+        return ChangedEarly;
+      }
+      if (!isImgSafeCall(MI)) {
+        ChangedEarly |= elideStoreForwarding(MF);
+        ChangedEarly |= promoteLoopLocal(MF, MLI, STIp.getInstrInfo(), 0xD0u);
+        return ChangedEarly;
+      }
+    }
+  }
+  uint8_t imgBase = 0xD0u;
+
+  // 3. Count stack-rel accesses per offset.  CRITICAL: the stack
+  // pointer shifts during the function due to PHP/PLP (+1 byte) and
+  // PHA/PUSH16/PEA/PLA/PLY/PLX/PHX/PHY (±2 bytes).  ADJCALLSTACK
+  // pseudos and JSL/RTL also shift SP.  An access at numerical offset
+  // O when SP has shifted by K maps to LOGICAL offset (O - K).
+  //
+  // We compute SpAdj at every program point and use it to canonicalize
+  // offsets.  If our dataflow can't determine SpAdj at some MBB entry
+  // (multiple predecessors with different shifts), we bail.
+  //
+  // Per-MBB analysis: walk forward, tracking running SpAdj.
+  // Inter-MBB: we require ALL paths to a MBB have the same SpAdj.
+  DenseMap<MachineBasicBlock *, int> MBBEntrySpAdj;
+  if (!entrySpAdj(MF, MBBEntrySpAdj)) {
+    ChangedEarly |= elideStoreForwarding(MF);
+    return ChangedEarly;
+  }
+
+  DenseMap<int64_t, unsigned> AccessCount;
+  DenseMap<int64_t, SmallVector<MachineInstr *, 8>> AccessSites;
+  // Slots that must stay on the stack.  *_StackRelIndY (ptr32 Layer 2
+  // deref pseudos) read the slot as a POINTER via `(d,S),Y` - the
+  // addressing mode REQUIRES stack-rel access.
+  //
+  // INC_HI_IF_CARRY_StackRel / DEC_HI_IF_BORROW_StackRel (W65816I32IncFold's
+  // carry / borrow into an i32's high half) read and write their slot.
+  // They are counted as accesses like the MC ops and rewritten to their _DP
+  // forms with the rest of the slot's sites (carryDpOpcode below).  They
+  // used to block promotion instead, which kept the high half of every
+  // incremented far pointer on the stack; before THAT, promoting the slot
+  // without rewriting them left them bumping the abandoned stack copy, and
+  // the dead-INC sweep further down then erased them outright: every `i32
+  // += 1` whose high half got promoted silently lost its carry (a counter
+  // stuck below 64K, a far pointer that never crossed its bank).
+  DenseSet<int64_t> PromoteBlocked;
+  auto isStackRelIndY = [](unsigned Op) {
+    switch (Op) {
+    case W65816::LDA_StackRelIndY: case W65816::STA_StackRelIndY:
+    case W65816::ADC_StackRelIndY: case W65816::SBC_StackRelIndY:
+    case W65816::CMP_StackRelIndY: case W65816::AND_StackRelIndY:
+    case W65816::ORA_StackRelIndY: case W65816::EOR_StackRelIndY:
+      return true;
+    }
+    return false;
+  };
+  // Also need to remember the SpAdj at each access site so the rewrite
+  // can compute the right DP address (DP doesn't shift, but we need
+  // to know which logical slot the access refers to).
+  DenseMap<MachineInstr *, int> SiteSpAdj;
+  for (MachineBasicBlock &MBB : MF) {
+    int Sp = MBBEntrySpAdj[&MBB];
+    for (MachineInstr &MI : MBB) {
+      if (MI.getOpcode() == W65816::TCS) {
+        Sp = 0;
+        continue;
+      }
+      if (isStackRelOp(MI.getOpcode()) || carryDpOpcode(MI.getOpcode())) {
+        if (MI.getNumOperands() >= 1 && MI.getOperand(0).isImm()) {
+          int64_t Off = MI.getOperand(0).getImm();
+          int64_t LogicalOff = Off + Sp;  // canonical (SP-adj subtracted)
+          AccessCount[LogicalOff]++;
+          AccessSites[LogicalOff].push_back(&MI);
+          SiteSpAdj[&MI] = Sp;
+        }
+      } else if (isStackRelIndY(MI.getOpcode())) {
+        if (MI.getNumOperands() >= 1 && MI.getOperand(0).isImm()) {
+          int64_t Off = MI.getOperand(0).getImm();
+          PromoteBlocked.insert(Off + Sp);
+        }
+      }
+      Sp += spDelta(MI);
+    }
+  }
+
+  if (AccessCount.empty()) {
+    ChangedEarly |= elideStoreForwarding(MF);
+    return ChangedEarly;
+  }
+
+  // 3b. DP words ($D0..$DE) regalloc / the backend already use (via
+  // STX_DP / STA_DP / LDA_DP spills, COPY-via-DP, ...): don't double-use
+  // them (see usedImgWords).
+  BitVector UsedDp = usedImgWords(MF, imgBase);
+
+  // 4. Sort offsets by access count.  Pick top 2.
+  SmallVector<int64_t, 16> Ordered;
+  for (auto &P : AccessCount) Ordered.push_back(P.first);
+  std::sort(Ordered.begin(), Ordered.end(),
+            [&](int64_t A, int64_t B) {
+              return AccessCount[A] > AccessCount[B];
+            });
+
+  // 5. Promote top 2 offsets to IMG0 / IMG1.
+  //
+  // Heuristic: only promote when the function has FEW (<=4) hot slots.
+  // Functions with many hot slots tend to be using stack slots as
+  // SCRATCH temps; promoting them doesn't help and creates many
+  // STA/LDA pairs to the SAME DP slot that don't optimize well
+  // (bsearch regression observed at 5+ hot slots).  Functions with
+  // 1-4 hot slots tend to have a long-lived accumulator-like value
+  // where promotion IS a win (memcmp/strcpy/sumOfSquares observed
+  // wins at this threshold).
+  const unsigned kThreshold = 3u;
+  const unsigned kMaxPromote = 8u;
+  const unsigned kMaxHotSlots = 16u;
+  unsigned HotCount = 0;
+  for (int64_t Off : Ordered) {
+    if (AccessCount[Off] >= kThreshold) ++HotCount;
+  }
+  if (HotCount > kMaxHotSlots) {
+    ChangedEarly |= elideStoreForwarding(MF);
+    return ChangedEarly;
+  }
+  DenseMap<int64_t, uint8_t> OffsetToDp;  // logical offset -> DP byte
+  BitVector Taken = UsedDp;                // DP words spoken for
+  // Caller-passed arg slots live ABOVE the return address on the stack;
+  // post-frame-alloc, they're at offsets >= frame_size + 4.  Don't
+  // promote them — caller wrote to the stack location, not to DP.
+  int FrameSize = static_cast<int>(MF.getFrameInfo().getStackSize());
+  int ArgSlotMinOff = FrameSize + 4;
+  // Slots Layer 2 ptr32 derefs read as a POINTER (their `(d,S),Y` uses
+  // require stack-rel addressing) stay put (see PromoteBlocked).
+  auto promotable = [&](int64_t Off) {
+    return AccessCount.count(Off) && Off < ArgSlotMinOff &&
+           !PromoteBlocked.count(Off) && !OffsetToDp.count(Off);
+  };
+  auto assign = [&](int64_t Off, unsigned Idx) {
+    OffsetToDp[Off] = static_cast<uint8_t>(imgBase + 2 * Idx);
+    Taken.set(Idx);
+  };
+
+  // 5a. Far pointers first, into adjacent words.  The pointer inserters
+  // stage a far pointer's low word into $E0 and its bank word into $E2
+  // before every [dp],Y access; with both words side by side in the
+  // direct page, W65816FarPtrStageReuse addresses the pointer where it
+  // lives and drops the staging (two loads and two stores per access, 17
+  // cycles).  The pairs come from the staging stores; a half that is
+  // already a DP word anchors its partner next to it.
+  for (const FarPtrPair &FP : collectFarPtrPairs(MF, MBBEntrySpAdj, imgBase)) {
+    if (OffsetToDp.size() >= kMaxPromote)
+      break;
+    if (!FP.LoIsDp && !FP.HiIsDp) {
+      if (FP.Lo == FP.Hi || !promotable(FP.Lo) || !promotable(FP.Hi) ||
+          OffsetToDp.size() + 2 > kMaxPromote ||
+          AccessCount[FP.Lo] + AccessCount[FP.Hi] < kThreshold)
+        continue;
+      for (unsigned Idx = 0; Idx + 1 < 8; ++Idx) {
+        if (!Taken.test(Idx) && !Taken.test(Idx + 1)) {
+          assign(FP.Lo, Idx);
+          assign(FP.Hi, Idx + 1);
+          break;
+        }
+      }
+    } else if (FP.LoIsDp && !FP.HiIsDp) {
+      int Idx = static_cast<int>((FP.Lo - imgBase) / 2) + 1;
+      if (Idx < 8 && !Taken.test(Idx) && promotable(FP.Hi))
+        assign(FP.Hi, Idx);
+    } else if (!FP.LoIsDp && FP.HiIsDp) {
+      int Idx = static_cast<int>((FP.Hi - imgBase) / 2) - 1;
+      if (Idx >= 0 && !Taken.test(Idx) && promotable(FP.Lo))
+        assign(FP.Lo, Idx);
+    }
+  }
+  // 5b. Then the hottest remaining slots, one word each.
+  for (int64_t Off : Ordered) {
+    if (AccessCount[Off] < kThreshold) break;
+    if (OffsetToDp.size() >= kMaxPromote) break;
+    if (!promotable(Off)) continue;
+    int Idx = Taken.find_first_unset();
+    if (Idx < 0) break;
+    assign(Off, static_cast<unsigned>(Idx));
+  }
+  // 6. Rewrite each access site.  (OffsetToDp may be empty — phases
+  // 2-5 still run as standalone peepholes.)
+  const W65816Subtarget &STI = MF.getSubtarget<W65816Subtarget>();
+  const W65816InstrInfo *TII = STI.getInstrInfo();
+  const TargetRegisterInfo *TRI = STI.getRegisterInfo();
+  bool Changed = false;
+
+  // DBG_VALUE preservation for stack -> DP promotion.
+  //
+  // Post-PEI, DBG_VALUEs that point at a stack slot use a
+  // <frame-reg, leading-offset-in-DIExpression> form.  After we promote
+  // the slot to a DP address, the stack memory at that offset is no
+  // longer maintained; the live value lives at $00:DpAddr.
+  //
+  // The fully-correct rewrite would replace the DBG_VALUE's location
+  // expression with something like `DW_OP_constu <DpAddr>, DW_OP_deref`
+  // (an absolute-address dereference, since DP addresses live in
+  // bank 0 by definition).  Doing this safely requires DIExpression
+  // re-uniquing and is sensitive to whether the original expression
+  // was direct vs indirect.  Until our DWARF consumer (pc2line.py
+  // expanded to a full DIE walker in Phase 3.2) can evaluate the
+  // resulting expressions, the conservative behaviour is to mark
+  // matching DBG_VALUEs as undef — the variable drops to
+  // <optimized out> at the affected PC range rather than reporting
+  // stale stack memory.
+  //
+  // We collect the renamed offsets here; the actual DBG_VALUE walk
+  // happens once at the end so we don't repeatedly scan for each
+  // promoted slot.
+  for (MachineBasicBlock &MBB : MF) {
+    for (MachineInstr &MI : MBB) {
+      if (!MI.isDebugValue()) continue;
+      const DIExpression *Expr = MI.getDebugExpression();
+      if (!Expr) continue;
+      int64_t LeadingOff = 0;
+      SmallVector<uint64_t, 4> Remaining;
+      if (!Expr->extractLeadingOffset(LeadingOff, Remaining))
+        continue;
+      if (!OffsetToDp.count(LeadingOff)) continue;
+      for (MachineOperand &Op : MI.debug_operands()) {
+        if (Op.isReg()) {
+          Op.setReg(0);
+          Op.setSubReg(0);
+        }
+      }
+    }
+  }
+
+  for (auto &P : OffsetToDp) {
+    int64_t LogicalOff = P.first;
+    uint8_t DpAddr = P.second;
+    for (MachineInstr *MI : AccessSites[LogicalOff])
+      Changed |= rewriteToDp(*MI, DpAddr, TII);
+  }
+
+  // Phase 2: `LDA_DP X ; INA ; STA_DP X` -> `INC_DP X` (see foldDpIncDec).
+  Changed |= foldDpIncDec(MF, TII);
 
   // Phase 3: epilogue TAY/TYA bracket elimination when the bracketed
   // load is from DP (which survives TCS).  Pattern:
@@ -1589,6 +2083,7 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
         if (isStackRelOp(Fwd->getOpcode())) {
           StackRelOps.push_back(Fwd);
         } else if (Fwd->getOpcode() == W65816::INC_HI_IF_CARRY_StackRel ||
+                   Fwd->getOpcode() == W65816::DEC_HI_IF_BORROW_StackRel ||
                    Fwd->getOpcode() == W65816::PHA ||
                    Fwd->getOpcode() == W65816::PHX ||
                    Fwd->getOpcode() == W65816::PHY ||
@@ -2882,7 +3377,7 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
       if (TakesStackAddr) break;
     }
     DenseMap<MachineBasicBlock *, int> SweepEntrySp;
-    if (!TakesStackAddr && computeEntrySpAdj(SweepEntrySp)) {
+    if (!TakesStackAddr && entrySpAdj(MF, SweepEntrySp)) {
       DenseSet<int64_t> IncSlots;
       DenseSet<int64_t> ReadSlots;
       // INC_HI_IF_CARRY_StackRel and STA_StackRel sites, with their
@@ -2903,13 +3398,16 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
               Writes.push_back({&MI, L});
             } else if (Op == W65816::STA_StackRel) {
               Writes.push_back({&MI, L});
-            } else if (isStackRelOp(Op) || isStackRelIndY(Op)) {
+            } else if (isStackRelOp(Op) || isStackRelIndY(Op) ||
+                       Op == W65816::DEC_HI_IF_BORROW_StackRel) {
+              // A DEC_HI_IF_BORROW_StackRel's slot counts as read: it is
+              // never erased by this sweep, so it must keep its stores.
               ReadSlots.insert(L - 1);
               ReadSlots.insert(L);
               ReadSlots.insert(L + 1);
             }
           }
-          Sp += miSpDelta(MI);
+          Sp += spDelta(MI);
         }
       }
       for (auto &W : Writes) {

@@ -16,8 +16,8 @@
 
 define void @clear_i32(ptr %p) {
 ; CHECK-LABEL: clear_i32:
-; CHECK:       sta [0xe0
-; CHECK:       sta [0xe0
+; CHECK:       sta [0x{{[0-9a-f]+}}], y
+; CHECK:       sta [0x{{[0-9a-f]+}}], y
 ; CHECK:       rtl
   store i32 0, ptr %p
   ret void
@@ -25,10 +25,10 @@ define void @clear_i32(ptr %p) {
 
 define void @clear_i32_pair(ptr %p, ptr %q) {
 ; CHECK-LABEL: clear_i32_pair:
-; CHECK:       sta [0xe0
-; CHECK:       sta [0xe0
-; CHECK:       sta [0xe0
-; CHECK:       sta [0xe0
+; CHECK:       sta [0x{{[0-9a-f]+}}], y
+; CHECK:       sta [0x{{[0-9a-f]+}}], y
+; CHECK:       sta [0x{{[0-9a-f]+}}], y
+; CHECK:       sta [0x{{[0-9a-f]+}}], y
 ; CHECK:       rtl
   store i32 0, ptr %p
   store i32 0, ptr %q

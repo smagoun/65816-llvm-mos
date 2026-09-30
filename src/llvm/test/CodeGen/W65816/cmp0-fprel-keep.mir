@@ -1,0 +1,60 @@
+# Pin: W65816StackSlotCleanup's Pass 1c keeps a `cmp #0` whose A comes
+# from a frame-index load in a frame that addresses its slots through the
+# $F6 frame pointer (a VLA, or a frame over 200 bytes).  There LDAfi
+# expands to `sty $fa ; ldy #off ; lda [$f6],y ; ldy $fa`, and the final
+# LDY leaves N / Z describing Y, not the loaded value.  Erased, the smoke
+# run's sum_n(3) VLA loop branched on the restored Y and returned 1; the
+# `cmp #0` only came to sit right after the load once W65816CmpSink moved
+# the loop test past its back-edge copies.
+#
+# vla_keeps: variable-sized frame: the CMP stays.
+# sp_drops:  the same load in an ordinary frame: the CMP goes.
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-cleanup -o - %s | FileCheck %s
+--- |
+  target triple = "w65816"
+  define void @vla_keeps() { ret void }
+  define void @sp_drops() { ret void }
+...
+---
+# CHECK-LABEL: name: vla_keeps
+# CHECK:       $a = LDAfi %stack.1, 0
+# CHECK-NEXT:  CMPi16imm $a, 0
+# CHECK-NEXT:  BEQ
+name: vla_keeps
+tracksRegLiveness: false
+stack:
+  - { id: 0, type: variable-sized, offset: 0, alignment: 1 }
+  - { id: 1, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.1, 0
+    CMPi16imm $a, 0, implicit-def $p
+    BEQ %bb.2, implicit $p
+    BRA %bb.1
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...
+---
+# CHECK-LABEL: name: sp_drops
+# CHECK:       $a = LDAfi %stack.0, 0
+# CHECK-NEXT:  BEQ
+name: sp_drops
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm $a, 0, implicit-def $p
+    BEQ %bb.2, implicit $p
+    BRA %bb.1
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...

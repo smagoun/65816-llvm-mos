@@ -64,7 +64,8 @@ fi
 
 [ -f "$BIN" ] || die "binary not found: $BIN"
 LUA_PATH=$(mktemp --suffix=.lua)
-trap 'rm -f "$LUA_PATH"' EXIT
+makeMameState
+trap 'rm -f "$LUA_PATH"; rm -rf "${MAME_STATE:?}"' EXIT
 
 # Build the stub-write Lua statement (one mem:write_u8 per byte).
 STUB_BYTES=$(echo "$STUB_HEX" | tr -d ' ')
@@ -117,6 +118,7 @@ EOF
 
 OUT=$(SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 30 mame apple2gs \
     -rompath "$PROJECT_ROOT/tools/mame/roms" \
+    "${MAME_STATE_ARGS[@]}" \
     -plugins -autoboot_script "$LUA_PATH" \
     -video none -sound none -nothrottle -seconds_to_run "$SECS" 2>&1 | grep "^MAME-")
 

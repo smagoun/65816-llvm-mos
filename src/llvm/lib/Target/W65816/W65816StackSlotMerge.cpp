@@ -204,6 +204,40 @@ static bool slotNotWrittenBetween(MachineBasicBlock::iterator Start,
 }
 
 
+// True when something between Start and End (both exclusive, same MBB)
+// may read the word at slot Slot.  A 16-bit access one byte either side
+// overlaps it, and inside a PHP/PLP wrap the same slot is spelled one
+// byte higher, so the neighbours count as well.
+static bool slotReadBetween(MachineBasicBlock::iterator Start,
+                            MachineBasicBlock::iterator End, int64_t Slot) {
+  for (auto It = std::next(Start); It != End; ++It) {
+    if (It->isDebugInstr() || It->getOpcode() == W65816::STA_StackRel)
+      continue;
+    if (It->isCall() || It->isInlineAsm())
+      return true;
+    if (It->getNumOperands() < 1 || !It->getOperand(0).isImm())
+      continue;
+    int64_t Off = It->getOperand(0).getImm();
+    bool StackUse = isStackRelOp(It->getOpcode()) ||
+                    It->getOpcode() == W65816::INC_HI_IF_CARRY_StackRel ||
+                    It->getOpcode() == W65816::DEC_HI_IF_BORROW_StackRel;
+    switch (It->getOpcode()) {
+    case W65816::LDA_StackRelIndY: case W65816::STA_StackRelIndY:
+    case W65816::ADC_StackRelIndY: case W65816::SBC_StackRelIndY:
+    case W65816::CMP_StackRelIndY: case W65816::AND_StackRelIndY:
+    case W65816::ORA_StackRelIndY: case W65816::EOR_StackRelIndY:
+      StackUse = true;
+      break;
+    default:
+      break;
+    }
+    if (StackUse && Off >= Slot - 1 && Off <= Slot + 1)
+      return true;
+  }
+  return false;
+}
+
+
 // Returns true if MI clobbers P (N/Z/C/V flags).  Mirrors LLVM's
 // operand-based check + an opcode whitelist for tablegen entries that
 // omit `Defs = [P]` (InstImplied, InstStackRel, etc.).
@@ -292,6 +326,16 @@ static MachineInstr *findTwin(MachineInstr *StaX,
     }
     if (!Earlier || !Later) continue;
     int64_t EOff = Earlier->getOperand(0).getImm();
+    // Merged, the two slots are one: the Earlier store then also
+    // overwrites the Later store's slot, early.  A read of that slot in
+    // between would see the new value instead of the old one.  The
+    // pointer walk `q = p + 1; ... *p ...; p = q` stores q first and reads
+    // p before the copy: merged, *p read q (strcpy copied every string
+    // one byte short).  Only a PHP/PLP wrap around the copy, which bumps
+    // its offsets past recognition, used to keep this shape out.
+    if (slotReadBetween(Earlier->getIterator(), Later->getIterator(),
+                        Later->getOperand(0).getImm()))
+      continue;
     // Case (2): if Later is preceded by `LDA_StackRel <Earlier's slot>`
     // (the PHI-copy reload), it's a PHI twin.  Also require slot
     // Earlier-slot wasn't re-written between Earlier and Later.
@@ -469,14 +513,16 @@ bool W65816StackSlotMerge::runOnMachineFunction(MachineFunction &MF) {
   DenseMap<int64_t, SmallVector<MachineInstr *, 4>> Stas;
   DenseMap<int64_t, SmallVector<MachineInstr *, 4>> Ldas;
   DenseMap<int64_t, unsigned> AllRefs;  // STA + LDA + ADC + ... count
-  // Slots an INC_HI_IF_CARRY_StackRel bumps.  That pseudo writes its slot
-  // without being an STA (so the twin check below can't see the write)
-  // and is not a stack-rel MC op (so the rename would skip it): merging
-  // such a slot would leave the carry landing in the abandoned one.
+  // Slots an INC_HI_IF_CARRY_StackRel or DEC_HI_IF_BORROW_StackRel bumps.
+  // Those pseudos write their slot without being an STA (so the twin check
+  // below can't see the write) and are not stack-rel MC ops (so the rename
+  // would skip them): merging such a slot would leave the carry landing in
+  // the abandoned one.
   DenseSet<int64_t> IncSlots;
   for (MachineBasicBlock &MBB : MF) {
     for (MachineInstr &MI : MBB) {
-      if (MI.getOpcode() == W65816::INC_HI_IF_CARRY_StackRel &&
+      if ((MI.getOpcode() == W65816::INC_HI_IF_CARRY_StackRel ||
+           MI.getOpcode() == W65816::DEC_HI_IF_BORROW_StackRel) &&
           MI.getNumOperands() >= 1 && MI.getOperand(0).isImm())
         IncSlots.insert(MI.getOperand(0).getImm());
       int64_t Off;

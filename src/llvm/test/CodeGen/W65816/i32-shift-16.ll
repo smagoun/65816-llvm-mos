@@ -1,7 +1,7 @@
 ; Pin: i32 shifts by 16 or more are half moves plus at most an i16 shift,
 ; not __lshrsi3 / __ashlsi3 / __ashrsi3 calls.  `(u16)(x >> 16)`, the high
-; word, is the high half itself.  SRA by a count other than 16 or 31 still
-; calls the helper (the i16 SRA patterns only do 1 and 15).
+; word, is the high half itself.  (Counts below 16 are pinned in
+; shift-const-inline.ll.)
 ;
 ; RUN: llc -mtriple=w65816 -O2 < %s | FileCheck %s
 
@@ -57,9 +57,22 @@ define i32 @sar31(i32 %x) {
   ret i32 %s
 }
 
+; SRA by 17..30: the high half shifted arithmetically (a logical shift,
+; then ^ M - M to spread the new sign bit) and a high word of sign fill.
 define i32 @sar20(i32 %x) {
 ; CHECK-LABEL: sar20:
-; CHECK:       jsl __ashrsi3
+; CHECK-NOT:   jsl
+; CHECK:       asl a
+; CHECK-NEXT:  lda #0x0
+; CHECK-NEXT:  adc #0xffff
+; CHECK-NEXT:  eor #0xffff
+; CHECK:       lsr a
+; CHECK-NEXT:  lsr a
+; CHECK-NEXT:  lsr a
+; CHECK-NEXT:  lsr a
+; CHECK-NEXT:  eor #0x800
+; CHECK-NEXT:  clc
+; CHECK-NEXT:  adc #0xf800
 ; CHECK:       rtl
   %s = ashr i32 %x, 20
   ret i32 %s

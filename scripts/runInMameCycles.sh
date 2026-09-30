@@ -94,7 +94,8 @@ done
 [ -f "$BIN" ] || die "binary not found: $BIN"
 
 LUA_PATH=$(mktemp --suffix=.lua)
-trap 'rm -f "$LUA_PATH"' EXIT
+makeMameState
+trap 'rm -f "$LUA_PATH"; rm -rf "${MAME_STATE:?}"' EXIT
 
 cat > "$LUA_PATH" <<EOF
 local frame = 0
@@ -188,6 +189,7 @@ fi
 
 OUT=$(SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 90 mame apple2gs \
     -rompath "$PROJECT_ROOT/tools/mame/roms" \
+    "${MAME_STATE_ARGS[@]}" \
     -plugins -autoboot_script "$LUA_PATH" \
     -video none -sound none -nothrottle -seconds_to_run "$SECS" 2>&1 | grep -E "$GREP_PAT")
 

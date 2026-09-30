@@ -1,40 +1,40 @@
-//===-- W65816I32IncFold.cpp - Fold i32 += 1 into INC + conditional skip --===//
+//===-- W65816I32IncFold.cpp - Fold i32 +/- 1 into INC/DEC + skip ---------===//
 //
 // Pre-emit peephole: detect the post-PEI 6-instruction sequence emitted
-// for `i32 += 1` on a Wide32 vreg whose halves spilled to two stack-rel
-// slots, and rewrite to a tighter form using INA + a conditional skip
-// over the hi half.
+// for `i32 += 1` or `i32 -= 1` on a value whose halves live in two stack-
+// relative or direct-page slots, and rewrite it so the high half is only
+// touched when the low half carries or borrows.
 //
-// Original (after PEI, pseudos still un-expanded):
-//   $a = LDA_StackRel imm_lo            ; load lo half
-//   $a = ADCi16imm $a, 1                ; CLC + ADC #1  (5 cyc)
-//   STA_StackRel $a, imm_lo             ; store lo
-//   $a = LDA_StackRel imm_hi            ; load hi half
-//   $a = ADCEi16imm $a, 0               ; ADC #0 (uses carry from lo)
-//   STA_StackRel $a, imm_hi             ; store hi
+// Original (after PEI, pseudos still un-expanded), K = 1 / -1:
+//   $a = LDA lo                         ; load lo half
+//   $a = ADCi16imm $a, K                ; CLC + ADC #K
+//   STA lo                              ; store lo
+//   $a = LDA hi                         ; load hi half
+//   $a = ADCEi16imm $a, 0 / -1          ; ADC (carry from lo)
+//   STA hi                              ; store hi
 //
-// Cycle cost: 5 + 2 + 3 + 5 + 5 + 3 + 5 = 28 cyc
+// Cost: 28 cycles with stack-relative halves, 24 in the direct page.
 //
-// Rewrite:
-//   $a = LDA_StackRel imm_lo            ; load lo
-//   $a = INA_PSEUDO $a, $a              ; lo + 1 — sets Z based on result
-//   STA_StackRel $a, imm_lo             ; store lo (Z preserved)
-//   INC_HI_IF_CARRY_StackRel imm_hi     ; AsmPrinter expands to:
-//                                       ;   bne L_skip
-//                                       ;   lda imm_hi, s
-//                                       ;   inc a
-//                                       ;   sta imm_hi, s
-//                                       ; L_skip:
+// Increment:
+//   $a = LDA lo
+//   $a = INA_PSEUDO $a                  ; lo + 1 -- Z set iff it wrapped
+//   STA lo                              ; STA leaves Z alone
+//   INC_HI_IF_CARRY hi                  ; bne L ; <hi + 1> ; L:
 //
-// Cycle cost (no carry, common case):
-//   5 + 2 + 5 + 3 (BNE taken) = 15 cyc — saves 13 cyc
-// Cycle cost (with carry, rare case):
-//   5 + 2 + 5 + 2 (BNE not-taken) + 5 + 2 + 5 = 26 cyc — saves 2 cyc
+// Decrement:
+//   $a = LDA lo                         ; Z set iff lo is 0 ...
+//   DEC_HI_IF_BORROW hi                 ; ... so it borrows: bne L ; <hi - 1> ; L:
+//   $a = DEA_PSEUDO $a
+//   STA lo
 //
-// The Z flag from `INA` survives the intervening STA_StackRel because
-// STA does not modify the processor status register.  The BNE in the
-// expansion of INC_HI_IF_CARRY_StackRel reads that Z to decide whether
-// the hi half needs to be touched.
+// No carry / borrow (the common case): 15 cycles on the stack, 13 in the
+// direct page (where StackRelToImg also turns the increment's
+// LDA / INA / STA into INC dp).
+//
+// The rewrite leaves A holding the low half (or, on the stack-relative
+// carry path, the high half) where the original left the high half, and
+// leaves different flags; it only fires when nothing reads either before
+// they are rewritten.
 //===----------------------------------------------------------------------===//
 
 #include "W65816.h"
@@ -55,92 +55,161 @@ public:
   W65816I32IncFold() : MachineFunctionPass(ID) {}
   bool runOnMachineFunction(MachineFunction &MF) override;
   StringRef getPassName() const override {
-    return "W65816 i32 += 1 → INC + conditional skip";
+    return "W65816 i32 +/- 1 -> INC/DEC + conditional skip";
   }
   void getAnalysisUsage(AnalysisUsage &AU) const override {
     MachineFunctionPass::getAnalysisUsage(AU);
   }
+};
+
+// Where one half lives: a stack-relative offset or a direct-page address.
+struct HalfLoc {
+  bool IsDP = false;
+  int64_t Addr = 0;
+  bool operator==(const HalfLoc &O) const {
+    return IsDP == O.IsDP && Addr == O.Addr;
+  }
+};
+
+// The matched sequence.
+struct I32Step {
+  bool IsDec = false;
+  HalfLoc Lo, Hi;
+  MachineInstr *LdaLo = nullptr, *AdcLo = nullptr, *StaLo = nullptr;
+  MachineInstr *LdaHi = nullptr, *AdcHi = nullptr, *StaHi = nullptr;
+  MachineBasicBlock::iterator End;
 };
 } // namespace
 
 char W65816I32IncFold::ID = 0;
 
 INITIALIZE_PASS(W65816I32IncFold, DEBUG_TYPE,
-                "W65816 i32 += 1 fold", false, false)
+                "W65816 i32 +/- 1 fold", false, false)
 
-// Match the 6-instruction sequence; returns the post-pattern iterator
-// and fills in the lo/hi stack-rel offsets if the pattern matches.
-// Tolerates intervening TAX/TXA pairs (which regalloc inserts as
-// spurious A-save brackets around STAfi's conservative Defs=[A]).
-// They're collected into `KillMe` so the rewrite can erase them too.
-static bool matchI32AddOnePattern(MachineBasicBlock::iterator It,
-                                  MachineBasicBlock::iterator End,
-                                  int64_t &OffLo, int64_t &OffHi,
-                                  MachineBasicBlock::iterator &PatEnd,
-                                  SmallVectorImpl<MachineInstr *> &KillMe) {
+static bool loadLoc(const MachineInstr &MI, HalfLoc &L) {
+  if (MI.getOpcode() != W65816::LDA_StackRel &&
+      MI.getOpcode() != W65816::LDA_DP)
+    return false;
+  if (MI.getNumOperands() < 1 || !MI.getOperand(0).isImm())
+    return false;
+  L.IsDP = MI.getOpcode() == W65816::LDA_DP;
+  L.Addr = MI.getOperand(0).getImm();
+  return true;
+}
+
+static bool storesTo(const MachineInstr &MI, const HalfLoc &L) {
+  unsigned Want = L.IsDP ? W65816::STA_DP : W65816::STA_StackRel;
+  return MI.getOpcode() == Want && MI.getNumOperands() >= 1 &&
+         MI.getOperand(0).isImm() && MI.getOperand(0).getImm() == L.Addr;
+}
+
+static bool adcImm(const MachineInstr &MI, unsigned Opc, int64_t &K) {
+  if (MI.getOpcode() != Opc || MI.getNumOperands() < 3 ||
+      !MI.getOperand(2).isImm())
+    return false;
+  K = MI.getOperand(2).getImm() & 0xFFFF;
+  return true;
+}
+
+// Match the 6-instruction sequence at It.  Tolerates TAX/TXA pairs where
+// the increment fold always has (regalloc inserts them as spurious A-save
+// brackets around STAfi's conservative Defs=[A]); they are collected into
+// KillMe so the rewrite can erase them too.
+static bool matchI32Step(MachineBasicBlock::iterator It,
+                         MachineBasicBlock::iterator End, I32Step &S,
+                         SmallVectorImpl<MachineInstr *> &KillMe) {
   auto skipDebug = [&]() {
-    while (It != End && It->isDebugInstr()) ++It;
+    while (It != End && It->isDebugInstr())
+      ++It;
   };
   auto skipTaxTxa = [&]() {
     while (It != End && (It->isDebugInstr() ||
                          It->getOpcode() == W65816::TAX ||
                          It->getOpcode() == W65816::TXA)) {
-      if (It->getOpcode() == W65816::TAX || It->getOpcode() == W65816::TXA) {
+      if (!It->isDebugInstr())
         KillMe.push_back(&*It);
-      }
       ++It;
     }
   };
+  int64_t K = 0;
   skipDebug();
-  if (It == End) return false;
-
-  // 1. LDA_StackRel imm_lo
-  if (It->getOpcode() != W65816::LDA_StackRel) return false;
-  if (It->getNumOperands() < 1 || !It->getOperand(0).isImm()) return false;
-  OffLo = It->getOperand(0).getImm();
-  ++It;
+  if (It == End || !loadLoc(*It, S.Lo))
+    return false;
+  S.LdaLo = &*It++;
   skipTaxTxa();
-  if (It == End) return false;
-
-  // 2. ADCi16imm with imm == 1
-  if (It->getOpcode() != W65816::ADCi16imm) return false;
-  if (It->getNumOperands() < 3 || !It->getOperand(2).isImm()) return false;
-  if (It->getOperand(2).getImm() != 1) return false;
-  ++It;
+  if (It == End || !adcImm(*It, W65816::ADCi16imm, K) ||
+      (K != 1 && K != 0xFFFF))
+    return false;
+  S.IsDec = K == 0xFFFF;
+  S.AdcLo = &*It++;
   skipDebug();
-  if (It == End) return false;
-
-  // 3. STA_StackRel to same offset
-  if (It->getOpcode() != W65816::STA_StackRel) return false;
-  if (It->getNumOperands() < 1 || !It->getOperand(0).isImm()) return false;
-  if (It->getOperand(0).getImm() != OffLo) return false;
-  ++It;
+  if (It == End || !storesTo(*It, S.Lo))
+    return false;
+  S.StaLo = &*It++;
   skipTaxTxa();
-  if (It == End) return false;
-
-  // 4. LDA_StackRel imm_hi (different offset)
-  if (It->getOpcode() != W65816::LDA_StackRel) return false;
-  if (It->getNumOperands() < 1 || !It->getOperand(0).isImm()) return false;
-  OffHi = It->getOperand(0).getImm();
-  if (OffHi == OffLo) return false;
-  ++It;
+  if (It == End || !loadLoc(*It, S.Hi) || S.Hi == S.Lo)
+    return false;
+  S.LdaHi = &*It++;
   skipDebug();
-  if (It == End) return false;
-
-  // 5. ADCEi16imm with imm == 0
-  if (It->getOpcode() != W65816::ADCEi16imm) return false;
-  if (It->getNumOperands() < 3 || !It->getOperand(2).isImm()) return false;
-  if (It->getOperand(2).getImm() != 0) return false;
-  ++It;
+  if (It == End || !adcImm(*It, W65816::ADCEi16imm, K) ||
+      K != (S.IsDec ? 0xFFFF : 0))
+    return false;
+  S.AdcHi = &*It++;
   skipDebug();
-  if (It == End) return false;
+  if (It == End || !storesTo(*It, S.Hi))
+    return false;
+  S.StaHi = &*It++;
+  S.End = It;
+  // The TAX/TXA brackets only ever sat around the increment's stores; a
+  // decrement that needs them is left alone rather than trusting that.
+  return !S.IsDec || KillMe.empty();
+}
 
-  // 6. STA_StackRel to hi offset
-  if (It->getOpcode() != W65816::STA_StackRel) return false;
-  if (It->getNumOperands() < 1 || !It->getOperand(0).isImm()) return false;
-  if (It->getOperand(0).getImm() != OffHi) return false;
-  ++It;
-  PatEnd = It;
+// A full 16-bit definition of A that reads nothing: after one of these
+// neither the old A nor the old N/Z can be observed.
+static bool isFreshALoad(unsigned Opc) {
+  switch (Opc) {
+  case W65816::LDA_StackRel: case W65816::LDA_DP: case W65816::LDA_Abs:
+  case W65816::LDA_Long: case W65816::LDA_Imm16: case W65816::LDAi16imm:
+  case W65816::LDAabs: case W65816::LDA_DPIndLongY:
+  case W65816::TXA: case W65816::TYA: case W65816::PLA:
+    return true;
+  default:
+    return false;
+  }
+}
+
+// Stores and moves the scan may step over: they neither read A nor read
+// the flags.
+static bool isAAndFlagNeutral(unsigned Opc) {
+  switch (Opc) {
+  case W65816::STX_DP: case W65816::STY_DP: case W65816::STZ_DP:
+  case W65816::STX_Abs: case W65816::STY_Abs: case W65816::LDX_Imm16:
+  case W65816::LDY_Imm16: case W65816::LDXi16imm: case W65816::BRA:
+    return true;
+  default:
+    return false;
+  }
+}
+
+// True when A and the N/Z flags left by the sequence are dead: the next
+// thing that touches either is a fresh load of A, in this block or, past
+// its end, at the head of every successor.
+static bool accAndNZDeadFrom(MachineBasicBlock &MBB,
+                             MachineBasicBlock::iterator It, bool InSucc) {
+  for (; It != MBB.end(); ++It) {
+    if (It->isDebugInstr())
+      continue;
+    if (isFreshALoad(It->getOpcode()))
+      return true;
+    if (!isAAndFlagNeutral(It->getOpcode()))
+      return false;
+  }
+  if (InSucc || MBB.succ_empty())
+    return false;
+  for (MachineBasicBlock *Succ : MBB.successors())
+    if (!accAndNZDeadFrom(*Succ, Succ->begin(), true))
+      return false;
   return true;
 }
 
@@ -153,11 +222,19 @@ bool W65816I32IncFold::runOnMachineFunction(MachineFunction &MF) {
   for (MachineBasicBlock &MBB : MF) {
     auto It = MBB.begin();
     while (It != MBB.end()) {
-      int64_t OffLo = 0, OffHi = 0;
-      MachineBasicBlock::iterator PatEnd;
+      I32Step S;
       SmallVector<MachineInstr *, 4> KillMe;
-      auto Start = It;
-      if (!matchI32AddOnePattern(It, MBB.end(), OffLo, OffHi, PatEnd, KillMe)) {
+      if (!matchI32Step(It, MBB.end(), S, KillMe)) {
+        ++It;
+        continue;
+      }
+      // The high half's carry-out (C, V) must be dead too.  Its readers
+      // (a following ADC/SBC, a BCC/BCS) all model their use of P, so the
+      // def's dead flag is the proof.
+      MachineOperand *PDef =
+          S.AdcHi->findRegisterDefOperand(W65816::P, /*TRI=*/nullptr);
+      if (!PDef || !PDef->isDead() ||
+          !accAndNZDeadFrom(MBB, S.End, false)) {
         ++It;
         continue;
       }
@@ -165,52 +242,34 @@ bool W65816I32IncFold::runOnMachineFunction(MachineFunction &MF) {
       // the pattern.  These are dead because STAfi's Defs=[A] was
       // a conservative over-approximation; the A-source path preserves
       // A in the actual asm.
-      for (MachineInstr *MI : KillMe) MI->eraseFromParent();
-      // Found the 6-instruction pattern, [Start, PatEnd).  Rewrite
-      // in-place: keep the LDA_StackRel for lo, replace ADCi16imm
-      // with INA_PSEUDO, keep STA_StackRel for lo, then replace the
-      // entire LDA-ADCE-STA hi-half triple with INC_HI_IF_CARRY_StackRel.
-      DebugLoc DL = Start->getDebugLoc();
-
-      // Walk to the ADCi16imm (Start+1) and replace.  Build a fresh
-      // INA_PSEUDO with the same tied-def shape: dst=A, src=A.
-      auto AdcIt = std::next(Start);
-      while (AdcIt != PatEnd && AdcIt->isDebugInstr()) ++AdcIt;
-      // INA_PSEUDO has constraint $src = $dst; emit with both as A.
-      // Operand layout: (outs Acc16:$dst), (ins Acc16:$src)
-      BuildMI(MBB, AdcIt, DL, TII->get(W65816::INA_PSEUDO), W65816::A)
-          .addReg(W65816::A);
-      auto Erased = AdcIt;
-      ++AdcIt;
-      Erased->eraseFromParent();
-
-      // Now find the start of the hi-half triple: it's at Start+3 (after
-      // skipping debug).  Walk past STA_StackRel (lo) which is now at
-      // AdcIt's position.
-      while (AdcIt != PatEnd && AdcIt->isDebugInstr()) ++AdcIt;
-      // AdcIt should now point at STA_StackRel (lo).  Skip it.
-      ++AdcIt;
-      while (AdcIt != PatEnd && AdcIt->isDebugInstr()) ++AdcIt;
-      // AdcIt now points at LDA_StackRel (hi) — start of the hi triple.
-      MachineBasicBlock::iterator HiStart = AdcIt;
-
-      // Insert INC_HI_IF_CARRY_StackRel before the hi triple, then
-      // erase all three hi instructions.
-      BuildMI(MBB, HiStart, DL, TII->get(W65816::INC_HI_IF_CARRY_StackRel))
-          .addImm(OffHi);
-
-      // Erase the 3 hi instructions: LDA_StackRel, ADCEi16imm, STA_StackRel.
-      auto KillIt = HiStart;
-      for (int i = 0; i < 3 && KillIt != PatEnd; ) {
-        if (KillIt->isDebugInstr()) { ++KillIt; continue; }
-        auto Next = std::next(KillIt);
-        KillIt->eraseFromParent();
-        KillIt = Next;
-        ++i;
+      for (MachineInstr *MI : KillMe)
+        MI->eraseFromParent();
+      DebugLoc DL = S.AdcLo->getDebugLoc();
+      if (S.IsDec) {
+        // lda lo ; DEC_HI_IF_BORROW hi ; dea ; sta lo
+        BuildMI(MBB, S.AdcLo->getIterator(), DL,
+                TII->get(S.Hi.IsDP ? W65816::DEC_HI_IF_BORROW_DP
+                                   : W65816::DEC_HI_IF_BORROW_StackRel))
+            .addImm(S.Hi.Addr);
+        BuildMI(MBB, S.AdcLo->getIterator(), DL, TII->get(W65816::DEA_PSEUDO),
+                W65816::A)
+            .addReg(W65816::A);
+      } else {
+        // lda lo ; ina ; sta lo ; INC_HI_IF_CARRY hi
+        BuildMI(MBB, S.AdcLo->getIterator(), DL, TII->get(W65816::INA_PSEUDO),
+                W65816::A)
+            .addReg(W65816::A);
+        BuildMI(MBB, S.LdaHi->getIterator(), DL,
+                TII->get(S.Hi.IsDP ? W65816::INC_HI_IF_CARRY_DP
+                                   : W65816::INC_HI_IF_CARRY_StackRel))
+            .addImm(S.Hi.Addr);
       }
-
+      S.AdcLo->eraseFromParent();
+      S.LdaHi->eraseFromParent();
+      S.AdcHi->eraseFromParent();
+      S.StaHi->eraseFromParent();
       Changed = true;
-      It = PatEnd;
+      It = S.End;
     }
   }
   return Changed;

@@ -148,6 +148,16 @@ public:
     return TargetLowering::getConstraintType(Constraint);
   }
 
+  // clang marks every `short` / `char` / `bool` return signext or zeroext;
+  // the default widens such a value to i32 and fills X with its sign or
+  // zeros, which no caller reads: the ABI returns 16 bits in A alone
+  // (LLVM_65816_DESIGN.md), and a caller that needs the value wider
+  // extends it itself.  Extend only to A's 16 bits.
+  EVT getTypeForExtReturn(LLVMContext &Context, EVT VT,
+                          ISD::NodeType ExtendKind) const override {
+    return VT.bitsLT(MVT::i16) ? EVT(MVT::i16) : VT;
+  }
+
   // Force i32 / i64 shifts through a libcall (__ashlsi3 / __lshrsi3 /
   // __ashrsi3) instead of LLVM's default ExpandToParts strategy, which
   // emits an SHL_PARTS node we have no pattern for.  ExpandToParts also

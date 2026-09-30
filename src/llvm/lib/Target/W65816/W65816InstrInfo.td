@@ -571,8 +571,7 @@ def LSRA8  : W65816Pseudo<(outs Acc8:$dst), (ins Acc8:$src),
                           [(set Acc8:$dst, (srl Acc8:$src, (i8 1)))]>;
 // Signed shift right by 1: copy A's high bit into carry, then ROR
 // to bring it back into A's high bit while halving the rest.  The
-// AsmPrinter expands this to the 4-instruction PHA;ASL;PLA;ROR
-// sequence.
+// AsmPrinter expands this to `CMP #$8000 ; ROR A`.
 def ASRA16 : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$src),
                           "# ASRA16 $dst, $src",
                           [(set Acc16:$dst, (sra Acc16:$src, (i16 1)))]> {
@@ -593,6 +592,9 @@ def : Pat<(shl Acc16:$src, (i16 4)),
           (ASLA16 (ASLA16 (ASLA16 (ASLA16 Acc16:$src))))>;
 
 def : Pat<(srl Acc16:$src, (i16 2)), (LSRA16 (LSRA16 Acc16:$src))>;
+// Arithmetic shift by 2: two ASRA16s (10 cycles) beat LowerShift's
+// logical-shift-and-sign-extend form (12) only at this count.
+def : Pat<(sra Acc16:$src, (i16 2)), (ASRA16 (ASRA16 Acc16:$src))>;
 def : Pat<(srl Acc16:$src, (i16 3)),
           (LSRA16 (LSRA16 (LSRA16 Acc16:$src)))>;
 def : Pat<(srl Acc16:$src, (i16 4)),
@@ -1870,10 +1872,36 @@ def EOR_StackRelIndY : InstStackRelIndY<0x53, "eor">;
 //   sta $imm, s
 // L_skip:
 let mayLoad = 1, mayStore = 1, hasSideEffects = 0,
-    Defs = [A] in {
+    Defs = [A], Size = 7 in {
 def INC_HI_IF_CARRY_StackRel : W65816Pseudo<(outs), (ins i16imm:$off),
                                             "# INC_HI_IF_CARRY_StackRel $off",
                                             []>;
+}
+// The same with the high half in the direct page: `bne L ; inc $dp ; L:`.
+// A is not touched.
+let mayLoad = 1, mayStore = 1, hasSideEffects = 0, Size = 4 in {
+def INC_HI_IF_CARRY_DP : W65816Pseudo<(outs), (ins i16imm:$dp),
+                                      "# INC_HI_IF_CARRY_DP $dp", []>;
+}
+
+// The borrow of an i32 decrement.  W65816I32IncFold emits
+//   lda lo ; DEC_HI_IF_BORROW hi ; dec a ; sta lo
+// so Z comes from the low half BEFORE the decrement: Z=1 means it is
+// about to wrap 0 -> $FFFF and the high half must go down by one.
+// The stack-relative form expands to
+//   bne L ; lda $off,s ; dec a ; sta $off,s ; lda #0 ; L:
+// and leaves A = 0 on the borrow path, which is the low half it found,
+// so the `dec a` that follows sees the same A on both paths.
+let mayLoad = 1, mayStore = 1, hasSideEffects = 0,
+    Defs = [A], Uses = [A], Size = 10 in {
+def DEC_HI_IF_BORROW_StackRel : W65816Pseudo<(outs), (ins i16imm:$off),
+                                             "# DEC_HI_IF_BORROW_StackRel $off",
+                                             []>;
+}
+// Direct-page form: `bne L ; dec $dp ; L:`, A untouched.
+let mayLoad = 1, mayStore = 1, hasSideEffects = 0, Size = 4 in {
+def DEC_HI_IF_BORROW_DP : W65816Pseudo<(outs), (ins i16imm:$dp),
+                                       "# DEC_HI_IF_BORROW_DP $dp", []>;
 }
 
 //===----------------------------------------------------------------------===//

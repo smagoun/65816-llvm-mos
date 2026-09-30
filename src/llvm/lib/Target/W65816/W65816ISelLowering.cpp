@@ -1138,6 +1138,64 @@ SDValue W65816TargetLowering::LowerSignExtend(SDValue Op,
   return DAG.getNode(ISD::SUB, DL, MVT::i16, Xor, Sign);
 }
 
+// The abs-16 address of the global a pointer names, plus Extra bytes: a raw
+// GlobalAddress / ExternalSymbol, a Wide32 built from Wrapper +
+// WrapperBank of the same symbol, or one of those plus a constant.  Null for anything else (and for an
+// external symbol with Extra, which cannot carry an offset).  Our globals
+// live in the load segment crt0 pins to DBR, so the DBR-relative abs-16
+// forms (LDA / STA abs) reach them, not the 14-byte [dp],Y path.
+static SDValue foldGlobalAddr(SelectionDAG &DAG, const SDLoc &DL, SDValue Ptr,
+                              int64_t Extra = 0) {
+  auto wrapGlobal = [&](const GlobalAddressSDNode *GA) {
+    return DAG.getNode(W65816ISD::Wrapper, DL, MVT::i16,
+                       DAG.getTargetGlobalAddress(GA->getGlobal(), DL,
+                                                  MVT::i16,
+                                                  GA->getOffset() + Extra));
+  };
+  auto wrapExtern = [&](const ExternalSymbolSDNode *ES) {
+    if (Extra != 0)
+      return SDValue();
+    return DAG.getNode(W65816ISD::Wrapper, DL, MVT::i16,
+                       DAG.getTargetExternalSymbol(ES->getSymbol(),
+                                                   MVT::i16));
+  };
+  if (auto *GA = dyn_cast<GlobalAddressSDNode>(Ptr))
+    return wrapGlobal(GA);
+  if (auto *ES = dyn_cast<ExternalSymbolSDNode>(Ptr))
+    return wrapExtern(ES);
+  // A field or element: (add global, K), as an i32 load / store's second
+  // half is before the combiner folds K into the global's offset.
+  if (Ptr.getOpcode() == ISD::ADD)
+    if (auto *K = dyn_cast<ConstantSDNode>(Ptr.getOperand(1)))
+      return foldGlobalAddr(DAG, DL, Ptr.getOperand(0),
+                            Extra + K->getSExtValue());
+  if (!Ptr.getNode()->isMachineOpcode() ||
+      Ptr.getMachineOpcode() != TargetOpcode::REG_SEQUENCE)
+    return SDValue();
+  SDValue PLo, PHi;
+  for (unsigned i = 1; i + 1 < Ptr.getNumOperands(); i += 2) {
+    if (auto *CIdx = dyn_cast<ConstantSDNode>(Ptr.getOperand(i + 1))) {
+      if (CIdx->getZExtValue() == llvm::sub_lo) PLo = Ptr.getOperand(i);
+      else if (CIdx->getZExtValue() == llvm::sub_hi) PHi = Ptr.getOperand(i);
+    }
+  }
+  if (!PLo || !PHi || PLo.getOpcode() != W65816ISD::Wrapper ||
+      PHi.getOpcode() != W65816ISD::WrapperBank)
+    return SDValue();
+  SDValue WLo = PLo.getOperand(0);
+  SDValue WHi = PHi.getOperand(0);
+  auto *GLo = dyn_cast<GlobalAddressSDNode>(WLo);
+  auto *GHi = dyn_cast<GlobalAddressSDNode>(WHi);
+  auto *ELo = dyn_cast<ExternalSymbolSDNode>(WLo);
+  auto *EHi = dyn_cast<ExternalSymbolSDNode>(WHi);
+  if (GLo && GHi && GLo->getGlobal() == GHi->getGlobal() &&
+      GLo->getOffset() == GHi->getOffset())
+    return Extra == 0 ? PLo : wrapGlobal(GLo);
+  if (ELo && EHi && StringRef(ELo->getSymbol()) == EHi->getSymbol())
+    return Extra == 0 ? PLo : SDValue();
+  return SDValue();
+}
+
 // ptr32 foundation hook.  In ptr16 mode (PointerWidth=16, current
 // default) addresses are i16 and we return SDValue() so the legalizer
 // keeps the load and the existing LDAptr / STAptr selection patterns
@@ -1214,40 +1272,7 @@ SDValue W65816TargetLowering::LowerLoad(SDValue Op,
   // emit an abs-16 (DBR-relative) load (LDA / LDA8abs) instead of
   // the slower [dp],Y indirect-long.  Our globals are in the load
   // segment that crt0 pins to DBR.
-  SDValue FoldedLo;
-  if (auto *GA = dyn_cast<GlobalAddressSDNode>(Ptr)) {
-    FoldedLo = DAG.getNode(W65816ISD::Wrapper, DL, MVT::i16,
-        DAG.getTargetGlobalAddress(GA->getGlobal(), DL, MVT::i16,
-                                    GA->getOffset()));
-  } else if (auto *ES = dyn_cast<ExternalSymbolSDNode>(Ptr)) {
-    FoldedLo = DAG.getNode(W65816ISD::Wrapper, DL, MVT::i16,
-        DAG.getTargetExternalSymbol(ES->getSymbol(), MVT::i16));
-  } else if (Ptr.getNode()->isMachineOpcode() &&
-             Ptr.getMachineOpcode() == TargetOpcode::REG_SEQUENCE) {
-    SDValue PLo, PHi;
-    for (unsigned i = 1; i + 1 < Ptr.getNumOperands(); i += 2) {
-      if (auto *CIdx = dyn_cast<ConstantSDNode>(Ptr.getOperand(i + 1))) {
-        if (CIdx->getZExtValue() == llvm::sub_lo) PLo = Ptr.getOperand(i);
-        else if (CIdx->getZExtValue() == llvm::sub_hi) PHi = Ptr.getOperand(i);
-      }
-    }
-    if (PLo && PHi &&
-        PLo.getOpcode() == W65816ISD::Wrapper &&
-        PHi.getOpcode() == W65816ISD::WrapperBank) {
-      SDValue WLo = PLo.getOperand(0);
-      SDValue WHi = PHi.getOperand(0);
-      auto *GLo = dyn_cast<GlobalAddressSDNode>(WLo);
-      auto *GHi = dyn_cast<GlobalAddressSDNode>(WHi);
-      auto *ELo = dyn_cast<ExternalSymbolSDNode>(WLo);
-      auto *EHi = dyn_cast<ExternalSymbolSDNode>(WHi);
-      bool SameGlobal = (GLo && GHi && GLo->getGlobal() == GHi->getGlobal() &&
-                         GLo->getOffset() == GHi->getOffset());
-      bool SameExtern = (ELo && EHi &&
-                         StringRef(ELo->getSymbol()) == EHi->getSymbol());
-      if (SameGlobal || SameExtern)
-        FoldedLo = PLo;
-    }
-  }
+  SDValue FoldedLo = foldGlobalAddr(DAG, DL, Ptr);
   if (FoldedLo) {
     EVT MemVT = Ld->getMemoryVT();
     ISD::LoadExtType ExtType = Ld->getExtensionType();
@@ -1565,6 +1590,21 @@ SDValue W65816TargetLowering::LowerStore(SDValue Op,
         return StHi;
       }
     }
+    // A global's halves are two abs-16 stores, as its loads are two
+    // abs-16 loads.  Through ST_PTR they were two far-pointer stores,
+    // each staging `#g` and the program bank from $BE into $E0 / $E2
+    // first (~12x the cycles).  Plain i16 stores are safe here since
+    // canMergeStoresTo caps store merging at i16.
+    SDValue GLo = foldGlobalAddr(DAG, DL, Ptr);
+    SDValue GHi = foldGlobalAddr(DAG, DL, Ptr, 2);
+    if (GLo && GHi) {
+      MachineMemOperand::Flags Fl = St->getMemOperand()->getFlags();
+      SDValue StLo = DAG.getStore(Chain, DL, Lo, GLo, St->getPointerInfo(),
+                                  St->getAlign(), Fl);
+      return DAG.getStore(StLo, DL, Hi, GHi,
+                          St->getPointerInfo().getWithOffset(2),
+                          commonAlignment(St->getAlign(), 2), Fl);
+    }
     SDValue Two = DAG.getConstant(2, DL, PtrVT);
     SDValue Ptr2 = DAG.getNode(ISD::ADD, DL, PtrVT, Ptr, Two);
     if (PtrVT == MVT::i32) {
@@ -1607,40 +1647,7 @@ SDValue W65816TargetLowering::LowerStore(SDValue Op,
   // the load segment that crt0 pins to DBR, so abs-16 reaches them.
   // This avoids the 14-byte [dp],y indirect-long path AND re-enables
   // the STZ peephole that the indirect path defeats.
-  SDValue FoldedLo;
-  if (auto *GA = dyn_cast<GlobalAddressSDNode>(Ptr)) {
-    FoldedLo = DAG.getNode(W65816ISD::Wrapper, DL, MVT::i16,
-        DAG.getTargetGlobalAddress(GA->getGlobal(), DL, MVT::i16,
-                                    GA->getOffset()));
-  } else if (auto *ES = dyn_cast<ExternalSymbolSDNode>(Ptr)) {
-    FoldedLo = DAG.getNode(W65816ISD::Wrapper, DL, MVT::i16,
-        DAG.getTargetExternalSymbol(ES->getSymbol(), MVT::i16));
-  } else if (Ptr.getNode()->isMachineOpcode() &&
-             Ptr.getMachineOpcode() == TargetOpcode::REG_SEQUENCE) {
-    SDValue PLo, PHi;
-    for (unsigned i = 1; i + 1 < Ptr.getNumOperands(); i += 2) {
-      if (auto *CIdx = dyn_cast<ConstantSDNode>(Ptr.getOperand(i + 1))) {
-        if (CIdx->getZExtValue() == llvm::sub_lo) PLo = Ptr.getOperand(i);
-        else if (CIdx->getZExtValue() == llvm::sub_hi) PHi = Ptr.getOperand(i);
-      }
-    }
-    if (PLo && PHi &&
-        PLo.getOpcode() == W65816ISD::Wrapper &&
-        PHi.getOpcode() == W65816ISD::WrapperBank) {
-      SDValue WLo = PLo.getOperand(0);
-      SDValue WHi = PHi.getOperand(0);
-      auto *GLo = dyn_cast<GlobalAddressSDNode>(WLo);
-      auto *GHi = dyn_cast<GlobalAddressSDNode>(WHi);
-      auto *ELo = dyn_cast<ExternalSymbolSDNode>(WLo);
-      auto *EHi = dyn_cast<ExternalSymbolSDNode>(WHi);
-      bool SameGlobal = (GLo && GHi && GLo->getGlobal() == GHi->getGlobal() &&
-                         GLo->getOffset() == GHi->getOffset());
-      bool SameExtern = (ELo && EHi &&
-                         StringRef(ELo->getSymbol()) == EHi->getSymbol());
-      if (SameGlobal || SameExtern)
-        FoldedLo = PLo;
-    }
-  }
+  SDValue FoldedLo = foldGlobalAddr(DAG, DL, Ptr);
   if (FoldedLo) {
     // Preserve memVT — original may be a truncating store (e.g.,
     // i16 value into i8 memory).  getStore picks memVT from Val's
@@ -1959,85 +1966,72 @@ SDValue W65816TargetLowering::LowerShift(SDValue Op, SelectionDAG &DAG) const {
     SDValue R16 = DAG.getNode(Op.getOpcode(), DL, MVT::i16, X16, N16);
     return DAG.getNode(ISD::TRUNCATE, DL, MVT::i8, R16);
   }
-  // Fast path: shift-by-{1,2,3,4} have inline tablegen patterns.  Return
-  // Op (the unchanged node) so the legalizer leaves it alone — the
-  // pattern matcher catches it later.  Returning SDValue() instead
-  // would fall through to the generic Expand path, which generates a
-  // BUILD_VECTOR-based magic-constant rewrite that we can't lower.
-  // Also allow `(srl x, 15)` through — pattern SRL15A handles it as
-  // `ASL A; LDA #0; ROL A` (3 bytes), much shorter than the libcall.
-  // The type-legalizer's i32-shift-by-1 expansion emits this exact
-  // node for the high-half "bit-from-low" slot.
-  // Everything else goes to a libcall (__ashlhi3 / __lshrhi3 / __ashrhi3).
-  // i16 only — i32 always routes to libcall (no inline i32 patterns).
+  // Constant i16 shifts are inline: tablegen has SHL/SRL patterns for
+  // every count 1..15 (single-bit chains, XBA-and-mask for 8 and up) and
+  // SRA patterns for 1, 2 and 15.  Returning Op leaves the node for those
+  // patterns; returning SDValue() would fall into the generic Expand path,
+  // which builds a BUILD_VECTOR magic-constant rewrite we cannot lower.
   SDValue Amount = Op.getOperand(1);
   if (Op.getValueType() == MVT::i16) {
     if (auto *C = dyn_cast<ConstantSDNode>(Amount)) {
       uint64_t N = C->getZExtValue();
-      if ((Op.getOpcode() == ISD::SHL || Op.getOpcode() == ISD::SRL) &&
-          N >= 1 && N <= 14)
-        return Op;
-      if (N == 15 &&
-          (Op.getOpcode() == ISD::SRL || Op.getOpcode() == ISD::SHL))
-        return Op;
-      if (N == 1 && Op.getOpcode() == ISD::SRA)
-        return Op;
-      if (N == 15 && Op.getOpcode() == ISD::SRA)
-        return Op;
+      if (N >= 1 && N <= 15) {
+        if (Op.getOpcode() != ISD::SRA || N <= 2 || N == 15)
+          return Op;
+        // Arithmetic shift by 3..14: shift logically, then sign-extend the
+        // surviving 16-N bits, ((x >>u N) ^ M) - M with M the new sign
+        // bit.  Eight cycles over the logical shift, where the one-bit
+        // chain (`cmp #$8000 ; ror a`) costs five per bit and __ashrhi3
+        // is a call plus a loop.
+        SDLoc DL(Op);
+        SDValue Srl = DAG.getNode(ISD::SRL, DL, MVT::i16, Op.getOperand(0),
+                                  Amount);
+        SDValue M = DAG.getConstant(0x8000u >> N, DL, MVT::i16);
+        SDValue Flip = DAG.getNode(ISD::XOR, DL, MVT::i16, Srl, M);
+        return DAG.getNode(ISD::SUB, DL, MVT::i16, Flip, M);
+      }
     }
   }
 
   bool IsI32 = Op.getValueType() == MVT::i32;
 
-  // Inline i32 shift-by-small-constant.  The libcall path is ~140 cyc
-  // (post-tightening); unrolling N i16 ops plus carry propagation runs
-  // in ~30-90 cyc.  popcount, djb2-style hashes, BigInt-style code, and
-  // CRC routines all hit this.  Larger N falls through to the libcall —
-  // the unrolled cost grows linearly while the libcall is constant.
-  // Cutoff at N=5 chosen empirically: djb2's `(h << 5) + h` is the
-  // common one that benefits.  SRA needs an arithmetic-fill shift on
-  // the high half (i16 SRA by 1 is tablegen-supported); the low half is
-  // filled from the high's departing bit just like SRL.
+  // Constant i32 shifts are inline for every count: each is a few i16
+  // shifts of the halves, all of them inline (above).  The libcalls
+  // (__ashlsi3 & co.) shift a bit at a time, ~26 cycles a bit plus the
+  // call, so even the dearest inline form (a count of 7 or 15) wins by a
+  // wide margin.  popcount, djb2-style hashes, CRCs and fixed-point
+  // arithmetic all hit these.
   if (IsI32) {
     if (auto *C = dyn_cast<ConstantSDNode>(Amount)) {
       uint64_t N = C->getZExtValue();
       unsigned Op0 = Op.getOpcode();
-      if (N >= 1 && N <= 5 &&
-          (Op0 == ISD::SHL || Op0 == ISD::SRL || Op0 == ISD::SRA)) {
-        SDLoc DL(Op);
-        SDValue X = Op.getOperand(0);
+      SDLoc DL(Op);
+      SDValue X = Op.getOperand(0);
+      if (N >= 1 && N <= 15) {
         SDValue Lo = extractWide32Lo(DAG, DL, X);
         SDValue Hi = extractWide32Hi(DAG, DL, X);
         SDValue ShN  = DAG.getConstant(N, DL, MVT::i16);
         SDValue ShCo = DAG.getConstant(16 - N, DL, MVT::i16);
         if (Op0 == ISD::SHL) {
           // (Hi:Lo) << N == ((Hi << N) | (Lo >> (16-N))) : (Lo << N)
-          // 4 SDAG ops instead of N iterations of 4 ops.  Lets the
-          // combiner / isel produce ASLA16-cascade + SRL8A+LSRA16-
-          // cascade + single OR, avoiding the bit-by-bit OR cascade
-          // that the unrolled form produced.
           SDValue NewLo  = DAG.getNode(ISD::SHL, DL, MVT::i16, Lo, ShN);
           SDValue HiTop  = DAG.getNode(ISD::SRL, DL, MVT::i16, Lo, ShCo);
           SDValue HiShl  = DAG.getNode(ISD::SHL, DL, MVT::i16, Hi, ShN);
           SDValue NewHi  = DAG.getNode(ISD::OR,  DL, MVT::i16, HiShl, HiTop);
           return buildWide32(DAG, DL, NewLo, NewHi);
-        } else {
-          // SRL/SRA by N: NewHi = Hi >> N (logical or arithmetic);
-          // NewLo = (Lo >> N) | (Hi << (16-N)).
-          SDValue NewHi  = DAG.getNode(Op0, DL, MVT::i16, Hi, ShN);
-          SDValue LoTop  = DAG.getNode(ISD::SHL, DL, MVT::i16, Hi, ShCo);
-          SDValue LoSrl  = DAG.getNode(ISD::SRL, DL, MVT::i16, Lo, ShN);
-          SDValue NewLo  = DAG.getNode(ISD::OR,  DL, MVT::i16, LoSrl, LoTop);
-          return buildWide32(DAG, DL, NewLo, NewHi);
         }
+        // SRL/SRA by N: NewHi = Hi >> N (logical or arithmetic);
+        // NewLo = (Lo >> N) | (Hi << (16-N)).
+        SDValue NewHi  = DAG.getNode(Op0, DL, MVT::i16, Hi, ShN);
+        SDValue LoTop  = DAG.getNode(ISD::SHL, DL, MVT::i16, Hi, ShCo);
+        SDValue LoSrl  = DAG.getNode(ISD::SRL, DL, MVT::i16, Lo, ShN);
+        SDValue NewLo  = DAG.getNode(ISD::OR,  DL, MVT::i16, LoSrl, LoTop);
+        return buildWide32(DAG, DL, NewLo, NewHi);
       }
-      // By 16 or more one half moves into the other and the rest is at most
-      // an i16 shift, which the i16 patterns do inline for 1..15 (SRA only
-      // for 15, its sign fill).  `(u16)(x >> 16)`, the high word, was a
-      // __lshrsi3 call; now it is the high half itself.
+      // By 16 or more one half moves into the other and the rest is at
+      // most an i16 shift of it.  `(u16)(x >> 16)`, the high word, is the
+      // high half itself.
       if (N >= 16 && N <= 31) {
-        SDLoc DL(Op);
-        SDValue X = Op.getOperand(0);
         SDValue Zero = DAG.getConstant(0, DL, MVT::i16);
         SDValue ShN = DAG.getConstant(N - 16, DL, MVT::i16);
         if (Op0 == ISD::SHL) {
@@ -2046,18 +2040,21 @@ SDValue W65816TargetLowering::LowerShift(SDValue Op, SelectionDAG &DAG) const {
               N == 16 ? Lo : DAG.getNode(ISD::SHL, DL, MVT::i16, Lo, ShN);
           return buildWide32(DAG, DL, Zero, NewHi);
         }
+        SDValue Hi = extractWide32Hi(DAG, DL, X);
         if (Op0 == ISD::SRL) {
-          SDValue Hi = extractWide32Hi(DAG, DL, X);
           SDValue NewLo =
               N == 16 ? Hi : DAG.getNode(ISD::SRL, DL, MVT::i16, Hi, ShN);
           return buildWide32(DAG, DL, NewLo, Zero);
         }
-        if (Op0 == ISD::SRA && (N == 16 || N == 31)) {
-          SDValue Hi = extractWide32Hi(DAG, DL, X);
-          SDValue Fill = DAG.getNode(ISD::SRA, DL, MVT::i16, Hi,
-                                     DAG.getConstant(15, DL, MVT::i16));
-          return buildWide32(DAG, DL, N == 16 ? Hi : Fill, Fill);
-        }
+        // SRA: the high half shifted arithmetically, and a high word of
+        // copies of the sign.
+        SDValue Fill = DAG.getNode(ISD::SRA, DL, MVT::i16, Hi,
+                                   DAG.getConstant(15, DL, MVT::i16));
+        SDValue NewLo =
+            N == 16 ? Hi
+                    : N == 31 ? Fill
+                              : DAG.getNode(ISD::SRA, DL, MVT::i16, Hi, ShN);
+        return buildWide32(DAG, DL, NewLo, Fill);
       }
     }
   }
@@ -2070,28 +2067,8 @@ SDValue W65816TargetLowering::LowerShift(SDValue Op, SelectionDAG &DAG) const {
   default: llvm_unreachable("not a shift");
   }
 
-  SDValue Val = Op.getOperand(0);
-  if (IsI32 && Op.getOpcode() == ISD::SHL) {
-    // Force the high half of the input to be concretely zero when the
-    // shift count K is >= 16, so bits K..31 of the input are
-    // mathematically irrelevant.  SDAG legalisation can mark those bits
-    // as `undef` to give the regalloc freedom, but our libcall (a true
-    // 32-bit shift-and-rotate loop in libgcc.s) reads ALL 32 input
-    // bits and propagates garbage into the result's low half.  Caught
-    // by dadd via the dpack-inline `(u64 e) << 52` path which split
-    // into __ashlsi3(e_lo, 20) with X = undef → wrong mantissa.
-    // For SRL/SRA we'd zero/sign-extend the LOW half similarly when
-    // K >= 16, but those paths aren't exercising the bug yet.
-    if (auto *C = dyn_cast<ConstantSDNode>(Op.getOperand(1))) {
-      unsigned K = (unsigned)C->getZExtValue();
-      if (K >= 16) {
-        SDValue Lo = extractWide32Lo(DAG, SDLoc(Op), Val);
-        SDValue Zero = DAG.getConstant(0, SDLoc(Op), MVT::i16);
-        Val = buildWide32(DAG, SDLoc(Op), Lo, Zero);
-      }
-    }
-  }
-  SmallVector<SDValue, 2> Args = {Val, Op.getOperand(1)};
+  // Variable counts only: every constant count is inline above.
+  SmallVector<SDValue, 2> Args = {Op.getOperand(0), Op.getOperand(1)};
   TargetLowering::MakeLibCallOptions Opts;
   Opts.setIsSigned(Op.getOpcode() == ISD::SRA);
   return makeLibCall(DAG, LC, Op.getValueType(), Args, Opts, SDLoc(Op)).first;

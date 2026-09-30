@@ -131,6 +131,14 @@ FunctionPass *createW65816NarrowI32Mul();
 // one at a time.  See W65816CmpPrepare.cpp.
 FunctionPass *createW65816CmpPrepare();
 
+// Pre-RA pass, inserted right after the register coalescer: moves the
+// instruction that sets a conditional branch's flags down past the back-
+// edge COPYs PHI elimination left between them, so the copies (and the
+// allocator's spills) land above the compare instead of inside a PHP/PLP
+// wrap.  See W65816CmpSink.cpp.
+FunctionPass *createW65816CmpSink();
+extern char &W65816CmpSinkID;
+
 // Post-LSR IR pass: detect pointer-walking loops over GlobalAddress
 // bases and rewrite to forward-counter + indexed GEP form.  LSR's
 // transform is faster for pointer-arg loops (single ptr increment per
@@ -220,6 +228,7 @@ void initializeW65816LowerWide32Pass(PassRegistry &);
 void initializeW65816ImgCalleeSavePass(PassRegistry &);
 void initializeW65816NarrowI32MulPass(PassRegistry &);
 void initializeW65816CmpPreparePass(PassRegistry &);
+void initializeW65816CmpSinkPass(PassRegistry &);
 void initializeW65816PromoteFiToImgPass(PassRegistry &);
 void initializeW65816StackSlotMergePass(PassRegistry &);
 void initializeW65816StackRelToImgPass(PassRegistry &);

@@ -1,0 +1,159 @@
+# Pin: W65816I32IncFold turns an in-place i32 -= 1 into
+#   lda lo ; DEC_HI_IF_BORROW hi ; dec a ; sta lo
+# (Z from the low half before it goes down: only a low half of 0 borrows),
+# and an i32 += 1 into lda lo ; inc a ; sta lo ; INC_HI_IF_CARRY hi, with
+# the halves in stack slots or in the direct page.  The folded form leaves
+# A holding the low half where the original left the high half, and other
+# flags, so it only fires when a fresh load of A comes first.
+#
+# dec_stack / dec_dp / inc_dp: the three fold shapes.
+# dec_a_read / inc_a_read:     A (the high half) is read after: no fold.
+#                              The increment fold never checked this.
+# dec_carry_read:              the high half's carry-out is live: no fold.
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-i32-inc-fold -o - %s | FileCheck %s
+--- |
+  target triple = "w65816"
+  define void @dec_stack() { ret void }
+  define void @dec_dp() { ret void }
+  define void @inc_dp() { ret void }
+  define void @dec_a_read() { ret void }
+  define void @inc_a_read() { ret void }
+  define void @dec_carry_read() { ret void }
+...
+---
+# CHECK-LABEL: name: dec_stack
+# CHECK:       LDA_StackRel 5
+# CHECK-NEXT:  DEC_HI_IF_BORROW_StackRel 3
+# CHECK-NEXT:  $a = DEA_PSEUDO $a
+# CHECK-NEXT:  STA_StackRel 5
+# CHECK-NEXT:  LDA_StackRel 5
+# CHECK-NEXT:  ORA_StackRel 3
+name: dec_stack
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.0, %bb.1
+    LDA_StackRel 5, implicit-def $a
+    $a = ADCi16imm killed $a, -1, implicit-def $p
+    STA_StackRel 5, implicit $a
+    LDA_StackRel 3, implicit-def $a
+    $a = ADCEi16imm killed $a, -1, implicit-def dead $p, implicit $p
+    STA_StackRel 3, implicit $a
+    LDA_StackRel 5, implicit-def $a
+    ORA_StackRel 3, implicit $a, implicit-def $a
+    BNE %bb.0, implicit $p
+
+  bb.1:
+    RTL
+...
+---
+# CHECK-LABEL: name: dec_dp
+# CHECK:       LDA_DP 210
+# CHECK-NEXT:  DEC_HI_IF_BORROW_DP 214
+# CHECK-NEXT:  $a = DEA_PSEUDO $a
+# CHECK-NEXT:  STA_DP 210
+name: dec_dp
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1
+    LDA_DP 210, implicit-def $a
+    $a = ADCi16imm killed $a, 65535, implicit-def $p
+    STA_DP 210, implicit $a
+    LDA_DP 214, implicit-def $a
+    $a = ADCEi16imm killed $a, 65535, implicit-def dead $p, implicit $p
+    STA_DP 214, implicit $a
+    BRA %bb.1
+
+  bb.1:
+    LDA_DP 210, implicit-def $a
+    ORA_DP 214, implicit $a, implicit-def $a
+    RTL
+...
+---
+# CHECK-LABEL: name: inc_dp
+# CHECK:       LDA_DP 210
+# CHECK-NEXT:  $a = INA_PSEUDO $a
+# CHECK-NEXT:  STA_DP 210
+# CHECK-NEXT:  INC_HI_IF_CARRY_DP 214
+# CHECK-NEXT:  STX_DP 216
+# CHECK-NEXT:  LDA_StackRel 1
+name: inc_dp
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $x
+    LDA_DP 210, implicit-def $a
+    $a = ADCi16imm killed $a, 1, implicit-def $p
+    STA_DP 210, implicit $a
+    LDA_DP 214, implicit-def $a
+    $a = ADCEi16imm killed $a, 0, implicit-def dead $p, implicit $p
+    STA_DP 214, implicit $a
+    STX_DP 216
+    LDA_StackRel 1, implicit-def $a
+    RTL
+...
+---
+# CHECK-LABEL: name: dec_a_read
+# CHECK:       ADCi16imm
+# CHECK:       ADCEi16imm
+# CHECK-NOT:   DEC_HI_IF_BORROW
+name: dec_a_read
+tracksRegLiveness: true
+body: |
+  bb.0:
+    LDA_StackRel 5, implicit-def $a
+    $a = ADCi16imm killed $a, -1, implicit-def $p
+    STA_StackRel 5, implicit $a
+    LDA_StackRel 3, implicit-def $a
+    $a = ADCEi16imm killed $a, -1, implicit-def dead $p, implicit $p
+    STA_StackRel 3, implicit $a
+    TAX implicit-def $x, implicit $a
+    LDA_StackRel 5, implicit-def $a
+    RTL implicit $a, implicit $x
+...
+---
+# CHECK-LABEL: name: inc_a_read
+# CHECK:       ADCi16imm
+# CHECK:       ADCEi16imm
+# CHECK-NOT:   INC_HI_IF_CARRY
+name: inc_a_read
+tracksRegLiveness: true
+body: |
+  bb.0:
+    LDA_StackRel 5, implicit-def $a
+    $a = ADCi16imm killed $a, 1, implicit-def $p
+    STA_StackRel 5, implicit $a
+    LDA_StackRel 3, implicit-def $a
+    $a = ADCEi16imm killed $a, 0, implicit-def dead $p, implicit $p
+    STA_StackRel 3, implicit $a
+    TAX implicit-def $x, implicit $a
+    LDA_StackRel 5, implicit-def $a
+    RTL implicit $a, implicit $x
+...
+---
+# CHECK-LABEL: name: dec_carry_read
+# CHECK:       ADCi16imm
+# CHECK:       ADCEi16imm
+# CHECK-NOT:   DEC_HI_IF_BORROW
+name: dec_carry_read
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    LDA_StackRel 5, implicit-def $a
+    $a = ADCi16imm killed $a, -1, implicit-def $p
+    STA_StackRel 5, implicit $a
+    LDA_StackRel 3, implicit-def $a
+    $a = ADCEi16imm killed $a, -1, implicit-def $p, implicit $p
+    STA_StackRel 3, implicit $a
+    LDA_StackRel 5, implicit-def $a
+    BCC %bb.2, implicit $p
+
+  bb.1:
+    RTL
+
+  bb.2:
+    RTL
+...

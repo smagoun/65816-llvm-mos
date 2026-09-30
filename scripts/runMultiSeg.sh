@@ -65,10 +65,7 @@ EOF
 [ -n "$PARSED" ] || die "manifest parse failed"
 
 LUA_PATH=$(mktemp --suffix=.lua)
-# MAME's cfg / nvram (the IIgs battery RAM) go to a throwaway directory:
-# run from a test directory with no mame.ini, MAME would otherwise leave
-# them there, and a saved BRAM would carry settings from run to run.
-MAME_STATE=$(mktemp -d)
+makeMameState
 trap 'rm -f "$LUA_PATH"; rm -rf "${MAME_STATE:?}"' EXIT
 
 # Build the per-segment load lua.
@@ -159,7 +156,7 @@ fi
 OUT=$(SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout "${MAME_TIMEOUT:-30}" mame apple2gs \
     "${RAMSIZE_ARG[@]}" \
     -rompath "$PROJECT_ROOT/tools/mame/roms" \
-    -cfg_directory "$MAME_STATE" -nvram_directory "$MAME_STATE" \
+    "${MAME_STATE_ARGS[@]}" \
     -plugins -autoboot_script "$LUA_PATH" \
     -video none -sound none -nothrottle -seconds_to_run "$SECS" 2>&1 | /usr/bin/grep -E "^(MAME-|SEG-)")
 

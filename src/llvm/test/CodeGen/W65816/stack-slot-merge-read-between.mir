@@ -1,0 +1,94 @@
+# Pin: W65816StackSlotMerge does not merge a PHI-copy pair when the copy's
+# destination slot is read between the source slot's store and the copy.
+# Merged, the source's store would overwrite the destination early and
+# that read would see the new value.  The shape is strcpy's source walk,
+# `q = p + 1; c = *p; ...; p = q`: slot 9 is q's low word (bumped in
+# place), slot 3 p's, and p is staged into $E0 after q was bumped.  The
+# merge renamed 9 -> 3, so the load read q and every string was copied one
+# byte short (the smoke run's hash-table check).  The copy used to sit
+# inside a PHP/PLP wrap, whose offset bump kept the pass from matching it.
+#
+# keep_read_between: slot 3 is read after STA 9: no rename.
+# merge_no_read:     the same loop without that read still merges.
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-merge -o - %s | FileCheck %s
+--- |
+  target triple = "w65816"
+  define void @keep_read_between() { ret void }
+  define void @merge_no_read() { ret void }
+...
+---
+# CHECK-LABEL: name: keep_read_between
+# CHECK:       bb.1:
+# CHECK:       LDA_StackRel 9
+# CHECK-NEXT:  $a = INA_PSEUDO $a
+# CHECK-NEXT:  STA_StackRel 9
+# CHECK:       LDA_StackRel 3
+# CHECK-NEXT:  STA_DP 224
+# CHECK:       LDA_StackRel 9
+# CHECK-NEXT:  STA_StackRel 3
+name: keep_read_between
+tracksRegLiveness: false
+frameInfo:
+  stackSize: 16
+body: |
+  bb.0:
+    successors: %bb.1
+    LDA_StackRel 20, implicit-def $a
+    STA_StackRel 3, implicit $a
+    STA_StackRel 9, implicit $a
+
+  bb.1:
+    successors: %bb.1, %bb.2
+    LDA_StackRel 9, implicit-def $a
+    $a = INA_PSEUDO $a
+    STA_StackRel 9, implicit $a
+    LDA_StackRel 3, implicit-def $a
+    STA_DP 224, implicit $a
+    LDA_StackRel 5, implicit-def $a
+    STA_DP 226, implicit $a
+    LDY_Imm16 0, implicit-def $y
+    LDA_DPIndLongY 224, implicit-def $a, implicit $y
+    STA_StackRel 15, implicit $a
+    LDA_StackRel 9, implicit-def $a
+    STA_StackRel 3, implicit $a
+    LDA_StackRel 15, implicit-def $a
+    BNE %bb.1, implicit $p
+
+  bb.2:
+    RTL
+...
+---
+# CHECK-LABEL: name: merge_no_read
+# CHECK:       bb.1:
+# CHECK:       LDA_StackRel 3
+# CHECK-NEXT:  $a = INA_PSEUDO $a
+# CHECK-NEXT:  STA_StackRel 3
+# CHECK-NOT:   StackRel 9
+# CHECK:       RTL
+name: merge_no_read
+tracksRegLiveness: false
+frameInfo:
+  stackSize: 16
+body: |
+  bb.0:
+    successors: %bb.1
+    LDA_StackRel 20, implicit-def $a
+    STA_StackRel 3, implicit $a
+    STA_StackRel 9, implicit $a
+
+  bb.1:
+    successors: %bb.1, %bb.2
+    LDA_StackRel 9, implicit-def $a
+    $a = INA_PSEUDO $a
+    STA_StackRel 9, implicit $a
+    LDA_StackRel 5, implicit-def $a
+    STA_DP 226, implicit $a
+    LDA_StackRel 9, implicit-def $a
+    STA_StackRel 3, implicit $a
+    LDA_StackRel 15, implicit-def $a
+    BNE %bb.1, implicit $p
+
+  bb.2:
+    RTL
+...

@@ -46,6 +46,73 @@ static float fFromBits(uint32_t b) {
 }
 
 
+#define D_SIGN   0x8000000000000000ULL
+#define D_INF    0x7FF0000000000000ULL
+#define D_ONE    0x3FF0000000000000ULL
+
+
+// Used before their definitions (this file does not include math.h).
+double exp(double x);
+double log(double x);
+double rint(double x);
+
+
+// clang's library-call simplifier rewrites (float)floor((double)x) into
+// floorf(x), which is exact for the rounding and min/max functions; inside
+// floorf itself that is a call to itself, so every floorf, ceilf, truncf,
+// roundf, fmaxf and fminf recursed until the stack overran the program.
+// no_builtin("f") stops the rewrite inside the one wrapper that needs it.
+#define NO_SHRINK(f) __attribute__((no_builtin(#f)))
+
+
+// Special-value paths kept out of line: inlined, they grew the ordinary
+// path's frame and register traffic by several percent.
+#define COLD __attribute__((noinline))
+
+
+// The top word of a double's bits: sign, exponent and the mantissa's top
+// four bits.  Free to extract, so exponent tests go through it instead of
+// 64-bit compares.
+static unsigned topWord(uint64_t b) {
+    return (unsigned)(b >> 48);
+}
+
+
+// 1 when the double with bits b is an infinity or a NaN.  The top word
+// holds the whole exponent, so this is one masked compare.
+static int isNonFinite(uint64_t b) {
+    return (topWord(b) & 0x7FF0u) == 0x7FF0u;
+}
+
+
+// 1 when the double with bits b is a NaN (its magnitude is above
+// infinity's).  A 64-bit compare, so callers screen with isNonFinite.
+static int isNanBits(uint64_t b) {
+    return (b & ~D_SIGN) > D_INF;
+}
+
+
+// 1 when the double with bits b is +0 or -0.  Spelled word by word: the
+// optimizer turns a 64-bit `(b & ~sign) == 0` back into `x == 0.0`, which
+// on this target is a soft-float libcall compare (~500 cycles).
+static int isZeroBits(uint64_t b) {
+    return (((unsigned)(b >> 48) & 0x7FFFu) | (unsigned)(b >> 32) |
+            (unsigned)(b >> 16) | (unsigned)b) == 0u;
+}
+
+
+// sqrt and log of an infinity or a NaN: +inf maps to itself, a NaN to
+// itself quieted (x + x does both), -inf is a domain error like any other
+// negative argument.  Without this the series below turned +inf into a
+// finite value and a NaN into a plausible-looking number.
+static double nonFiniteArg(double x, uint64_t b) {
+    if (b == 0xFFF0000000000000ULL) {
+        return __builtin_nan("");
+    }
+    return x + x;
+}
+
+
 double fabs(double x) {
     return dFromBits(dToBits(x) & ~((uint64_t)1 << 63));
 }
@@ -75,7 +142,12 @@ double floor(double x) {
     uint64_t b = dToBits(x);
     int      e = (int)((b >> 52) & 0x7FF) - 1023;
     if (e < 0) {
-        // |x| < 1: floor(positive) = 0, floor(negative) = -1.
+        // |x| < 1: floor(positive) = 0, floor(negative) = -1, and a zero
+        // keeps its sign.  -1 for -0 made ceil(+0), which is -floor(-0),
+        // come out as 1.
+        if (isZeroBits(b)) {
+            return x;
+        }
         return (b >> 63) ? -1.0 : 0.0;
     }
     if (e >= 52) {
@@ -100,30 +172,54 @@ double ceil(double x) {
 }
 
 
-float floorf(float x) {
+NO_SHRINK(floor) float floorf(float x) {
     return (float)floor((double)x);
 }
 
 
-float ceilf(float x) {
+NO_SHRINK(ceil) float ceilf(float x) {
     return (float)ceil((double)x);
 }
 
 
-// fmod(x, y) = x - trunc(x / y) * y.  trunc(q) = round-toward-zero.
+// fmod(x, y) = x - trunc(x / y) * y, which takes the sign of x.  The
+// special cases follow C99 Annex F: a NaN operand, an infinite x or a zero
+// y give NaN; an infinite y or a zero x give x back.  They are screened on
+// the bits, which also replaced a `y == 0.0` libcall compare.
+static COLD double fmodSpecial(double x, double y) {
+    uint64_t xb = dToBits(x);
+    uint64_t yb = dToBits(y);
+    if (isNanBits(xb) || isNanBits(yb)) {
+        return x + y;                       // the NaN, quieted
+    }
+    if (isNonFinite(xb) || isZeroBits(yb)) {
+        return __builtin_nan("");           // domain error
+    }
+    return x;                               // infinite y, or a zero x
+}
+
+
 double fmod(double x, double y) {
-    if (y == 0.0) {
-        return 0.0;  // implementation-defined; we return 0
+    uint64_t xb = dToBits(x);
+    uint64_t yb = dToBits(y);
+    if (isNonFinite(xb) || isNonFinite(yb) || isZeroBits(yb) || isZeroBits(xb)) {
+        return fmodSpecial(x, y);
     }
     double q = x / y;
-    // trunc: floor for positives, ceil for negatives.
+    // trunc: floor for positives, ceil for negatives.  The sign test reads
+    // the bits, which is cheaper than a `<` libcall compare.
     double t;
-    if (q < 0.0) {
+    if (dToBits(q) >> 63) {
         t = -floor(-q);
     } else {
         t = floor(q);
     }
-    return x - t * y;
+    double r = x - t * y;
+    // An exact multiple leaves x + -x, which is +0; the result takes x's sign.
+    if (isZeroBits(dToBits(r))) {
+        return (xb >> 63) ? -0.0 : 0.0;
+    }
+    return r;
 }
 
 
@@ -145,6 +241,9 @@ double sqrt(double x) {
     // sqrt(+0)=+0 and sqrt(-0)=-0; both lower 63 bits are zero.
     if ((b & ~((uint64_t)1 << 63)) == 0) {
         return x;
+    }
+    if (isNonFinite(b)) {
+        return nonFiniteArg(x, b);
     }
     if (b & ((uint64_t)1 << 63)) {
         return 0.0 / 0.0;  // NaN for negatives
@@ -168,38 +267,60 @@ float sqrtf(float x) {
 }
 
 
-// pow(x, y) supports two restricted regimes:
-//   1. integer y (positive, negative, or zero) — repeated multiply.
-//   2. y == 0.5 — returns sqrt(x).
-// Anything else (general real exponent) needs exp/log; not yet
-// landed.  Returning 0 is the documented behaviour for now.
-double pow(double x, double y) {
-    if (y == 0.0) {
-        return 1.0;
+// 0 when the finite, nonzero y is not an integer, 1 when it is an odd one
+// and 2 when it is an even one.  e is y's unbiased exponent; only pow's
+// rare paths need this, the |y| < 2^15 integer path tests (int)y instead.
+static int intClass(double y, int e) {
+    if (e < 0) {
+        return 0;                       // 0 < |y| < 1
     }
-    if (y == 0.5) {
-        return sqrt(x);
+    if (e >= 53) {
+        return 2;                       // every double from 2^53 up is even
     }
-    // Test for integer y by floor-equal trick (no soft-fp comparison).
-    double yi = floor(y);
-    uint64_t yi_b, y_b;
-    __builtin_memcpy(&yi_b, &yi, sizeof(yi_b));
-    __builtin_memcpy(&y_b,  &y,  sizeof(y_b));
-    if (yi_b != y_b) {
-        return 0.0;  // non-integer, non-0.5 y not supported yet
+    if (dToBits(floor(y)) != dToBits(y)) {
+        return 0;
     }
-    // y is a whole number; convert via __fixdfsi.  Range -32768..32767
-    // covers any practical exponent.  Use unsigned for the magnitude
-    // to avoid signed-overflow UB on INT_MIN.
-    int sn = (int)yi;
-    int neg = 0;
-    unsigned int n;
-    if (sn < 0) {
-        neg = 1;
-        n = 0u - (unsigned int)sn;
-    } else {
-        n = (unsigned int)sn;
+    double h = y * 0.5;
+    return (dToBits(floor(h)) == dToBits(h)) ? 2 : 1;
+}
+
+
+// The high word's mantissa bits below the unit of a double whose unbiased
+// exponent is 0..14: nonzero ones make it a non-integer.
+static const uint32_t kPowFracHi[15] = {
+    0xFFFFFUL, 0x7FFFFUL, 0x3FFFFUL, 0x1FFFFUL, 0xFFFFUL, 0x7FFFUL, 0x3FFFUL,
+    0x1FFFUL, 0xFFFUL, 0x7FFUL, 0x3FFUL, 0x1FFUL, 0xFFUL, 0x7FUL, 0x3FUL
+};
+
+
+// pow when x is a zero or an infinity or either operand is a NaN or y is
+// an infinity (y is not a zero, x is not +1).  C99 F.9.4.4: a NaN operand
+// gives NaN; pow(-1, +-inf) is 1, otherwise an infinite y gives +inf when
+// |x| > 1 agrees with y > 0 and +0 when not; a zero or infinite x gives
+// +inf or +0 by y's sign (inverted for a zero x), negated for a negative x
+// raised to an odd integer.
+static COLD double powSpecial(double x, double y, uint64_t xb, uint64_t yb) {
+    if (isNanBits(xb) || isNanBits(yb)) {
+        return x + y;                   // the NaN, quieted
     }
+    uint64_t xa = xb & ~D_SIGN;
+    int yNeg = (int)(yb >> 63);
+    if ((yb & ~D_SIGN) == D_INF) {
+        if (xa == D_ONE) {
+            return 1.0;                 // pow(-1, +-inf)
+        }
+        return ((xa > D_ONE) != yNeg) ? __builtin_inf() : 0.0;
+    }
+    int e = (int)((topWord(yb) >> 4) & 0x7FFu) - 1023;
+    int huge = isZeroBits(xb) ? yNeg : !yNeg;
+    double r = huge ? __builtin_inf() : 0.0;
+    return ((xb >> 63) && intClass(y, e) == 1) ? -r : r;
+}
+
+
+// x raised to the integer n (1 / x^n when neg) by repeated squaring,
+// exact whenever the result is representable.
+static double powInt(double x, unsigned int n, int neg) {
     double r = 1.0;
     double base = x;
     while (n > 0) {
@@ -213,6 +334,53 @@ double pow(double x, double y) {
         r = 1.0 / r;
     }
     return r;
+}
+
+
+// pow(x, y).  C99 F.9.4.4's special cases first: pow(x, +-0) and pow(+1, y)
+// are 1 even when the other operand is a NaN; zeros, infinities and NaNs go
+// to powSpecial.  An integer y below 2^15 in magnitude is repeated
+// multiplication (exact whenever the result is representable); any other y
+// is exp(y * log|x|), as accurate as those (~1e-6), and a negative x
+// raised to a non-integer is a domain error.  Every non-integer y except
+// 0.5 used to return 0.
+double pow(double x, double y) {
+    uint64_t xb = dToBits(x);
+    uint64_t yb = dToBits(y);
+    if (isZeroBits(yb) || xb == D_ONE) {
+        return 1.0;
+    }
+    if (isNonFinite(xb) || isNonFinite(yb) || isZeroBits(xb)) {
+        return powSpecial(x, y, xb, yb);
+    }
+    int e = (int)((topWord(yb) >> 4) & 0x7FFu) - 1023;
+    int xNeg = (int)(xb >> 63);
+    if (e < 15) {
+        // 1 <= |y| < 2^15: y is an integer when every mantissa bit below
+        // its unit is clear.  From the bits: (int)y and back through
+        // __fixdfsi / __floatsidf normalize bit by bit and cost more than
+        // the multiplications of pow(2, 10).  The high word's bit 20 is the
+        // implicit leading 1; bits 5..20 of it, as 16 bits, hold every bit
+        // of an integer below 2^15.
+        uint32_t hi = (uint32_t)(yb >> 32);
+        if (e >= 0 && (uint32_t)yb == 0 && (hi & kPowFracHi[e]) == 0) {
+            unsigned int n = (((unsigned int)(hi >> 5) & 0x7FFFu) | 0x8000u) >> (15 - e);
+            return powInt(x, n, (int)(yb >> 63));
+        }
+        if (xNeg) {
+            return __builtin_nan("");   // negative x, non-integer y
+        }
+        if (yb == 0x3FE0000000000000ULL) {
+            return sqrt(x);             // y == 0.5
+        }
+        return exp(y * log(x));
+    }
+    int yc = intClass(y, e);
+    if (xNeg && yc == 0) {
+        return __builtin_nan("");
+    }
+    double r = exp(y * log(fabs(x)));
+    return (xNeg && yc == 1) ? -r : r;
 }
 
 
@@ -300,15 +468,37 @@ float tanf(float x) {
 // exp via 2^k * e^r where x = k*ln2 + r, |r| < ln2/2.  Then Taylor
 // series for e^r converges in ~10 terms.  k * 2 multiplication uses
 // the IEEE-754 layout (add k to exponent field).
+// 1/n for the Taylor terms: a table of the correctly rounded constants,
+// which the run-time 1.0 / n computed identically at ~60000 cycles each.
+static const double kInvN[13] = {
+    0.0, 1.0, 1.0 / 2.0, 1.0 / 3.0, 1.0 / 4.0, 1.0 / 5.0, 1.0 / 6.0,
+    1.0 / 7.0, 1.0 / 8.0, 1.0 / 9.0, 1.0 / 10.0, 1.0 / 11.0, 1.0 / 12.0
+};
+
+
 double exp(double x) {
-    double k_d = floor(x / M_LN2 + 0.5);
+    uint64_t xb = dToBits(x);
+    // |x| >= 1024, the infinities and the NaNs: the result is surely past
+    // the double range (and k below would not fit an int), so exp(+inf)
+    // and every large x overflow to +inf and exp(-inf) and every large
+    // negative x underflow to +0.  A NaN comes back quieted.
+    if ((topWord(xb) & 0x7FF0u) >= 0x4090u) {
+        if (isNanBits(xb)) {
+            return x + x;
+        }
+        return (xb >> 63) ? 0.0 : __builtin_inf();
+    }
+    // k = round(x / ln2); multiplying by 1/ln2 instead of dividing saves a
+    // soft division, and any k within one of the exact one still leaves r
+    // well inside the series' fast-converging range.
+    double k_d = floor(x * 1.44269504088896340736 + 0.5);
     double r   = x - k_d * M_LN2;
     int    k   = (int)k_d;
-    // Taylor: 1 + r + r^2/2 + r^3/6 + ... + r^10/3628800
+    // Taylor: 1 + r + r^2/2 + r^3/6 + ... + r^12/479001600
     double term = 1.0;
     double s    = 1.0;
     for (int n = 1; n <= 12; n++) {
-        term = term * r * (1.0 / (double)n);
+        term = term * r * kInvN[n];
         s    = s + term;
     }
     // Multiply by 2^k by adding k to the IEEE-754 exponent field.
@@ -345,6 +535,9 @@ double log(double x) {
     if ((b & ~((uint64_t)1 << 63)) == 0) {
         return -1.0 / 0.0;
     }
+    if (isNonFinite(b)) {
+        return nonFiniteArg(x, b);
+    }
     if (b & ((uint64_t)1 << 63)) {
         return 0.0 / 0.0;  // log(negative) = NaN (domain error)
     }
@@ -353,13 +546,19 @@ double log(double x) {
     b = (b & ~((uint64_t)0x7FF << 52)) | ((uint64_t)1023 << 52);
     double m;
     __builtin_memcpy(&m, &b, sizeof(m));
+    // 1/(2n+1) for the series: a table of the correctly rounded constants
+    // (the run-time division gave the same values at ~60000 cycles each).
+    static const double kInvOdd[9] = {
+        1.0, 1.0 / 3.0, 1.0 / 5.0, 1.0 / 7.0, 1.0 / 9.0, 1.0 / 11.0,
+        1.0 / 13.0, 1.0 / 15.0, 1.0 / 17.0
+    };
     double u  = (m - 1.0) / (m + 1.0);
     double u2 = u * u;
     double term = u;
     double s    = term;
     for (int n = 1; n <= 8; n++) {
         term = term * u2;
-        s    = s + term * (1.0 / (double)(2 * n + 1));
+        s    = s + term * kInvOdd[n];
     }
     return 2.0 * s + (double)e * M_LN2;
 }
@@ -447,7 +646,10 @@ float atan2f(float y, float x) {
 double asin(double x) {
     double r = 1.0 - x * x;
     if (r <= 0.0) {
-        // |x| >= 1; clamp to ±pi/2.
+        // |x| > 1 is a domain error; |x| == 1 is exactly +-pi/2.
+        if (r < 0.0) {
+            return __builtin_nan("");
+        }
         uint64_t b;
         __builtin_memcpy(&b, &x, sizeof(b));
         return (b >> 63) ? -M_HALF_PI : M_HALF_PI;
@@ -471,7 +673,12 @@ float acosf(float x) {
 }
 
 
+// sinh(+-0) is +-0 (the formula gives +0 for both); infinities and NaNs
+// come through exp: sinh(+-inf) = +-inf.
 double sinh(double x) {
+    if (isZeroBits(dToBits(x))) {
+        return x;
+    }
     double e = exp(x);
     return (e - 1.0 / e) * 0.5;
 }
@@ -493,7 +700,20 @@ float coshf(float x) {
 }
 
 
+// tanh is +-1 to double precision from |x| = 22 on; from 32 (a top-word
+// test) the formula would reach inf / inf = NaN once exp(2x) overflows, so
+// return +-1 there, which also covers tanh(+-inf).  tanh(+-0) is +-0.
 double tanh(double x) {
+    uint64_t b = dToBits(x);
+    if ((topWord(b) & 0x7FF0u) >= 0x4040u) {
+        if (isNanBits(b)) {
+            return x + x;
+        }
+        return (b >> 63) ? -1.0 : 1.0;
+    }
+    if (isZeroBits(b)) {
+        return x;
+    }
     double e2 = exp(x + x);
     return (e2 - 1.0) / (e2 + 1.0);
 }
@@ -540,18 +760,29 @@ double trunc(double x) {
 }
 
 
-float truncf(float x) {
+NO_SHRINK(trunc) float truncf(float x) {
     return (float)trunc((double)x);
 }
 
 
-// round: round half away from zero.
+// round: round half away from zero.  floor(|x| + 0.5) is exact only in
+// between: below 0.5 the addition can round up to 1 (0.49999999999999994
+// rounded to 1), and from 2^52 on, where every double is an integer, it
+// can round an odd x up to the next even one.
 double round(double x) {
-    return (dToBits(x) >> 63) ? -floor(-x + 0.5) : floor(x + 0.5);
+    uint64_t b = dToBits(x);
+    unsigned e = (topWord(b) >> 4) & 0x7FFu;
+    if (e < 1022u) {
+        return (b >> 63) ? -0.0 : 0.0;  // |x| < 0.5, zeros keep their sign
+    }
+    if (e >= 1075u) {
+        return x + 0.0;                 // integer, infinity or NaN (quieted)
+    }
+    return (b >> 63) ? -floor(-x + 0.5) : floor(x + 0.5);
 }
 
 
-float roundf(float x) {
+NO_SHRINK(round) float roundf(float x) {
     return (float)round((double)x);
 }
 
@@ -573,12 +804,19 @@ double fmin(double x, double y) {
 
 
 double fdim(double x, double y) {
-    return x > y ? x - y : 0.0;
+    if (x > y) {
+        return x - y;
+    }
+    // Unordered compares false too: a NaN operand gives NaN, not +0.
+    if (isNanBits(dToBits(x)) || isNanBits(dToBits(y))) {
+        return x + y;
+    }
+    return 0.0;
 }
 
 
-float fmaxf(float x, float y) { return (float)fmax((double)x, (double)y); }
-float fminf(float x, float y) { return (float)fmin((double)x, (double)y); }
+NO_SHRINK(fmax) float fmaxf(float x, float y) { return (float)fmax((double)x, (double)y); }
+NO_SHRINK(fmin) float fminf(float x, float y) { return (float)fmin((double)x, (double)y); }
 float fdimf(float x, float y) { return (float)fdim((double)x, (double)y); }
 
 
@@ -692,12 +930,19 @@ float exp2f(float x)  { return (float)exp2((double)x); }
 // log1p(x) = log(1 + x).  For |x| small the naive form loses precision;
 // we accept that for now since this is a standalone runtime, not a
 // numerics library.
-double log1p(double x) { return log(1.0 + x); }
+double log1p(double x) {
+    // log1p(+-0) is +-0; log(1 + -0) would be +0.
+    return isZeroBits(dToBits(x)) ? x : log(1.0 + x);
+}
 float  log1pf(float x) { return (float)log1p((double)x); }
 
 
 // expm1(x) = exp(x) - 1.  Same loss-of-precision caveat near 0.
-double expm1(double x) { return exp(x) - 1.0; }
+double expm1(double x) {
+    // expm1(+-0) is +-0; exp(-0) - 1 would be +0.  expm1(-inf) = -1 and
+    // expm1(+inf) = +inf come through exp.
+    return isZeroBits(dToBits(x)) ? x : exp(x) - 1.0;
+}
 float  expm1f(float x) { return (float)expm1((double)x); }
 
 
@@ -708,6 +953,13 @@ float  expm1f(float x) { return (float)expm1((double)x); }
 // past that you'd want the standard scale-by-max trick.
 
 double hypot(double x, double y) {
+    uint64_t xb = dToBits(x);
+    uint64_t yb = dToBits(y);
+    // C99 F.9.4.3: an infinite operand gives +inf even when the other is a
+    // NaN; otherwise a NaN operand gives NaN (through the arithmetic).
+    if ((xb & ~D_SIGN) == D_INF || (yb & ~D_SIGN) == D_INF) {
+        return __builtin_inf();
+    }
     double xx = x * x;
     double yy = y * y;
     double s  = xx + yy;
@@ -728,7 +980,15 @@ float hypotf(float x, float y) {
 // known builtin and either inlines it (with bad fold of pow(x,1/3))
 // or DCEs the call entirely (cbrt body collapses to "return 0").
 double cbrt(double x) {
-    if (x == 0.0) return x;
+    uint64_t xb = dToBits(x);
+    // cbrt(+-inf) = +-inf and a NaN comes back quieted (x + x does both;
+    // the iteration below turned inf into inf / inf = NaN); cbrt(+-0) = +-0.
+    if (isNonFinite(xb)) {
+        return x + x;
+    }
+    if (isZeroBits(xb)) {
+        return x;
+    }
     int neg = (int)(dToBits(x) >> 63) & 1;
     double a = neg ? -x : x;
     double r = a;                        // crude initial guess
@@ -768,8 +1028,8 @@ double acosh(double x) {
 double atanh(double x) {
     // atanh(x) = 0.5 * log((1+x)/(1-x)) for |x| < 1.  Returns +/-inf
     // at x = +/-1 and NaN outside [-1, 1].
-    if (x >= 1.0)  return  __builtin_inff();
-    if (x <= -1.0) return -__builtin_inff();
+    if (x >= 1.0)  return (x == 1.0)  ?  __builtin_inff() : __builtin_nan("");
+    if (x <= -1.0) return (x == -1.0) ? -__builtin_inff() : __builtin_nan("");
     return 0.5 * log((1.0 + x) / (1.0 - x));
 }
 
@@ -800,10 +1060,16 @@ float nanf(const char *tagp) { (void)tagp; return __builtin_nanf(""); }
 
 
 double remainder(double x, double y) {
-    // IEEE 754 remainder: x - n*y where n = round-to-nearest-even(x/y).
-    // Falls back to fmod for non-finite cases via the existing primitives.
+    // IEEE 754 remainder: x - n*y where n = round-to-nearest-even(x/y),
+    // which is rint (round() rounded ties away: remainder(5, 2) was -1).
+    // remainder(x, +-inf) is x for a finite x (C99 F.9.7.2); x / y would
+    // make it 0 * inf = NaN.
     if (y == 0.0)                return __builtin_nanf("");
-    double quotient = round(x / y);
+    uint64_t yb = dToBits(y);
+    if ((yb & ~D_SIGN) == D_INF && !isNonFinite(dToBits(x))) {
+        return x;
+    }
+    double quotient = rint(x / y);
     return x - quotient * y;
 }
 
@@ -811,10 +1077,39 @@ double remainder(double x, double y) {
 float remainderf(float x, float y) { return (float)remainder((double)x, (double)y); }
 
 
-double rint(double x)        { return round(x); }
-float  rintf(float  x)       { return roundf(x); }
-double nearbyint(double x)   { return round(x); }
-float  nearbyintf(float  x)  { return roundf(x); }
+// rint / nearbyint round in the current rounding mode, which is always
+// to nearest, ties to even, here (the soft-float ignores fesetround).  They
+// used to be round(), which rounds ties away from zero (rint(2.5) was 3).
+// Done on the bits, like floor: the fraction bits below the unit are
+// dropped, and one unit is added when they exceed half a unit or equal it
+// with an odd integer part.  A carry out of the mantissa steps the
+// exponent, which is exactly the next power of two.
+double rint(double x) {
+    uint64_t b = dToBits(x);
+    int e = (int)((topWord(b) >> 4) & 0x7FFu) - 1023;
+    if (e >= 52) {
+        return x + 0.0;                 // integer, infinity or NaN (quieted)
+    }
+    uint64_t sign = b & D_SIGN;
+    if (e < 0) {
+        // |x| < 1: +-0 up to a half (ties go to the even 0), +-1 above it.
+        uint64_t mag = b & ~D_SIGN;
+        return dFromBits(sign | ((mag > 0x3FE0000000000000ULL) ? D_ONE : 0));
+    }
+    uint64_t unit = (uint64_t)1 << (52 - e);
+    uint64_t half = unit >> 1;
+    uint64_t frac = b & (unit - 1);
+    b &= ~(unit - 1);
+    // For e == 0 the unit bit is the exponent's lowest bit, which is 1 for
+    // 1023: the integer part 1 is odd, as it should be.
+    if (frac > half || (frac == half && (b & unit))) {
+        b += unit;
+    }
+    return dFromBits(b);
+}
+NO_SHRINK(rint) float rintf(float x) { return (float)rint((double)x); }
+double nearbyint(double x)   { return rint(x); }
+NO_SHRINK(rint) float nearbyintf(float x) { return (float)rint((double)x); }
 
 
 long lround(double x) {
@@ -828,12 +1123,12 @@ long lroundf(float x) {
 
 
 long lrint(double x) {
-    return (long)round(x);
+    return (long)rint(x);
 }
 
 
 long lrintf(float x) {
-    return (long)roundf(x);
+    return (long)rintf(x);
 }
 
 

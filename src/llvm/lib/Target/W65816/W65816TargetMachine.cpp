@@ -60,6 +60,7 @@ LLVMInitializeW65816Target() {
   initializeW65816NegYIndYPass(PR);
   initializeW65816SjLjFinalizePass(PR);
   initializeW65816LowerWide32Pass(PR);
+  initializeW65816CmpSinkPass(PR);
   initializeW65816I32IncFoldPass(PR);
   initializeW65816ImgCalleeSavePass(PR);
   initializeW65816NarrowI32MulPass(PR);
@@ -238,6 +239,10 @@ void W65816PassConfig::addPreRegAlloc() {
   // pass walks Acc16/Idx16/Img16 vregs; running this first means they
   // see the decomposed halves uniformly.
   addPass(createW65816LowerWide32());
+  // Keep each compare next to its conditional branch once PHI elimination
+  // has put the back-edge copies between them (see W65816CmpSink.cpp).
+  if (getOptLevel() != CodeGenOptLevel::None)
+    insertPass(&RegisterCoalescerID, &W65816CmpSinkID);
   addPass(createW65816ABridgeViaX());
   addPass(createW65816TiedDefSpill());
   addPass(createW65816WidenAcc16());

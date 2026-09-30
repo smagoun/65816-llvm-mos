@@ -21,8 +21,8 @@ define void @two_i32_stores_share_y(ptr %p) {
 ; or without the kill-flag fix.  The pin is `-verify-machineinstrs`
 ; not aborting.  Match a minimal shape so the test still has structure.
 ; CHECK:       ldy #0x0
-; CHECK:       sta [0xe0
-; CHECK:       sta [0xe0
+; CHECK:       sta [0x{{[0-9a-f]+}}], y
+; CHECK:       sta [0x{{[0-9a-f]+}}], y
 ; CHECK:       rtl
   store i32 0, ptr %p
   ret void

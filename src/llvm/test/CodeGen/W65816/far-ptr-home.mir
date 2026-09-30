@@ -1,0 +1,106 @@
+# Pin: W65816FarPtrStageReuse addresses a far pointer where it lives when
+# its low and bank words sit side by side in the IMG direct page (which
+# W65816StackRelToImg arranges, far-ptr-home.ll): an access through the
+# $E0 / $E2 staging becomes [dp],Y on the pointer's own words, then the
+# staging stores nothing reads any more go, and the loads that fed them.
+#
+# in_place:        staged from $D2 / $D4 and used at once: [$D2],Y.
+# home_moved:      the low word is bumped after the staging: the staged
+#                  copy is the only right one, [$E0],Y stays.
+# not_adjacent:    staged from $D2 / $D6: no pair to point at.
+# stage_read_later: $E0 is also read directly after the access: the
+#                  access moves and the $E0 store stays; the $E2 store,
+#                  which nothing else reads, goes.
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-farptr-reuse -o - %s | FileCheck %s
+--- |
+  target triple = "w65816"
+  define void @in_place() { ret void }
+  define void @home_moved() { ret void }
+  define void @not_adjacent() { ret void }
+  define void @stage_read_later() { ret void }
+...
+---
+# CHECK-LABEL: name: in_place
+# CHECK:       bb.0:
+# CHECK-NEXT:  REP 48
+# CHECK-NEXT:  LDY_Imm16 0
+# CHECK-NEXT:  LDA_DPIndLongY 210
+# CHECK-NEXT:  STA_DP 216
+# CHECK-NEXT:  RTL
+name: in_place
+tracksRegLiveness: false
+body: |
+  bb.0:
+    REP 48
+    LDA_DP 210, implicit-def $a
+    STA_DP 224, implicit $a
+    LDA_DP 212, implicit-def $a
+    STA_DP 226, implicit $a
+    LDY_Imm16 0, implicit-def $y
+    LDA_DPIndLongY 224, implicit-def $a, implicit $y
+    STA_DP 216, implicit $a
+    RTL
+...
+---
+# CHECK-LABEL: name: home_moved
+# CHECK:       STA_DP 224
+# CHECK:       STA_DP 226
+# CHECK:       INC_DP 210
+# CHECK:       LDA_DPIndLongY 224
+name: home_moved
+tracksRegLiveness: false
+body: |
+  bb.0:
+    REP 48
+    LDA_DP 210, implicit-def $a
+    STA_DP 224, implicit $a
+    LDA_DP 212, implicit-def $a
+    STA_DP 226, implicit $a
+    INC_DP 210
+    LDY_Imm16 0, implicit-def $y
+    LDA_DPIndLongY 224, implicit-def $a, implicit $y
+    STA_DP 216, implicit $a
+    RTL
+...
+---
+# CHECK-LABEL: name: not_adjacent
+# CHECK:       STA_DP 224
+# CHECK:       STA_DP 226
+# CHECK:       LDA_DPIndLongY 224
+name: not_adjacent
+tracksRegLiveness: false
+body: |
+  bb.0:
+    REP 48
+    LDA_DP 210, implicit-def $a
+    STA_DP 224, implicit $a
+    LDA_DP 214, implicit-def $a
+    STA_DP 226, implicit $a
+    LDY_Imm16 0, implicit-def $y
+    LDA_DPIndLongY 224, implicit-def $a, implicit $y
+    STA_DP 216, implicit $a
+    RTL
+...
+---
+# CHECK-LABEL: name: stage_read_later
+# CHECK:       STA_DP 224
+# CHECK-NOT:   STA_DP 226
+# CHECK:       LDA_DPIndLongY 210
+# CHECK:       LDA_DP 224
+name: stage_read_later
+tracksRegLiveness: false
+body: |
+  bb.0:
+    REP 48
+    LDA_DP 210, implicit-def $a
+    STA_DP 224, implicit $a
+    LDA_DP 212, implicit-def $a
+    STA_DP 226, implicit $a
+    LDY_Imm16 0, implicit-def $y
+    LDA_DPIndLongY 224, implicit-def $a, implicit $y
+    STA_DP 216, implicit $a
+    LDA_DP 224, implicit-def $a
+    STA_DP 218, implicit $a
+    RTL
+...

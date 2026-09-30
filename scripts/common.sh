@@ -30,6 +30,16 @@ die() {
     exit 1
 }
 
+# MAME's cfg / nvram (the IIgs battery RAM) go to a throwaway directory.
+# Run from a directory with no mame.ini (tests/ubsan's runner cd's there),
+# MAME would otherwise leave cfg/ and nvram/ in it, and a saved BRAM would
+# carry settings from run to run.  Sets MAME_STATE and MAME_STATE_ARGS
+# (pass those to mame); the caller's EXIT trap removes "$MAME_STATE".
+makeMameState() {
+    MAME_STATE=$(mktemp -d)
+    MAME_STATE_ARGS=(-cfg_directory "$MAME_STATE" -nvram_directory "$MAME_STATE")
+}
+
 # Download to cache unless already present. $1=url, $2=dest filename in cache.
 fetchCached() {
     local url="$1"

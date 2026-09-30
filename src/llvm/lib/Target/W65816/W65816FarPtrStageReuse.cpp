@@ -79,6 +79,10 @@ enum Width : int8_t { WUnknown = -1, W8 = 0, W16 = 1 };
 constexpr unsigned StageLo = 0xE0;
 constexpr unsigned StageBank = 0xE2;
 
+// The IMG direct-page words ($C0..$CE, then $D0..$DE: one run of memory).
+constexpr unsigned ImgLow = 0xC0;
+constexpr unsigned ImgHigh = 0xDE;
+
 // Liveness bit set: 1 A, 2 X, 4 Y, 8 N/Z.
 constexpr unsigned LiveAll = 15;
 
@@ -153,6 +157,9 @@ private:
   // Results of the final marking walk.
   SmallPtrSet<MachineInstr *, 32> RedundantStores;
   SmallPtrSet<MachineInstr *, 32> RedundantLoads;
+  // [$E0],Y accesses whose pointer also sits, word for word, in an IMG
+  // direct-page pair: the pair's low address.
+  DenseMap<MachineInstr *, unsigned> Redirects;
   // M and X widths in force at each instruction (from the marking walk).
   DenseMap<const MachineInstr *, std::pair<Width, Width>> ModeAt;
   Width modeM(const MachineInstr &MI) const {
@@ -188,6 +195,10 @@ private:
   void computeLiveness();
   bool deleteDead();
   bool deleteDeadStackStores();
+  bool redirectToHomes();
+  unsigned stageReads(const MachineInstr &MI) const;
+  unsigned stageDefs(const MachineInstr &MI) const;
+  bool foldEmptyFlagSaves();
 };
 
 } // namespace
@@ -243,7 +254,7 @@ static bool isRMWName(StringRef N) {
   if (endsWithAny(N, {"_A"}))
     return false;
   return startsWithAny(N, {"INC_", "DEC_", "ASL_", "LSR_", "ROL_", "ROR_",
-                           "TSB_", "TRB_", "INC_HI_IF_CARRY"});
+                           "TSB_", "TRB_"});
 }
 
 static bool isNZBranch(StringRef N) {
@@ -294,7 +305,7 @@ static bool changesY(StringRef N) {
 static bool changesCarry(StringRef N) {
   return startsWithAny(N, {"ADC", "SBC", "ASL", "LSR", "ROL", "ROR", "CMP",
                            "CPX", "CPY", "ASLA", "LSRA", "ASRA", "NEG", "SHL",
-                           "SRL", "SRA", "INC_HI_IF_CARRY"});
+                           "SRL", "SRA"});
 }
 
 Effects W65816FarPtrStageReuse::effects(const MachineInstr &MI,
@@ -388,8 +399,10 @@ Effects W65816FarPtrStageReuse::effects(const MachineInstr &MI,
     E.UseA = E.UseX = E.UseY = true;
     E.DefA = E.DefX = E.DefY = false;
   }
-  // N/Z.
-  if (isNZBranch(N) || N == "PHP")
+  // N/Z.  The i32 carry / borrow pseudos branch on Z (bne inside).
+  bool CarryPseudo =
+      startsWithAny(N, {"INC_HI_IF_CARRY", "DEC_HI_IF_BORROW"});
+  if (isNZBranch(N) || N == "PHP" || CarryPseudo)
     E.UseNZ = true;
   if (N.starts_with("SELECT"))
     E.UseNZ = true;
@@ -401,7 +414,7 @@ Effects W65816FarPtrStageReuse::effects(const MachineInstr &MI,
                         "DEA", "INX", "DEX", "INY", "DEY", "XBA", "NEG", "SHL",
                         "SRL", "SRA", "ADD", "SUB"}) ||
       (N.starts_with("BIT") && N != "BIT_Imm16" && N != "BIT_Imm8");
-  if (N.starts_with("INC_HI_IF_CARRY"))
+  if (CarryPseudo)
     SetsNZ = false;  // conditional: may leave the flags alone
   if (SetsNZ)
     E.DefNZ = true;
@@ -822,6 +835,28 @@ void W65816FarPtrStageReuse::transfer(MachineInstr &MI, FlowState &S,
     return;
   }
 
+  // A far-pointer access through the staging words, when the same two
+  // words also sit in an IMG direct-page pair: it can use the pair in
+  // place (W65816StackRelToImg puts a pointer's halves side by side for
+  // this).  [dp],Y reads the low word at dp and the bank byte at dp+2.
+  if (Mark && HasImm && Imm == StageLo && N.contains("_DPIndLong")) {
+    auto Lo = S.DP.find(StageLo);
+    auto Bank = S.DP.find(StageBank);
+    if (Lo != S.DP.end() && Bank != S.DP.end() && Lo->second &&
+        Bank->second) {
+      for (const auto &KV : S.DP) {
+        unsigned D = KV.first;
+        if (D < ImgLow || D > ImgHigh - 2 || KV.second != Lo->second)
+          continue;
+        auto Hi = S.DP.find(D + 2);
+        if (Hi != S.DP.end() && Hi->second == Bank->second) {
+          Redirects[&MI] = D;
+          break;
+        }
+      }
+    }
+  }
+
   // Everything else.  Anything outside the families this file knows
   // forgets everything; the rest loses exactly what it can change.
   if (!isKnownFamily(N)) {
@@ -888,6 +923,7 @@ static FlowState meet(const FlowState &A, const FlowState &B) {
 void W65816FarPtrStageReuse::analyse() {
   RedundantStores.clear();
   RedundantLoads.clear();
+  Redirects.clear();
   ModeAt.clear();
 
   DenseMap<MachineBasicBlock *, FlowState> In, Out;
@@ -1212,7 +1248,133 @@ bool W65816FarPtrStageReuse::runRound() {
     analyse();  // ModeAt must describe the surviving instructions
   if (deleteDeadStackStores())
     Changed = true;
+  if (Changed)
+    analyse();  // and the redirects the instructions as they now stand
+  if (redirectToHomes())
+    Changed = true;
   return Changed;
+}
+
+// Staging words an instruction may read: bit 0 = $E0/$E1, bit 1 = $E2/$E3.
+// They are compiler scratch, never part of the ABI: a call does not read
+// them (it clobbers them, stageDefs; the runtime helpers that use $E0..
+// fill it themselves from their arguments, and an indirect call's vector
+// is $B8), nor does a plain return.  Other ways out and anything
+// unmodelled read both.
+unsigned W65816FarPtrStageReuse::stageReads(const MachineInstr &MI) const {
+  if (MI.isCall())
+    return 0;
+  if (MI.isInlineAsm())
+    return 3;
+  if (MI.isReturn())
+    return isPlainReturn(MI) ? 0 : 3;
+  StringRef N = name(MI);
+  // Register-only instructions (mode, stack, transfer and flag ops) are
+  // outside isKnownFamily because transfer() handles them first.  TCD and
+  // PLD are not here: they move the direct page itself.
+  static const char *const RegOnly[] = {
+      "REP", "SEP", "PHP", "PLP", "PHA", "PLA", "PHX", "PLX", "PHY", "PLY",
+      "PHB", "PLB", "PHK", "PHD", "CLC", "SEC", "CLI", "SEI", "CLD", "SED",
+      "CLV", "NOP", "TAX", "TAY", "TXA", "TYA", "TXY", "TYX", "TSC", "TCS",
+      "TSX", "TXS", "PEA", "PER", "PUSH16", "PUSH16X"};
+  for (const char *R : RegOnly)
+    if (N == R)
+      return 0;
+  if (!isKnownFamily(N))
+    return 3;
+  if (stageDefs(MI) || !N.contains("_DP"))
+    return 0;
+  if (isDPIndexed(N))
+    return 3;
+  int64_t Imm = 0;
+  if (!firstImm(MI, Imm))
+    return 3;
+  int64_t Len = N.contains("_DPIndLong") ? 3 : 2;
+  unsigned R = 0;
+  if (Imm < StageLo + 2 && Imm + Len > StageLo)
+    R |= 1;
+  if (Imm < StageBank + 2 && Imm + Len > StageBank)
+    R |= 2;
+  return R;
+}
+
+// Staging words a 16-bit store overwrites whole, or a call clobbers (same
+// bits).
+unsigned W65816FarPtrStageReuse::stageDefs(const MachineInstr &MI) const {
+  if (MI.isCall())
+    return 3;
+  StringRef N = name(MI);
+  Width W = N == "STA_DP" || N == "STZ_DP"   ? modeM(MI)
+            : N == "STX_DP" || N == "STY_DP" ? modeX(MI)
+                                             : WUnknown;
+  int64_t Imm = 0;
+  if (W != W16 || !firstImm(MI, Imm))
+    return 0;
+  return Imm == StageLo ? 1u : Imm == StageBank ? 2u : 0u;
+}
+
+// Point the accesses analyse() matched to their pointer's own DP pair,
+// then delete the staging stores nothing reads any more.  The loads that
+// fed them die with them, in the next round's deleteDead.
+bool W65816FarPtrStageReuse::redirectToHomes() {
+  if (Redirects.empty())
+    return false;
+  for (auto &KV : Redirects)
+    for (MachineOperand &MO : KV.first->operands())
+      if (MO.isImm()) {
+        MO.setImm(KV.second);
+        break;
+      }
+  Redirects.clear();
+
+  DenseMap<const MachineBasicBlock *, unsigned> LiveIn, Out;
+  auto outOf = [&](const MachineBasicBlock *MBB) {
+    unsigned O = 0;
+    if (MBB->succ_empty()) {
+      auto Last = MBB->getLastNonDebugInstr();
+      if (Last == MBB->end() || !isPlainReturn(*Last))
+        O = 3;
+    }
+    for (const MachineBasicBlock *Succ : MBB->successors())
+      O |= LiveIn.lookup(Succ);
+    return O;
+  };
+  bool Iterate = true;
+  while (Iterate) {
+    Iterate = false;
+    for (MachineBasicBlock *MBB : post_order(MF)) {
+      unsigned Live = outOf(MBB);
+      Out[MBB] = Live;
+      for (auto It = MBB->rbegin(); It != MBB->rend(); ++It) {
+        if (It->isMetaInstruction() || It->isDebugInstr())
+          continue;
+        Live = (Live & ~stageDefs(*It)) | stageReads(*It);
+      }
+      if (LiveIn.lookup(MBB) != Live || !LiveIn.count(MBB)) {
+        LiveIn[MBB] = Live;
+        Iterate = true;
+      }
+    }
+  }
+  SmallVector<MachineInstr *, 8> Doomed;
+  for (MachineBasicBlock &MBB : *MF) {
+    auto Found = Out.find(&MBB);
+    unsigned Live = Found != Out.end() ? Found->second : 3u;
+    for (auto It = MBB.rbegin(); It != MBB.rend(); ++It) {
+      if (It->isMetaInstruction() || It->isDebugInstr())
+        continue;
+      unsigned D = stageDefs(*It);
+      // Only the stores go; a call's clobber just ends the liveness.
+      if (D && !It->isCall() && !(Live & D)) {
+        Doomed.push_back(&*It);
+        continue;
+      }
+      Live = (Live & ~D) | stageReads(*It);
+    }
+  }
+  for (MachineInstr *MI : Doomed)
+    MI->eraseFromParent();
+  return true;
 }
 
 bool W65816FarPtrStageReuse::runOnMachineFunction(MachineFunction &Fn) {
@@ -1228,6 +1390,67 @@ bool W65816FarPtrStageReuse::runOnMachineFunction(MachineFunction &Fn) {
     if (!runRound())
       break;
     Changed = true;
+  }
+  Changed |= foldEmptyFlagSaves();
+  return Changed;
+}
+
+// W65816StackSlotCleanup keeps a branch's flags alive across the loads
+// between its compare and the branch with PHP / PLP or, when X is free,
+// with `TAX ... CPX #k` in place of the CMP #k.  Once this pass (or
+// StackRelToImg before it) has deleted every one of those loads, what is
+// left is a no-op PHP ; PLP (7 cycles) or a TAX ; CPX #k that CMP #k does
+// in 3, when nothing reads X after it.
+bool W65816FarPtrStageReuse::foldEmptyFlagSaves() {
+  bool Changed = false;
+  auto nextReal = [](MachineBasicBlock &MBB, MachineBasicBlock::iterator It) {
+    while (It != MBB.end() && It->isDebugInstr())
+      ++It;
+    return It;
+  };
+  auto xDeadFrom = [&](MachineBasicBlock &MBB, MachineBasicBlock::iterator It) {
+    for (; It != MBB.end(); ++It) {
+      if (It->isDebugInstr())
+        continue;
+      Effects E = effects(*It, W16);
+      if (E.UseX)
+        return false;
+      if (E.DefX)
+        return true;
+    }
+    for (MachineBasicBlock *Succ : MBB.successors())
+      if (Succ->isLiveIn(W65816::X))
+        return false;
+    return true;
+  };
+  for (MachineBasicBlock &MBB : *MF) {
+    for (auto It = MBB.begin(); It != MBB.end();) {
+      MachineInstr &MI = *It++;
+      unsigned Opc = MI.getOpcode();
+      if (Opc != W65816::PHP && Opc != W65816::TAX)
+        continue;
+      auto Next = nextReal(MBB, It);
+      if (Next == MBB.end())
+        continue;
+      if (Opc == W65816::PHP && Next->getOpcode() == W65816::PLP) {
+        It = std::next(Next);
+        Next->eraseFromParent();
+        MI.eraseFromParent();
+        Changed = true;
+        continue;
+      }
+      if (Opc != W65816::TAX || Next->getOpcode() != W65816::CPX_Imm16 ||
+          !Next->getOperand(0).isImm() || !xDeadFrom(MBB, std::next(Next)))
+        continue;
+      BuildMI(MBB, Next, Next->getDebugLoc(), TII->get(W65816::CMP_Imm16))
+          .addImm(Next->getOperand(0).getImm())
+          .addReg(W65816::A, RegState::Implicit)
+          .addReg(W65816::P, RegState::ImplicitDefine);
+      It = std::next(Next);
+      Next->eraseFromParent();
+      MI.eraseFromParent();
+      Changed = true;
+    }
   }
   return Changed;
 }

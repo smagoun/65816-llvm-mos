@@ -31,6 +31,7 @@
 #include "W65816Subtarget.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -1106,6 +1107,49 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
           continue;
         }
       }
+      // Compare through X instead of saving the flags, when X is free from
+      // the test to the end of the block and not live into a successor:
+      //   cmp #k ; php ; <loads> ; plp ; bxx     10 cycles, 5 bytes
+      //   tax ; <loads> ; cpx #k ; bxx           5 cycles, 4 bytes
+      // CPX sets N, Z and C from X - k exactly as CMP did from A - k, and
+      // the corrupters (loads and transfers into A) leave X alone.  Only a
+      // 16-bit compare, and only with no SEP/REP of the index width in the
+      // way (an 8-bit X would drop the high byte).
+      if (TestsNZ && Test->getOpcode() == W65816::CMPi16imm &&
+          Test->getOperand(0).isReg() &&
+          Test->getOperand(0).getReg() == W65816::A &&
+          Test->getOperand(1).isImm()) {
+        bool XFree = true;
+        for (auto It = Test->getIterator(); It != MBB.end() && XFree; ++It) {
+          if (It->isDebugInstr())
+            continue;
+          for (const MachineOperand &MO : It->operands())
+            if (MO.isReg() && MO.getReg() == W65816::X)
+              XFree = false;
+          if ((It->getOpcode() == W65816::SEP ||
+               It->getOpcode() == W65816::REP) &&
+              (!It->getOperand(0).isImm() ||
+               (It->getOperand(0).getImm() & 0x10)))
+            XFree = false;
+          if (It->isCall())
+            XFree = false;
+        }
+        for (MachineBasicBlock *Succ : MBB.successors())
+          if (Succ->isLiveIn(W65816::X))
+            XFree = false;
+        if (XFree) {
+          const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
+          DebugLoc DL = Test->getDebugLoc();
+          BuildMI(MBB, Test->getIterator(), DL, TII->get(W65816::TAX));
+          BuildMI(MBB, Br->getIterator(), DL, TII->get(W65816::CPX_Imm16))
+              .addImm(Test->getOperand(1).getImm())
+              .addReg(W65816::X, RegState::Implicit)
+              .addReg(W65816::P, RegState::ImplicitDefine);
+          Test->eraseFromParent();
+          Changed = true;
+          continue;
+        }
+      }
       // Stack-relative ops inside the wrap need one more byte of
       // displacement to compensate for PHP's S decrement.  Without it,
       // `lda 5,s` between PHP and PLP reads at (orig_S-1)+5 = orig_S+4,
@@ -1651,11 +1695,41 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
   // Pass 1c can only eliminate CMPi16imm $a, 0 if the preceding
   // A-modifier reliably sets N/Z to reflect A's final value.  LDAfi
   // under FP-rel expansion (`sty $fa ; ldy #imm ; lda [$f6],y ; ldy $fa`)
-  // ends with `ldy` that clobbers N/Z based on OLD Y, not loaded A — so
-  // in FP-rel functions (VLA / huge frame), the CMP is load-bearing.
-  // Skip the whole pass for such functions (saves us from the sum_n
-  // VLA regression that the PHP-wrap-aware variant tripped).
+  // ends with `ldy` that clobbers N/Z based on OLD Y, not loaded A — and
+  // so do the other frame-index pseudos — so in FP-rel functions (VLA /
+  // huge frame) a CMP after one is load-bearing.  The PHP-wrap-aware
+  // variant is off for such functions (the sum_n VLA regression it
+  // tripped), and a frame-index writer keeps its CMP there: with the
+  // loop's `cmp #0` moved past its back-edge copies to sit right after
+  // the counter's reload (W65816CmpSink), sum_n's second loop branched
+  // on the restored Y.
   bool ssCleanupSPRelOnly = !UsesFPRel;
+  auto hasFrameIndex = [](const MachineInstr &MI) {
+    for (const MachineOperand &MO : MI.operands())
+      if (MO.isFI())
+        return true;
+    return false;
+  };
+  // Whether any frame-index access can take the $F6 form: FrameLowering
+  // sets $F6 up only for a VLA or a final frame over 200 bytes.  The final
+  // frame holds at most the objects instructions still reference (plus
+  // alignment); estimateStackSize, behind UsesFPRel, also counts the dead
+  // staging slots every far-pointer access creates, and keeping `cmp #0`
+  // on its say-so cost JoeyLib's sprite paths 3 cycles a test.
+  bool FrameMayUseFP = MF.getFrameInfo().hasVarSizedObjects();
+  if (!FrameMayUseFP) {
+    const MachineFrameInfo &MFI = MF.getFrameInfo();
+    DenseSet<int> Seen;
+    uint64_t Bytes = 0;
+    for (MachineBasicBlock &MBB : MF)
+      for (MachineInstr &MI : MBB)
+        for (const MachineOperand &MO : MI.operands())
+          if (MO.isFI() && !MFI.isFixedObjectIndex(MO.getIndex()) &&
+              Seen.insert(MO.getIndex()).second)
+            Bytes += MFI.getObjectSize(MO.getIndex()) +
+                     MFI.getObjectAlign(MO.getIndex()).value() - 1;
+    FrameMayUseFP = Bytes > 200;
+  }
   for (MachineBasicBlock &MBB : MF) {
     SmallVector<MachineInstr *, 8> Cmps;
     for (MachineInstr &MI : MBB)
@@ -1672,6 +1746,7 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
       const MachineInstr *Writer =
           aWriterBefore(Cmp->getIterator(), MBB.begin());
       if (!Writer) continue;
+      if (FrameMayUseFP && hasFrameIndex(*Writer)) continue;
       // Only eliminate if there are NO LdaLike instructions between
       // this CMP and the next Bxx (or end of MBB).  Otherwise the
       // CMP is the only flag-setting marker between the test value
@@ -2000,7 +2075,6 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
       if (SlotB == NO_SLOT_MATCH || SlotB == SlotA) {
         continue;
       }
-      MachineInstr *Lda2 = &*It;
       ++It;
       if (!advancePastDebug(MBB, It)) {
         continue;
@@ -2008,7 +2082,6 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
       if (It->getOpcode() != W65816::STA_DP) {
         continue;
       }
-      MachineInstr *Sta1 = &*It;
       ++It;
       if (!advancePastDebug(MBB, It)) {
         continue;

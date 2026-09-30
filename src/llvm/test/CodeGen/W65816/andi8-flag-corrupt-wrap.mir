@@ -30,6 +30,10 @@
 # The wrapped reload keeps its offset: eliminateFrameIndex adds the byte
 # PHP pushed (php-wrap-frame-index.mir).
 #
+# The branch targets take X live in, so the wrap cannot be replaced by the
+# TAX ... CPX #k form that StackSlotCleanup uses when X is free (pinned in
+# cmp-via-x.mir); these cases keep testing the PHP / PLP wrap itself.
+#
 # RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-cleanup -o - %s | FileCheck %s
 --- |
   target triple = "w65816"
@@ -60,8 +64,10 @@ body: |
     BEQ %bb.1, implicit $p
     BRA %bb.2
   bb.1:
+    liveins: $x
     RTL
   bb.2:
+    liveins: $x
     RTL
 ...
 ---
@@ -87,8 +93,10 @@ body: |
     BNE %bb.1, implicit $p
     BRA %bb.2
   bb.1:
+    liveins: $x
     RTL
   bb.2:
+    liveins: $x
     RTL
 ...
 ---
@@ -109,7 +117,9 @@ body: |
     BEQ %bb.1, implicit $p
     BRA %bb.2
   bb.1:
+    liveins: $x
     RTL
   bb.2:
+    liveins: $x
     RTL
 ...

@@ -1,0 +1,189 @@
+# Pin: when a load into A sits between a `cmp #k` and the BEQ / BNE / BMI /
+# BPL that reads it, W65816StackSlotCleanup compares through X instead of
+# saving the flags: `tax ; <loads> ; cpx #k` (5 cycles, 4 bytes) in place
+# of `cmp #k ; php ; <loads> ; plp` (10 cycles, 5 bytes).  CPX sets N, Z
+# and C from X - k as CMP did from A - k.  It needs X free from the test to
+# the end of the block and not live into a successor.
+#
+# via_x:         X free: TAX / CPX, no wrap.
+# x_live_out:    X live into a branch target: the wrap stays.
+# x_in_region:   the corrupter reads X (TXA): the wrap stays.
+# stack_operand: `cmp d,s` has no CPX form: the wrap stays.
+#
+# W65816FarPtrStageReuse, the last pass, folds what later deletions leave
+# empty (fold_*): `tax ; cpx #k` back into `cmp #k`, and `php ; plp` away.
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-cleanup -o - %s | FileCheck %s
+# RUN: llc -mtriple=w65816 -run-pass=w65816-farptr-reuse -o - %s | FileCheck %s --check-prefix=FOLD
+--- |
+  target triple = "w65816"
+  define void @via_x() { ret void }
+  define void @x_live_out() { ret void }
+  define void @x_in_region() { ret void }
+  define void @stack_operand() { ret void }
+  define void @fold_tax_cpx() { ret void }
+  define void @fold_keeps_x_read() { ret void }
+  define void @fold_php_plp() { ret void }
+...
+---
+# CHECK-LABEL: name: via_x
+# CHECK:       $a = LDAfi %stack.0, 0
+# CHECK-NEXT:  TAX
+# CHECK-NEXT:  $a = LDAi16imm 7
+# CHECK-NEXT:  STAfi $a, %stack.1, 0
+# CHECK-NEXT:  CPX_Imm16 3, implicit $x, implicit-def $p
+# CHECK-NEXT:  BNE %bb.1
+# CHECK-NOT:   PHP
+name: via_x
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+  - { id: 1, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 3, implicit-def $p
+    $a = LDAi16imm 7
+    STAfi $a, %stack.1, 0, implicit-def $a
+    BNE %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...
+---
+# CHECK-LABEL: name: x_live_out
+# CHECK:       CMPi16imm killed $a, 3, implicit-def $p
+# CHECK-NEXT:  PHP
+# CHECK-NEXT:  $a = LDAi16imm 7
+# CHECK-NEXT:  PLP
+# CHECK-NEXT:  BEQ %bb.1
+name: x_live_out
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 3, implicit-def $p
+    $a = LDAi16imm 7
+    BEQ %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    liveins: $x
+    RTL
+  bb.2:
+    RTL
+...
+---
+# CHECK-LABEL: name: x_in_region
+# CHECK:       CMPi16imm killed $a, 3, implicit-def $p
+# CHECK-NEXT:  PHP
+# CHECK-NEXT:  TXA
+# CHECK-NEXT:  PLP
+# CHECK-NEXT:  BEQ %bb.1
+name: x_in_region
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 3, implicit-def $p
+    TXA implicit-def $a, implicit $x
+    BEQ %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...
+---
+# CHECK-LABEL: name: stack_operand
+# CHECK:       CMPfi $a, %stack.1, 0, implicit-def $p
+# CHECK-NEXT:  PHP
+# CHECK-NEXT:  $a = LDAi16imm 7
+# CHECK-NEXT:  PLP
+# CHECK-NEXT:  BEQ %bb.1
+name: stack_operand
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+  - { id: 1, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPfi $a, %stack.1, 0, implicit-def $p
+    $a = LDAi16imm 7
+    BEQ %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...
+---
+# FOLD-LABEL: name: fold_tax_cpx
+# FOLD:       LDA_StackRel 1
+# FOLD-NEXT:  CMP_Imm16 3, implicit $a, implicit-def $p
+# FOLD-NEXT:  BNE %bb.1
+name: fold_tax_cpx
+tracksRegLiveness: false
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    LDA_StackRel 1, implicit-def $a
+    TAX implicit-def $x, implicit $a
+    CPX_Imm16 3, implicit $x, implicit-def $p
+    BNE %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...
+---
+# FOLD-LABEL: name: fold_keeps_x_read
+# FOLD:       TAX
+# FOLD-NEXT:  CPX_Imm16 3
+name: fold_keeps_x_read
+tracksRegLiveness: false
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    LDA_StackRel 1, implicit-def $a
+    TAX implicit-def $x, implicit $a
+    CPX_Imm16 3, implicit $x, implicit-def $p
+    BNE %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    liveins: $x
+    RTL
+  bb.2:
+    RTL
+...
+---
+# FOLD-LABEL: name: fold_php_plp
+# FOLD:       CMP_Imm16 3
+# FOLD-NEXT:  BEQ %bb.1
+name: fold_php_plp
+tracksRegLiveness: false
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    LDA_StackRel 1, implicit-def $a
+    CMP_Imm16 3, implicit-def $p
+    PHP
+    PLP
+    BEQ %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...

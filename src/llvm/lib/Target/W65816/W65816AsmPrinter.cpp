@@ -404,6 +404,40 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     OutStreamer->emitLabel(SkipSym);
     return;
   }
+  case W65816::INC_HI_IF_CARRY_DP:
+  case W65816::DEC_HI_IF_BORROW_DP:
+  case W65816::DEC_HI_IF_BORROW_StackRel: {
+    // The carry / borrow into an i32's high half (see the .td).  Z comes
+    // from the low half: after its increment for INC (Z=1: it wrapped to
+    // 0), before its decrement for DEC (Z=1: it is about to wrap).
+    //   INC_HI_IF_CARRY_DP         bne L ; inc $dp ; L:
+    //   DEC_HI_IF_BORROW_DP        bne L ; dec $dp ; L:
+    //   DEC_HI_IF_BORROW_StackRel  bne L ; lda $off,s ; dec a ;
+    //                              sta $off,s ; lda #0 ; L:
+    // The stack form restores A = 0, the low half it found, for the
+    // `dec a` that follows.
+    int64_t Off = MI->getOperand(0).getImm();
+    MCSymbol *SkipSym = OutContext.createTempSymbol();
+    EmitToStreamer(*OutStreamer,
+        MCInstBuilder(W65816::BNE).addExpr(
+            MCSymbolRefExpr::create(SkipSym, OutContext)));
+    switch (MI->getOpcode()) {
+    case W65816::INC_HI_IF_CARRY_DP:
+      emitOpImm(W65816::INC_DP, Off);
+      break;
+    case W65816::DEC_HI_IF_BORROW_DP:
+      emitOpImm(W65816::DEC_DP, Off);
+      break;
+    default:
+      emitOpImm(W65816::LDA_StackRel, Off);
+      emitOp(W65816::DEA);
+      emitOpImm(W65816::STA_StackRel, Off);
+      emitOpImm(W65816::LDA_Imm16, 0);
+      break;
+    }
+    OutStreamer->emitLabel(SkipSym);
+    return;
+  }
   case W65816::ADJCALLSTACKDOWN: {
     // DOWN is a no-op in our scheme — the PUSH16 sequence in LowerCall
     // already shifted SP incrementally as args were pushed.  Nothing
@@ -1095,10 +1129,11 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     return;
   }
   case W65816::ASRA16: {
-    // PHA ; ASL A (sets carry from sign bit) ; PLA ; ROR A
-    emitOp(W65816::PHA);
-    emitOp(W65816::ASL_A);
-    emitOp(W65816::PLA);
+    // CMP #$8000 sets C exactly when bit 15 (the sign) is set; ROR A
+    // shifts it back in at the top.  5 cycles, where the PHA ; ASL A ;
+    // PLA ; ROR A it replaced took 13 and touched the stack.  The flags
+    // it leaves are ROR's either way.
+    emitOpImm(W65816::CMP_Imm16, 0x8000);
     emitOp(W65816::ROR_A);
     return;
   }
