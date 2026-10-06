@@ -92,9 +92,9 @@
 ; lying about success through the universal-success dispatcher.
 ;
 ; NOTE: this file does NOT define per-call symbols (gsosOpen, gsosRead,
-; gsosWrite, gsosClose, gsosGetEOF, gsosSetEOF, gsosSetMark, gsosGetMark,
-; gsosCreate, gsosDestroy, gsosChangePath, gsosGetPrefix, gsosGetFileInfo,
-; gsosGetDirEntry).  libc.c declares those as
+; gsosWrite, gsosClose, gsosFlush, gsosGetEOF, gsosSetEOF, gsosSetMark,
+; gsosGetMark, gsosCreate, gsosDestroy, gsosChangePath, gsosGetPrefix,
+; gsosGetFileInfo, gsosGetDirEntry).  libc.c declares those as
 ; undefined-weak, so when the stub is linked instead of iigsGsos.o
 ; they resolve to address 0 -- the libc-side callers all gate through
 ; __gsosAvailable() and short-circuit before dereferencing them.  Any

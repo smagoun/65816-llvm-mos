@@ -50,6 +50,7 @@
 	.globl gsosRead
 	.globl gsosWrite
 	.globl gsosClose
+	.globl gsosFlush
 	.globl gsosGetEOF
 	.globl gsosSetEOF
 	.globl gsosSetMark
@@ -127,6 +128,11 @@ gsosWrite:
 
 gsosClose:
 	gsosDispatch 0x2014, __gsosClosePb
+
+; FlushGS: write the file's buffered blocks and directory entry (EOF)
+; to the volume.  libc's fflush reaches it through a hook fopen installs.
+gsosFlush:
+	gsosDispatch 0x2015, __gsosFlushPb
 
 gsosGetEOF:
 	gsosDispatch 0x2019, __gsosGetEofPb

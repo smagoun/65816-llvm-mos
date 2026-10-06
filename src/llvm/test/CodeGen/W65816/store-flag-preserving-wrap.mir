@@ -1,0 +1,119 @@
+# Pin: every store counts as flag-PRESERVING in the PHP/PLP wrap
+# (W65816StackSlotCleanup Pass -2.5): the backward walk from a branch steps
+# over it to the real test, and wraps every corrupter in between.
+#
+# A store sets no flag (the byte-store pseudos' SEP / REP touch only the M
+# bit), but only the 16-bit STA / STX / STY forms were listed.  Any other
+# store fell to isFlagDefining's default and was taken as THE test, so the
+# walk stopped at it and left the corrupters before it unwrapped:
+#
+#   cmp #$41C6 ; xba ; and #$ff ; sep ; sta $71 ; rep ; php ; lda #0 ; plp ; beq
+#
+# -- llvm816's demos/randProbe.c: `(r1 == 0x41C6u) ? 0 : 0x99` next to a
+# byte store of r1 >> 8.  The BEQ read the AND's Z, not the compare's.
+#
+# byte_store_long: the randProbe shape (SRL8A, STA8long, LDAi8imm).
+# byte_store_ptr:  a far-pointer byte store (STB_DPIndLongY) between a
+#                  reload and the branch.
+# stz:             an STZ_Abs between the corrupter and the branch (it stays
+#                  outside the wrap, which ends after the last corrupter).
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-cleanup -o - %s | FileCheck %s
+--- |
+  target triple = "w65816"
+  @g = global i16 0
+  define void @byte_store_long() { ret void }
+  define void @byte_store_ptr() { ret void }
+  define void @stz() { ret void }
+...
+---
+# CHECK-LABEL: name: byte_store_long
+# CHECK:      CMPi16imm $a, 16838, implicit-def $p
+# CHECK-NEXT: PHP
+# CHECK-NEXT: $a = SRL8A killed $a
+# CHECK-NEXT: STA8long killed $a, 113
+# CHECK-NEXT: $a = LDAi8imm 0
+# CHECK-NEXT: PLP
+# CHECK-NEXT: BEQ %bb.2, implicit $p
+name: byte_store_long
+tracksRegLiveness: false
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $a
+    STA8long $a, 112
+    CMPi16imm $a, 16838, implicit-def $p
+    $a = SRL8A killed $a
+    STA8long killed $a, 113
+    $a = LDAi8imm 0
+    BEQ %bb.2, implicit $p
+    BRA %bb.1
+  bb.1:
+    liveins: $x
+    RTL
+  bb.2:
+    liveins: $x
+    RTL
+...
+---
+# CHECK-LABEL: name: byte_store_ptr
+# CHECK:      CMPi16imm killed $a, 7, implicit-def $p
+# CHECK-NEXT: PHP
+# CHECK-NEXT: $a = LDAfi %stack.1, 0
+# CHECK-NEXT: LDY_Imm16 2
+# CHECK-NEXT: STB_DPIndLongY 224
+# CHECK-NEXT: $a = LDAi16imm 1
+# CHECK-NEXT: PLP
+# CHECK-NEXT: BNE %bb.1, implicit $p
+name: byte_store_ptr
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+  - { id: 1, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 7, implicit-def $p
+    $a = LDAfi %stack.1, 0
+    LDY_Imm16 2, implicit-def $y
+    STB_DPIndLongY 224, implicit-def $p, implicit $a, implicit $y
+    $a = LDAi16imm 1
+    BNE %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    liveins: $x
+    RTL
+  bb.2:
+    liveins: $x
+    RTL
+...
+---
+# CHECK-LABEL: name: stz
+# CHECK:      CMPi16imm killed $a, 9, implicit-def $p
+# CHECK-NEXT: PHP
+# CHECK-NEXT: $a = LDAfi %stack.1, 0
+# CHECK-NEXT: PLP
+# CHECK-NEXT: STZ_Abs @g
+# CHECK-NEXT: BEQ %bb.1, implicit $p
+name: stz
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+  - { id: 1, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 9, implicit-def $p
+    $a = LDAfi %stack.1, 0
+    STZ_Abs @g
+    BEQ %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    liveins: $x
+    RTL
+  bb.2:
+    liveins: $x
+    RTL
+...

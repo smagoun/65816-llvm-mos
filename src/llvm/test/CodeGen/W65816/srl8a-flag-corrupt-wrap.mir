@@ -23,6 +23,9 @@
 # The wrapped reload keeps its offset: eliminateFrameIndex adds the byte
 # PHP pushed (php-wrap-frame-index.mir).
 #
+# srl8a reads %stack.2 after the branch so its store survives the pass's
+# never-read slot sweep.
+#
 # The branch targets take X live in, so the wrap cannot be replaced by the
 # TAX ... CPX #k form that StackSlotCleanup uses when X is free (pinned in
 # cmp-via-x.mir); these cases keep testing the PHP / PLP wrap itself.
@@ -61,6 +64,7 @@ body: |
     BRA %bb.2
   bb.1:
     liveins: $x
+    $a = LDAfi %stack.2, 0
     RTL
   bb.2:
     liveins: $x

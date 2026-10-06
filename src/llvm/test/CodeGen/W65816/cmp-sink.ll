@@ -7,6 +7,12 @@
 ; end of a CMP / SBC carry chain is better left next to its first half
 ; (cmp-prepare.ll's postinc_ult pins that shape).
 ;
+; Since W65816SinkLoopInc the pointer's step lands below the load through
+; it, so the pointer is bumped in place and only the sum's back-edge COPY
+; is left above each compare.  (The loop is what is pinned: since
+; W65816SplitLoopExits the entry block's copy of the zero-trip result may
+; land after its compare, a wrap paid once per call.)
+;
 ; RUN: llc -mtriple=w65816 -O2 -print-after=w65816-cmp-sink -o /dev/null < %s 2>&1 | FileCheck %s --check-prefix=MIR
 ; RUN: llc -mtriple=w65816 -O2 < %s | FileCheck %s
 
@@ -14,18 +20,17 @@ target datalayout = "e-m:e-p:32:16-i16:16-i32:16-i64:16-f32:16-f64:16-a:8-n8:16-
 
 define i16 @sum16(ptr %p, ptr %end) {
 ; MIR-LABEL: Machine code for function sum16
+; MIR:       [[LO:%[0-9]+]]:acc16 = ADCi16imm [[LO]]:acc16(tied-def 0), 2
+; MIR-NEXT:  [[HI:%[0-9]+]]:acc16 = ADCEi16imm [[HI]]:acc16(tied-def 0), 0
 ; MIR:       ADCfi
 ; MIR:       COPY
-; MIR-NEXT:  COPY
-; MIR-NEXT:  COPY
-; MIR-NEXT:  CMPfi
+; MIR-NEXT:  CMPfi [[LO]]:acc16
 ; MIR-NEXT:  BNE
 ; MIR:       COPY
-; MIR-NEXT:  COPY
-; MIR-NEXT:  COPY
-; MIR-NEXT:  CMPfi
+; MIR-NEXT:  CMPfi [[HI]]:acc16
 ; MIR-NEXT:  BNE
 ; CHECK-LABEL: sum16:
+; CHECK:       Loop Header
 ; CHECK-NOT:   php
 ; CHECK:       rtl
 entry:

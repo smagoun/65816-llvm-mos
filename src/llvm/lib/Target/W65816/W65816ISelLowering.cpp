@@ -26,6 +26,9 @@
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/SelectionDAG.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
+#include "llvm/ADT/StringSwitch.h"
+#include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/GlobalVariable.h"
 #include "llvm/Support/KnownBits.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/Function.h"
@@ -443,6 +446,13 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
     setOperationAction(ISD::SELECT_CC, MVT::i32, Custom);
     setOperationAction(ISD::SELECT,    MVT::i32, Custom);
     setOperationAction(ISD::Constant,  MVT::i32, Custom);
+    // An i64 compare is one CMP/SBC chain over its four words (lowerI32Cmp)
+    // instead of the generic expansion's nested per-half selects.  The type
+    // legalizer looks these up by the compare operands' type; a SELECT_CC
+    // with an i64 result also asks ReplaceNodeResults, which declines.
+    setOperationAction(ISD::SETCC,     MVT::i64, Custom);
+    setOperationAction(ISD::BR_CC,     MVT::i64, Custom);
+    setOperationAction(ISD::SELECT_CC, MVT::i64, Custom);
   }
 
   // Disable jump tables.  Generating them costs us BRIND (indirect
@@ -476,6 +486,9 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
   // See PerformDAGCombine.
   setTargetDAGCombine(ISD::STORE);
   setTargetDAGCombine(ISD::LOAD);
+  // Float / double compares the operand's bits decide become integer
+  // compares instead of soft-float libcalls (see combineFPSetCCConst).
+  setTargetDAGCombine(ISD::SETCC);
 }
 
 // Map an LLVM SETCC condition to a W65816 branch.  Returns the condition
@@ -680,6 +693,20 @@ static SDValue lookThroughRegSeq(SDValue X, unsigned WantSub) {
   }
   return SDValue();
 }
+// The i16 low half of an i32 extension LowerExtend has not lowered yet
+// (its operand, widened from i8 / i1 the way LowerExtend widens it), or
+// null for anything else.
+static SDValue extendSource(SelectionDAG &DAG, const SDLoc &DL, SDValue X) {
+  unsigned Opc = X.getOpcode();
+  if (X.getValueType() != MVT::i32 ||
+      (Opc != ISD::ZERO_EXTEND && Opc != ISD::SIGN_EXTEND &&
+       Opc != ISD::ANY_EXTEND))
+    return SDValue();
+  SDValue In = X.getOperand(0);
+  if (In.getValueType() == MVT::i8 || In.getValueType() == MVT::i1)
+    return DAG.getNode(Opc, DL, MVT::i16, In);
+  return In.getValueType() == MVT::i16 ? In : SDValue();
+}
 static SDValue extractWide32Lo(SelectionDAG &DAG, const SDLoc &DL, SDValue X) {
   // For constants, materialise the lo half as an i16 constant directly
   // — getTargetExtractSubreg on a Constant SDNode produces a malformed
@@ -721,6 +748,18 @@ static SDValue extractWide32Hi(SelectionDAG &DAG, const SDLoc &DL, SDValue X) {
   }
   if (SDValue Half = lookThroughRegSeq(X, llvm::sub_hi))
     return Half;
+  // The high half LowerExtend gives an extension it has not reached yet:
+  // a known zero (an i32 shift of a zero-extended index computed it with
+  // a constant-zero operand the DAG could no longer fold), the sign fill,
+  // or undef.
+  if (SDValue In = extendSource(DAG, DL, X)) {
+    if (X.getOpcode() == ISD::ZERO_EXTEND)
+      return DAG.getConstant(0, DL, MVT::i16);
+    if (X.getOpcode() == ISD::SIGN_EXTEND)
+      return DAG.getNode(ISD::SRA, DL, MVT::i16, In,
+                         DAG.getConstant(15, DL, MVT::i16));
+    return DAG.getUNDEF(MVT::i16);
+  }
   return DAG.getTargetExtractSubreg(llvm::sub_hi, DL, MVT::i16, X);
 }
 
@@ -732,8 +771,8 @@ static SDValue extractWide32Hi(SelectionDAG &DAG, const SDLoc &DL, SDValue X) {
 // The bank-byte carry-in is intentionally dropped: the `[dp],Y` deref
 // adds Y to the 24-bit pointer without propagating beyond 16 bits.
 // Caller's responsibility that the target object doesn't span a bank.
-static bool peelPtr32Offset(SelectionDAG &DAG, SDLoc DL, SDValue Ptr,
-                            SDValue &OutBase, uint16_t &OutOff) {
+static bool peelPtr32OffsetOnce(SelectionDAG &DAG, SDLoc DL, SDValue Ptr,
+                                SDValue &OutBase, uint16_t &OutOff) {
   if (Ptr.getValueType() != MVT::i32) return false;
   // Pre-LowerI32Bin shape: `ISD::ADD(BaseWide32, i32 const)`.  LowerLoad
   // runs before LowerI32Bin in legalization order, so the ADD is still
@@ -741,13 +780,29 @@ static bool peelPtr32Offset(SelectionDAG &DAG, SDLoc DL, SDValue Ptr,
   if (Ptr.getOpcode() == ISD::ADD) {
     SDValue L = Ptr.getOperand(0);
     SDValue R = Ptr.getOperand(1);
-    auto *KC = dyn_cast<ConstantSDNode>(R);
-    if (!KC) {
-      KC = dyn_cast<ConstantSDNode>(L);
-      if (!KC) return false;
+    // The constant may already be split into a REG_SEQUENCE of its
+    // halves (LowerI32Constant runs on it first when the ADD's other
+    // operand was lowered earlier).
+    auto constOf = [](SDValue V, uint64_t &Out) {
+      if (auto *C = dyn_cast<ConstantSDNode>(V)) {
+        Out = C->getZExtValue();
+        return true;
+      }
+      auto *CL = dyn_cast_or_null<ConstantSDNode>(
+          lookThroughRegSeq(V, llvm::sub_lo).getNode());
+      auto *CH = dyn_cast_or_null<ConstantSDNode>(
+          lookThroughRegSeq(V, llvm::sub_hi).getNode());
+      if (!CL || !CH)
+        return false;
+      Out = (CL->getZExtValue() & 0xFFFFu) |
+            ((CH->getZExtValue() & 0xFFFFu) << 16);
+      return true;
+    };
+    uint64_t K = 0;
+    if (!constOf(R, K)) {
+      if (!constOf(L, K)) return false;
       L = R;
     }
-    uint64_t K = KC->getZExtValue();
     if (K == 0 || K > 0xFFFFu) return false;
     OutOff = (uint16_t)K;
     OutBase = L;
@@ -774,6 +829,143 @@ static bool peelPtr32Offset(SelectionDAG &DAG, SDLoc DL, SDValue Ptr,
   return true;
 }
 
+// Peel every constant offset off Ptr, not just the outermost: an i32
+// load or store at `p + K` is split into halves at `p + K` and
+// `(p + K) + 2`, and the inner add has two users, so the combiner does
+// not reassociate the second.  Peeling one level left the high half
+// addressed through the computed `p + K` -- an i32 add and a staging of
+// its result into $E0 / $E2 per access -- instead of `[p],Y` with
+// Y = K + 2.  Offsets add up while they fit Y.
+static bool peelPtr32Offset(SelectionDAG &DAG, SDLoc DL, SDValue Ptr,
+                            SDValue &OutBase, uint16_t &OutOff) {
+  SDValue Base;
+  uint16_t Off = 0;
+  if (!peelPtr32OffsetOnce(DAG, DL, Ptr, Base, Off))
+    return false;
+  uint32_t Total = Off;
+  SDValue Inner;
+  uint16_t InnerOff = 0;
+  while (peelPtr32OffsetOnce(DAG, DL, Base, Inner, InnerOff) &&
+         Total + InnerOff <= 0xFFFFu) {
+    Total += InnerOff;
+    Base = Inner;
+  }
+  OutBase = Base;
+  OutOff = (uint16_t)Total;
+  return true;
+}
+
+// `P = Base + zext(V)` for a 16-bit V, in each shape it reaches LowerLoad
+// in: (add Base, (zext V)) -- or sext of a value whose sign bit is known
+// clear --, (add Base, REG_SEQUENCE(V, 0)) once LowerExtend has run,
+// (add Base, X) for any X whose high word is known zero, and LowerI32Bin's
+// REG_SEQUENCE(ADDC(BaseLo, V), ADDE(BaseHi, 0)).
+static bool matchZextIndexAdd(SelectionDAG &DAG, const SDLoc &DL, SDValue P,
+                              SDValue &Base, SDValue &V) {
+  if (P.getValueType() != MVT::i32)
+    return false;
+  auto zextOf = [&](SDValue X, SDValue &Out) {
+    if (X.getOpcode() == ISD::ZERO_EXTEND ||
+        (X.getOpcode() == ISD::SIGN_EXTEND &&
+         DAG.SignBitIsZero(X.getOperand(0)))) {
+      SDValue In = X.getOperand(0);
+      if (In.getValueType() == MVT::i16) {
+        Out = In;
+        return true;
+      }
+      if (In.getValueType() == MVT::i8 || In.getValueType() == MVT::i1) {
+        Out = DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i16, In);
+        return true;
+      }
+      return false;
+    }
+    if (X.isMachineOpcode() &&
+        X.getMachineOpcode() == TargetOpcode::REG_SEQUENCE) {
+      SDValue Lo = lookThroughRegSeq(X, llvm::sub_lo);
+      SDValue Hi = lookThroughRegSeq(X, llvm::sub_hi);
+      auto *HiC = dyn_cast_or_null<ConstantSDNode>(Hi.getNode());
+      if (Lo && HiC && HiC->isZero() && !isa<ConstantSDNode>(Lo)) {
+        Out = Lo;
+        return true;
+      }
+      return false;
+    }
+    // Anything else whose high word is known zero: a zero-extending load
+    // (an argument's `zeroext` byte read off the stack), a mask, ...
+    if (!isa<ConstantSDNode>(X) &&
+        DAG.computeKnownBits(X).countMinLeadingZeros() >= 16) {
+      Out = DAG.getNode(ISD::TRUNCATE, DL, MVT::i16, X);
+      return true;
+    }
+    return false;
+  };
+  if (P.getOpcode() == ISD::ADD) {
+    for (unsigned I = 0; I < 2; ++I) {
+      if (zextOf(P.getOperand(1 - I), V)) {
+        Base = P.getOperand(I);
+        return true;
+      }
+    }
+    return false;
+  }
+  if (!P.isMachineOpcode() ||
+      P.getMachineOpcode() != TargetOpcode::REG_SEQUENCE)
+    return false;
+  SDValue Lo = lookThroughRegSeq(P, llvm::sub_lo);
+  SDValue Hi = lookThroughRegSeq(P, llvm::sub_hi);
+  if (!Lo || !Hi || Lo.getOpcode() != ISD::ADDC ||
+      Hi.getOpcode() != ISD::ADDE || Hi.getOperand(2) != Lo.getValue(1))
+    return false;
+  for (unsigned I = 0; I < 2; ++I) {
+    auto *HiK = dyn_cast<ConstantSDNode>(Hi.getOperand(1 - I));
+    if (HiK && HiK->isZero() &&
+        !isa<ConstantSDNode>(Lo.getOperand(1 - I))) {
+      V = Lo.getOperand(1 - I);
+      Base = buildWide32(DAG, DL, Lo.getOperand(I), Hi.getOperand(I));
+      return true;
+    }
+  }
+  return false;
+}
+
+// `Ptr = Base + zext(Idx) + Off` with Idx + Off provably below 0x10000:
+// the deref puts Idx + Off in Y (`[dp],Y` adds Y to the whole 24-bit
+// pointer, as the i32 add carried into the bank byte), so the address
+// costs no i32 add and no staging of a computed pointer.  `p[i]` with an
+// unsigned 8-bit index, or any 16-bit one at offset 0, takes this form.
+static bool peelPtr32Index(SelectionDAG &DAG, const SDLoc &DL, SDValue Ptr,
+                           SDValue &OutBase, SDValue &OutIdx,
+                           uint16_t &OutOff) {
+  uint32_t K = 0;
+  SDValue P = Ptr;
+  SDValue B;
+  uint16_t O = 0;
+  if (peelPtr32Offset(DAG, DL, P, B, O)) {
+    P = B;
+    K = O;
+  }
+  SDValue Base;
+  SDValue V;
+  // An address several accesses share (`row[0] .. row[15]` off one
+  // `row = base + (i << 5)`) is better built once: each Idx access pays
+  // `lda i ; clc ; adc #k ; tay` against one i32 add and an `ldy #k`.
+  // Two uses are the halves of one i32 access.
+  if (P.getNode()->use_size() > 2 ||
+      !matchZextIndexAdd(DAG, DL, P, Base, V))
+    return false;
+  if (peelPtr32Offset(DAG, DL, Base, B, O) && K + O <= 0xFFFFu) {
+    Base = B;
+    K += O;
+  }
+  KnownBits KB = DAG.computeKnownBits(V);
+  if (KB.getMaxValue().getZExtValue() + K > 0xFFFFu)
+    return false;
+  OutBase = Base;
+  OutIdx = V;
+  OutOff = (uint16_t)K;
+  return true;
+}
+
 // The integer predicates lowerI32Cmp handles (every one C can produce).
 static bool isI32CmpCC(ISD::CondCode CC) {
   switch (CC) {
@@ -786,10 +978,24 @@ static bool isI32CmpCC(ISD::CondCode CC) {
   }
 }
 
-// An i32 compare reduced to something one flag test can consume.  Either an
-// equivalent i16 compare (L16 CC16 R16; Glue is null), which the caller feeds
-// back through the i16 BR_CC / SETCC / SELECT_CC paths, or the flags of a
-// CMP/SBC chain (Glue) that the caller tests with TCC.
+// An i64 == / != and a sign test (x < 0, x > -1) are left to the type
+// legalizer, whose expansions -- (lo ^ lo') | (hi ^ hi') == 0, or the high
+// half alone -- work on the i32 halves and fold constant halves there.  The
+// other relational predicates are lowered here: the generic expansion nests
+// per-half compares in selects.
+static bool isI64EqNe(SDValue LHS, SDValue RHS, ISD::CondCode CC) {
+  if (LHS.getValueType() != MVT::i64)
+    return false;
+  if (CC == ISD::SETEQ || CC == ISD::SETNE)
+    return true;
+  return (CC == ISD::SETLT && isNullConstant(RHS)) ||
+         (CC == ISD::SETGT && isAllOnesConstant(RHS));
+}
+
+// An i32 or i64 compare reduced to something one flag test can consume.
+// Either an equivalent i16 compare (L16 CC16 R16; Glue is null), which the
+// caller feeds back through the i16 BR_CC / SETCC / SELECT_CC paths, or the
+// flags of a CMP/SBC chain (Glue) that the caller tests with TCC.
 struct I32CmpLowering {
   SDValue L16;
   SDValue R16;
@@ -798,28 +1004,88 @@ struct I32CmpLowering {
   W65816CC::CondCode TCC = W65816CC::COND_INVALID;
 };
 
-// Lower an i32 compare without materialising per-half booleans.  The old
-// lowering built (hiLT | (hiEQ & loLT)) out of three i16 setcc diamonds plus
-// an AND and an OR, then branched on the result: ~40 instructions and three
-// stack temporaries for one `i < n`, the dominant cost of every 32-bit loop.
+// The four i16 words of the i64 value V, least significant first, appended
+// to Words.  An i64 compare is lowered while the type legalizer is still
+// splitting i64 values into i32 halves: EXTRACT_ELEMENT names a half, which
+// the legalizer resolves once V is expanded, and the sub-register extracts
+// of it are machine nodes nothing folds.  So constants, AND / OR / XOR with
+// a constant and zero extensions are taken apart here instead, where the
+// words they make constant still fold: a mask test such as softDouble's
+// `(x & ~sign) > inf` then compares x's words, not materialised all-ones
+// and zero words.
+static void i64Words(SelectionDAG &DAG, const SDLoc &DL, SDValue V,
+                     SmallVectorImpl<SDValue> &Words, unsigned Depth = 0) {
+  auto word = [&](uint64_t K, unsigned I) {
+    return DAG.getConstant((K >> (16 * I)) & 0xFFFFu, DL, MVT::i16);
+  };
+  if (auto *C = dyn_cast<ConstantSDNode>(V)) {
+    for (unsigned I = 0; I != 4; ++I)
+      Words.push_back(word(C->getZExtValue(), I));
+    return;
+  }
+  unsigned Opc = V.getOpcode();
+  if (Depth < 4 && (Opc == ISD::AND || Opc == ISD::OR || Opc == ISD::XOR) &&
+      isa<ConstantSDNode>(V.getOperand(1))) {
+    SmallVector<SDValue, 4> X;
+    i64Words(DAG, DL, V.getOperand(0), X, Depth + 1);
+    uint64_t K = V.getConstantOperandVal(1);
+    for (unsigned I = 0; I != 4; ++I)
+      Words.push_back(DAG.getNode(Opc, DL, MVT::i16, X[I], word(K, I)));
+    return;
+  }
+  if (Opc == ISD::ZERO_EXTEND && V.getOperand(0).getValueType() == MVT::i32) {
+    SDValue X = V.getOperand(0);
+    SDValue Zero = DAG.getConstant(0, DL, MVT::i16);
+    Words.append({extractWide32Lo(DAG, DL, X), extractWide32Hi(DAG, DL, X),
+                  Zero, Zero});
+    return;
+  }
+  for (unsigned H = 0; H != 2; ++H) {
+    SDValue Half = DAG.getNode(ISD::EXTRACT_ELEMENT, DL, MVT::i32, V,
+                               DAG.getIntPtrConstant(H, DL));
+    Words.push_back(extractWide32Lo(DAG, DL, Half));
+    Words.push_back(extractWide32Hi(DAG, DL, Half));
+  }
+}
+
+// The i16 words of an i32 or i64 compare operand, least significant first.
+static SmallVector<SDValue, 4> cmpWords(SelectionDAG &DAG, const SDLoc &DL,
+                                        SDValue V) {
+  SmallVector<SDValue, 4> Words;
+  if (V.getValueType() == MVT::i64) {
+    i64Words(DAG, DL, V, Words);
+  } else {
+    Words.push_back(extractWide32Lo(DAG, DL, V));
+    Words.push_back(extractWide32Hi(DAG, DL, V));
+  }
+  return Words;
+}
+
+// Lower an i32 or i64 compare without materialising per-word booleans.  The
+// old i32 lowering built (hiLT | (hiEQ & loLT)) out of three i16 setcc
+// diamonds plus an AND and an OR, then branched on the result: ~40
+// instructions and three stack temporaries for one `i < n`, the dominant
+// cost of every 32-bit loop.  The generic i64 expansion nested that twice.
 //
 // Ordered predicates use the classic 65xx multi-precision compare:
-//   lda lhs.lo ; cmp rhs.lo ; lda lhs.hi ; sbc rhs.hi
-// The CMP leaves C = no-borrow of the low halves, the SBC folds that borrow
-// into the high halves, so C ends up as the unsigned 32-bit (lhs >= rhs).
-// No branch, no temporary, one BCC/BCS.  The SBC's result is dead; only its
-// C matters, and neither LDA nor any other N/Z-only op between the two (the
-// reload of lhs.hi) touches C.  Signed predicates bias both high halves by
-// 0x8000 first, which turns signed order into unsigned order (the same trick
-// normalizeCC uses for i16); against a constant the bias folds away.
+//   lda lhs.w0 ; cmp rhs.w0 ; lda lhs.w1 ; sbc rhs.w1 [; ... w2, w3]
+// The CMP leaves C = no-borrow of the low words, each SBC folds the borrow
+// into the next words, so C ends up as the unsigned (lhs >= rhs).  No
+// branch, no temporary, one BCC/BCS.  The SBCs' results are dead; only C
+// matters, and neither LDA nor any other N/Z-only op between them (the
+// reload of the next word) touches C.  Signed predicates bias both top
+// words by 0x8000 first, which turns signed order into unsigned order (the
+// same trick normalizeCC uses for i16); against a constant the bias folds
+// away.
 //
-// EQ/NE reduce to one i16 test: (lhs.lo ^ rhs.lo) | (lhs.hi ^ rhs.hi) is
-// zero exactly when the halves match, and an XOR with a constant 0 half
-// folds, so `x == 5` is just `lda lo ; eor #5 ; ora hi ; beq`.
+// EQ/NE reduce to one i16 test: the OR of every (lhs.wN ^ rhs.wN) is zero
+// exactly when the words match, and an XOR with a constant 0 word folds, so
+// `x == 5` is just `lda lo ; eor #5 ; ora hi ; beq`.
 static I32CmpLowering lowerI32Cmp(SelectionDAG &DAG, const SDLoc &DL,
                                   SDValue LHS, SDValue RHS,
                                   ISD::CondCode CC) {
   I32CmpLowering R;
+  EVT VT = LHS.getValueType();
   // CMP / SBC want the comparand (constant or memory) on the right.
   if (isa<ConstantSDNode>(LHS) && !isa<ConstantSDNode>(RHS)) {
     std::swap(LHS, RHS);
@@ -827,21 +1093,20 @@ static I32CmpLowering lowerI32Cmp(SelectionDAG &DAG, const SDLoc &DL,
   }
 
   if (CC == ISD::SETEQ || CC == ISD::SETNE) {
-    SDValue Zero = DAG.getConstant(0, DL, MVT::i16);
-    SDValue LL = extractWide32Lo(DAG, DL, LHS);
-    SDValue LH = extractWide32Hi(DAG, DL, LHS);
+    SmallVector<SDValue, 4> L = cmpWords(DAG, DL, LHS);
     // x == 0 / x != 0 needs no XOR at all: (lo | hi) == 0.  Hot in
     // `while (x)` and in every count-down loop.
-    if (isNullConstant(RHS)) {
-      R.L16 = DAG.getNode(ISD::OR, DL, MVT::i16, LL, LH);
-    } else {
-      SDValue RL = extractWide32Lo(DAG, DL, RHS);
-      SDValue RH = extractWide32Hi(DAG, DL, RHS);
-      SDValue XLo = DAG.getNode(ISD::XOR, DL, MVT::i16, LL, RL);
-      SDValue XHi = DAG.getNode(ISD::XOR, DL, MVT::i16, LH, RH);
-      R.L16 = DAG.getNode(ISD::OR, DL, MVT::i16, XLo, XHi);
+    bool Zero = isNullConstant(RHS);
+    SmallVector<SDValue, 4> Rw;
+    if (!Zero)
+      Rw = cmpWords(DAG, DL, RHS);
+    SDValue Acc;
+    for (unsigned K = 0; K != L.size(); ++K) {
+      SDValue W = Zero ? L[K] : DAG.getNode(ISD::XOR, DL, MVT::i16, L[K], Rw[K]);
+      Acc = Acc ? DAG.getNode(ISD::OR, DL, MVT::i16, Acc, W) : W;
     }
-    R.R16 = Zero;
+    R.L16 = Acc;
+    R.R16 = DAG.getConstant(0, DL, MVT::i16);
     R.CC16 = CC;
     return R;
   }
@@ -850,9 +1115,9 @@ static I32CmpLowering lowerI32Cmp(SelectionDAG &DAG, const SDLoc &DL,
   // (x <= K is x < K+1), unless K+1 would wrap.  Then only the four
   // predicates the CMP/SBC chain answers directly remain.
   if (auto *KC = dyn_cast<ConstantSDNode>(RHS)) {
-    uint32_t K = (uint32_t)KC->getZExtValue();
-    bool UMax = K == 0xFFFFFFFFu;
-    bool SMax = K == 0x7FFFFFFFu;
+    const APInt &K = KC->getAPIntValue();
+    bool UMax = K.isMaxValue();
+    bool SMax = K.isMaxSignedValue();
     ISD::CondCode Strict = ISD::SETCC_INVALID;
     if (CC == ISD::SETULE && !UMax)
       Strict = ISD::SETULT;
@@ -864,7 +1129,7 @@ static I32CmpLowering lowerI32Cmp(SelectionDAG &DAG, const SDLoc &DL,
       Strict = ISD::SETGE;
     if (Strict != ISD::SETCC_INVALID) {
       CC = Strict;
-      RHS = DAG.getConstant((uint64_t)(K + 1u), DL, MVT::i32);
+      RHS = DAG.getConstant(K + 1, DL, VT);
     }
   }
   // x <= y is y >= x, x > y is y < x: swap rather than add a second branch.
@@ -877,17 +1142,18 @@ static I32CmpLowering lowerI32Cmp(SelectionDAG &DAG, const SDLoc &DL,
     break;
   }
 
-  SDValue LL = extractWide32Lo(DAG, DL, LHS);
-  SDValue LH = extractWide32Hi(DAG, DL, LHS);
-  SDValue RL = extractWide32Lo(DAG, DL, RHS);
-  SDValue RH = extractWide32Hi(DAG, DL, RHS);
-  // A constant whose low half is 0 makes the low CMP always leave C = 1,
-  // so the SBC is just a CMP of the high halves: the whole compare is the
-  // i16 compare of the high halves with the same predicate (x < 0x30000 is
-  // hi < 3, and signed x < 0 is hi < 0).
-  if (isNullConstant(RL)) {
-    R.L16 = LH;
-    R.R16 = RH;
+  SmallVector<SDValue, 4> L = cmpWords(DAG, DL, LHS);
+  SmallVector<SDValue, 4> Rw = cmpWords(DAG, DL, RHS);
+  // A constant low word of 0 makes its CMP always leave C = 1, so the next
+  // SBC is just a CMP: drop such words.  When only the top word is left the
+  // whole compare is the i16 compare of the top words with the same
+  // predicate (x < 0x30000 is hi < 3, and signed x < 0 is hi < 0).
+  unsigned First = 0;
+  while (First + 1 != L.size() && isNullConstant(Rw[First]))
+    ++First;
+  if (First + 1 == L.size()) {
+    R.L16 = L.back();
+    R.R16 = Rw.back();
     R.CC16 = CC;
     return R;
   }
@@ -895,14 +1161,15 @@ static I32CmpLowering lowerI32Cmp(SelectionDAG &DAG, const SDLoc &DL,
   bool Signed = (CC == ISD::SETLT || CC == ISD::SETGE);
   if (Signed) {
     SDValue Bias = DAG.getConstant(0x8000, DL, MVT::i16);
-    LH = DAG.getNode(ISD::XOR, DL, MVT::i16, LH, Bias);
-    RH = DAG.getNode(ISD::XOR, DL, MVT::i16, RH, Bias);
+    L.back() = DAG.getNode(ISD::XOR, DL, MVT::i16, L.back(), Bias);
+    Rw.back() = DAG.getNode(ISD::XOR, DL, MVT::i16, Rw.back(), Bias);
   }
-  SDValue LoFlags = DAG.getNode(W65816ISD::CMP, DL, MVT::Glue, LL, RL);
-  SDValue HiSub = DAG.getNode(ISD::SUBE, DL,
-                              DAG.getVTList(MVT::i16, MVT::Glue), LH, RH,
-                              LoFlags);
-  R.Glue = HiSub.getValue(1);
+  SDValue Flags = DAG.getNode(W65816ISD::CMP, DL, MVT::Glue, L[First],
+                              Rw[First]);
+  for (unsigned K = First + 1; K != L.size(); ++K)
+    Flags = DAG.getNode(ISD::SUBE, DL, DAG.getVTList(MVT::i16, MVT::Glue),
+                        L[K], Rw[K], Flags).getValue(1);
+  R.Glue = Flags;
   R.TCC = (CC == ISD::SETULT || CC == ISD::SETLT) ? W65816CC::COND_LO
                                                   : W65816CC::COND_HS;
   return R;
@@ -916,9 +1183,11 @@ SDValue W65816TargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   SDValue Dest   = Op.getOperand(4);
   SDLoc DL(Op);
   EVT VT = LHS.getValueType();
-  // i32 BR_CC: a CMP/SBC chain feeding one Bxx, or an equivalent i16
+  // i32 / i64 BR_CC: a CMP/SBC chain feeding one Bxx, or an equivalent i16
   // compare that re-enters this function (see lowerI32Cmp).
-  if (VT == MVT::i32) {
+  if (isI64EqNe(LHS, RHS, CC))
+    return SDValue();
+  if (VT == MVT::i32 || VT == MVT::i64) {
     if (!isI32CmpCC(CC)) {
       reportUnsupported(DAG, DL, "unsupported i32 branch condition code");
       return Chain; // safe placeholder; the diagnostic fails compilation
@@ -1026,10 +1295,14 @@ SDValue W65816TargetLowering::LowerSETCC(SDValue Op, SelectionDAG &DAG) const {
   ISD::CondCode CC = cast<CondCodeSDNode>(Op.getOperand(2))->get();
   SDLoc DL(Op);
   EVT VT = Op.getValueType();
-  // i32 SETCC: one select on the CMP/SBC chain's flags, or the equivalent
-  // i16 SETCC (see lowerI32Cmp).  Result type is i16 (the legalizer keeps
-  // the boolean result type narrow regardless of LHS width).
-  if (LHS.getValueType() == MVT::i32) {
+  // i32 / i64 SETCC: one select on the CMP/SBC chain's flags, or the
+  // equivalent i16 SETCC (see lowerI32Cmp).  Result type is i16 (the
+  // legalizer keeps the boolean result type narrow regardless of LHS
+  // width).  i64 arrives here from the type legalizer (SETCC is Custom for
+  // i64), before its operands are split.
+  if (isI64EqNe(LHS, RHS, CC))
+    return SDValue();
+  if (LHS.getValueType() == MVT::i32 || LHS.getValueType() == MVT::i64) {
     if (!isI32CmpCC(CC)) {
       reportUnsupported(DAG, DL, "unsupported i32 comparison condition code");
       return DAG.getUNDEF(VT); // safe placeholder
@@ -1063,12 +1336,15 @@ SDValue W65816TargetLowering::LowerSELECT_CC(SDValue Op,
   ISD::CondCode CC = cast<CondCodeSDNode>(Op.getOperand(4))->get();
   SDLoc DL(Op);
 
-  // i32 SELECT_CC.  An i8/i16 result selects straight on the CMP/SBC
+  // i32 / i64 SELECT_CC.  An i8/i16 result selects straight on the CMP/SBC
   // chain's flags (or on the equivalent i16 compare).  An i32 result needs
   // two per-half selects and a glue value has only one consumer, so it
-  // materialises the i16 boolean (LowerSETCC's i32 path) and selects both
+  // materialises the i16 boolean (LowerSETCC's wide path) and selects both
   // halves on that.  Never creates an i32 W65816::CMP (no pattern for it).
-  if (LHS.getValueType() == MVT::i32) {
+  // An i64 result was split into i32 ones by the type legalizer first.
+  if (isI64EqNe(LHS, RHS, CC))
+    return SDValue();
+  if (LHS.getValueType() == MVT::i32 || LHS.getValueType() == MVT::i64) {
     if (Op.getValueType() != MVT::i32 && isI32CmpCC(CC)) {
       I32CmpLowering C = lowerI32Cmp(DAG, DL, LHS, RHS, CC);
       if (!C.Glue)
@@ -1196,6 +1472,247 @@ static SDValue foldGlobalAddr(SelectionDAG &DAG, const SDLoc &DL, SDValue Ptr,
   return SDValue();
 }
 
+// The global (with its constant offset) a pointer operand is, in the
+// shapes LowerLoad / LowerStore see it: a raw GlobalAddress, or the
+// Wrapper / WrapperBank pair LowerGlobalAddress builds.
+static const GlobalAddressSDNode *globalBaseOf(SDValue P) {
+  if (auto *GA = dyn_cast<GlobalAddressSDNode>(P))
+    return GA;
+  SDValue Lo = lookThroughRegSeq(P, llvm::sub_lo);
+  SDValue Hi = lookThroughRegSeq(P, llvm::sub_hi);
+  if (!Lo || !Hi || Lo.getOpcode() != W65816ISD::Wrapper ||
+      Hi.getOpcode() != W65816ISD::WrapperBank)
+    return nullptr;
+  auto *GLo = dyn_cast<GlobalAddressSDNode>(Lo.getOperand(0));
+  auto *GHi = dyn_cast<GlobalAddressSDNode>(Hi.getOperand(0));
+  if (!GLo || !GHi || GLo->getGlobal() != GHi->getGlobal() ||
+      GLo->getOffset() != GHi->getOffset())
+    return nullptr;
+  return GLo;
+}
+
+// X * K (VT i16 or i32) as shifts and adds when K's signed-digit (non-
+// adjacent) form has at most MaxDigits digits -- `x * 200` is (x << 8) -
+// (x << 6) + (x << 3), a few dozen cycles against a multiply libcall.
+// Each shift continues from the previous term.  Null when K takes more.
+static SDValue mulConstShiftAdd(SelectionDAG &DAG, const SDLoc &DL, EVT VT,
+                                SDValue X, uint64_t K, unsigned MaxDigits) {
+  unsigned Bits = VT.getSizeInBits();
+  K &= Bits == 16 ? 0xFFFFull : 0xFFFFFFFFull;
+  if (K == 0)
+    return DAG.getConstant(0, DL, VT);
+  SmallVector<std::pair<unsigned, int>, 8> Digits;
+  uint64_t R = K;
+  for (unsigned B = 0; R != 0 && B < Bits; ++B, R >>= 1) {
+    if ((R & 1) == 0)
+      continue;
+    int D = (R & 3) == 3 ? -1 : 1;
+    Digits.push_back({B, D});
+    R = D > 0 ? R - 1 : R + 1;
+  }
+  if (Digits.size() > MaxDigits)
+    return SDValue();
+  SDValue Term = X;
+  unsigned Prev = 0;
+  SDValue Sum;
+  SmallVector<SDValue, 2> Neg;
+  for (auto [B, D] : Digits) {
+    if (B != Prev)
+      Term = DAG.getNode(ISD::SHL, DL, VT, Term,
+                         DAG.getConstant(B - Prev, DL, MVT::i16));
+    Prev = B;
+    if (D < 0)
+      Neg.push_back(Term);
+    else
+      Sum = Sum ? DAG.getNode(ISD::ADD, DL, VT, Sum, Term) : Term;
+  }
+  if (!Sum)
+    Sum = DAG.getConstant(0, DL, VT);
+  for (SDValue T : Neg)
+    Sum = DAG.getNode(ISD::SUB, DL, VT, Sum, T);
+  return Sum;
+}
+
+// X * K in 16 bits: shifts and adds for up to three signed digits, else
+// a plain MUL (the __mulhi3 call).
+static SDValue mulConst16(SelectionDAG &DAG, const SDLoc &DL, SDValue X,
+                          uint64_t K) {
+  if (SDValue R = mulConstShiftAdd(DAG, DL, MVT::i16, X, K, 3))
+    return R;
+  return DAG.getNode(ISD::MUL, DL, MVT::i16, X,
+                     DAG.getConstant(K & 0xFFFFu, DL, MVT::i16));
+}
+
+// The low word of an i32 value, computed in 16 bits where the low word
+// depends on nothing above it: extensions, shifts left, adds,
+// multiplies and logic distribute over the truncation.  Anything else
+// is a TRUNCATE of the i32 value.
+static SDValue lowWord(SelectionDAG &DAG, const SDLoc &DL, SDValue X,
+                       unsigned Depth = 0) {
+  if (X.getValueType() == MVT::i16)
+    return X;
+  if (auto *C = dyn_cast<ConstantSDNode>(X))
+    return DAG.getConstant(C->getZExtValue() & 0xFFFFu, DL, MVT::i16);
+  unsigned Opc = X.getOpcode();
+  if (Opc == ISD::ZERO_EXTEND || Opc == ISD::SIGN_EXTEND ||
+      Opc == ISD::ANY_EXTEND) {
+    SDValue In = X.getOperand(0);
+    if (In.getValueType() == MVT::i16)
+      return In;
+    if (In.getValueType() == MVT::i8 || In.getValueType() == MVT::i1)
+      return DAG.getNode(Opc, DL, MVT::i16, In);
+  }
+  if (Depth < 4 && X.getValueType() == MVT::i32) {
+    // A right shift's low word needs the high word only when that is
+    // not known zero.
+    if (Opc == ISD::SHL || Opc == ISD::SRL || Opc == ISD::SRA)
+      if (auto *C = dyn_cast<ConstantSDNode>(X.getOperand(1)))
+        if (C->getZExtValue() < 16 &&
+            (Opc == ISD::SHL || DAG.computeKnownBits(X.getOperand(0))
+                                        .countMinLeadingZeros() >= 16))
+          return DAG.getNode(Opc == ISD::SHL ? ISD::SHL : ISD::SRL, DL,
+                             MVT::i16,
+                             lowWord(DAG, DL, X.getOperand(0), Depth + 1),
+                             DAG.getConstant(C->getZExtValue(), DL, MVT::i16));
+    if (Opc == ISD::MUL)
+      for (unsigned I = 0; I < 2; ++I)
+        if (auto *C = dyn_cast<ConstantSDNode>(X.getOperand(I)))
+          return mulConst16(DAG, DL,
+                            lowWord(DAG, DL, X.getOperand(1 - I), Depth + 1),
+                            C->getZExtValue());
+    if (Opc == ISD::ADD || Opc == ISD::SUB || Opc == ISD::MUL ||
+        Opc == ISD::AND || Opc == ISD::OR || Opc == ISD::XOR)
+      return DAG.getNode(Opc, DL, MVT::i16,
+                         lowWord(DAG, DL, X.getOperand(0), Depth + 1),
+                         lowWord(DAG, DL, X.getOperand(1), Depth + 1));
+  }
+  return DAG.getNode(ISD::TRUNCATE, DL, MVT::i16, X);
+}
+
+// `Ptr = G + K + X` for a global variable G that the DBR-relative abs-16
+// forms reach (every global but a `.far` one lives in the bank crt0 pins
+// to DBR, the bank `lda $BE` supplies for &G).  The access becomes
+// `lda G+K,x` with X = the low word of X: the CPU adds X to the 24-bit
+// DBR:(G+K), the same sum the i32 pointer add makes, provided that X is
+// exactly G's offset less K -- i.e. below 0x10000 and not negative.
+//
+// The IR supplies the bound: the access is based on G (its underlying
+// object), so a valid program stays inside G's S bytes, S <= 0x10000.
+// X then equals (address - G) - K: in [0, S) when K is 0, and in
+// [0, S - K) when X is also known not negative.  Otherwise K moves into
+// the index (`lda G,x` with X + K, which is address - G).  Sym is the
+// i16 TargetGlobalAddress, Idx the i16 index.  Replaces the far-pointer
+// build (`lda #G ; ... lda $BE ; ... sta $E0/$E2 ; lda [$E0],y`, ~30
+// cycles) every `table[i]` used to pay.
+//
+// P = Base + X comes as an ISD::ADD, or once LowerI32Bin has run as
+// REG_SEQUENCE(ADDC(BaseLo, XLo), ADDE(BaseHi, XHi, carry)).
+static bool matchGlobalIndex(SelectionDAG &DAG, const SDLoc &DL, SDValue Ptr,
+                             const MachineMemOperand *MMO, SDValue &Sym,
+                             SDValue &Idx) {
+  static const bool Disabled = getenv("W65816_DISABLE_GLOBAL_INDEX");
+  if (Disabled || Ptr.getValueType() != MVT::i32 || !MMO)
+    return false;
+  const Value *IRPtr = MMO->getValue();
+  if (!IRPtr)
+    return false;
+  SDValue P = Ptr;
+  SDValue B;
+  uint16_t Off = 0;
+  int64_t K = 0;
+  if (peelPtr32Offset(DAG, DL, P, B, Off)) {
+    P = B;
+    K = Off;
+  }
+  // Candidate splits: {base, i32 index or null, index low word, high word}.
+  struct Split {
+    SDValue Base, X, XLo, XHi;
+  };
+  SmallVector<Split, 2> Splits;
+  if (P.getOpcode() == ISD::ADD) {
+    for (unsigned I = 0; I < 2; ++I)
+      Splits.push_back({P.getOperand(I), P.getOperand(1 - I), SDValue(),
+                        SDValue()});
+  } else {
+    SDValue Lo = lookThroughRegSeq(P, llvm::sub_lo);
+    SDValue Hi = lookThroughRegSeq(P, llvm::sub_hi);
+    if (!Lo || !Hi || Lo.getOpcode() != ISD::ADDC ||
+        Hi.getOpcode() != ISD::ADDE || Hi.getOperand(2) != Lo.getValue(1))
+      return false;
+    for (unsigned I = 0; I < 2; ++I)
+      Splits.push_back({buildWide32(DAG, DL, Lo.getOperand(I),
+                                    Hi.getOperand(I)),
+                        SDValue(), Lo.getOperand(1 - I),
+                        Hi.getOperand(1 - I)});
+  }
+  for (const Split &Sp : Splits) {
+    SDValue BaseSide = Sp.Base;
+    int64_t KB = K;
+    if (peelPtr32Offset(DAG, DL, BaseSide, B, Off)) {
+      BaseSide = B;
+      KB += Off;
+    }
+    const GlobalAddressSDNode *GA = globalBaseOf(BaseSide);
+    if (!GA)
+      continue;
+    auto *GV = dyn_cast<GlobalVariable>(GA->getGlobal());
+    if (!GV || GV->isThreadLocal() || GV->getAddressSpace() != 0 ||
+        (GV->hasSection() && GV->getSection().contains(".far")) ||
+        !GV->getValueType()->isSized())
+      return false;
+    uint64_t Size = DAG.getDataLayout().getTypeAllocSize(GV->getValueType());
+    int64_t K0 = KB + GA->getOffset();
+    if (Size == 0 || Size > 0x10000u || K0 < 0 || uint64_t(K0) >= Size)
+      return false;
+    if (getUnderlyingObject(IRPtr) != GV)
+      return false;
+    SDValue XLo = Sp.X ? lowWord(DAG, DL, Sp.X) : Sp.XLo;
+    // An extract of a pair built since is that pair's low half.
+    if (XLo.isMachineOpcode() &&
+        XLo.getMachineOpcode() == TargetOpcode::EXTRACT_SUBREG &&
+        XLo.getConstantOperandVal(1) == llvm::sub_lo)
+      if (SDValue Half = lookThroughRegSeq(XLo.getOperand(0), llvm::sub_lo))
+        XLo = Half;
+    bool NonNeg = Sp.X ? DAG.computeKnownBits(Sp.X).isNonNegative()
+                       : DAG.computeKnownBits(Sp.XHi).isNonNegative();
+    if (K0 != 0 && !NonNeg) {
+      XLo = DAG.getNode(ISD::ADD, DL, MVT::i16, XLo,
+                        DAG.getConstant(K0, DL, MVT::i16));
+      K0 = 0;
+    }
+    Sym = DAG.getTargetGlobalAddress(GV, DL, MVT::i16, K0);
+    Idx = XLo;
+    return true;
+  }
+  return false;
+}
+
+// `lda Sym,x` (Opc LDA_AbsX, or LDA8absX for a volatile byte) with
+// X = Idx: the i16 value read out of A, its chain as value 1.
+static SDValue emitGlobalIndexLoad(SelectionDAG &DAG, const SDLoc &DL,
+                                   SDValue Chain, SDValue Sym, SDValue Idx,
+                                   unsigned Opc) {
+  SDValue ToX = DAG.getCopyToReg(Chain, DL, W65816::X, Idx, SDValue());
+  SDNode *Lda = DAG.getMachineNode(Opc, DL,
+                                   DAG.getVTList(MVT::Other, MVT::Glue),
+                                   {Sym, ToX, ToX.getValue(1)});
+  return DAG.getCopyFromReg(SDValue(Lda, 0), DL, W65816::A, MVT::i16,
+                            SDValue(Lda, 1));
+}
+
+// `sta Sym,x` (Opc STA_AbsX, or STA8absX for a byte) of the i16 Val with
+// X = Idx; returns the chain.
+static SDValue emitGlobalIndexStore(SelectionDAG &DAG, const SDLoc &DL,
+                                    SDValue Chain, SDValue Val, SDValue Sym,
+                                    SDValue Idx, unsigned Opc) {
+  SDValue ToX = DAG.getCopyToReg(Chain, DL, W65816::X, Idx, SDValue());
+  SDValue ToA = DAG.getCopyToReg(ToX, DL, W65816::A, Val, ToX.getValue(1));
+  SDNode *Sta = DAG.getMachineNode(Opc, DL,
+                                   DAG.getVTList(MVT::Other, MVT::Glue),
+                                   {Sym, ToA, ToA.getValue(1)});
+  return SDValue(Sta, 0);
+}
+
 // ptr32 foundation hook.  In ptr16 mode (PointerWidth=16, current
 // default) addresses are i16 and we return SDValue() so the legalizer
 // keeps the load and the existing LDAptr / STAptr selection patterns
@@ -1249,6 +1766,23 @@ SDValue W65816TargetLowering::LowerLoad(SDValue Op,
       }
       SDValue Wide = buildWide32(DAG, DL, Lo, Hi);
       return DAG.getMergeValues({Wide, ByteLd.getValue(1)}, DL);
+    }
+    // An element of a global array: `lda G+K,x` and `lda G+K+2,x`, decided
+    // here while the address is still one ADD (the halves are lowered
+    // after it).  The four bytes lie inside G, so G+K+2 does too.
+    SDValue GSym, GIdx;
+    if (MemVT == MVT::i32 &&
+        matchGlobalIndex(DAG, DL, Ptr, Ld->getMemOperand(), GSym, GIdx)) {
+      auto *GA = cast<GlobalAddressSDNode>(GSym);
+      SDValue GSymHi = DAG.getTargetGlobalAddress(GA->getGlobal(), DL,
+                                                  MVT::i16,
+                                                  GA->getOffset() + 2);
+      SDValue Lo = emitGlobalIndexLoad(DAG, DL, Chain, GSym, GIdx,
+                                       W65816::LDA_AbsX);
+      SDValue Hi = emitGlobalIndexLoad(DAG, DL, Lo.getValue(1), GSymHi, GIdx,
+                                       W65816::LDA_AbsX);
+      return DAG.getMergeValues({buildWide32(DAG, DL, Lo, Hi),
+                                 Hi.getValue(1)}, DL);
     }
     EVT PtrVT = Ptr.getValueType();
     SDValue Two = DAG.getConstant(2, DL, PtrVT);
@@ -1308,6 +1842,38 @@ SDValue W65816TargetLowering::LowerLoad(SDValue Op,
                           MemVT, Ld->getMemOperand());
   }
 
+  // A global indexed by a variable: `lda G+K,x` (see matchGlobalIndex).
+  // A byte reads the whole word and masks, as the [dp],Y path does; only
+  // a volatile byte keeps its 8-bit access (LDA8absX).
+  SDValue GSym, GIdx;
+  if (matchGlobalIndex(DAG, DL, Ptr, Ld->getMemOperand(), GSym, GIdx)) {
+    EVT MemVT = Ld->getMemoryVT();
+    bool Byte = MemVT == MVT::i8 || MemVT == MVT::i1;
+    SDValue Val = emitGlobalIndexLoad(
+        DAG, DL, Chain, GSym, GIdx,
+        Byte && Ld->isVolatile() ? W65816::LDA8absX : W65816::LDA_AbsX);
+    SDValue OutChain = Val.getValue(1);
+    if (Byte) {
+      ISD::LoadExtType ExtType = Ld->getExtensionType();
+      if (MemVT == MVT::i1 && ExtType == ISD::SEXTLOAD) {
+        SDValue Bit = DAG.getNode(ISD::AND, DL, MVT::i16, Val,
+                                  DAG.getConstant(1, DL, MVT::i16));
+        Val = DAG.getNode(ISD::SUB, DL, MVT::i16,
+                          DAG.getConstant(0, DL, MVT::i16), Bit);
+      } else if (MemVT == MVT::i1 || ExtType == ISD::ZEXTLOAD) {
+        Val = DAG.getNode(ISD::AND, DL, MVT::i16, Val,
+                          DAG.getConstant(MemVT == MVT::i1 ? 1 : 0xFF, DL,
+                                          MVT::i16));
+      } else if (ExtType == ISD::SEXTLOAD) {
+        Val = DAG.getNode(ISD::SIGN_EXTEND_INREG, DL, MVT::i16, Val,
+                          DAG.getValueType(MVT::i8));
+      }
+    }
+    if (VT == MVT::i8)
+      Val = DAG.getNode(ISD::TRUNCATE, DL, MVT::i8, Val);
+    return DAG.getMergeValues({Val, OutChain}, DL);
+  }
+
   // ptr16 mode: address is i16, let the default selection handle it.
   if (Ptr.getValueType() != MVT::i32)
     return SDValue();
@@ -1325,7 +1891,13 @@ SDValue W65816TargetLowering::LowerLoad(SDValue Op,
   // See feedback_ptr32_deref_fold_layer1_mi.md.
   SDValue LdNode;
   SDValue Base; uint16_t Off = 0;
-  if (peelPtr32Offset(DAG, DL, Ptr, Base, Off)) {
+  SDValue Idx;
+  if (peelPtr32Index(DAG, DL, Ptr, Base, Idx, Off)) {
+    SDValue OffN = DAG.getTargetConstant(Off, DL, MVT::i16);
+    SDValue OpsIdx[] = { Chain, Base, Idx, OffN };
+    LdNode = DAG.getMemIntrinsicNode(W65816ISD::LD_PTR_IDX, DL, VTs, OpsIdx,
+                                     MemVT, Ld->getMemOperand());
+  } else if (peelPtr32Offset(DAG, DL, Ptr, Base, Off)) {
     SDValue OffN = DAG.getTargetConstant(Off, DL, MVT::i16);
     SDValue OpsOff[] = { Chain, Base, OffN };
     LdNode = DAG.getMemIntrinsicNode(W65816ISD::LD_PTR_OFF, DL, VTs, OpsOff,
@@ -1488,6 +2060,17 @@ SDValue W65816TargetLowering::LowerI32Bin(SDValue Op,
   SDValue LH = extractWide32Hi(DAG, DL, L);
   SDValue RL = extractWide32Lo(DAG, DL, R);
   SDValue RH = extractWide32Hi(DAG, DL, R);
+  // A high half known to be zero is the constant: `adc #0`, not an ADC of
+  // a register (or a stack slot) holding a materialized zero.  A
+  // zero-extending load, lowered after this add, otherwise reaches here
+  // as a node whose high half is only an extract_subreg.
+  auto zeroHigh = [&](SDValue V, SDValue &H) {
+    if (!isa<ConstantSDNode>(H) &&
+        DAG.computeKnownBits(V).countMinLeadingZeros() >= 16)
+      H = DAG.getConstant(0, DL, MVT::i16);
+  };
+  zeroHigh(L, LH);
+  zeroHigh(R, RH);
   SDValue Lo, Hi;
   switch (Op.getOpcode()) {
   case ISD::AND:
@@ -1605,20 +2188,56 @@ SDValue W65816TargetLowering::LowerStore(SDValue Op,
                           St->getPointerInfo().getWithOffset(2),
                           commonAlignment(St->getAlign(), 2), Fl);
     }
+    // An element of a global array: two `sta G+K,x` / `sta G+K+2,x`.
+    // The four bytes lie inside G (matchGlobalIndex), so G+K+2 does too.
+    SDValue GSym, GIdx;
+    if (matchGlobalIndex(DAG, DL, Ptr, St->getMemOperand(), GSym, GIdx)) {
+      auto *GA = cast<GlobalAddressSDNode>(GSym);
+      SDValue GSymHi = DAG.getTargetGlobalAddress(GA->getGlobal(), DL,
+                                                  MVT::i16,
+                                                  GA->getOffset() + 2);
+      SDValue StLo = emitGlobalIndexStore(DAG, DL, Chain, Lo, GSym, GIdx,
+                                          W65816::STA_AbsX);
+      return emitGlobalIndexStore(DAG, DL, StLo, Hi, GSymHi, GIdx,
+                                  W65816::STA_AbsX);
+    }
     SDValue Two = DAG.getConstant(2, DL, PtrVT);
     SDValue Ptr2 = DAG.getNode(ISD::ADD, DL, PtrVT, Ptr, Two);
     if (PtrVT == MVT::i32) {
       // ptr32 path — emit two W65816ISD::ST_PTR target nodes, sequentially
       // chained.  The combiner cannot merge target-opaque MemIntrinsic
-      // stores.
+      // stores.  Both halves address the peeled base with the offset in
+      // Y (ST_PTR_OFF), as an i16 store does: the high half's `p + 2`
+      // (or `p + K + 2`) otherwise costs an i32 add and a staging of its
+      // result.
       SDVTList VTs = DAG.getVTList(MVT::Other);
+      SDValue Base = Ptr;
+      uint16_t Off = 0;
+      if (!peelPtr32Offset(DAG, DL, Ptr, Base, Off))
+        Base = Ptr;
+      MachineMemOperand *MMOHi = DAG.getMachineFunction().getMachineMemOperand(
+          St->getMemOperand(), 2, 2);
+      auto storeHalf = [&](SDValue Ch, SDValue V, uint32_t K,
+                           MachineMemOperand *MMO) {
+        if (K == 0) {
+          SDValue Ops[] = { Ch, V, Base };
+          return DAG.getMemIntrinsicNode(W65816ISD::ST_PTR, DL, VTs, Ops,
+                                         MVT::i16, MMO);
+        }
+        SDValue Ops[] = { Ch, V, Base,
+                          DAG.getTargetConstant(K, DL, MVT::i16) };
+        return DAG.getMemIntrinsicNode(W65816ISD::ST_PTR_OFF, DL, VTs, Ops,
+                                       MVT::i16, MMO);
+      };
+      if (uint32_t(Off) + 2u <= 0xFFFFu) {
+        SDValue StLo = storeHalf(Chain, Lo, Off, St->getMemOperand());
+        return storeHalf(StLo, Hi, uint32_t(Off) + 2u, MMOHi);
+      }
       SDValue OpsLo[] = { Chain, Lo, Ptr };
       SDValue StLo = DAG.getMemIntrinsicNode(
           W65816ISD::ST_PTR, DL, VTs, OpsLo, MVT::i16,
           St->getMemOperand());
       SDValue OpsHi[] = { StLo, Hi, Ptr2 };
-      MachineMemOperand *MMOHi = DAG.getMachineFunction().getMachineMemOperand(
-          St->getMemOperand(), 2, 2);
       SDValue StHi = DAG.getMemIntrinsicNode(
           W65816ISD::ST_PTR, DL, VTs, OpsHi, MVT::i16, MMOHi);
       return StHi;
@@ -1661,6 +2280,17 @@ SDValue W65816TargetLowering::LowerStore(SDValue Op,
                              St->getMemOperand());
   }
 
+  // A global indexed by a variable: `sta G+K,x` (see matchGlobalIndex).
+  SDValue GSym, GIdx;
+  if ((MemVT == MVT::i8 || MemVT == MVT::i16) &&
+      matchGlobalIndex(DAG, DL, Ptr, St->getMemOperand(), GSym, GIdx)) {
+    if (Val.getValueType() == MVT::i8)
+      Val = DAG.getNode(ISD::ANY_EXTEND, DL, MVT::i16, Val);
+    return emitGlobalIndexStore(DAG, DL, Chain, Val, GSym, GIdx,
+                                MemVT == MVT::i8 ? W65816::STA8absX
+                                                 : W65816::STA_AbsX);
+  }
+
   // No i32 ptr → nothing for us to do; let the default ISD::STORE
   // path handle it.  (Also avoids accidentally wrapping an i16 ptr
   // store into ST_PTR below, whose ptr operand must be i32.)
@@ -1676,6 +2306,15 @@ SDValue W65816TargetLowering::LowerStore(SDValue Op,
 
   SDVTList VTs = DAG.getVTList(MVT::Other);
   SDValue Base; uint16_t Off = 0;
+  SDValue Idx;
+  if (peelPtr32Index(DAG, DL, Ptr, Base, Idx, Off)) {
+    unsigned IdxOpc = (MemVT == MVT::i8) ? unsigned(W65816ISD::STB_PTR_IDX)
+                                         : unsigned(W65816ISD::ST_PTR_IDX);
+    SDValue OffN = DAG.getTargetConstant(Off, DL, MVT::i16);
+    SDValue OpsIdx[] = { Chain, Val, Base, Idx, OffN };
+    return DAG.getMemIntrinsicNode(IdxOpc, DL, VTs, OpsIdx, MemVT,
+                                   St->getMemOperand());
+  }
   if (peelPtr32Offset(DAG, DL, Ptr, Base, Off)) {
     unsigned OffOpc = (MemVT == MVT::i8) ? unsigned(W65816ISD::STB_PTR_OFF)
                                          : unsigned(W65816ISD::ST_PTR_OFF);
@@ -1753,6 +2392,38 @@ static SDValue LowerVASTART(SDValue Op, SelectionDAG &DAG,
   SDValue VAListPtr = Op.getOperand(1);
   const Value *SV = cast<SrcValueSDNode>(Op.getOperand(2))->getValue();
   return DAG.getStore(Chain, DL, VAFI, VAListPtr, MachinePointerInfo(SV));
+}
+
+// A call that can return twice (setjmp) clobbers IMG8..IMG15 as well.
+// The longjmp that returns through it skips the returns of every function
+// it unwinds, and with them the restores that keep those words for each
+// caller (W65816ImgCalleeSave, the swaps of W65816StackRelToImg's IMG8..15
+// homes): they come back holding whatever the deepest of them left.  So no
+// value of this function lives in them across the call, and
+// W65816ImgCalleeSave, seeing the defs, keeps all eight for its caller.
+void W65816TargetLowering::AdjustInstrPostInstrSelection(MachineInstr &MI,
+                                                         SDNode *Node) const {
+  if (!MI.isCall() || MI.getNumOperands() == 0)
+    return;
+  const MachineOperand &Callee = MI.getOperand(0);
+  bool Twice = false;
+  if (Callee.isGlobal()) {
+    if (const auto *F = dyn_cast<Function>(Callee.getGlobal()))
+      Twice = F->hasFnAttribute(Attribute::ReturnsTwice) ||
+              F->getName() == "setjmp" || F->getName() == "_setjmp" ||
+              F->getName() == "sigsetjmp";
+  } else if (Callee.isSymbol()) {
+    StringRef Name = Callee.getSymbolName();
+    Twice = Name == "setjmp" || Name == "_setjmp" || Name == "sigsetjmp";
+  }
+  if (!Twice)
+    return;
+  for (MCPhysReg R : {W65816::IMG8, W65816::IMG9, W65816::IMG10,
+                      W65816::IMG11, W65816::IMG12, W65816::IMG13,
+                      W65816::IMG14, W65816::IMG15})
+    MI.addOperand(MachineOperand::CreateReg(R, /*isDef=*/true,
+                                            /*isImp=*/true, /*isKill=*/false,
+                                            /*isDead=*/true));
 }
 
 SDValue W65816TargetLowering::LowerOperation(SDValue Op,
@@ -2287,6 +2958,65 @@ SDValue W65816TargetLowering::LowerFormalArguments(
   return Chain;
 }
 
+// A callee in libgcc.s known to touch only A, X, Y, the stack, the $E0..$EF
+// scratch (and $F0 for the signed 32-bit divides), restoring DBR: its call
+// is a JSLlight, which leaves IMG0..IMG7 out of the clobbers (see the
+// JSLlight definition).  A compiler libcall reaches here as an external
+// symbol; a call the program wrote (memcpy) as a declared function -- a
+// definition in this module is not the runtime's helper.  Anything added
+// here must be checked against the helper's code: one that starts using
+// an IMG word (or calls compiled C) has to come off the list.
+static bool isLightCallee(SDValue Callee) {
+  static const bool Disabled = getenv("W65816_DISABLE_LIGHT_CALLS");
+  if (Disabled)
+    return false;
+  StringRef Name;
+  if (auto *ES = dyn_cast<ExternalSymbolSDNode>(Callee)) {
+    Name = ES->getSymbol();
+  } else if (auto *GA = dyn_cast<GlobalAddressSDNode>(Callee)) {
+    auto *F = dyn_cast<Function>(GA->getGlobal());
+    if (!F || !F->isDeclaration())
+      return false;
+    Name = F->getName();
+  } else {
+    return false;
+  }
+  return StringSwitch<bool>(Name)
+      .Cases({"__mulhi3", "__mulhisi3", "__umulhisi3", "__mulsi3"}, true)
+      .Cases({"__udivhi3", "__umodhi3", "__divhi3", "__modhi3"}, true)
+      .Cases({"__udivsi3", "__umodsi3", "__divsi3", "__modsi3"}, true)
+      .Cases({"__ashlhi3", "__lshrhi3", "__ashrhi3"}, true)
+      .Cases({"__ashlsi3", "__lshrsi3", "__ashrsi3"}, true)
+      .Cases({"memcpy", "memmove", "memset"}, true)
+      .Default(false);
+}
+
+// What a load or store can address without arithmetic of its own: a far
+// pointer plus a constant in Y (`ldy #K ; lda [dp],y`), a global plus a
+// constant, or a global plus an index in X (`lda G+K,x`).  Y and X are
+// unsigned 16-bit, so a NEGATIVE offset is not a mode at all: the access
+// pays an i32 add of the pointer and a staging of the result.  The default
+// (any signed 16-bit offset) let loop strength reduction run a loop over
+// an array of records on a pointer to a later field, every other field at
+// a negative offset -- Space Taxi's sprite-cache scan did four such i32
+// adds per entry.  A register base plus an index and a constant is left
+// out too: the index would need its own add.
+bool W65816TargetLowering::isLegalAddressingMode(const DataLayout &DL,
+                                                 const AddrMode &AM, Type *Ty,
+                                                 unsigned AS,
+                                                 Instruction *I) const {
+  static const bool Disabled = getenv("W65816_DISABLE_ADDR_MODES");
+  if (Disabled)
+    return TargetLowering::isLegalAddressingMode(DL, AM, Ty, AS, I);
+  if (AM.BaseOffs < 0 || AM.BaseOffs > 0xFFFF)
+    return false;
+  if (AM.Scale != 0 && AM.Scale != 1)
+    return false;
+  if (AM.Scale && AM.HasBaseReg && (AM.BaseGV || AM.BaseOffs))
+    return false;
+  return true;
+}
+
 SDValue
 W65816TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
                                 SmallVectorImpl<SDValue> &InVals) const {
@@ -2476,8 +3206,9 @@ W65816TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   if (Glue.getNode())
     CallOps.push_back(Glue);
 
-  Chain = DAG.getNode(W65816ISD::CALL, DL,
-                      DAG.getVTList(MVT::Other, MVT::Glue), CallOps);
+  Chain = DAG.getNode(isLightCallee(Callee) ? W65816ISD::CALL_LIGHT
+                                             : W65816ISD::CALL,
+                      DL, DAG.getVTList(MVT::Other, MVT::Glue), CallOps);
   Glue = Chain.getValue(1);
 
   Chain = DAG.getCALLSEQ_END(Chain, StackBytes, 0, Glue, DL);
@@ -2661,9 +3392,151 @@ SDValue W65816TargetLowering::LowerReturn(
   return DAG.getNode(W65816ISD::RET_GLUE, DL, MVT::Other, RetOps);
 }
 
+// A float / double compare that the operand's bit pattern alone decides,
+// done as integer compares instead of a soft-float libcall (__eqsf2,
+// __unorddf2, __gtdf2, ...).  InstCombine makes most of these out of
+// integer code: `(bits & ~sign) == 0` becomes `x == 0.0`, a magnitude test
+// against the exponent mask becomes `fabs(x) == inf` or `x ord 0.0`.
+//
+// With B the operand's bits, A = B with the sign cleared and Inf the bits
+// of +infinity, every rule below is exact for every input -- NaNs, signed
+// zeros and subnormals included -- under IEEE semantics, which the
+// runtime's helpers follow (compiler-rt's contract):
+//   * a NaN is exactly A > Inf, so `ord` is A <= Inf;
+//   * x == C for a non-NaN C is B == bits(C), or A == 0 when C is a zero;
+//   * the non-negative floats order as their bit patterns do and every NaN
+//     lies above Inf, so fabs(x) against C >= 0 is an unsigned compare of
+//     A, bounded by Inf where a NaN must answer false;
+//   * against a zero: x > 0 is B in [1, Inf], x < 0 is B in
+//     [Sign + 1, Sign | Inf], x != 0 ordered is A in [1, Inf], and >= / <=
+//     add the other zero's pattern.
+// The unordered predicates are the negations of the ordered ones.  Anything
+// else (a NaN constant, relational compares against other constants, two
+// variables) stays a libcall.
+static SDValue combineFPSetCCConst(SDNode *N, SelectionDAG &DAG) {
+  SDValue X = N->getOperand(0);
+  SDValue Y = N->getOperand(1);
+  EVT FVT = X.getValueType();
+  if (FVT != MVT::f32 && FVT != MVT::f64)
+    return SDValue();
+  ISD::CondCode CC = cast<CondCodeSDNode>(N->getOperand(2))->get();
+  if (isa<ConstantFPSDNode>(X) && !isa<ConstantFPSDNode>(Y)) {
+    std::swap(X, Y);
+    CC = ISD::getSetCCSwappedOperands(CC);
+  }
+  // The NaN-agnostic codes (fast-math) may give either answer for a NaN;
+  // take the ordered one's.  Then reduce the unordered codes to their
+  // ordered inverses.
+  switch (CC) {
+  case ISD::SETEQ: CC = ISD::SETOEQ; break;
+  case ISD::SETNE: CC = ISD::SETUNE; break;
+  case ISD::SETLT: CC = ISD::SETOLT; break;
+  case ISD::SETLE: CC = ISD::SETOLE; break;
+  case ISD::SETGT: CC = ISD::SETOGT; break;
+  case ISD::SETGE: CC = ISD::SETOGE; break;
+  default: break;
+  }
+  bool Negate = false;
+  switch (CC) {
+  case ISD::SETUEQ: case ISD::SETUNE: case ISD::SETUO:
+  case ISD::SETULT: case ISD::SETULE: case ISD::SETUGT: case ISD::SETUGE:
+    CC = ISD::getSetCCInverse(CC, FVT);
+    Negate = true;
+    break;
+  default:
+    break;
+  }
+
+  SDLoc DL(N);
+  EVT VT = N->getValueType(0);
+  unsigned W = FVT.getSizeInBits();
+  EVT IVT = EVT::getIntegerVT(*DAG.getContext(), W);
+  APInt Sign = APInt::getSignMask(W);
+  APInt Inf = APFloat::getInf(FVT.getFltSemantics()).bitcastToAPInt();
+  APInt Zero = APInt::getZero(W);
+  auto bitsOf = [&](SDValue V) { return DAG.getBitcast(IVT, V); };
+  auto magOf = [&](SDValue V) {
+    return DAG.getNode(ISD::AND, DL, IVT, bitsOf(V),
+                       DAG.getConstant(~Sign, DL, IVT));
+  };
+  auto cmp = [&](SDValue L, const APInt &R, ISD::CondCode IntCC) {
+    return DAG.getSetCC(DL, VT, L, DAG.getConstant(R, DL, IVT), IntCC);
+  };
+  // Lo <= V <= Hi, unsigned: one subtract and one compare.
+  auto inRange = [&](SDValue V, const APInt &Lo, const APInt &Hi) {
+    SDValue Off = DAG.getNode(ISD::SUB, DL, IVT, V,
+                              DAG.getConstant(Lo, DL, IVT));
+    return cmp(Off, Hi - Lo, ISD::SETULE);
+  };
+  auto either = [&](SDValue L, SDValue R) {
+    return DAG.getNode(ISD::OR, DL, VT, L, R);
+  };
+  auto done = [&](SDValue R) {
+    return Negate ? DAG.getLogicalNOT(DL, R, VT) : R;
+  };
+
+  // x ord x, and x == x / >= / <= x, which are true unless x is a NaN.
+  if (X == Y) {
+    if (CC == ISD::SETO || CC == ISD::SETOEQ || CC == ISD::SETOGE ||
+        CC == ISD::SETOLE)
+      return done(cmp(magOf(X), Inf, ISD::SETULE));
+    return SDValue();
+  }
+  auto *C = dyn_cast<ConstantFPSDNode>(Y);
+  if (!C || C->isNaN())
+    return SDValue();
+  if (CC == ISD::SETO)
+    return done(cmp(magOf(X), Inf, ISD::SETULE));
+  APInt CB = C->getValueAPF().bitcastToAPInt();
+
+  if (X.getOpcode() == ISD::FABS && (!C->isNegative() || C->isZero())) {
+    SDValue A = magOf(X.getOperand(0));
+    APInt CM = CB & ~Sign;
+    switch (CC) {
+    case ISD::SETOEQ: return done(cmp(A, CM, ISD::SETEQ));
+    case ISD::SETOLT: return done(cmp(A, CM, ISD::SETULT));
+    case ISD::SETOLE: return done(cmp(A, CM, ISD::SETULE));
+    case ISD::SETOGE: return done(inRange(A, CM, Inf));
+    case ISD::SETOGT:
+      if (CM == Inf)
+        return SDValue();
+      return done(inRange(A, CM + 1, Inf));
+    case ISD::SETONE:
+      if (CM == Inf)
+        return done(cmp(A, Inf, ISD::SETULT));
+      return SDValue();
+    default:
+      return SDValue();
+    }
+  }
+
+  if (C->isZero()) {
+    SDValue B = bitsOf(X);
+    switch (CC) {
+    case ISD::SETOEQ: return done(cmp(magOf(X), Zero, ISD::SETEQ));
+    case ISD::SETONE: return done(inRange(magOf(X), APInt(W, 1), Inf));
+    case ISD::SETOGT: return done(inRange(B, APInt(W, 1), Inf));
+    case ISD::SETOLT: return done(inRange(B, Sign + 1, Sign | Inf));
+    case ISD::SETOGE:
+      return done(either(cmp(B, Inf, ISD::SETULE), cmp(B, Sign, ISD::SETEQ)));
+    case ISD::SETOLE:
+      return done(either(inRange(B, Sign, Sign | Inf),
+                         cmp(B, Zero, ISD::SETEQ)));
+    default:
+      return SDValue();
+    }
+  }
+
+  if (CC == ISD::SETOEQ)
+    return done(cmp(bitsOf(X), CB, ISD::SETEQ));
+  return SDValue();
+}
+
 SDValue
 W65816TargetLowering::PerformDAGCombine(SDNode *N,
                                         DAGCombinerInfo &DCI) const {
+  if (N->getOpcode() == ISD::SETCC)
+    return combineFPSetCCConst(N, DCI.DAG);
   // (shl i32 X, K) -> chain of K (add x, x) for small K.  After type
   // legalisation the i32 add splits via ADDC/ADDE pseudos which expand
   // to native ASL/ROL + carry-chain — much cheaper than the type-
@@ -2981,34 +3854,37 @@ SDValue W65816TargetLowering::LowerMUL_I32(SDValue Op,
     return SDValue();
   };
 
-  // Mul-by-constant strength reduction: (X * K) where K-1 or K+1 is
-  // a small power of 2 (shift count 1..5, matching our inlined i32
-  // SHL range) expands to (X << N) +/- X — saves a __mulsi3 libcall
-  // (~250 cyc) for ~70 cyc of inlined shift+add.  Catches djb2Hash's
-  // `h * 33` = (h << 5) + h.
-  //
-  // Patterns covered:
-  //   K = 2^N + 1 in {3,5,9,17,33}    → (X << N) + X
-  //   K = 2^N - 1 in {7,15,31}        → (X << N) - X
-  // Larger N hits the i32 SHL libcall path (no longer profitable).
-  if (auto *CN = dyn_cast<ConstantSDNode>(Rhs)) {
-    int64_t K = CN->getSExtValue();
-    for (unsigned N = 1; N <= 5; N++) {
-      int64_t Pow = int64_t{1} << N;
-      SDValue ShAmt = DAG.getConstant(N, DL, MVT::i16);
-      if (K == Pow + 1) {
-        SDValue Shl = DAG.getNode(ISD::SHL, DL, MVT::i32, Lhs, ShAmt);
-        return DAG.getNode(ISD::ADD, DL, MVT::i32, Shl, Lhs);
-      }
-      if (K == Pow - 1) {
-        SDValue Shl = DAG.getNode(ISD::SHL, DL, MVT::i32, Lhs, ShAmt);
-        return DAG.getNode(ISD::SUB, DL, MVT::i32, Shl, Lhs);
-      }
-    }
+  // W65816_DISABLE_MUL_SHIFT_ADD turns off both reductions below.
+  static const bool Reduce = !getenv("W65816_DISABLE_MUL_SHIFT_ADD");
+
+  // A product known to fit 16 bits is its low word: the multiply runs in
+  // 16 bits (shifts and adds for a constant, else the __mulhi3 call) and
+  // is zero-extended.  `sim->spr[idx]`'s byte offset, a u8 index times a
+  // 6-byte record, called __umulhisi3 on every access.
+  if (Reduce && DAG.computeKnownBits(Op).countMinLeadingZeros() >= 16) {
+    SDValue LoL = lowWord(DAG, DL, Lhs);
+    SDValue Lo;
+    if (auto *CN = dyn_cast<ConstantSDNode>(Rhs))
+      Lo = mulConst16(DAG, DL, LoL, CN->getZExtValue());
+    else
+      Lo = DAG.getNode(ISD::MUL, DL, MVT::i16, LoL, lowWord(DAG, DL, Rhs));
+    return buildWide32(DAG, DL, Lo, DAG.getConstant(0, DL, MVT::i16));
   }
 
   SDValue A = narrowToI16(Lhs);
   SDValue B = narrowToI16(Rhs);
+
+  // Mul-by-constant strength reduction: a constant of at most two signed
+  // digits, 2^N +- 2^M (3, 5, 6, 7, 9, 10, 12, 15, 24, 33, ...), is one
+  // i32 add or subtract of two inlined shifts -- against a __mulsi3 call.
+  // djb2Hash's `h * 33` = (h << 5) + h.  Two 16-bit operands keep
+  // __umulhisi3, whose table lookup for small values is about as quick.
+  if (auto *CN = dyn_cast<ConstantSDNode>(Rhs))
+    if (Reduce && !(A && B))
+      if (SDValue R = mulConstShiftAdd(DAG, DL, MVT::i32, Lhs,
+                                       CN->getZExtValue(), 2))
+        return R;
+
   if (A && B) {
     TargetLowering::ArgListTy Args;
     Args.push_back({A, Type::getInt16Ty(*DAG.getContext())});
@@ -3184,76 +4060,6 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     return emitRROp(MI, BB, W65816::STAfi, W65816::EORfi, /*HasOut=*/true);
   case W65816::CMP_RR:
     return emitRROp(MI, BB, W65816::STAfi, W65816::CMPfi, /*HasOut=*/false);
-  case W65816::LDAptr32S:
-  case W65816::STAptr32S:
-  case W65816::STBptr32S: {
-    // Split-pair variant: ptr is 2 i16 operands (lo + hi) instead of
-    // 1 Wide32 reg pair.  Used by the W65816LowerWide32 pre-RA pass
-    // to dodge pair-allocation pressure.  Otherwise identical to
-    // the LDAptr32 inserter below.
-    MachineFunction *MF = BB->getParent();
-    const W65816Subtarget &STI = MF->getSubtarget<W65816Subtarget>();
-    const W65816InstrInfo &TII = *STI.getInstrInfo();
-    DebugLoc DL = MI.getDebugLoc();
-    bool IsLoad = MI.getOpcode() == W65816::LDAptr32S;
-    bool IsByteStore = MI.getOpcode() == W65816::STBptr32S;
-    Register PtrLo = MI.getOperand(IsLoad ? 1 : 1).getReg();
-    Register PtrHi = MI.getOperand(IsLoad ? 2 : 2).getReg();
-
-    int FILo = MF->getFrameInfo().CreateStackObject(2, Align(2),
-                                                    /*isSpillSlot=*/false);
-    int FIHi = MF->getFrameInfo().CreateStackObject(2, Align(2),
-                                                    /*isSpillSlot=*/false);
-    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::STAfi))
-        .addReg(PtrLo).addFrameIndex(FILo).addImm(0);
-    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::STAfi))
-        .addReg(PtrHi).addFrameIndex(FIHi).addImm(0);
-
-    // STA_DP's tablegen def has no implicit A Use, so without an
-    // explicit kill marker between adjacent LDAfi-STA_DP-LDAfi-STA_DP
-    // pairs the fast regalloc collapses two A-loads into one (the
-    // first's value is overwritten before STA_DP can store it).  Add
-    // implicit Use of A on the STA_DP to encode the dependency.  This
-    // also helps post-RA passes track A liveness correctly.
-    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi),
-            W65816::A).addFrameIndex(FILo).addImm(0);
-    BuildMI(*BB, MI.getIterator(), DL,
-            TII.get(W65816::STA_DP)).addImm(0xE0)
-        .addReg(W65816::A, RegState::Implicit);
-    BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi),
-            W65816::A).addFrameIndex(FIHi).addImm(0);
-    BuildMI(*BB, MI.getIterator(), DL,
-            TII.get(W65816::STA_DP)).addImm(0xE2)
-        .addReg(W65816::A, RegState::Implicit);
-
-    if (IsLoad) {
-      Register Dst = MI.getOperand(0).getReg();
-      BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(W65816::LDY_Imm16)).addImm(0);
-      BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(ptrLoadOpcode(MI))).addImm(0xE0);
-      BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(TargetOpcode::COPY), Dst).addReg(W65816::A);
-    } else {
-      Register Val = MI.getOperand(0).getReg();
-      BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(TargetOpcode::COPY), W65816::A).addReg(Val);
-      BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(W65816::LDY_Imm16)).addImm(0);
-      // Byte store: one atomic STB_DPIndLongY pseudo (AsmPrinter expands
-      // to SEP #$20 ; sta [dp],y ; REP #$20).  See STB_DPIndLongY in the
-      // .td: emitting SEP/STA/REP as three MIs let the -O0 fast RA wedge
-      // a 16-bit reload into the M=8 window, truncating a live value.
-      if (IsByteStore)
-        BuildMI(*BB, MI.getIterator(), DL,
-                TII.get(W65816::STB_DPIndLongY)).addImm(0xE0);
-      else
-        BuildMI(*BB, MI.getIterator(), DL,
-                TII.get(W65816::STA_DPIndLongY)).addImm(0xE0);
-    }
-    MI.eraseFromParent();
-    return BB;
-  }
   case W65816::LDAptr32:
   case W65816::STAptr32:
   case W65816::STBptr32: {
@@ -3757,7 +4563,10 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
   }
   case W65816::LDAptr32Off:
   case W65816::STAptr32Off:
-  case W65816::STBptr32Off: {
+  case W65816::STBptr32Off:
+  case W65816::LDAptr32Idx:
+  case W65816::STAptr32Idx:
+  case W65816::STBptr32Idx: {
     // ptr32 deref with constant offset.  The 65816's `[dp],Y` adds Y
     // to the 24-bit pointer at `dp..dp+2` to form the effective
     // address — so we can stage the RAW pointer at $E0..$E2 and put
@@ -3781,10 +4590,33 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     const W65816InstrInfo &TII = *STI.getInstrInfo();
     MachineRegisterInfo &MRI = MF->getRegInfo();
     DebugLoc DL = MI.getDebugLoc();
-    bool IsLoad = MI.getOpcode() == W65816::LDAptr32Off;
-    bool IsByteStore = MI.getOpcode() == W65816::STBptr32Off;
+    bool IsLoad = MI.getOpcode() == W65816::LDAptr32Off ||
+                  MI.getOpcode() == W65816::LDAptr32Idx;
+    bool IsByteStore = MI.getOpcode() == W65816::STBptr32Off ||
+                       MI.getOpcode() == W65816::STBptr32Idx;
+    // The Idx forms carry a 16-bit index before the offset: Y = idx + off,
+    // set before the staging below, which leaves Y alone.
+    bool HasIdx = MI.getOpcode() == W65816::LDAptr32Idx ||
+                  MI.getOpcode() == W65816::STAptr32Idx ||
+                  MI.getOpcode() == W65816::STBptr32Idx;
     Register Ptr = MI.getOperand(1).getReg();
-    int64_t Off = MI.getOperand(2).getImm();
+    int64_t Off = MI.getOperand(HasIdx ? 3 : 2).getImm();
+    if (HasIdx) {
+      Register YSrc = MI.getOperand(2).getReg();
+      if (Off != 0) {
+        Register T0 = MRI.createVirtualRegister(&W65816::Acc16RegClass);
+        Register T1 = MRI.createVirtualRegister(&W65816::Acc16RegClass);
+        BuildMI(*BB, MI.getIterator(), DL, TII.get(TargetOpcode::COPY), T0)
+            .addReg(YSrc);
+        BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::ADCi16imm), T1)
+            .addReg(T0)
+            .addImm(Off);
+        YSrc = T1;
+      }
+      BuildMI(*BB, MI.getIterator(), DL, TII.get(TargetOpcode::COPY),
+              W65816::Y)
+          .addReg(YSrc);
+    }
     // See LDAptr32 inserter above: vreg sub-regs need COPY-with-subreg
     // (TRI.getSubReg is physreg-only at custom-inserter time).
     Register PtrLo = MRI.createVirtualRegister(&W65816::Wide16RegClass);
@@ -3817,8 +4649,9 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
 
     if (IsLoad) {
       Register Dst = MI.getOperand(0).getReg();
-      BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(W65816::LDY_Imm16)).addImm(Off);
+      if (!HasIdx)
+        BuildMI(*BB, MI.getIterator(), DL,
+                TII.get(W65816::LDY_Imm16)).addImm(Off);
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(ptrLoadOpcode(MI))).addImm(0xE0);
       BuildMI(*BB, MI.getIterator(), DL,
@@ -3827,8 +4660,9 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
       Register Val = MI.getOperand(0).getReg();
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(TargetOpcode::COPY), W65816::A).addReg(Val);
-      BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(W65816::LDY_Imm16)).addImm(Off);
+      if (!HasIdx)
+        BuildMI(*BB, MI.getIterator(), DL,
+                TII.get(W65816::LDY_Imm16)).addImm(Off);
       // Byte store: one atomic STB_DPIndLongY pseudo (AsmPrinter expands
       // to SEP #$20 ; sta [dp],y ; REP #$20).  See STB_DPIndLongY in the
       // .td: emitting SEP/STA/REP as three MIs let the -O0 fast RA wedge

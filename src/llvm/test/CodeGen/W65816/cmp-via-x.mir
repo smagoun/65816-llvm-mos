@@ -5,7 +5,8 @@
 # and C from X - k as CMP did from A - k.  It needs X free from the test to
 # the end of the block and not live into a successor.
 #
-# via_x:         X free: TAX / CPX, no wrap.
+# via_x:         X free: TAX / CPX, no wrap. (bb.1 reads the stored slot so the
+#                store is not dropped as never read.)
 # x_live_out:    X live into a branch target: the wrap stays.
 # x_in_region:   the corrupter reads X (TXA): the wrap stays.
 # stack_operand: `cmp d,s` has no CPX form: the wrap stays.
@@ -49,6 +50,7 @@ body: |
     BNE %bb.1, implicit $p
     BRA %bb.2
   bb.1:
+    $a = LDAfi %stack.1, 0
     RTL
   bb.2:
     RTL

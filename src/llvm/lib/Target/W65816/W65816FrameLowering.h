@@ -35,6 +35,9 @@ public:
                             RegScavenger *RS) const override;
 
   bool hasReservedCallFrame(const MachineFunction &MF) const override;
+
+  void orderFrameObjects(const MachineFunction &MF,
+                         SmallVectorImpl<int> &ObjectsToAllocate) const override;
 };
 
 } // namespace llvm

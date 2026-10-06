@@ -1,0 +1,75 @@
+# Pin: W65816StackRelToImg's redundant-LDA-after-PHA peephole drops the
+# second load only when it reads the word the first one did.  After the PHA
+# a stack word sits 2 bytes further from SP, so `LDA off, s ; PHA ;
+# LDA off+2, s` is redundant and `LDA off, s ; PHA ; LDA off, s` is not:
+# it reads the word below.  The equal-offset match deleted the load in
+# W65816ImgCalleeSave's epilogue restore,
+#
+#   lda 3,s (return value) ; pha ; lda 3,s (saved $C0) ; sta $c0 ; pla
+#
+# so wmemcpy, wmemmove, rename, fminf and eleven Lua functions returned with
+# the caller's callee-saved $C0 replaced by their own return value.
+#
+# restore_after_return: different words; both loads stay.
+# same_word:            off, then off+2 after the push; the second goes.
+# same_dp_word:         a direct-page word does not move; the second goes.
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-stackrel-to-img -o - %s | FileCheck %s
+--- |
+  target triple = "w65816"
+  define void @restore_after_return() { ret void }
+  define void @same_word() { ret void }
+  define void @same_dp_word() { ret void }
+...
+---
+# CHECK-LABEL: name: restore_after_return
+# CHECK:       LDA_StackRel 3
+# CHECK-NEXT:  PHA
+# CHECK-NEXT:  LDA_StackRel 3
+# CHECK-NEXT:  STA_DP 192
+# CHECK-NEXT:  PLA
+name: restore_after_return
+tracksRegLiveness: true
+body: |
+  bb.0:
+    LDA_StackRel 3, implicit-def $a
+    PHA
+    LDA_StackRel 3, implicit-def $a
+    STA_DP 192, implicit $a
+    PLA implicit-def $a
+    RTL implicit $a
+...
+---
+# CHECK-LABEL: name: same_word
+# CHECK:       LDA_StackRel 3
+# CHECK-NEXT:  PHA
+# CHECK-NEXT:  PHA
+name: same_word
+tracksRegLiveness: true
+body: |
+  bb.0:
+    LDA_StackRel 3, implicit-def $a
+    PHA
+    LDA_StackRel 5, implicit-def $a
+    PHA
+    PLA implicit-def $a
+    PLA implicit-def $a
+    RTL implicit $a
+...
+---
+# CHECK-LABEL: name: same_dp_word
+# CHECK:       LDA_DP 208
+# CHECK-NEXT:  PHA
+# CHECK-NEXT:  PHA
+name: same_dp_word
+tracksRegLiveness: true
+body: |
+  bb.0:
+    LDA_DP 208, implicit-def $a
+    PHA
+    LDA_DP 208, implicit-def $a
+    PHA
+    PLA implicit-def $a
+    PLA implicit-def $a
+    RTL implicit $a
+...

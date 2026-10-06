@@ -9,7 +9,10 @@
 // IR-level peephole.  Detects `mul i32 X, Y` where both X and Y have
 // their top 16 bits provably zero (via LLVM's IR-level computeKnownBits)
 // and rewrites to a call to `__umulhisi3` — a 16x16 -> 32 unsigned
-// multiply (~30% faster than __mulsi3 for `(u32)i * i` patterns).
+// multiply (~30% faster than __mulsi3 for `(u32)i * i` patterns) — or
+// where both are sign-extended 16-bit values, to `__mulhisi3`, its
+// signed sibling.  A product that fits 16 bits itself becomes a 16-bit
+// multiply, zero-extended.
 //
 // Why an IR pass instead of a Custom SDAG lowering: LLVM's IndVarSimplify
 // loop pass widens narrow induction variables (e.g. an i16 loop counter
@@ -53,7 +56,7 @@ public:
   W65816NarrowI32Mul() : FunctionPass(ID) {}
 
   StringRef getPassName() const override {
-    return "W65816 narrow i32 multiplies to __umulhisi3";
+    return "W65816 narrow i32 multiplies to __umulhisi3 / __mulhisi3";
   }
 
   void getAnalysisUsage(AnalysisUsage &AU) const override {
@@ -77,13 +80,13 @@ INITIALIZE_PASS_END(W65816NarrowI32Mul, DEBUG_TYPE,
                     "W65816 narrow i32 multiplies", false, false)
 
 
-// Get-or-declare `__umulhisi3(i16, i16) -> i32` in the module.
-static FunctionCallee getUmulhisi3(Module &M) {
+// Get-or-declare `Name(i16, i16) -> i32` (__umulhisi3 / __mulhisi3).
+static FunctionCallee getMul16x16(Module &M, StringRef Name) {
   LLVMContext &Ctx = M.getContext();
   Type *I16 = Type::getInt16Ty(Ctx);
   Type *I32 = Type::getInt32Ty(Ctx);
   FunctionType *FT = FunctionType::get(I32, {I16, I16}, false);
-  return M.getOrInsertFunction("__umulhisi3", FT);
+  return M.getOrInsertFunction(Name, FT);
 }
 
 
@@ -105,13 +108,62 @@ static bool top16Zero(Value *V, const DataLayout &DL, ScalarEvolution &SE) {
 }
 
 
+// True iff the product of two operands whose high words are zero fits
+// 16 bits too: by the product's known bits, or by the operands' largest
+// values (known bits and ScalarEvolution's unsigned ranges).
+static bool productFitsU16(BinaryOperator *BO, const DataLayout &DL,
+                           ScalarEvolution &SE) {
+  if (computeKnownBits(BO, DL).countMinLeadingZeros() >= 16) {
+    return true;
+  }
+  auto maxOf = [&](Value *V) {
+    APInt Max = computeKnownBits(V, DL).getMaxValue();
+    if (SE.isSCEVable(V->getType())) {
+      Max = APIntOps::umin(Max, SE.getUnsignedRangeMax(SE.getSCEV(V)));
+    }
+    return Max;
+  };
+  bool Overflow = false;
+  APInt Product = maxOf(BO->getOperand(0)).umul_ov(maxOf(BO->getOperand(1)),
+                                                   Overflow);
+  return !Overflow && Product.getActiveBits() <= 16;
+}
+
+
+// True iff V is the sign extension of its low 16 bits: by known sign
+// bits, or by ScalarEvolution's signed range.
+static bool fitsS16(Value *V, const DataLayout &DL, ScalarEvolution &SE) {
+  if (ComputeNumSignBits(V, DL) >= 17) {
+    return true;
+  }
+  if (!SE.isSCEVable(V->getType())) {
+    return false;
+  }
+  ConstantRange R = SE.getSignedRange(SE.getSCEV(V));
+  return R.getMinSignedBits() <= 16;
+}
+
+
 bool W65816NarrowI32Mul::runOnFunction(Function &F) {
   Module *M = F.getParent();
   const DataLayout &DL = M->getDataLayout();
   Type *I16 = Type::getInt16Ty(F.getContext());
   ScalarEvolution &SE = getAnalysis<ScalarEvolutionWrapperPass>().getSE();
 
-  SmallVector<BinaryOperator *, 8> Worklist;
+  // Each multiply with the helper that computes it: __umulhisi3 when both
+  // operands' high words are zero, else __mulhisi3 when both are
+  // sign-extended 16-bit values (`(long)a * b` of two shorts -- CoreMark's
+  // matrix_mul_matrix, the dot products of fixed-point code), whose
+  // __mulsi3 call took the 32-step loop for every negative operand.
+  //
+  // A product that fits 16 bits itself is a 16-bit multiply, zero-extended:
+  // shifts and adds for a constant (`(u32)byte * 6`, a 6-byte record's
+  // offset), else __mulhi3, and a high word the rest of the code knows is
+  // zero.
+  static const bool NarrowProducts =
+      !getenv("W65816_DISABLE_NARROW_PRODUCT");
+  enum class Kind { Unsigned, Signed, Product16 };
+  SmallVector<std::pair<BinaryOperator *, Kind>, 8> Worklist;
   for (Instruction &I : instructions(F)) {
     auto *BO = dyn_cast<BinaryOperator>(&I);
     if (!BO || BO->getOpcode() != Instruction::Mul) {
@@ -120,13 +172,16 @@ bool W65816NarrowI32Mul::runOnFunction(Function &F) {
     if (!BO->getType()->isIntegerTy(32)) {
       continue;
     }
-    if (!top16Zero(BO->getOperand(0), DL, SE)) {
+    if (top16Zero(BO->getOperand(0), DL, SE) &&
+        top16Zero(BO->getOperand(1), DL, SE)) {
+      bool Fits = NarrowProducts && productFitsU16(BO, DL, SE);
+      Worklist.push_back({BO, Fits ? Kind::Product16 : Kind::Unsigned});
       continue;
     }
-    if (!top16Zero(BO->getOperand(1), DL, SE)) {
-      continue;
+    if (fitsS16(BO->getOperand(0), DL, SE) &&
+        fitsS16(BO->getOperand(1), DL, SE)) {
+      Worklist.push_back({BO, Kind::Signed});
     }
-    Worklist.push_back(BO);
   }
 
   if (Worklist.empty()) {
@@ -151,16 +206,22 @@ bool W65816NarrowI32Mul::runOnFunction(Function &F) {
     return B.CreateTrunc(V, I16);
   };
 
-  FunctionCallee Callee = getUmulhisi3(*M);
+  FunctionCallee UCallee = getMul16x16(*M, "__umulhisi3");
+  FunctionCallee SCallee = getMul16x16(*M, "__mulhisi3");
   SmallPtrSet<Instruction *, 8> MaybeDeadSet;
-  for (BinaryOperator *BO : Worklist) {
+  for (auto [BO, K] : Worklist) {
     IRBuilder<> B(BO);
     Value *AOp = BO->getOperand(0);
     Value *BOp = BO->getOperand(1);
     Value *A = narrowOperand(AOp, B);
     Value *Bv = narrowOperand(BOp, B);
-    Value *Call = B.CreateCall(Callee, {A, Bv});
-    BO->replaceAllUsesWith(Call);
+    Value *Result;
+    if (K == Kind::Product16) {
+      Result = B.CreateZExt(B.CreateNUWMul(A, Bv), BO->getType());
+    } else {
+      Result = B.CreateCall(K == Kind::Signed ? SCallee : UCallee, {A, Bv});
+    }
+    BO->replaceAllUsesWith(Result);
     BO->eraseFromParent();
     // If the original operands were zext/sext nodes, they may now be
     // dead.  Add to a SET — `mul %x, %x` would push the same node

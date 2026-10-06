@@ -1,0 +1,199 @@
+# Pin: W65816SpillToX bridges a spill through X (TAX ... TXA) when stack-
+# slot coloring has given the slot to other values too, as long as the
+# stored value is dead after the reload.
+#
+# merged_dead: `for (..) gOut = gV; for (..) gOut = gW;`.  Coloring shares
+#              slot 1 between loop 1's counter and gW's copy, and slot 0
+#              between n and loop 2's counter.  The pass used to bail on
+#              any reference outside the STA..LDA window, so both counters
+#              went through memory (sta/lda, 8 cycles a trip, after
+#              StackRelToImg) instead of tax/txa (4).  Both are dead after
+#              their reloads: the next reference on every path is a store.
+# merged_live: the reload is followed by another read of the slot in a
+#              successor, so the store must stay.
+# x_live_out:  X, set in the block, is live into the successor; the TAX
+#              would clobber it (only reads within the block were checked).
+# php_window:  a PHP between the store and the reload would save the TAX's
+#              N/Z (the store sets none) in place of the test it brackets.
+#
+# Shared slots are bridged only by the run after StackSlotCleanup (which
+# deletes many such pairs outright, a better result than a bridge); the
+# option makes a lone -run-pass behave like that run.  The first run keeps
+# merged_dead's spills (FIRST).
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-spill-to-x -w65816-spill-to-x-shared-slots -o - %s | FileCheck %s
+# RUN: llc -mtriple=w65816 -run-pass=w65816-spill-to-x -o - %s | FileCheck %s --check-prefix=FIRST
+--- |
+  target triple = "w65816"
+  @gV = global i16 0
+  @gW = global i16 0
+  @gOut = global i16 0
+  define void @merged_dead() { ret void }
+  define void @merged_live() { ret void }
+  define void @x_live_out() { ret void }
+  define void @php_window() { ret void }
+...
+---
+# FIRST-LABEL: name: merged_dead
+# FIRST:       bb.3:
+# FIRST-NOT:   TAX
+# FIRST:       bb.4:
+# FIRST-NOT:   TAX
+# FIRST:       RTL
+# CHECK-LABEL: name: merged_dead
+# CHECK:       bb.3:
+# CHECK:       TAX
+# CHECK-NEXT:  $a = LDAfi %stack.2, 0
+# CHECK-NEXT:  STAabs killed $a, @gOut
+# CHECK-NEXT:  TXA
+# CHECK:       bb.4:
+# CHECK:       TAX
+# CHECK-NEXT:  $a = LDAfi %stack.1, 0
+# CHECK-NEXT:  STAabs killed $a, @gOut
+# CHECK-NEXT:  TXA
+name: merged_dead
+tracksRegLiveness: true
+liveins:
+  - { reg: '$a' }
+stack:
+  - { id: 0, type: spill-slot, size: 2, alignment: 2 }
+  - { id: 1, type: spill-slot, size: 2, alignment: 2 }
+  - { id: 2, type: spill-slot, size: 2, alignment: 2 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.5
+    liveins: $a
+    STAfi $a, %stack.0, 0, implicit-def $a
+    $a = LDAfi %stack.0, 0
+    $a = EORi16imm killed $a, -32768
+    CMPi16imm killed $a, -32767, implicit-def $p
+    dead $a = LDAfi %stack.0, 0
+    BCC %bb.5, implicit $p
+    BRA %bb.1
+
+  bb.1:
+    successors: %bb.3
+    $a = LDAabs @gV
+    STAfi killed $a, %stack.2, 0, implicit-def $a
+    $a = LDAfi %stack.0, 0
+    BRA %bb.3
+
+  bb.2:
+    successors: %bb.4
+    $a = LDAabs @gW
+    STAfi killed $a, %stack.1, 0, implicit-def $a
+    $a = LDAfi %stack.0, 0
+    BRA %bb.4
+
+  bb.3:
+    successors: %bb.2, %bb.3
+    liveins: $a
+    STAfi killed $a, %stack.1, 0, implicit-def $a
+    $a = LDAfi %stack.2, 0
+    STAabs killed $a, @gOut
+    $a = LDAfi %stack.1, 0
+    $a = DEA_PSEUDO killed $a
+    CMPi16imm $a, 0, implicit-def $p
+    BEQ %bb.2, implicit $p
+    BRA %bb.3
+
+  bb.4:
+    successors: %bb.5, %bb.4
+    liveins: $a
+    STAfi killed $a, %stack.0, 0, implicit-def $a
+    $a = LDAfi %stack.1, 0
+    STAabs killed $a, @gOut
+    $a = LDAfi %stack.0, 0
+    $a = DEA_PSEUDO killed $a
+    CMPi16imm $a, 0, implicit-def $p
+    BNE %bb.4, implicit $p
+    BRA %bb.5
+
+  bb.5:
+    RTL
+...
+---
+# CHECK-LABEL: name: merged_live
+# CHECK:       bb.0:
+# CHECK-NOT:   TAX
+# CHECK:       STAfi $a, %stack.0, 0
+# CHECK:       $a = LDAfi %stack.0, 0
+# CHECK:       bb.1:
+name: merged_live
+tracksRegLiveness: true
+liveins:
+  - { reg: '$a' }
+stack:
+  - { id: 0, type: spill-slot, size: 2, alignment: 2 }
+body: |
+  bb.0:
+    successors: %bb.1
+    liveins: $a
+    STAfi $a, %stack.0, 0, implicit-def $a
+    $a = LDAabs @gV
+    STAabs killed $a, @gOut
+    $a = LDAfi %stack.0, 0
+    STAabs killed $a, @gW
+    BRA %bb.1
+
+  bb.1:
+    $a = LDAfi %stack.0, 0
+    STAabs killed $a, @gOut
+    RTL
+...
+---
+# CHECK-LABEL: name: x_live_out
+# CHECK:       bb.0:
+# CHECK-NOT:   TAX
+# CHECK:       STAfi $a, %stack.0, 0
+# CHECK:       bb.1:
+name: x_live_out
+tracksRegLiveness: true
+liveins:
+  - { reg: '$a' }
+stack:
+  - { id: 0, type: spill-slot, size: 2, alignment: 2 }
+body: |
+  bb.0:
+    successors: %bb.1
+    liveins: $a
+    $x = LDXi16imm 7
+    STAfi $a, %stack.0, 0, implicit-def $a
+    $a = LDAabs @gV
+    STAabs killed $a, @gOut
+    $a = LDAfi %stack.0, 0
+    BRA %bb.1
+
+  bb.1:
+    liveins: $a, $x
+    STAabs killed $a, @gW
+    TXA implicit-def $a, implicit $x
+    STAabs killed $a, @gOut
+    RTL
+...
+---
+# CHECK-LABEL: name: php_window
+# CHECK:       bb.0:
+# CHECK-NOT:   TAX
+# CHECK:       STAfi $a, %stack.0, 0
+# CHECK:       RTL
+name: php_window
+tracksRegLiveness: true
+liveins:
+  - { reg: '$a' }
+stack:
+  - { id: 0, type: spill-slot, size: 2, alignment: 2 }
+body: |
+  bb.0:
+    liveins: $a
+    STAfi $a, %stack.0, 0, implicit-def $a
+    $a = LDAabs @gV
+    CMPi16imm killed $a, 5, implicit-def $p
+    PHP
+    $a = LDAabs @gW
+    STAabs killed $a, @gOut
+    PLP
+    $a = LDAfi %stack.0, 0
+    STAabs killed $a, @gW
+    RTL
+...

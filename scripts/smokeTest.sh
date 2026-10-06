@@ -1797,6 +1797,38 @@ EOF
     fi
     rm -f "$cFpCmpFile" "$oFpCmpFile" "$binFpCmpFile"
 
+    # Float and double compares against constants that the operand's bit
+    # pattern decides are integer compares (W65816 combineFPSetCCConst,
+    # 2026-10): x against a zero, an infinity or (== / !=) any non-NaN
+    # constant, fabs(x) against a constant >= 0, x against itself, and the
+    # ordered / unordered tests.  Every C operator, its negation,
+    # isunordered and islessgreater, against ten constants and on fabs(x),
+    # plus the classification builtins, as a branch and as a value, on 34
+    # values (signed zeros, subnormals, normals one ulp apart, the largest
+    # finites, infinities, quiet / signaling / all-ones NaNs).  Compares
+    # left to the libcalls run too.  kExp is host-computed by
+    # tests/fpNan/genFpCmpConst.py; the double table runs in two halves.
+    log "check: MAME float/double compares against constants (integer bit tests)"
+    cFpcFile="$(mktemp --suffix=.c)"
+    oFpcFile="$(mktemp --suffix=.o)"
+    binFpcFile="$(mktemp --suffix=.bin)"
+    for fpcPart in "f 1 1" "d 1 2" "d 2 2"; do
+        # shellcheck disable=SC2086
+        python3 "$PROJECT_ROOT/tests/fpNan/genFpCmpConst.py" $fpcPart > "$cFpcFile"
+        "$CLANG" --target=w65816 -O2 -ffunction-sections \
+            -I"$PROJECT_ROOT/runtime/include" -c "$cFpcFile" -o "$oFpcFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binFpcFile" --text-base 0x1000 \
+            "$oCrt0File" "$oFpcFile" "$PROJECT_ROOT/runtime/softFloat.o" \
+            "$PROJECT_ROOT/runtime/softDouble.o" "$oLibgccFile" >/dev/null 2>&1 \
+            || die "MAME float/double compares against constants ($fpcPart): link failed"
+        if ! MAME_CHECK_FRAME=900 MAME_SECS=20 \
+                bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binFpcFile" --check \
+                  0x025000=0000 0x025002=ffff 0x025004=c0de >/dev/null 2>&1; then
+            die "MAME: float/double compare against a constant wrong ($fpcPart; mailbox 0x025000 = mismatches, 0x025002 = first case)"
+        fi
+    done
+    rm -f "$cFpcFile" "$oFpcFile" "$binFpcFile"
+
     # NaN and infinity through the soft-float arithmetic, conversions,
     # classification and math.c (C99 Annex F special values, plus ordinary
     # values for every math function touched): a NaN operand comes back
@@ -2567,6 +2599,443 @@ EOF
     fi
     rm -f "$cFpNanFile" "$oFpNanFile" "$binFpNanFile"
 
+    # math.c's exact and bit-level functions, bit for bit against Python's
+    # C99 answers (tests/fpNan/genFpTables.py edge): fmod and remainder
+    # exact for any quotient (fmod(1e20, 0.1), remainder(-1e300, 7)), modf /
+    # modff signs and infinities (modf(-2) is -0, modf(inf) +0 with *iptr
+    # inf), atan2's signed zeros and infinities, fpclassify / isnormal on
+    # subnormals in both widths, hypot without overflow or underflow
+    # (1e200, 1e200), frexp / ldexp on subnormals and exponents past 16
+    # bits, asinh / acosh / atanh signs and overflow.  57 of these 164
+    # cases failed before 2026-09-30.  fmod(DBL_MAX, 1e-300) alone runs its
+    # long division ~2000 steps; the table finishes by about frame 1100.
+    log "check: MAME math.c exact / edge cases: fmod, remainder, modf, atan2, fpclassify, hypot, frexp, ldexp"
+    cMathEdge="$(mktemp --suffix=.c)"
+    oMathEdge="$(mktemp --suffix=.o)"
+    binMathEdge="$(mktemp --suffix=.bin)"
+    cat > "$cMathEdge" <<'EOF'
+// math.c's exact and bit-level functions against host-computed bit
+// patterns (tests/fpNan/genFpTables.py edge): exact fmod / remainder for
+// any quotient, modf / modff signs and infinities, atan2's signed zeros
+// and infinities, fpclassify / isnormal on subnormals in both widths,
+// hypot without overflow or underflow, frexp / ldexp on subnormals and
+// huge exponents, asinh / acosh / atanh signs and overflow.  A NaN result
+// counts as the default NaN.  Mailbox: 0x025000 = mismatches, 0x025002 =
+// first failing case, 0x025004 = 0xC0DE done; the first failure's result
+// at 0x025010 (8 bytes).
+#include <math.h>
+typedef unsigned char      u8;
+typedef unsigned short     u16;
+typedef unsigned long      u32;
+typedef unsigned long long u64;
+#define NOI __attribute__((noinline)) static
+typedef struct {
+    u16 op;
+    u64 a;
+    u64 b;
+    u64 want;
+    u16 approx;
+} CaseT;
+enum {
+    E_MODFFRAC, E_MODFINT, E_MODFFFRAC, E_MODFFINT, E_ATAN2, E_CLSD, E_CLSF,
+    E_HYPOT, E_FMOD, E_REMAINDER, E_FREXPM, E_FREXPE, E_LDEXP, E_ASINH,
+    E_ACOSH, E_ATANH
+};
+#define NE 164
+static const CaseT kEdge[NE] = {
+    { E_MODFFRAC,    0xC000000000000000ULL, 0x0000000000000000ULL, 0x8000000000000000ULL, 0 },
+    { E_MODFINT,     0xC000000000000000ULL, 0x0000000000000000ULL, 0xC000000000000000ULL, 0 },
+    { E_MODFFRAC,    0x8000000000000000ULL, 0x0000000000000000ULL, 0x8000000000000000ULL, 0 },
+    { E_MODFINT,     0x8000000000000000ULL, 0x0000000000000000ULL, 0x8000000000000000ULL, 0 },
+    { E_MODFFRAC,    0x7FF0000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0 },
+    { E_MODFINT,     0x7FF0000000000000ULL, 0x0000000000000000ULL, 0x7FF0000000000000ULL, 0 },
+    { E_MODFFRAC,    0xFFF0000000000000ULL, 0x0000000000000000ULL, 0x8000000000000000ULL, 0 },
+    { E_MODFINT,     0xFFF0000000000000ULL, 0x0000000000000000ULL, 0xFFF0000000000000ULL, 0 },
+    { E_MODFFRAC,    0x7FF8000000000000ULL, 0x0000000000000000ULL, 0x7FF8000000000000ULL, 0 },
+    { E_MODFINT,     0x7FF8000000000000ULL, 0x0000000000000000ULL, 0x7FF8000000000000ULL, 0 },
+    { E_MODFFRAC,    0xC00E000000000000ULL, 0x0000000000000000ULL, 0xBFE8000000000000ULL, 0 },
+    { E_MODFINT,     0xC00E000000000000ULL, 0x0000000000000000ULL, 0xC008000000000000ULL, 0 },
+    { E_MODFFRAC,    0x3FE0000000000000ULL, 0x0000000000000000ULL, 0x3FE0000000000000ULL, 0 },
+    { E_MODFINT,     0x3FE0000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0 },
+    { E_MODFFRAC,    0x7E37E43C8800759CULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0 },
+    { E_MODFINT,     0x4330000000000002ULL, 0x0000000000000000ULL, 0x4330000000000002ULL, 0 },
+    { E_MODFFRAC,    0x4330000000000002ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0 },
+    { E_MODFFRAC,    0x0000000000000001ULL, 0x0000000000000000ULL, 0x0000000000000001ULL, 0 },
+    { E_MODFINT,     0x8000000000000001ULL, 0x0000000000000000ULL, 0x8000000000000000ULL, 0 },
+    { E_MODFFFRAC,   0x00000000C0000000ULL, 0x0000000000000000ULL, 0x0000000080000000ULL, 0 },
+    { E_MODFFINT,    0x00000000C0000000ULL, 0x0000000000000000ULL, 0x00000000C0000000ULL, 0 },
+    { E_MODFFFRAC,   0x0000000080000000ULL, 0x0000000000000000ULL, 0x0000000080000000ULL, 0 },
+    { E_MODFFFRAC,   0x000000007F800000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0 },
+    { E_MODFFINT,    0x00000000FF800000ULL, 0x0000000000000000ULL, 0x00000000FF800000ULL, 0 },
+    { E_MODFFFRAC,   0x000000007FC00000ULL, 0x0000000000000000ULL, 0x000000007FC00000ULL, 0 },
+    { E_MODFFINT,    0x000000007FC00000ULL, 0x0000000000000000ULL, 0x000000007FC00000ULL, 0 },
+    { E_MODFFFRAC,   0x00000000C0700000ULL, 0x0000000000000000ULL, 0x00000000BF400000ULL, 0 },
+    { E_MODFFINT,    0x00000000C0700000ULL, 0x0000000000000000ULL, 0x00000000C0400000ULL, 0 },
+    { E_MODFFFRAC,   0x000000004B000002ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0 },
+    { E_MODFFFRAC,   0x0000000000000001ULL, 0x0000000000000000ULL, 0x0000000000000001ULL, 0 },
+    { E_ATAN2,       0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0 },
+    { E_ATAN2,       0x0000000000000000ULL, 0x8000000000000000ULL, 0x400921FB54442D18ULL, 0 },
+    { E_ATAN2,       0x8000000000000000ULL, 0x0000000000000000ULL, 0x8000000000000000ULL, 0 },
+    { E_ATAN2,       0x8000000000000000ULL, 0x8000000000000000ULL, 0xC00921FB54442D18ULL, 0 },
+    { E_ATAN2,       0x0000000000000000ULL, 0xBFF0000000000000ULL, 0x400921FB54442D18ULL, 0 },
+    { E_ATAN2,       0x8000000000000000ULL, 0xBFF0000000000000ULL, 0xC00921FB54442D18ULL, 0 },
+    { E_ATAN2,       0x0000000000000000ULL, 0x3FF0000000000000ULL, 0x0000000000000000ULL, 0 },
+    { E_ATAN2,       0x8000000000000000ULL, 0x3FF0000000000000ULL, 0x8000000000000000ULL, 0 },
+    { E_ATAN2,       0x3FF0000000000000ULL, 0x0000000000000000ULL, 0x3FF921FB54442D18ULL, 0 },
+    { E_ATAN2,       0xBFF0000000000000ULL, 0x8000000000000000ULL, 0xBFF921FB54442D18ULL, 0 },
+    { E_ATAN2,       0x3FF0000000000000ULL, 0xFFF0000000000000ULL, 0x400921FB54442D18ULL, 0 },
+    { E_ATAN2,       0xBFF0000000000000ULL, 0xFFF0000000000000ULL, 0xC00921FB54442D18ULL, 0 },
+    { E_ATAN2,       0x3FF0000000000000ULL, 0x7FF0000000000000ULL, 0x0000000000000000ULL, 0 },
+    { E_ATAN2,       0xBFF0000000000000ULL, 0x7FF0000000000000ULL, 0x8000000000000000ULL, 0 },
+    { E_ATAN2,       0x7FF0000000000000ULL, 0x3FF0000000000000ULL, 0x3FF921FB54442D18ULL, 0 },
+    { E_ATAN2,       0xFFF0000000000000ULL, 0xBFF0000000000000ULL, 0xBFF921FB54442D18ULL, 0 },
+    { E_ATAN2,       0x7FF0000000000000ULL, 0xFFF0000000000000ULL, 0x4002D97C7F3321D2ULL, 0 },
+    { E_ATAN2,       0xFFF0000000000000ULL, 0xFFF0000000000000ULL, 0xC002D97C7F3321D2ULL, 0 },
+    { E_ATAN2,       0x7FF0000000000000ULL, 0x7FF0000000000000ULL, 0x3FE921FB54442D18ULL, 0 },
+    { E_ATAN2,       0xFFF0000000000000ULL, 0x7FF0000000000000ULL, 0xBFE921FB54442D18ULL, 0 },
+    { E_ATAN2,       0x7FF8000000000000ULL, 0x3FF0000000000000ULL, 0x7FF8000000000000ULL, 0 },
+    { E_ATAN2,       0x3FF0000000000000ULL, 0x7FF8000000000000ULL, 0x7FF8000000000000ULL, 0 },
+    { E_ATAN2,       0x3FF0000000000000ULL, 0x3FF0000000000000ULL, 0x3FE921FB54442D18ULL, 1 },
+    { E_ATAN2,       0xBFF0000000000000ULL, 0xC000000000000000ULL, 0xC0056C6E7397F5AEULL, 1 },
+    { E_ATAN2,       0x4000000000000000ULL, 0xBFF0000000000000ULL, 0x4000468A8ACE4DF6ULL, 1 },
+    { E_ATAN2,       0x7E37E43C8800759CULL, 0x01A56E1FC2F8F359ULL, 0x3FF921FB54442D18ULL, 0 },
+    { E_ATAN2,       0x01A56E1FC2F8F359ULL, 0xFE37E43C8800759CULL, 0x400921FB54442D18ULL, 0 },
+    { E_CLSD,        0x3FF0000000000000ULL, 0x0000000000000000ULL, 0x0000000000000012ULL, 0 },
+    { E_CLSD,        0x8000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000004ULL, 0 },
+    { E_CLSD,        0x0000000000000001ULL, 0x0000000000000000ULL, 0x0000000000000003ULL, 0 },
+    { E_CLSD,        0x800FFFFFFFFFFFFFULL, 0x0000000000000000ULL, 0x0000000000000003ULL, 0 },
+    { E_CLSD,        0x0010000000000000ULL, 0x0000000000000000ULL, 0x0000000000000012ULL, 0 },
+    { E_CLSD,        0x7FF0000000000000ULL, 0x0000000000000000ULL, 0x0000000000000001ULL, 0 },
+    { E_CLSD,        0x7FF8000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0 },
+    { E_CLSD,        0xFE37E43C8800759CULL, 0x0000000000000000ULL, 0x0000000000000012ULL, 0 },
+    { E_CLSF,        0x000000003F800000ULL, 0x0000000000000000ULL, 0x0000000000000012ULL, 0 },
+    { E_CLSF,        0x0000000080000000ULL, 0x0000000000000000ULL, 0x0000000000000004ULL, 0 },
+    { E_CLSF,        0x0000000000000001ULL, 0x0000000000000000ULL, 0x0000000000000003ULL, 0 },
+    { E_CLSF,        0x00000000807FFFFFULL, 0x0000000000000000ULL, 0x0000000000000003ULL, 0 },
+    { E_CLSF,        0x0000000000800000ULL, 0x0000000000000000ULL, 0x0000000000000012ULL, 0 },
+    { E_CLSF,        0x000000007F800000ULL, 0x0000000000000000ULL, 0x0000000000000001ULL, 0 },
+    { E_CLSF,        0x000000007FC00000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0 },
+    { E_CLSF,        0x00000000FF61B1E6ULL, 0x0000000000000000ULL, 0x0000000000000012ULL, 0 },
+    { E_HYPOT,       0x6974E718D7D7625AULL, 0x6974E718D7D7625AULL, 0x697D8F9811335B57ULL, 1 },
+    { E_HYPOT,       0x698F5AA543C31387ULL, 0xE994E718D7D7625AULL, 0x699A20DF0DCD3AF0ULL, 1 },
+    { E_HYPOT,       0x16687E92154EF7ACULL, 0x16687E92154EF7ACULL, 0x167151F68876F410ULL, 1 },
+    { E_HYPOT,       0x81C01297D23AB683ULL, 0x01C56E1FC2F8F359ULL, 0x01CAC9A7B3B7302FULL, 1 },
+    { E_HYPOT,       0x7FE1CCF385EBC8A0ULL, 0x7FE1CCF385EBC8A0ULL, 0x7FE92C80954C51F5ULL, 0 },
+    { E_HYPOT,       0x7E37E43C8800759CULL, 0x3FF0000000000000ULL, 0x7E37E43C8800759CULL, 0 },
+    { E_HYPOT,       0x0000000000000001ULL, 0x0000000000000001ULL, 0x0000000000000001ULL, 0 },
+    { E_HYPOT,       0x8000000000000000ULL, 0x8000000000000000ULL, 0x0000000000000000ULL, 0 },
+    { E_HYPOT,       0x8000000000000000ULL, 0xC014000000000000ULL, 0x4014000000000000ULL, 0 },
+    { E_HYPOT,       0xFFF0000000000000ULL, 0x7FF8000000000000ULL, 0x7FF0000000000000ULL, 0 },
+    { E_HYPOT,       0x7FF8000000000000ULL, 0x4000000000000000ULL, 0x7FF8000000000000ULL, 0 },
+    { E_HYPOT,       0x4008000000000000ULL, 0x4010000000000000ULL, 0x4014000000000000ULL, 1 },
+    { E_FMOD,        0x7E37E43C8800759CULL, 0x4008000000000000ULL, 0x0000000000000000ULL, 0 },
+    { E_FMOD,        0xFE37E43C8800759CULL, 0x401C000000000000ULL, 0xBFF0000000000000ULL, 0 },
+    { E_FMOD,        0x4415AF1D78B58C40ULL, 0x3FB999999999999AULL, 0x3FB5BA7DA6F389F0ULL, 0 },
+    { E_FMOD,        0x4016000000000000ULL, 0xC000000000000000ULL, 0x3FF8000000000000ULL, 0 },
+    { E_FMOD,        0xC016000000000000ULL, 0xC000000000000000ULL, 0xBFF8000000000000ULL, 0 },
+    { E_FMOD,        0xC018000000000000ULL, 0x4008000000000000ULL, 0x8000000000000000ULL, 0 },
+    { E_FMOD,        0x4018000000000000ULL, 0xC008000000000000ULL, 0x0000000000000000ULL, 0 },
+    { E_FMOD,        0x3FF0000000000000ULL, 0x4008000000000000ULL, 0x3FF0000000000000ULL, 0 },
+    { E_FMOD,        0x0000000000000003ULL, 0x0000000000000002ULL, 0x0000000000000001ULL, 0 },
+    { E_FMOD,        0x3FF8000000000000ULL, 0x0000000000000001ULL, 0x0000000000000000ULL, 0 },
+    { E_FMOD,        0x7FEFFFFFFFFFFFFFULL, 0x01A56E1FC2F8F359ULL, 0x0151C210546B28C0ULL, 0 },
+    { E_FMOD,        0x43B0000000000001ULL, 0x3D70000000000000ULL, 0x0000000000000000ULL, 0 },
+    { E_FMOD,        0x401E000000000000ULL, 0x4000000000000000ULL, 0x3FF8000000000000ULL, 0 },
+    { E_FMOD,        0x8000000000000000ULL, 0x4008000000000000ULL, 0x8000000000000000ULL, 0 },
+    { E_FMOD,        0x3FF0000000000000ULL, 0xFFF0000000000000ULL, 0x3FF0000000000000ULL, 0 },
+    { E_FMOD,        0x7FF0000000000000ULL, 0x3FF0000000000000ULL, 0x7FF8000000000000ULL, 0 },
+    { E_FMOD,        0x7FF8000000000000ULL, 0x3FF0000000000000ULL, 0x7FF8000000000000ULL, 0 },
+    { E_FMOD,        0x3FF0000000000000ULL, 0x0000000000000000ULL, 0x7FF8000000000000ULL, 0 },
+    { E_REMAINDER,   0x7E37E43C8800759CULL, 0x4008000000000000ULL, 0x0000000000000000ULL, 0 },
+    { E_REMAINDER,   0xFE37E43C8800759CULL, 0x401C000000000000ULL, 0xBFF0000000000000ULL, 0 },
+    { E_REMAINDER,   0x4415AF1D78B58C40ULL, 0x3FB999999999999AULL, 0xBF8EF8DF95307D50ULL, 0 },
+    { E_REMAINDER,   0xC010000000000000ULL, 0x4000000000000000ULL, 0x8000000000000000ULL, 0 },
+    { E_REMAINDER,   0x4010000000000000ULL, 0xC000000000000000ULL, 0x0000000000000000ULL, 0 },
+    { E_REMAINDER,   0x4008000000000000ULL, 0x4000000000000000ULL, 0xBFF0000000000000ULL, 0 },
+    { E_REMAINDER,   0xC008000000000000ULL, 0x4000000000000000ULL, 0x3FF0000000000000ULL, 0 },
+    { E_REMAINDER,   0x4014000000000000ULL, 0xC000000000000000ULL, 0x3FF0000000000000ULL, 0 },
+    { E_REMAINDER,   0x3FF8000000000000ULL, 0x01A56E1FC2F8F359ULL, 0x018D87654EA9F100ULL, 0 },
+    { E_REMAINDER,   0x0000000000000003ULL, 0x0000000000000002ULL, 0x8000000000000001ULL, 0 },
+    { E_REMAINDER,   0x7FEFFFFFFFFFFFFFULL, 0xFFEE42D130773B76ULL, 0x7FABD2ECF88C4890ULL, 0 },
+    { E_REMAINDER,   0x3FF0000000000000ULL, 0x7FF0000000000000ULL, 0x3FF0000000000000ULL, 0 },
+    { E_REMAINDER,   0x7FF0000000000000ULL, 0x3FF0000000000000ULL, 0x7FF8000000000000ULL, 0 },
+    { E_REMAINDER,   0x3FF0000000000000ULL, 0x8000000000000000ULL, 0x7FF8000000000000ULL, 0 },
+    { E_FREXPM,      0x0000000000000001ULL, 0x0000000000000000ULL, 0x3FE0000000000000ULL, 0 },
+    { E_FREXPE,      0x0000000000000001ULL, 0x0000000000000000ULL, 0x000000000000FBCFULL, 0 },
+    { E_FREXPM,      0x800FFFFFFFFFFFFFULL, 0x0000000000000000ULL, 0xBFEFFFFFFFFFFFFEULL, 0 },
+    { E_FREXPE,      0x800FFFFFFFFFFFFFULL, 0x0000000000000000ULL, 0x000000000000FC02ULL, 0 },
+    { E_FREXPM,      0x7E37E43C8800759CULL, 0x0000000000000000ULL, 0x3FE7E43C8800759CULL, 0 },
+    { E_FREXPE,      0x7E37E43C8800759CULL, 0x0000000000000000ULL, 0x00000000000003E5ULL, 0 },
+    { E_FREXPM,      0x8000000000000000ULL, 0x0000000000000000ULL, 0x8000000000000000ULL, 0 },
+    { E_FREXPE,      0x8000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0 },
+    { E_FREXPM,      0xFFF0000000000000ULL, 0x0000000000000000ULL, 0xFFF0000000000000ULL, 0 },
+    { E_FREXPM,      0x3FE8000000000000ULL, 0x0000000000000000ULL, 0x3FE8000000000000ULL, 0 },
+    { E_FREXPE,      0x3FE8000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0 },
+    { E_LDEXP,       0x3FF0000000000000ULL, 0x00000000000003FFULL, 0x7FE0000000000000ULL, 0 },
+    { E_LDEXP,       0x3FF0000000000000ULL, 0x0000000000000400ULL, 0x7FF0000000000000ULL, 0 },
+    { E_LDEXP,       0xBFF0000000000000ULL, 0x0000000000007FFFULL, 0xFFF0000000000000ULL, 0 },
+    { E_LDEXP,       0x3FF0000000000000ULL, 0x0000000000008000ULL, 0x0000000000000000ULL, 0 },
+    { E_LDEXP,       0x0000000000000000ULL, 0x0000000000007530ULL, 0x0000000000000000ULL, 0 },
+    { E_LDEXP,       0x8000000000000000ULL, 0x0000000000008AD0ULL, 0x8000000000000000ULL, 0 },
+    { E_LDEXP,       0x3FF0000000000000ULL, 0x000000000000FBCEULL, 0x0000000000000001ULL, 0 },
+    { E_LDEXP,       0x3FF8000000000000ULL, 0x000000000000FBCEULL, 0x0000000000000002ULL, 0 },
+    { E_LDEXP,       0x3FF0000000000000ULL, 0x000000000000FBCDULL, 0x0000000000000000ULL, 0 },
+    { E_LDEXP,       0x4008000000000000ULL, 0x000000000000FBCDULL, 0x0000000000000002ULL, 0 },
+    { E_LDEXP,       0x0000000000000001ULL, 0x0000000000000432ULL, 0x3FF0000000000000ULL, 0 },
+    { E_LDEXP,       0x800FFFFFFFFFFFFFULL, 0x0000000000000001ULL, 0x801FFFFFFFFFFFFEULL, 0 },
+    { E_LDEXP,       0x3FE8000000000000ULL, 0x000000000000FC02ULL, 0x000C000000000000ULL, 0 },
+    { E_LDEXP,       0x7FF0000000000000ULL, 0x000000000000FFFBULL, 0x7FF0000000000000ULL, 0 },
+    { E_LDEXP,       0x7FF8000000000000ULL, 0x0000000000000005ULL, 0x7FF8000000000000ULL, 0 },
+    { E_ASINH,       0x8000000000000000ULL, 0x0000000000000000ULL, 0x8000000000000000ULL, 0 },
+    { E_ASINH,       0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0 },
+    { E_ASINH,       0xFFF0000000000000ULL, 0x0000000000000000ULL, 0xFFF0000000000000ULL, 0 },
+    { E_ASINH,       0x7FF0000000000000ULL, 0x0000000000000000ULL, 0x7FF0000000000000ULL, 0 },
+    { E_ASINH,       0x7FF8000000000000ULL, 0x0000000000000000ULL, 0x7FF8000000000000ULL, 0 },
+    { E_ASINH,       0xC202A05F20000000ULL, 0x0000000000000000ULL, 0xC037B810429A7C2AULL, 1 },
+    { E_ASINH,       0x6974E718D7D7625AULL, 0x0000000000000000ULL, 0x407CD35CD6CAD20FULL, 1 },
+    { E_ASINH,       0xFE37E43C8800759CULL, 0x0000000000000000ULL, 0xC0859BBFD8B83E43ULL, 1 },
+    { E_ASINH,       0x3FE0000000000000ULL, 0x0000000000000000ULL, 0x3FDECC2CAEC5160AULL, 1 },
+    { E_ASINH,       0xC000000000000000ULL, 0x0000000000000000ULL, 0xBFF719218313D087ULL, 1 },
+    { E_ACOSH,       0x6974E718D7D7625AULL, 0x0000000000000000ULL, 0x407CD35CD6CAD20FULL, 1 },
+    { E_ACOSH,       0x7FF0000000000000ULL, 0x0000000000000000ULL, 0x7FF0000000000000ULL, 0 },
+    { E_ACOSH,       0x3FF0000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0 },
+    { E_ACOSH,       0x3FE0000000000000ULL, 0x0000000000000000ULL, 0x7FF8000000000000ULL, 0 },
+    { E_ACOSH,       0xFFF0000000000000ULL, 0x0000000000000000ULL, 0x7FF8000000000000ULL, 0 },
+    { E_ACOSH,       0x7FF8000000000000ULL, 0x0000000000000000ULL, 0x7FF8000000000000ULL, 0 },
+    { E_ACOSH,       0x4000000000000000ULL, 0x0000000000000000ULL, 0x3FF5124271980434ULL, 1 },
+    { E_ATANH,       0x8000000000000000ULL, 0x0000000000000000ULL, 0x8000000000000000ULL, 0 },
+    { E_ATANH,       0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0 },
+    { E_ATANH,       0xBFE0000000000000ULL, 0x0000000000000000ULL, 0xBFE193EA7AAD030AULL, 1 },
+    { E_ATANH,       0x3FF0000000000000ULL, 0x0000000000000000ULL, 0x7FF0000000000000ULL, 0 },
+};
+static float fFrom(u64 b) {
+    union { u32 u; float f; } c;
+    c.u = (u32)b;
+    return c.f;
+}
+static double dFrom(u64 b) {
+    union { u64 u; double d; } c;
+    c.u = b;
+    return c.d;
+}
+static u64 dBits(double d) {
+    union { u64 u; double d; } c;
+    c.d = d;
+    return isnan(d) ? 0x7FF8000000000000ULL : c.u;
+}
+static u64 fBits(float f) {
+    union { u32 u; float f; } c;
+    c.f = f;
+    return isnan(f) ? 0x7FC00000ULL : c.u;
+}
+// 1 when got is within 1e-6 relative of want (both finite).
+static int near(u64 got, u64 want) {
+    double g = dFrom(got);
+    double w = dFrom(want);
+    double d = g - w;
+    if (!isfinite(g) || !isfinite(w)) {
+        return 0;
+    }
+    if (d < 0.0) {
+        d = -d;
+    }
+    if (w < 0.0) {
+        w = -w;
+    }
+    return d <= w * 1e-6;
+}
+NOI u64 run(u16 op, u64 a, u64 b) {
+    double d;
+    float  f;
+    int    e;
+    switch (op) {
+    case E_MODFFRAC:  return dBits(modf(dFrom(a), &d));
+    case E_MODFINT:   (void)modf(dFrom(a), &d); return dBits(d);
+    case E_MODFFFRAC: return fBits(modff(fFrom(a), &f));
+    case E_MODFFINT:  (void)modff(fFrom(a), &f); return fBits(f);
+    case E_ATAN2:     return dBits(atan2(dFrom(a), dFrom(b)));
+    case E_CLSD:      return (u64)(fpclassify(dFrom(a)) | ((isnormal(dFrom(a)) != 0) << 4));
+    case E_CLSF:      return (u64)(fpclassify(fFrom(a)) | ((isnormal(fFrom(a)) != 0) << 4));
+    case E_HYPOT:     return dBits(hypot(dFrom(a), dFrom(b)));
+    case E_FMOD:      return dBits(fmod(dFrom(a), dFrom(b)));
+    case E_REMAINDER: return dBits(remainder(dFrom(a), dFrom(b)));
+    case E_FREXPM:    return dBits(frexp(dFrom(a), &e));
+    case E_FREXPE:    (void)frexp(dFrom(a), &e); return (u16)e;
+    case E_LDEXP:     return dBits(ldexp(dFrom(a), (int)(short)b));
+    case E_ASINH:     return dBits(asinh(dFrom(a)));
+    case E_ACOSH:     return dBits(acosh(dFrom(a)));
+    case E_ATANH:     return dBits(atanh(dFrom(a)));
+    }
+    return 0xDEADULL;
+}
+int main(void) {
+    u16 bad = 0u;
+    u16 first = 0xFFFFu;
+    u16 i;
+    for (i = 0u; i < NE; i++) {
+        u64 got = run(kEdge[i].op, kEdge[i].a, kEdge[i].b);
+        if (got != kEdge[i].want &&
+            !(kEdge[i].approx && near(got, kEdge[i].want))) {
+            if (bad == 0u) {
+                first = i;
+                *(volatile u64 *)0x025010UL = got;
+            }
+            bad++;
+        }
+    }
+    *(volatile u16 *)0x025000UL = bad;
+    *(volatile u16 *)0x025002UL = first;
+    *(volatile u16 *)0x025004UL = 0xC0DEu;
+    for (;;) {
+    }
+    return 0;
+}
+EOF
+    "$CLANG" --target=w65816 -O2 -ffunction-sections \
+        -I"$PROJECT_ROOT/runtime/include" -c "$cMathEdge" -o "$oMathEdge"
+    "$PROJECT_ROOT/tools/link816" -o "$binMathEdge" --text-base 0x1000 \
+        "$oCrt0File" "$oMathEdge" "$PROJECT_ROOT/runtime/math.o" \
+        "$PROJECT_ROOT/runtime/softFloat.o" \
+        "$PROJECT_ROOT/runtime/softDouble.o" "$oLibgccFile" >/dev/null 2>&1
+    if ! MAME_CHECK_FRAME=2500 MAME_SECS=45 \
+            bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binMathEdge" --check \
+              0x025000=0000 0x025002=ffff 0x025004=c0de >/dev/null 2>&1; then
+        die "MAME: math.c edge cases wrong (mailbox 0x025000 = mismatches, 0x025002 = first case, 0x025010 = its result)"
+    fi
+    rm -f "$cMathEdge" "$oMathEdge" "$binMathEdge"
+
+    # memcpy / memmove / memset (libgcc.s): MVN / MVP block moves with a
+    # 16-bit [dp],y loop for short counts.  tests/memBlock/memBlockTest.c
+    # runs them against a byte-exact model -- every length class (0, 1,
+    # short, both sides of the MVN threshold, over 64 KB), odd and even
+    # addresses, source and destination across a bank boundary, overlapping
+    # memmove both ways, memset including c > 255, the returned pointer and
+    # guard bytes -- and memBlockRegs.s checks DBR and D come back intact on
+    # every path (DBR = $05, D = $0100 at the call).  memBlockIrq.c then
+    # gets interrupts injected (memBlockIrq.lua) while an outer move's stub
+    # is mid-MVN; the handler moves memory in other banks, and both must
+    # come out right: the bank operands live in a per-call stack stub, not
+    # in shared code.
+    log "check: MAME memcpy/memmove/memset: lengths, bank crossings, overlap, DBR and D"
+    memDir="$PROJECT_ROOT/tests/memBlock"
+    oMemT="$(mktemp --suffix=.o)"
+    oMemR="$(mktemp --suffix=.o)"
+    binMemT="$(mktemp --suffix=.bin)"
+    "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+        "$memDir/memBlockTest.c" -o "$oMemT"
+    "$LLVM_MC" -arch=w65816 -filetype=obj "$memDir/memBlockRegs.s" -o "$oMemR"
+    "$PROJECT_ROOT/tools/link816" -o "$binMemT" --text-base 0x1000 \
+        "$oCrt0File" "$oMemT" "$oMemR" "$oLibgccFile" >/dev/null 2>&1
+    if ! MAME_CHECK_FRAME=6500 MAME_SECS=115 \
+            bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binMemT" --check \
+              0x025000=0000 0x025002=ffff 0x025004=c0de 0x025008=0fff >/dev/null 2>&1; then
+        die "MAME: memcpy/memmove/memset wrong (0x025000 = mismatches, 0x025002 = first case, 0x025008 = DBR/D probe bits)"
+    fi
+    log "check: MAME memcpy/memmove survive interrupts mid-MVN whose handler moves memory"
+    oMemI="$(mktemp --suffix=.o)"
+    oMemE="$(mktemp --suffix=.o)"
+    binMemI="$(mktemp --suffix=.bin)"
+    "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+        "$memDir/memBlockIrq.c" -o "$oMemI"
+    "$LLVM_MC" -arch=w65816 -filetype=obj "$memDir/memBlockIrqEntry.s" -o "$oMemE"
+    "$PROJECT_ROOT/tools/link816" -o "$binMemI" --text-base 0x1000 \
+        "$oCrt0File" "$oMemI" "$oMemE" "$oLibgccFile" >/dev/null 2>&1
+    if ! MAME_LUA_EXTRA="$memDir/memBlockIrq.lua" MAME_CHECK_FRAME=3500 MAME_SECS=65 \
+            bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binMemI" --check \
+              0x025000=0000 0x025002=0000 0x025004=c0de 0x025006=0001 >/dev/null 2>&1; then
+        die "MAME: block move broken by a mid-MVN interrupt (0x025000 = bad outer, 0x025002 = bad nested, 0x025006 = 1 when >= 8 interrupts landed)"
+    fi
+    rm -f "$oMemT" "$oMemR" "$binMemT" "$oMemI" "$oMemE" "$binMemI"
+
+    # malloc / calloc run the heap out to NULL.  Bare metal (crt0.s) has no
+    # Memory Manager, so malloc uses link816's window, [end of BSS, $FFFE)
+    # of the entry bank -- bank 0 here, where that spans the $C000-$CFFF
+    # I/O page.  calloc(1, 720) in a loop used to march into the soft
+    # switches after 45 blocks and crash MAME; libc now stops such a window
+    # at $C000 (48 blocks fit below it, then NULL).  The
+    # check also wants every oversized request (over 0x7FF0, or a product
+    # over 64K) and the request after exhaustion to be NULL (LLVM816 ask
+    # #4: calloc once returned 1 there).
+    log "check: MAME calloc runs the bare-metal heap out to NULL, short of the I/O page"
+    cHeapX="$(mktemp --suffix=.c)"
+    oHeapX="$(mktemp --suffix=.o)"
+    binHeapX="$(mktemp --suffix=.bin)"
+    cat > "$cHeapX" <<'EOF'
+// calloc past the end of the heap returns NULL, never a bogus pointer, and
+// never a block on the bank-0 I/O page.  Mailbox: 0x025000 = allocations
+// that succeeded, 0x025002 = bad pointers (outside the heap window, on
+// the I/O page or with a bad payload), 0x025004 = 0xC0DE, 0x025006 = 1
+// when every oversized request and the one after exhaustion were NULL.
+#include <stdlib.h>
+typedef unsigned long u32;
+extern char __heap_start[];
+extern char __heap_end[];
+#define CHUNK 720u
+#define MAXP  64u
+static char *gP[MAXP];
+static void *volatile gOver[5];
+int main(void) {
+    unsigned short n = 0u;
+    unsigned short bad = 0u;
+    unsigned short i;
+    u32 lo = (u32)__heap_start;
+    u32 hi = (u32)__heap_end;
+    for (;;) {
+        char *p = (char *)calloc(1u, CHUNK);
+        if (!p) {
+            break;
+        }
+        if ((u32)p < lo || (u32)p + CHUNK > hi || (u32)p + CHUNK > 0xC000UL || n >= MAXP) {
+            bad++;
+            break;
+        }
+        for (i = 0u; i < CHUNK; i++) {
+            if (p[i] != 0) {
+                bad++;
+                break;
+            }
+            p[i] = (char)n;
+        }
+        gP[n++] = p;
+    }
+    for (i = 0u; i < n; i++) {
+        unsigned short k;
+        for (k = 0u; k < CHUNK; k++) {
+            if (gP[i][k] != (char)i) {
+                bad++;
+                break;
+            }
+        }
+    }
+    *(volatile unsigned short *)0x025000UL = n;
+    *(volatile unsigned short *)0x025002UL = bad;
+    // Each result is stored before it is tested: LLVM may fold `malloc(n)
+    // == 0` to false for an allocation nothing else uses.
+    gOver[0] = calloc(1u, 0x7FF1u);
+    gOver[1] = calloc(2u, 0x8000u);
+    gOver[2] = malloc(0xFFFFu);
+    gOver[3] = malloc(0x10000UL);
+    gOver[4] = calloc(1u, CHUNK);
+    *(volatile unsigned short *)0x025006UL = (unsigned short)(gOver[0] == 0 && gOver[1] == 0 &&
+        gOver[2] == 0 && gOver[3] == 0 && gOver[4] == 0);
+    *(volatile unsigned short *)0x025004UL = 0xC0DEu;
+    for (;;) {
+    }
+    return 0;
+}
+EOF
+    "$CLANG" --target=w65816 -O2 -ffunction-sections -I"$PROJECT_ROOT/runtime/include" \
+        -c "$cHeapX" -o "$oHeapX"
+    "$PROJECT_ROOT/tools/link816" -o "$binHeapX" --text-base 0x1000 \
+        "$oCrt0File" "$oHeapX" "$PROJECT_ROOT/runtime/libc.o" \
+        "$PROJECT_ROOT/runtime/extras.o" "$oLibgccFile" >/dev/null 2>&1
+    if ! MAME_CHECK_FRAME=600 MAME_SECS=12 \
+            bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binHeapX" --check \
+              0x025002=0000 0x025004=c0de 0x025006=0001 >/dev/null 2>&1; then
+        die "MAME: heap exhaustion wrong (0x025002 = bad blocks, 0x025006 = 1 when the oversized / exhausted requests were NULL)"
+    fi
+    rm -f "$cHeapX" "$oHeapX" "$binHeapX"
+
     # Regression: W65816SepRepCleanup's PHI-copy hoist must not move a
     # `STA slot` above an `AND/ORA/EOR/ADC/SBC/CMP_StackRel slot` read in
     # the gap.  Before the fix (gap check only guarded LDA_StackRel),
@@ -2607,7 +3076,28 @@ EOF
               0x025000=0025 >/dev/null 2>&1; then
         die "MAME: byteStoreO0 != 0x0025 (-O0 byte-store wrap regression)"
     fi
-    rm -f "$oBso" "$binBso" "$oCrt0File"
+    rm -f "$oBso" "$binBso"
+
+    # Regression: a longjmp skips the returns that give each caller its
+    # IMG8..IMG15 ($C0..$CE) words back.  walk() keeps two pointers in
+    # $C2..$C8 homes and longjmps out; outer() keeps its own there across
+    # the call to the setjmp function f0().  Fix = a returns-twice call
+    # clobbers IMG8..IMG15, so f0() saves and restores all eight.
+    # outer() = 0x10, bufC[1] = 5, bufE[2] = 9 (broken: 9, 5, 8).
+    log "check: MAME runs setjmpImgSave regression (longjmp keeps IMG8..15)"
+    oSji="$(mktemp --suffix=.o)"
+    binSji="$(mktemp --suffix=.bin)"
+    "$CLANG" --target=w65816 -O2 -ffunction-sections \
+        -I "$PROJECT_ROOT/runtime/include" -c \
+        "$PROJECT_ROOT/tests/regress/setjmpImgSave.c" -o "$oSji"
+    "$PROJECT_ROOT/tools/link816" -o "$binSji" --text-base 0x1000 \
+        "$oCrt0File" "$oSji" "$oLibgccFile" 2>/dev/null
+    if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binSji" --check \
+              0x025000=c0de 0x025002=0010 0x025004=0005 \
+              0x025006=0009 >/dev/null 2>&1; then
+        die "MAME: setjmpImgSave wrong (longjmp left IMG8..15 clobbered)"
+    fi
+    rm -f "$oSji" "$binSji" "$oCrt0File"
     fi
 
     # Fuzzer: generate 20 small random C programs and verify all compile.
@@ -4020,6 +4510,55 @@ EOF
         fi
         rm -f "$cI32CmpFile" "$oI32CmpFile" "$binI32CmpFile"
 
+        # Every i64 predicate on values at each 16-bit word boundary and both
+        # sides of the sign bit, as a branch, a value and a select against
+        # registers and as a branch and a value against ten constants, then
+        # loops whose i64 counters cross 32-bit boundaries.  Pins the
+        # four-word CMP/SBC chain (lowerI32Cmp for SETCC / BR_CC / SELECT_CC
+        # on i64, 2026-10).  The generic expansion it replaced answered 63 of
+        # the value-form compares against constants wrongly, through a
+        # StackRelToImg argument-slot bug.  kExp from tests/regress/genI64Cmp.py.
+        log "check: MAME i64 compares: every predicate on word-boundary values, loops across 4G"
+        cI64CmpFile="$(mktemp --suffix=.c)"
+        oI64CmpFile="$(mktemp --suffix=.o)"
+        binI64CmpFile="$(mktemp --suffix=.bin)"
+        python3 "$PROJECT_ROOT/tests/regress/genI64Cmp.py" > "$cI64CmpFile"
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cI64CmpFile" -o "$oI64CmpFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binI64CmpFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibgccFile" "$oI64CmpFile" \
+            >/dev/null 2>&1
+        if ! MAME_CHECK_FRAME=900 MAME_SECS=20 \
+                bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binI64CmpFile" --check \
+                  0x025000=0000 0x025002=ffff 0x025004=c0de >/dev/null 2>&1; then
+            die "MAME: i64 compare predicates/loops wrong (mailbox 0x025000 = mismatches, 0x025002 = first case)"
+        fi
+        rm -f "$cI64CmpFile" "$oI64CmpFile" "$binI64CmpFile"
+
+        # Every multiply / divide helper in libgcc.s (__mulhi3,
+        # __umulhisi3, __mulhisi3, __mulsi3, the 16- and 32-bit divides and
+        # modulos, signed and unsigned) against host C on the word-boundary
+        # values and an xorshift32 stream of size-classed operands, so each
+        # fast path and its boundaries run: one checksum per operation.  The
+        # helpers were rewritten 2026-10 (shift-right multiply, remainder-in-
+        # A divide).  kExp from tests/regress/genMulDiv.py.
+        log "check: MAME mul/div helpers: 12 operations x 1200 operand pairs against host C"
+        cMulDivFile="$(mktemp --suffix=.c)"
+        oMulDivFile="$(mktemp --suffix=.o)"
+        binMulDivFile="$(mktemp --suffix=.bin)"
+        python3 "$PROJECT_ROOT/tests/regress/genMulDiv.py" 300 > "$cMulDivFile"
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cMulDivFile" -o "$oMulDivFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binMulDivFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibgccFile" "$oMulDivFile" \
+            >/dev/null 2>&1
+        if ! MAME_CHECK_FRAME=3000 MAME_SECS=60 \
+                bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binMulDivFile" --check \
+                  0x025000=0000 0x025002=c0de >/dev/null 2>&1; then
+            die "MAME: mul/div helpers wrong (mailbox 0x025000 = bitmask of failing operations)"
+        fi
+        rm -f "$cMulDivFile" "$oMulDivFile" "$binMulDivFile"
+
         # The 2026-09-29 compare / loop lowering: sign tests on i8 / i16 /
         # i32 (bmi / bpl, `and #$80`, the `cmp #$8000` carry form under a PHI
         # copy), i32 == / != split into per-half branches (W65816CmpPrepare,
@@ -4545,6 +5084,266 @@ EOF
             die "MAME: copy loop read the wrong element (mailbox 0x025000 = mismatches, 0x025002 = first index)"
         fi
         rm -f "$cCpFile" "$oCpFile" "$binCpFile"
+
+        # Loop shapes the 2026-10 backend work changed, against host-computed
+        # values: a pointer-inequality sum whose pointer is bumped in place
+        # (W65816SinkLoopInc), also across $02:FFFF -> $03:0000; `while
+        # (n--)` copy / sum loops followed by a call (loop-local DP homes at
+        # an exit the zero-trip guard shares); two loops whose counters share
+        # a spill slot (W65816SpillToX); an i16 counter passed after its
+        # increment.
+        log "check: MAME loop shapes: in-place pointer bumps, loop-local homes, shared spill slots"
+        cLsFile="$(mktemp --suffix=.c)"
+        oLsFile="$(mktemp --suffix=.o)"
+        binLsFile="$(mktemp --suffix=.bin)"
+        cat > "$cLsFile" <<'EOF'
+// Loop shapes the 2026-10 backend work changed, each against a
+// host-computed value.  Mailbox: 0x025000 = mismatches, 0x025002 = first
+// failing check, 0x025004 = 0xC0DE when done.
+typedef unsigned char  u8;
+typedef unsigned short u16;
+typedef unsigned long  u32;
+#define NOI __attribute__((noinline))
+static u8 gBuf[2048];
+static u16 gW1[100];
+static u16 gW2[100];
+static volatile u16 gSink;
+static volatile u16 gAcc;
+static u16 gVa = 3;
+static u16 gWa = 5;
+// Pointer-inequality sum: the pointer is bumped in place (SinkLoopInc).
+NOI static u16 sumPtr(const u8 *p, const u8 *end) {
+    u16 s = 0;
+    while (p != end) {
+        s += *p++;
+    }
+    return s;
+}
+NOI static void sink(u16 v) { gSink = v; }
+// `while (n--)` loops followed by a call: loop-local DP homes at an exit
+// the zero-trip guard shares.
+NOI static void copyWords(u16 *dst, const u16 *src, u16 n) {
+    while (n--) {
+        *dst++ = (u16)(*src++ ^ 0x5A5Au);
+    }
+    sink(1);
+}
+NOI static u16 sumWords(const u16 *p, u16 n) {
+    u16 s = 0;
+    while (n--) {
+        s += *p++;
+    }
+    sink(s);
+    return s;
+}
+// Two loops whose counters share a spill slot (SpillToX).
+NOI static void twoLoops(u16 n) {
+    u16 i;
+    for (i = 0; i < n; i++) {
+        gAcc = (u16)(gAcc + gVa);
+    }
+    for (i = 0; i < n; i++) {
+        gAcc = (u16)(gAcc + gWa);
+    }
+}
+NOI static u16 f2(u16 a, u16 b) { return (u16)(a * b + a); }
+// An i16 counter whose old value is passed after the increment.
+NOI static u16 counterArg(u16 n) {
+    u16 s = 0;
+    u16 i;
+    for (i = 0; i < n; i++) {
+        s = (u16)(s + f2(i, (u16)(i + 1)));
+    }
+    return s;
+}
+static u16 gBad;
+static u16 gFirst = 0xFFFFu;
+static void check(u16 got, u16 want, u16 id) {
+    if (got != want) {
+        if (gBad == 0u) {
+            gFirst = id;
+        }
+        gBad++;
+    }
+}
+int main(void) {
+    u16 i;
+    u16 cw = 0;
+    volatile u8 *far = (volatile u8 *)0x02FFF0UL;
+    for (i = 0; i < 2048u; i++) {
+        gBuf[i] = (u8)(i * 7u + 3u);
+    }
+    for (i = 0; i < 32u; i++) {
+        far[i] = (u8)(0xA0u + i);
+    }
+    for (i = 0; i < 100u; i++) {
+        gW2[i] = (u16)(i * 0x0101u + 0x1234u);
+    }
+    check(sumPtr(gBuf, gBuf + 2047), 0xFB04u, 1u);
+    check(sumPtr(gBuf + 1, gBuf + 2048), 0xFBFDu, 2u);
+    // Crosses $02:FFFF -> $03:0000: the bump carries into the bank byte.
+    check(sumPtr((const u8 *)0x02FFF0UL, (const u8 *)0x030010UL), 0x15F0u, 3u);
+    copyWords(gW1, gW2, 100);
+    for (i = 0; i < 100u; i++) {
+        cw = (u16)(cw * 3u + gW1[i]);
+    }
+    check(cw, 0x88E2u, 4u);
+    check(sumWords(gW2, 100), 0x85A6u, 5u);
+    gAcc = 0;
+    twoLoops(100);
+    check(gAcc, 0x0320u, 6u);
+    check(counterArg(50), 0xA77Bu, 7u);
+    *(volatile u16 *)0x025000UL = gBad;
+    *(volatile u16 *)0x025002UL = gFirst;
+    *(volatile u16 *)0x025004UL = 0xC0DEu;
+    for (;;) {
+    }
+    return 0;
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections -c \
+            "$cLsFile" -o "$oLsFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binLsFile" --text-base 0x1000 \
+            "$oCrt0F" "$oLibgccFile" "$oLsFile" \
+            >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binLsFile" --check \
+                  0x025000=0000 0x025002=ffff 0x025004=c0de >/dev/null 2>&1; then
+            die "MAME: loop shape wrong (mailbox 0x025000 = mismatches, 0x025002 = first check)"
+        fi
+        rm -f "$cLsFile" "$oLsFile" "$binLsFile"
+
+        # Callee-saved IMG8..IMG15 ($C0..$CE) come back unchanged from runtime
+        # calls, a PHA-frame function reads its stack arguments, and a
+        # compare keeps its flags across byte stores.  Before 2026-10
+        # StackRelToImg deleted the load of ImgCalleeSave's restore (`lda
+        # 3,s ; pha ; lda 3,s` read as one word), so wmemcpy, wmemmove,
+        # fminf (and rename, eleven Lua functions) handed back $C0 holding
+        # their return value; it promoted ungetc's FILE pointer argument to
+        # a DP word nothing loaded; and the PHP/PLP wrap walk took a byte
+        # store for the compare, so demos/randProbe.c's `r == 0x41C6` read
+        # the byte split's AND.  The runtime objects are the ones compiled
+        # above with the compiler under test.
+        log "check: MAME runtime calls keep IMG8..15; stack args read; compares survive byte stores"
+        cRtcFile="$(mktemp --suffix=.c)"
+        oRtcFile="$(mktemp --suffix=.o)"
+        binRtcFile="$(mktemp --suffix=.bin)"
+        cat > "$cRtcFile" <<'EOF'
+// Callee-saved IMG8..IMG15 ($C0..$CE) survive runtime calls, a small
+// PHA-frame function reads its stack arguments, and a compare keeps its
+// flags across byte stores.  Mailbox: 0x025000 = mismatches, 0x025002 =
+// first failing check (1 wmemcpy, 2 wmemmove, 3 fminf, 4..6 ungetLike,
+// 7..8 splitTest), 0x025004 = 0xC0DE when done.
+#include <math.h>
+#include <wchar.h>
+typedef unsigned short u16;
+#define NOI __attribute__((noinline))
+#define IMG ((volatile u16 *)0x0000C0UL)
+static wchar_t gA[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+static wchar_t gB[8];
+volatile float gF1 = 2.5f;
+volatile float gF2 = -1.0f;
+// libc's ungetc, on a stand-in for its FILE: a 4-byte frame and a pointer
+// argument read four times.  W65816StackRelToImg promoted that argument
+// to a DP word nothing loaded, and the stores went through garbage.
+typedef struct {
+    char pad[2];
+    char eof;
+    char pad2[19];
+    int unget;
+} FakeFileT;
+NOI int ungetLike(int c, FakeFileT *s);
+NOI int ungetLike(int c, FakeFileT *s) {
+    if (!s || c < 0) {
+        return -1;
+    }
+    if (s->unget >= 0) {
+        return -1;
+    }
+    s->unget = c & 0xFF;
+    s->eof = 0;
+    return c & 0xFF;
+}
+// demos/randProbe.c: the compare's BEQ lost to the byte split's AND when
+// the wrap walk took the byte store for the test.
+static volatile unsigned char gOut[3];
+NOI void splitTest(u16 r);
+NOI void splitTest(u16 r) {
+    gOut[0] = (unsigned char)(r & 0xFFu);
+    gOut[1] = (unsigned char)((r >> 8) & 0xFFu);
+    gOut[2] = (r == 0x41C6u) ? 0x00u : 0x99u;
+}
+static FakeFileT gFile;
+static FakeFileT *volatile gFileP = &gFile;
+static u16 gBad;
+static u16 gFirst = 0xFFFFu;
+static void fail(u16 id) {
+    if (gBad == 0u) {
+        gFirst = id;
+    }
+    gBad++;
+}
+NOI static void fill(void) {
+    u16 i;
+    for (i = 0; i < 8u; i++) {
+        IMG[i] = (u16)(0x5A00u + i);
+    }
+}
+NOI static void checkImg(u16 id) {
+    u16 i;
+    for (i = 0; i < 8u; i++) {
+        if (IMG[i] != (u16)(0x5A00u + i)) {
+            fail(id);
+            return;
+        }
+    }
+}
+int main(void) {
+    fill();
+    wmemcpy(gB, gA, 8);
+    checkImg(1u);
+    fill();
+    wmemmove(gB + 1, gB, 6);
+    checkImg(2u);
+    fill();
+    gF1 = fminf(gF1, gF2);
+    checkImg(3u);
+    gFile.unget = -1;
+    gFile.eof = 1;
+    if (ungetLike('Q', gFileP) != 'Q') {
+        fail(4u);
+    }
+    if (gFile.unget != 'Q' || gFile.eof != 0) {
+        fail(5u);
+    }
+    if (ungetLike('R', gFileP) != -1) {
+        fail(6u);
+    }
+    splitTest(0x41C6u);
+    if (gOut[0] != 0xC6u || gOut[1] != 0x41u || gOut[2] != 0x00u) {
+        fail(7u);
+    }
+    splitTest(0x00C6u);
+    if (gOut[0] != 0xC6u || gOut[1] != 0x00u || gOut[2] != 0x99u) {
+        fail(8u);
+    }
+    *(volatile u16 *)0x025000UL = gBad;
+    *(volatile u16 *)0x025002UL = gFirst;
+    *(volatile u16 *)0x025004UL = 0xC0DEu;
+    for (;;) {
+    }
+    return 0;
+}
+EOF
+        "$CLANG" --target=w65816 -O2 -ffunction-sections \
+            -I"$PROJECT_ROOT/runtime/include" -c "$cRtcFile" -o "$oRtcFile"
+        "$PROJECT_ROOT/tools/link816" -o "$binRtcFile" --text-base 0x1000 \
+            "$oCrt0F" "$oRtcFile" "$oExtrasF" "$oMathF" "$oSfF" "$oSdF" \
+            "$oLibcF" "$oLibgccFile" >/dev/null 2>&1
+        if ! bash "$PROJECT_ROOT/scripts/runInMame.sh" "$binRtcFile" --check \
+                  0x025000=0000 0x025002=ffff 0x025004=c0de >/dev/null 2>&1; then
+            die "MAME: runtime call clobbered IMG8..15 or a stack argument was lost (mailbox 0x025000 = mismatches, 0x025002 = first check)"
+        fi
+        rm -f "$cRtcFile" "$oRtcFile" "$binRtcFile"
 
         # Regression: free() coalescing must remove blocks absorbed
         # into a lower-address neighbour from the free list.  Old code
@@ -8141,7 +8940,7 @@ print('OK')
     omfElr="$(mktemp --suffix=.omf)"
     cat > "$cElrFile" <<'EOF'
 __attribute__((noinline)) static int helper(int x) { return x + 1; }
-void main(void) { *(volatile unsigned char *)0x70 = (unsigned char)helper(0x40); }
+int main(void) { *(volatile unsigned char *)0x70 = (unsigned char)helper(0x40); return 0; }
 EOF
     "$CLANG" --target=w65816 -O2 -c "$cElrFile" -o "$oElrFile"
     "$PROJECT_ROOT/tools/link816" -o "$binElr" --text-base 0x1000 \
@@ -8206,8 +9005,9 @@ print(f'OK: ExpressLoad header points at {nRel} cRELOC sites')
     omfR1="$(mktemp --suffix=.omf)"
     cat > "$cR1" <<'EOF'
 __attribute__((noinline)) static int helper(int x) { return x + 1; }
-void main(void) {
+int main(void) {
     *(volatile unsigned char *)0x00007F = (unsigned char)helper(0x40);
+    return 0;
 }
 EOF
     "$CLANG" --target=w65816 -O2 -c "$cR1" -o "$oR1"
@@ -8341,6 +9141,215 @@ EOF
           "$omfGsf" "$testFileGsf"
 fi
 
+# fflush reaches the disk.  stdio keeps no buffer, but the GS/OS FST keeps
+# written blocks and the file's EOF in memory until Flush ($2015) or
+# Close, so a program that crashes after logging loses the log.  fflush
+# used to be `return 0`.  The program writes three lines, calls fflush,
+# and spins without fclose or exit; runViaFinder then stops MAME, which
+# writes the floppy image back as the guest left it (a power-off), and
+# cadius reads the file back.  The control build skips fflush and must
+# find the file still empty, or the check could not tell.  Skips under
+# SMOKE_SKIP_GSOSFLUSH=1.
+if [ "${SMOKE_SKIP_GSOSFLUSH:-0}" != "1" ] \
+    && [ -x "$CLANG" ] && [ -x "$CADIUS" ] && [ -f "$SYSDISK" ] \
+    && command -v mame >/dev/null 2>&1; then
+    log "check: GS/OS fflush puts written lines on the disk with the file still open"
+    flushDir="$(mktemp -d)"
+    cat > "$flushDir/flush.c" <<'EOF'
+#include <stdio.h>
+#define MB ((volatile unsigned char *)0x70)
+int main(void) {
+    FILE *f = fopen("/DATA/FLUSHLOG", "w");
+    MB[0] = 0u;
+    MB[1] = 0u;
+    if (f) {
+        MB[0] = 0x11u;
+        fputs("fflush reaches the disk\n", f);
+        fprintf(f, "line %d of %d\n", 2, 3);
+        fputs("third line, then the power goes\n", f);
+#ifdef DO_FLUSH
+        if (fflush(f) == 0) {
+            MB[1] = 0x22u;
+        }
+#else
+        MB[1] = 0x22u;
+#endif
+    }
+    for (;;) {
+    }
+    return 0;
+}
+EOF
+    printf 'fflush reaches the disk\nline 2 of 3\nthird line, then the power goes\n' \
+        > "$flushDir/expected.txt"
+    for flushMode in flush control; do
+        flushDef=()
+        [ "$flushMode" = flush ] && flushDef=(-DDO_FLUSH)
+        "$CLANG" --target=w65816 -I"$PROJECT_ROOT/runtime/include" -O2 -ffunction-sections \
+            "${flushDef[@]}" -c "$flushDir/flush.c" -o "$flushDir/$flushMode.o"
+        "$PROJECT_ROOT/tools/link816" -o "$flushDir/$flushMode.bin" --text-base 0x1000 \
+            --map "$flushDir/$flushMode.map" --reloc-out "$flushDir/$flushMode.reloc" \
+            "$PROJECT_ROOT/runtime/crt0Gsos.o" "$flushDir/$flushMode.o" \
+            "$PROJECT_ROOT/runtime/libc.o" \
+            "$PROJECT_ROOT/runtime/snprintf.o" \
+            "$PROJECT_ROOT/runtime/extras.o" \
+            "$PROJECT_ROOT/runtime/softFloat.o" \
+            "$PROJECT_ROOT/runtime/softDouble.o" \
+            "$PROJECT_ROOT/runtime/iigsGsos.o" \
+            "$PROJECT_ROOT/runtime/iigsToolbox.o" "$PROJECT_ROOT/runtime/iigsToolboxExtra.o" \
+            "$PROJECT_ROOT/runtime/libgcc.o" >/dev/null \
+            || die "GS/OS fflush smoke: link failed"
+        "$PROJECT_ROOT/tools/omfEmit" --input "$flushDir/$flushMode.bin" \
+            --map "$flushDir/$flushMode.map" --base 0x1000 --entry __start \
+            --output "$flushDir/$flushMode.omf" --name HELLO --expressload \
+            --relocs "$flushDir/$flushMode.reloc" >/dev/null 2>&1
+        [ -s "$flushDir/$flushMode.omf" ] || die "GS/OS fflush smoke: omfEmit produced no OMF"
+        if ! bash "$PROJECT_ROOT/scripts/runViaFinder.sh" "$flushDir/$flushMode.omf" \
+                  --save-data "$flushDir/$flushMode.po" \
+                  --check 0x70=0x11 0x71=0x22 >/dev/null 2>&1; then
+            die "GS/OS fflush smoke ($flushMode): fopen or fflush failed (\$70 = 0x11 opened, \$71 = 0x22 flushed)"
+        fi
+        mkdir -p "$flushDir/out-$flushMode"
+        "$CADIUS" EXTRACTFILE "$flushDir/$flushMode.po" /DATA/FLUSHLOG \
+            "$flushDir/out-$flushMode/" >/dev/null 2>&1 || true
+        flushGot="$(ls "$flushDir/out-$flushMode"/FLUSHLOG* 2>/dev/null | head -1)"
+        if [ -n "$flushGot" ] && cmp -s "$flushGot" "$flushDir/expected.txt"; then
+            flushSame=1
+        else
+            flushSame=0
+        fi
+        if [ "$flushMode" = flush ] && [ "$flushSame" != 1 ]; then
+            die "GS/OS fflush smoke: the flushed lines are not on the disk image"
+        fi
+        if [ "$flushMode" = control ] && [ "$flushSame" = 1 ]; then
+            die "GS/OS fflush smoke: the lines reached the disk without fflush too; the check cannot tell"
+        fi
+    done
+    rm -rf "$flushDir"
+fi
+
+# A GS/OS program with 26 KB of static BSS keeps it: the Loader reserves
+# the whole segment, BSS included, so malloc's Memory-Manager heap
+# (__heapInitMM), a 32 KB NewHandle and GS/OS's own file buffers all land
+# elsewhere; the heap fills and then says NULL; fopen / fwrite / fread
+# round-trip a file.  (LLVM816 asks #4 and #5, fixed 2026-07-06 and
+# re-confirmed 2026-09-30.)  --full-bank: under GS/OS the entry bank has
+# no I/O page to skip.  Skips under SMOKE_SKIP_GSOSBIGBSS=1.
+if [ "${SMOKE_SKIP_GSOSBIGBSS:-0}" != "1" ] \
+    && [ -x "$CLANG" ] && [ -x "$CADIUS" ] && [ -f "$SYSDISK" ] \
+    && command -v mame >/dev/null 2>&1; then
+    log "check: GS/OS 26 KB BSS stays clear of the heap, NewHandle and file buffers"
+    bbDir="$(mktemp -d)"
+    cat > "$bbDir/bigBss.c" <<'EOF'
+// A GS/OS program with 26 KB of static BSS.  The Loader must
+// reserve the whole segment (BSS included), so no Memory Manager block --
+// malloc's heap handle (__heapInitMM), GS/OS's own file buffers, a 32 KB
+// NewHandle -- may land on it, and fopen must work.  $70 = 0x11 the BSS
+// pattern survived everything, $71 = 0x22 the heap filled up with no
+// block on the BSS and then said NULL, $72 = 0x33 the NewHandle block is
+// clear of the BSS, $73 = 0x44 a file written and read back matched.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <iigs/toolbox.h>
+typedef unsigned char  u8;
+typedef unsigned short u16;
+typedef unsigned long  u32;
+#define MB        ((volatile u8 *)0x70)
+#define BIG       26624u
+#define CHUNK     512u
+#define MAX_CHUNK 200u
+#define FILE_LEN  4096u
+#define NH_LEN    0x8000UL
+#define NH_LOCKED 0x8000u
+static u8 gBig[BIG];
+
+
+static u8 pat(u16 i) {
+    return (u8)(i * 7u + (i >> 8));
+}
+
+
+static int overlaps(u32 a, u32 n, u32 lo, u32 hi) {
+    return a < hi && a + n > lo;
+}
+
+
+int main(void) {
+    u32   lo = (u32)gBig;
+    u32   hi = lo + BIG;
+    u16   i;
+    u16   n = 0u;
+    u16   bad = 0u;
+    u8   *rd;
+    void *p;
+    void **h;
+    FILE *f;
+    for (i = 0u; i < BIG; i++) {
+        gBig[i] = pat(i);
+    }
+    rd = (u8 *)malloc(FILE_LEN);
+    if (!rd || overlaps((u32)rd, FILE_LEN, lo, hi)) {
+        bad++;
+    }
+    while (n < MAX_CHUNK && (p = malloc(CHUNK)) != 0) {
+        if (overlaps((u32)p, CHUNK, lo, hi)) {
+            bad++;
+        }
+        memset(p, 0xEE, CHUNK);
+        n++;
+    }
+    if (n > 0u && n < MAX_CHUNK && bad == 0u) {
+        MB[1] = 0x22u;
+    }
+    h = (void **)NewHandle(NH_LEN, MMStartUp(), NH_LOCKED, 0);
+    if (h && *h && !overlaps((u32)*h, NH_LEN, lo, hi)) {
+        MB[2] = 0x33u;
+    }
+    f = fopen("/DATA/BIGBSS", "w");
+    if (f && rd && fwrite(gBig, 1u, FILE_LEN, f) == FILE_LEN && fclose(f) == 0) {
+        f = fopen("/DATA/BIGBSS", "r");
+        if (f && fread(rd, 1u, FILE_LEN, f) == FILE_LEN && fclose(f) == 0 &&
+            memcmp(rd, gBig, FILE_LEN) == 0) {
+            MB[3] = 0x44u;
+        }
+    }
+    for (i = 0u; i < BIG; i++) {
+        if (gBig[i] != pat(i)) {
+            break;
+        }
+    }
+    if (i == BIG) {
+        MB[0] = 0x11u;
+    }
+    return 0;
+}
+EOF
+    "$CLANG" --target=w65816 -I"$PROJECT_ROOT/runtime/include" -O2 -ffunction-sections \
+        -c "$bbDir/bigBss.c" -o "$bbDir/bigBss.o"
+    "$PROJECT_ROOT/tools/link816" -o "$bbDir/bigBss.bin" --text-base 0x1000 --full-bank \
+        --map "$bbDir/bigBss.map" --reloc-out "$bbDir/bigBss.reloc" \
+        "$PROJECT_ROOT/runtime/crt0Gsos.o" "$bbDir/bigBss.o" \
+        "$PROJECT_ROOT/runtime/libc.o" \
+        "$PROJECT_ROOT/runtime/snprintf.o" \
+        "$PROJECT_ROOT/runtime/extras.o" \
+        "$PROJECT_ROOT/runtime/softFloat.o" \
+        "$PROJECT_ROOT/runtime/softDouble.o" \
+        "$PROJECT_ROOT/runtime/iigsGsos.o" \
+        "$PROJECT_ROOT/runtime/iigsToolbox.o" "$PROJECT_ROOT/runtime/iigsToolboxExtra.o" \
+        "$PROJECT_ROOT/runtime/libgcc.o" >/dev/null \
+        || die "GS/OS big-BSS smoke: link failed"
+    "$PROJECT_ROOT/tools/omfEmit" --input "$bbDir/bigBss.bin" --map "$bbDir/bigBss.map" \
+        --base 0x1000 --entry __start --output "$bbDir/bigBss.omf" \
+        --name HELLO --expressload --relocs "$bbDir/bigBss.reloc" >/dev/null 2>&1
+    [ -s "$bbDir/bigBss.omf" ] || die "GS/OS big-BSS smoke: omfEmit produced no OMF"
+    if ! bash "$PROJECT_ROOT/scripts/runViaFinder.sh" "$bbDir/bigBss.omf" \
+              --check 0x70=0x11 0x71=0x22 0x72=0x33 0x73=0x44 >/dev/null 2>&1; then
+        die "GS/OS big-BSS smoke FAILED (\$70 BSS intact, \$71 heap, \$72 NewHandle, \$73 file round trip)"
+    fi
+    rm -rf "$bbDir"
+fi
+
 # GS/OS program exit: returning from main is exit(main's value), which must
 # run the atexit handlers (last registered first), then the C++ dtors, then
 # QUIT back to the Finder.  crt0Gsos used to issue QUIT with the pointer
@@ -8401,6 +9410,77 @@ EOF
         die "GS/OS exit smoke FAILED (atexit order / QUIT to the Finder)"
     fi
     rm -f "$cGsx" "$oGsx" "$binGsx" "$mapGsx" "$relGsx" "$omfGsx"
+fi
+
+# A weak function's address under GS/OS: the program bank when the function
+# is linked (a call through the pointer reaches it), a null pointer when it
+# is not.  The bank half used to be a literal 0 for every extern-weak
+# symbol, so a call through `&weakFn` jumped into bank 0 (the runtime's
+# gsosFlush hook crashed); now it is `lda #weakFn ; beq ; lda $BE`.  $70 =
+# 0x5A from hookFn, $71 = 0xCC (missingFn's address tested null), $72 =
+# 0xA5 at the end of main.  Skips under SMOKE_SKIP_GSOSEXIT=1 with the exit
+# check above.
+if [ "${SMOKE_SKIP_GSOSEXIT:-0}" != "1" ] \
+    && [ -x "$CLANG" ] && [ -x "$CADIUS" ] && [ -f "$SYSDISK" ] \
+    && command -v mame >/dev/null 2>&1; then
+    log "check: GS/OS weak function pointer reaches its definition, undefined weak is null"
+    cGsw="$(mktemp --suffix=.c)"
+    cGswHook="$(mktemp --suffix=.c)"
+    oGsw="$(mktemp --suffix=.o)"
+    oGswHook="$(mktemp --suffix=.o)"
+    binGsw="$(mktemp --suffix=.bin)"
+    mapGsw="$(mktemp --suffix=.map)"
+    relGsw="$(mktemp --suffix=.reloc)"
+    omfGsw="$(mktemp --suffix=.omf)"
+    cat > "$cGsw" <<'EOF'
+#define MB ((volatile unsigned char *)0x70)
+typedef void (*Fn)(void);
+extern void hookFn(void) __attribute__((weak));
+extern void missingFn(void) __attribute__((weak));
+volatile Fn gHook;
+volatile Fn gMissing;
+int main(void) {
+    MB[0] = 0u;
+    gHook = hookFn;
+    gMissing = missingFn;
+    if (gHook) {
+        gHook();
+    }
+    MB[1] = gMissing ? 0xBBu : 0xCCu;
+    MB[2] = 0xA5u;
+    return 0;
+}
+EOF
+    cat > "$cGswHook" <<'EOF'
+void hookFn(void) { *(volatile unsigned char *)0x70 = 0x5Au; }
+EOF
+    "$CLANG" --target=w65816 -I"$PROJECT_ROOT/runtime/include" -O2 -ffunction-sections -c \
+        "$cGsw" -o "$oGsw"
+    "$CLANG" --target=w65816 -I"$PROJECT_ROOT/runtime/include" -O2 -ffunction-sections -c \
+        "$cGswHook" -o "$oGswHook"
+    "$PROJECT_ROOT/tools/link816" -o "$binGsw" --text-base 0x1000 \
+        --map "$mapGsw" --reloc-out "$relGsw" \
+        "$PROJECT_ROOT/runtime/crt0Gsos.o" "$oGsw" "$oGswHook" \
+        "$PROJECT_ROOT/runtime/libc.o" \
+        "$PROJECT_ROOT/runtime/snprintf.o" \
+        "$PROJECT_ROOT/runtime/extras.o" \
+        "$PROJECT_ROOT/runtime/softFloat.o" \
+        "$PROJECT_ROOT/runtime/softDouble.o" \
+        "$PROJECT_ROOT/runtime/iigsGsos.o" \
+        "$PROJECT_ROOT/runtime/iigsToolbox.o" "$PROJECT_ROOT/runtime/iigsToolboxExtra.o" \
+        "$PROJECT_ROOT/runtime/libgcc.o" >/dev/null \
+        || die "GS/OS weak pointer smoke: link failed"
+    "$PROJECT_ROOT/tools/omfEmit" --input "$binGsw" --map "$mapGsw" \
+        --base 0x1000 --entry __start --output "$omfGsw" \
+        --name HELLO --expressload --relocs "$relGsw" >/dev/null 2>&1
+    [ -s "$omfGsw" ] || die "GS/OS weak pointer smoke: omfEmit produced empty/missing OMF"
+    if ! bash "$PROJECT_ROOT/scripts/runViaFinder.sh" "$omfGsw" \
+              --check 0x70=0x5a --check 0x71=0xcc --check 0x72=0xa5 >/dev/null 2>&1; then
+        bash "$PROJECT_ROOT/scripts/runViaFinder.sh" "$omfGsw" \
+              --check 0x70=0x5a --check 0x71=0xcc --check 0x72=0xa5 2>&1 | tail -5 >&2
+        die "GS/OS weak pointer smoke FAILED (call through &weakFn / null undefined weak)"
+    fi
+    rm -f "$cGsw" "$cGswHook" "$oGsw" "$oGswHook" "$binGsw" "$mapGsw" "$relGsw" "$omfGsw"
 fi
 
 # Phase C.2: cINTERSEG cross-segment JSL under real GS/OS Loader.

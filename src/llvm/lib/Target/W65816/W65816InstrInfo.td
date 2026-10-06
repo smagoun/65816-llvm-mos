@@ -45,6 +45,11 @@ def W65816retglue : SDNode<"W65816ISD::RET_GLUE", SDTNone,
 def W65816call    : SDNode<"W65816ISD::CALL", SDT_W65816Call,
                            [SDNPHasChain, SDNPOutGlue, SDNPOptInGlue,
                             SDNPVariadic]>;
+// A call to a runtime helper known to touch only A/X/Y, its arguments,
+// the $E0..$F0 scratch and the stack (see JSLlight).
+def W65816callLight : SDNode<"W65816ISD::CALL_LIGHT", SDT_W65816Call,
+                             [SDNPHasChain, SDNPOutGlue, SDNPOptInGlue,
+                              SDNPVariadic]>;
 
 def W65816callseq_start :
     SDNode<"ISD::CALLSEQ_START", SDT_W65816CallSeqStart,
@@ -139,6 +144,22 @@ def W65816ldPtrOff  : SDNode<"W65816ISD::LD_PTR_OFF",  SDT_W65816LdPtrOff,
 def W65816stPtrOff  : SDNode<"W65816ISD::ST_PTR_OFF",  SDT_W65816StPtrOff,
                               [SDNPHasChain, SDNPMayStore, SDNPMemOperand]>;
 def W65816stbPtrOff : SDNode<"W65816ISD::STB_PTR_OFF", SDT_W65816StPtrOff,
+                              [SDNPHasChain, SDNPMayStore, SDNPMemOperand]>;
+
+// `Idx` siblings: the deref of `ptr + zext(idx) + off`, with idx + off in
+// Y.  LowerLoad / LowerStore form them only when idx + off provably fits
+// 16 bits, so Y never wraps where the i32 add would have carried.
+def SDT_W65816LdPtrIdx
+    : SDTypeProfile<1, 3, [SDTCisVT<0, i16>, SDTCisVT<1, i32>,
+                           SDTCisVT<2, i16>, SDTCisVT<3, i16>]>;
+def SDT_W65816StPtrIdx
+    : SDTypeProfile<0, 4, [SDTCisVT<0, i16>, SDTCisVT<1, i32>,
+                           SDTCisVT<2, i16>, SDTCisVT<3, i16>]>;
+def W65816ldPtrIdx  : SDNode<"W65816ISD::LD_PTR_IDX",  SDT_W65816LdPtrIdx,
+                              [SDNPHasChain, SDNPMayLoad, SDNPMemOperand]>;
+def W65816stPtrIdx  : SDNode<"W65816ISD::ST_PTR_IDX",  SDT_W65816StPtrIdx,
+                              [SDNPHasChain, SDNPMayStore, SDNPMemOperand]>;
+def W65816stbPtrIdx : SDNode<"W65816ISD::STB_PTR_IDX", SDT_W65816StPtrIdx,
                               [SDNPHasChain, SDNPMayStore, SDNPMemOperand]>;
 
 // Trap: produced by LowerTRAP for ISD::TRAP (__builtin_trap,
@@ -861,6 +882,17 @@ let mayLoad = 1, hasSideEffects = 0, mayStore = 0,
 def LDAfi : W65816Pseudo<(outs Acc16:$dst), (ins memfi:$addr),
                          "# LDAfi $dst, $addr", []>;
 }
+// A = an IMG register's DP word, as a real instruction instead of a COPY:
+// W65816StackSlotCleanup forwards a temp slot's IMG word to its reload
+// with it.  The reload's A def is often dead in name only (the STA_DP $E0
+// that consumes it names no register), and a COPY whose defs are dead is
+// deleted at expansion; the explicit IMG use keeps that register's def
+// in place for the post-RA passes.  expandPostRAPseudo lowers it to
+// LDA_DP.
+let mayLoad = 1, hasSideEffects = 1, mayStore = 0 in {
+def LDAimg : W65816Pseudo<(outs Acc16:$dst), (ins Img16:$src),
+                          "# LDAimg $dst, $src", []>;
+}
 // STAfi accepts Wide16 src so greedy can park the value in IMGn instead
 // of A.  When src is in IMGn (or X/Y after class coalescing), eliminate-
 // FrameIndex emits a PHA-bracketed sequence (`pha; lda dp; sta d+2,s; pla`)
@@ -871,6 +903,12 @@ def LDAfi : W65816Pseudo<(outs Acc16:$dst), (ins memfi:$addr),
 // with-IMG-source that clobbered $a, silently storing X's value where
 // A's was expected — observed as `dadd(1.5,2.5) → 0x4010_0000_3000_3000`
 // under full IMG-clobber.
+//
+// The over-approximation must stay off the STAfis the register allocator
+// itself inserts (storeRegToStackSlot drops it): the spiller places them
+// without checking A's interference, so a spill can land after `$a = COPY
+// $img0` with A still live into the next block, and MachineCopyPropagation
+// then deleted that copy as overwritten.
 //
 // Note: Defs = [A] triggers a greedy-regalloc assertion failure
 // (LiveRangeEdit::eliminateDeadDef on a KILL pseudo with non-dead
@@ -1164,7 +1202,7 @@ def STAfi_indY : W65816Pseudo<(outs), (ins Acc16:$src, memfi:$addr),
                               "# STAfi_indY $src, $addr", []>;
 }
 
-// Atomic i8 (byte) variant of STAfi_indY.  Emitted by the STBptr32S
+// Atomic i8 (byte) variant of STAfi_indY.  Emitted by the STBptr32
 // inserter for Layer-2 (d,S),Y byte stores; eliminateFrameIndex expands
 // it with a SEP #$20 / REP #$20 wrap so only one byte is written.  Kept a
 // single pseudo through register allocation (same reason as STB_DPIndLongY
@@ -1290,6 +1328,23 @@ def STBptr32Off : W65816Pseudo<(outs),
                                (ins Acc16:$val, AnyWide32:$ptr, i16imm:$off),
                                "# STBptr32Off $val, $ptr, $off", []>;
 }
+let usesCustomInserter = 1, hasSideEffects = 1, mayLoad = 1,
+    Defs = [Y, P] in {
+def LDAptr32Idx : W65816Pseudo<(outs Acc16:$dst),
+                               (ins AnyWide32:$ptr, Wide16:$idx, i16imm:$off),
+                               "# LDAptr32Idx $dst, $ptr, $idx, $off", []>;
+}
+let usesCustomInserter = 1, hasSideEffects = 1, mayStore = 1,
+    Defs = [Y, P] in {
+def STAptr32Idx : W65816Pseudo<(outs),
+                               (ins Acc16:$val, AnyWide32:$ptr, Wide16:$idx,
+                                    i16imm:$off),
+                               "# STAptr32Idx $val, $ptr, $idx, $off", []>;
+def STBptr32Idx : W65816Pseudo<(outs),
+                               (ins Acc16:$val, AnyWide32:$ptr, Wide16:$idx,
+                                    i16imm:$off),
+                               "# STBptr32Idx $val, $ptr, $idx, $off", []>;
+}
 
 // Direct ptr32 load/store patterns over generic ISD::LOAD / ISD::STORE
 // when the address is an i32 (AnyWide32) reg.  These are unreachable
@@ -1326,29 +1381,16 @@ def : Pat<(W65816stPtrOff Acc16:$val, AnyWide32:$ptr, (i16 timm:$off)),
           (STAptr32Off Acc16:$val, AnyWide32:$ptr, imm:$off)>;
 def : Pat<(W65816stbPtrOff Acc16:$val, AnyWide32:$ptr, (i16 timm:$off)),
           (STBptr32Off Acc16:$val, AnyWide32:$ptr, imm:$off)>;
-
-// Split-pair variants: same semantics as LDAptr32/STAptr32/STBptr32 but
-// the ptr is two separate i16 register operands (lo + hi) instead of
-// one Wide32 register pair.  Used by the W65816LowerWide32 pre-RA pass
-// to relieve register-pair allocation pressure: it walks REG_SEQUENCE
-// + LDAptr32 chains, decomposes the Wide32 vregs into pairs of i16
-// vregs, and rewrites the LDAptr32-family to take the two halves
-// directly.
-let usesCustomInserter = 1, hasSideEffects = 1, mayLoad = 1,
-    Defs = [Y, P] in {
-def LDAptr32S : W65816Pseudo<(outs Acc16:$dst),
-                             (ins Wide16:$ptrLo, Wide16:$ptrHi),
-                             "# LDAptr32S $dst, $ptrLo, $ptrHi", []>;
-}
-let usesCustomInserter = 1, hasSideEffects = 1, mayStore = 1,
-    Defs = [Y, P] in {
-def STAptr32S : W65816Pseudo<(outs),
-                             (ins Acc16:$val, Wide16:$ptrLo, Wide16:$ptrHi),
-                             "# STAptr32S $val, $ptrLo, $ptrHi", []>;
-def STBptr32S : W65816Pseudo<(outs),
-                             (ins Acc16:$val, Wide16:$ptrLo, Wide16:$ptrHi),
-                             "# STBptr32S $val, $ptrLo, $ptrHi", []>;
-}
+// Idx variants: a zero-extended 16-bit index folded into Y with the
+// offset (see LowerLoad's peelPtr32Index).
+def : Pat<(W65816ldPtrIdx AnyWide32:$ptr, Wide16:$idx, (i16 timm:$off)),
+          (LDAptr32Idx AnyWide32:$ptr, Wide16:$idx, imm:$off)>;
+def : Pat<(W65816stPtrIdx Acc16:$val, AnyWide32:$ptr, Wide16:$idx,
+                          (i16 timm:$off)),
+          (STAptr32Idx Acc16:$val, AnyWide32:$ptr, Wide16:$idx, imm:$off)>;
+def : Pat<(W65816stbPtrIdx Acc16:$val, AnyWide32:$ptr, Wide16:$idx,
+                           (i16 timm:$off)),
+          (STBptr32Idx Acc16:$val, AnyWide32:$ptr, Wide16:$idx, imm:$off)>;
 
 // i8 load via Acc16 pointer producing a true i8 (Acc8) result.  Reuses
 // the existing zextloadi8 16-bit-LDA-and-mask path: load 2 bytes, mask
@@ -1977,7 +2019,11 @@ def : Pat<(store
 // regalloc-side patch (taught to never spill between sub-reg defs of
 // the same parent vreg) or a backend-side restructure of i64-arg
 // passing to use stack slots directly instead of register pairs.
+//
+// A call that can return twice (setjmp) gets IMG8..IMG15 as implicit defs
+// on top (AdjustInstrPostInstrSelection): see W65816ISelLowering.cpp.
 let isCall = 1, hasSideEffects = 0, mayLoad = 0, mayStore = 0,
+    hasPostISelHook = 1,
     Defs = [A, X, Y, DPF0,
             IMG0, IMG1, IMG2, IMG3, IMG4, IMG5, IMG6, IMG7] in {
 def JSLpseudo : W65816Pseudo<(outs), (ins i16imm:$dst),
@@ -1995,3 +2041,23 @@ def : Pat<(W65816call (i16 texternalsym:$dst)), (JSLpseudo texternalsym:$dst)>;
 // cRELOC opcode rewrites the offset and bank at load time.
 def : Pat<(W65816call (i32 tglobaladdr:$dst)),  (JSLpseudo32 tglobaladdr:$dst)>;
 def : Pat<(W65816call (i32 texternalsym:$dst)), (JSLpseudo32 texternalsym:$dst)>;
+
+// A call to one of libgcc.s's hand-written helpers (16/32-bit multiply,
+// divide and shift, memcpy / memmove / memset): each touches only A, X,
+// Y, the stack, DBR (saved and restored) and the $E0..$EF scratch, plus
+// $F0 for the signed 32-bit divides -- never IMG0..IMG7.  Leaving them
+// out of Defs lets a value stay in an IMG register across the call
+// instead of being spilled (every multiply in a loop used to force the
+// loop's live values onto the stack).  W65816ISelLowering::isLightCallee
+// holds the list; a helper that starts using an IMG word must leave it.
+let isCall = 1, hasSideEffects = 0, mayLoad = 0, mayStore = 0,
+    Defs = [A, X, Y, DPF0] in {
+def JSLlight : W65816Pseudo<(outs), (ins i16imm:$dst),
+                            "# JSLlight $dst", []>;
+def JSLlight32 : W65816Pseudo<(outs), (ins i32imm:$dst),
+                              "# JSLlight32 $dst", []>;
+}
+def : Pat<(W65816callLight (i16 tglobaladdr:$dst)),  (JSLlight tglobaladdr:$dst)>;
+def : Pat<(W65816callLight (i16 texternalsym:$dst)), (JSLlight texternalsym:$dst)>;
+def : Pat<(W65816callLight (i32 tglobaladdr:$dst)),  (JSLlight32 tglobaladdr:$dst)>;
+def : Pat<(W65816callLight (i32 texternalsym:$dst)), (JSLlight32 texternalsym:$dst)>;

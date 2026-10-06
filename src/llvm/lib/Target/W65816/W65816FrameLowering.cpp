@@ -16,9 +16,13 @@
 #include "W65816InstrInfo.h"
 #include "W65816MachineFunctionInfo.h"
 #include "W65816Subtarget.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/CodeGen/MachineDominators.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachineLoopInfo.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/IR/Function.h"
 #include "llvm/Support/CommandLine.h"
@@ -99,6 +103,82 @@ bool W65816FrameLowering::hasReservedCallFrame(const MachineFunction &MF) const 
   // FI offsets between ADJCALLSTACKDOWN and ADJCALLSTACKUP,
   // recovering correctness.
   return false;
+}
+
+// Lay out a large frame with its most-used objects nearest S.  A slot more
+// than 0xFF bytes above S is out of `off,s` reach and every access to it
+// goes through the $F6 frame pointer (`sty $fa ; ldy #off ; lda [$f6],y ;
+// ldy $fa`, 18 cycles against 5).  PEI places the objects in this list
+// from the top of the frame down, so the last ones end up nearest S; the
+// default order (creation order) puts the IR's allocas -- arrays among
+// them -- below nothing but the spill slots, and which scalars landed out
+// of reach was an accident of numbering (Lua's luaV_execute did 400+ far
+// accesses in its dispatch loop).  Sort ascending by access density:
+// uses weighted by loop depth, divided by size, so big arrays (reached
+// through a pointer built once) go to the top and hot scalars to the
+// bottom.  Small frames keep the default order: everything is in reach.
+void W65816FrameLowering::orderFrameObjects(
+    const MachineFunction &MF, SmallVectorImpl<int> &ObjectsToAllocate) const {
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  uint64_t Total = 0;
+  for (int FI : ObjectsToAllocate)
+    Total += MFI.getObjectSize(FI);
+  if (ObjectsToAllocate.size() < 2 || Total <= 0xC0 ||
+      getenv("W65816_DISABLE_FRAME_ORDER"))
+    return;
+  MachineFunction &MutMF = const_cast<MachineFunction &>(MF);
+  MachineDominatorTree MDT(MutMF);
+  MachineLoopInfo MLI(MDT);
+  // Only the accesses that address the object `off,s` (or `[$f6],y`)
+  // count: an ADDframe builds its address with `adc #off` from anywhere.
+  auto isSlotAccess = [](unsigned Opc) {
+    switch (Opc) {
+    case W65816::LDAfi: case W65816::STAfi: case W65816::STA8fi:
+    case W65816::ADCfi: case W65816::ADCEfi: case W65816::SBCfi:
+    case W65816::SBCEfi: case W65816::ANDfi: case W65816::ORAfi:
+    case W65816::EORfi: case W65816::CMPfi: case W65816::LDAfi_indY:
+    case W65816::STAfi_indY: case W65816::STA8fi_indY:
+      return true;
+    default:
+      return false;
+    }
+  };
+  DenseMap<int, uint64_t> Uses;
+  // Objects some access starts past the end of: that is the PHA-bracket
+  // idiom (W65816ImgCalleeSave's `pha ; lda dp ; sta slot+2,s ; pla`),
+  // whose +2 is right only `off,s`, never through $F6, which a PHA does
+  // not move.  They stay nearest S, where creation order (they are made
+  // last) always put them.
+  DenseSet<int> PinnedNear;
+  for (const MachineBasicBlock &MBB : MF) {
+    // 8x per loop level, capped so a deep nest cannot overflow the sum.
+    uint64_t W = uint64_t(1) << (3 * std::min(MLI.getLoopDepth(&MBB), 6u));
+    for (const MachineInstr &MI : MBB) {
+      if (!isSlotAccess(MI.getOpcode()))
+        continue;
+      for (unsigned I = 0, E = MI.getNumOperands(); I != E; ++I) {
+        const MachineOperand &MO = MI.getOperand(I);
+        if (!MO.isFI() || MO.getIndex() < 0)
+          continue;
+        Uses[MO.getIndex()] += W;
+        if (I + 1 < E && MI.getOperand(I + 1).isImm() &&
+            (MI.getOperand(I + 1).getImm() < 0 ||
+             MI.getOperand(I + 1).getImm() >=
+                 (int64_t)MFI.getObjectSize(MO.getIndex())))
+          PinnedNear.insert(MO.getIndex());
+      }
+    }
+  }
+  llvm::stable_sort(ObjectsToAllocate, [&](int A, int B) {
+    bool PA = PinnedNear.count(A);
+    bool PB = PinnedNear.count(B);
+    if (PA != PB)
+      return PB;
+    uint64_t SA = std::max<uint64_t>(MFI.getObjectSize(A), 1);
+    uint64_t SB = std::max<uint64_t>(MFI.getObjectSize(B), 1);
+    // Uses[A] / SA < Uses[B] / SB, without the division.
+    return Uses.lookup(A) * SB < Uses.lookup(B) * SA;
+  });
 }
 
 void W65816FrameLowering::determineCalleeSaves(MachineFunction &MF,
@@ -200,20 +280,25 @@ void W65816FrameLowering::emitPrologue(MachineFunction &MF,
   }
 
   if (StackSize > 0) {
-    // Cycle math: each PHA is 4 cyc; the TSC-sequence (TAY+TSC+SEC+
-    // SBC+TCS+TYA) is 13 cyc total.  N PHAs win on cycles when 4*N <= 13,
-    // i.e. up to 3 PHAs (6-byte frame).  At N=4 (8 bytes): 16 cyc PHAs vs
-    // 13 cyc TSC-seq → TSC wins.  Threshold at 6 bytes for speed.
-    // (Bytes: N PHAs cost N bytes; TSC-seq costs 8 bytes.  We're
-    // optimizing for speed per the project directive.)
-    if (StackSize <= 6 && (StackSize % 2) == 0) {
+    // Cycle math: each PHA is 4 cyc and 1 byte; TSC+SEC+SBC+TCS is 9 cyc
+    // and 6 bytes, 13 and 8 with the TAY/TYA that keeps an argument in A.
+    // Under the shared cost model (W65816Helpers::cycleByteCost) PHAs win
+    // up to 2 of them (4-byte frame) when A is free and up to 3 (6 bytes)
+    // when it carries an argument in.
+    bool KeepA = MBB.isLiveIn(W65816::A);
+    uint64_t Pushes = StackSize / 2;
+    uint64_t PushCost = W65816Helpers::cycleByteCost(4 * Pushes, Pushes);
+    uint64_t SubCost = KeepA ? W65816Helpers::cycleByteCost(13, 8)
+                             : W65816Helpers::cycleByteCost(9, 6);
+    if ((StackSize % 2) == 0 && PushCost <= SubCost) {
       // Small frame: N/2 PHAs.  Preserves A.
-      for (uint64_t i = 0; i < StackSize / 2; ++i)
+      for (uint64_t i = 0; i < Pushes; ++i)
         BuildMI(MBB, MBBI, DL, TII.get(W65816::PHA));
     } else {
-      // Larger frame: TAY/TSC/.../TYA bracket.  Preserves A via Y as a
-      // temp.
-      BuildMI(MBB, MBBI, DL, TII.get(W65816::TAY));
+      // Larger frame: TSC/.../TCS, bracketed by TAY/TYA (Y as a temp)
+      // when A carries an argument in.
+      if (KeepA)
+        BuildMI(MBB, MBBI, DL, TII.get(W65816::TAY));
       BuildMI(MBB, MBBI, DL, TII.get(W65816::TSC));
       BuildMI(MBB, MBBI, DL, TII.get(W65816::SEC));
       BuildMI(MBB, MBBI, DL, TII.get(W65816::SBC_Imm16))
@@ -243,7 +328,8 @@ void W65816FrameLowering::emitPrologue(MachineFunction &MF,
         // probe writes before invoking it.
         BuildMI(MBB, MBBI, DL, TII.get(W65816::STZ_DP)).addImm(0xF8);
       }
-      BuildMI(MBB, MBBI, DL, TII.get(W65816::TYA));
+      if (KeepA)
+        BuildMI(MBB, MBBI, DL, TII.get(W65816::TYA));
     }
   }
   // VLA function with no static frame (or PHA-only): still need FP.
@@ -311,11 +397,8 @@ void W65816FrameLowering::emitEpilogue(MachineFunction &MF,
   bool YLive = false;
   bool XLive = false;
   if (MBBI != MBB.end() && MBBI->isReturn()) {
-    for (const MachineOperand &MO : MBBI->operands()) {
-      if (!MO.isReg() || !MO.isImplicit() || !MO.isUse()) continue;
-      if (MO.getReg() == W65816::Y) YLive = true;
-      else if (MO.getReg() == W65816::X) XLive = true;
-    }
+    YLive = MBBI->readsRegister(W65816::Y, STI.getRegisterInfo());
+    XLive = MBBI->readsRegister(W65816::X, STI.getRegisterInfo());
   }
 
   // VLA cleanup: restore entry SP from DP $F4 (saved in prologue).
@@ -376,38 +459,16 @@ void W65816FrameLowering::emitEpilogue(MachineFunction &MF,
   // Prologue is always 16-bit M now (see emitPrologue).  No 8-bit
   // epilogue branch needed.
 
-  // 16-bit M epilogue.  Mirror the prologue: A holds the return value
-  // at this point and MUST be preserved.  Small frames release via
-  // N/2 PLY (pop into Y, discard); larger frames use
-  // TAY/TSC/CLC/ADC #N/TCS/TYA.
-  // Mirror the prologue threshold (see comment there).
-  if (StackSize <= 6 && (StackSize % 2) == 0 && !YLive) {
-    // PLY clobbers Y, which is fine when Y isn't a return reg.
-    for (uint64_t i = 0; i < StackSize / 2; ++i)
-      BuildMI(MBB, MBBI, DL, TII.get(W65816::PLY));
-    return;
-  }
-  if (YLive) {
-    // Y is a return register (i64 / double).  Save A via DP $E0
-    // instead of TAY so Y survives.  4 cyc slower than TAY/TYA but
-    // correct.  X is allowed to be live too — none of these touch X.
-    BuildMI(MBB, MBBI, DL, TII.get(W65816::STA_DP)).addImm(0xE0);
-    BuildMI(MBB, MBBI, DL, TII.get(W65816::TSC));
-    BuildMI(MBB, MBBI, DL, TII.get(W65816::CLC));
-    BuildMI(MBB, MBBI, DL, TII.get(W65816::ADC_Imm16))
-        .addImm(StackSize);
-    BuildMI(MBB, MBBI, DL, TII.get(W65816::TCS));
-    BuildMI(MBB, MBBI, DL, TII.get(W65816::LDA_DP)).addImm(0xE0);
-    (void)XLive;
-    return;
-  }
-  BuildMI(MBB, MBBI, DL, TII.get(W65816::TAY));
-  BuildMI(MBB, MBBI, DL, TII.get(W65816::TSC));
-  BuildMI(MBB, MBBI, DL, TII.get(W65816::CLC));
-  BuildMI(MBB, MBBI, DL, TII.get(W65816::ADC_Imm16))
-      .addImm(StackSize);
-  BuildMI(MBB, MBBI, DL, TII.get(W65816::TCS));
-  BuildMI(MBB, MBBI, DL, TII.get(W65816::TYA));
+  // 16-bit M epilogue.  The return value in A (and X / Y for wider
+  // ones) must survive; a void function's A is free, and then a bare
+  // TSC/CLC/ADC/TCS (9 cyc) beats both N/2 PLY (5 cyc each) past two of
+  // them and the TAY/TYA-bracketed form (13 cyc), which in turn beats
+  // PLYs past three.  An i64 / double return keeps Y too, so A goes
+  // through DP $E0 there.
+  bool KeepA = MBBI == MBB.end() || !MBBI->isReturn() ||
+               MBBI->readsRegister(W65816::A, STI.getRegisterInfo());
+  W65816Helpers::emitStackRelease(MBB, MBBI, DL, TII, StackSize, KeepA,
+                                  XLive, YLive);
 }
 
 MachineBasicBlock::iterator W65816FrameLowering::eliminateCallFramePseudoInstr(
@@ -520,9 +581,16 @@ MachineBasicBlock::iterator W65816FrameLowering::eliminateCallFramePseudoInstr(
         reestablishFP();
         BuildMI(MBB, I, DL, TII.get(W65816::LDA_DP)).addImm(0xE0);
         (void)XLive;
-      } else if (N > 0 && N <= 14 && (N % 2) == 0 && !usesDpFP) {
-        for (int i = 0; i < N / 2; ++i)
-          BuildMI(MBB, I, DL, TII.get(W65816::PLY));
+      } else if (!usesDpFP) {
+        // Y is free (no i64 return).  When the callee's A result is not
+        // read (a void call, or one whose value is unused), A is free too
+        // and TSC/CLC/ADC/TCS releases any size in 9 cycles; otherwise
+        // N/2 PLY wins up to three of them over TAY/.../TYA.  X can carry
+        // an i32 result's high half, so it is kept.
+        W65816Helpers::emitStackRelease(
+            MBB, I, DL, TII, N,
+            W65816Helpers::aLiveFrom(MBB, std::next(I)),
+            /*KeepX=*/true, /*KeepY=*/false);
       } else {
         BuildMI(MBB, I, DL, TII.get(W65816::TAY));
         BuildMI(MBB, I, DL, TII.get(W65816::TSC));

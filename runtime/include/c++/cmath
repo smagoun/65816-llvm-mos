@@ -10,7 +10,7 @@
 // inherited as-is from <math.h>.  `std::HUGE_VAL_v` is provided as a
 // constexpr alias since macros can't live inside namespaces.
 //
-// Per the C++ standard, isnan/isinf/isfinite/signbit/fpclassify must be
+// Per the C++ standard, isnan/isinf/isfinite/signbit/fpclassify/isnormal must be
 // functions when <cmath> is in scope (not C-style type-generic macros).
 // We #undef the <math.h> macros and re-declare them as inline functions
 // in namespace std and at global scope.
@@ -32,6 +32,8 @@
 #undef islessequal
 #undef islessgreater
 #undef isunordered
+#undef fpclassify
+#undef isnormal
 
 inline bool isnan(double x) { return ::__isnan_d(x) != 0; }
 inline bool isinf(double x) { return ::__isinf_d(x) != 0; }
@@ -43,6 +45,11 @@ inline bool isless(double x, double y) { return __builtin_isless(x, y); }
 inline bool islessequal(double x, double y) { return __builtin_islessequal(x, y); }
 inline bool islessgreater(double x, double y) { return __builtin_islessgreater(x, y); }
 inline bool isunordered(double x, double y) { return __builtin_isunordered(x, y); }
+// fpclassify(double) is <math.h>'s extern "C" function; a float keeps its
+// own width (see <math.h>).
+inline int fpclassify(float x) { return ::__fpclassify_f(x); }
+inline bool isnormal(float x) { return ::__fpclassify_f(x) == FP_NORMAL; }
+inline bool isnormal(double x) { return ::fpclassify(x) == FP_NORMAL; }
 
 namespace std {
 
@@ -177,6 +184,7 @@ using ::scalblnf;
 
 // ---- Classification (function form) ---------------------------------
 using ::fpclassify;
+using ::isnormal;
 
 // ---- Comparison (function form per C++ <cmath>) ---------------------
 using ::isgreater;

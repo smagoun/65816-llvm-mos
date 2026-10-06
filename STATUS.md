@@ -32,7 +32,19 @@ which runs correctly under MAME (apple2gs).
 - Loops with goto / break / continue, nested loops, state machines.
 - `<stdarg.h>` varargs with int / long / unsigned long long mixed args.
 - Heap: `malloc` / `free` (libc.c first-fit allocator) — linked-list
-  reverse with `cons` works; free-list coalesce verified.
+  reverse with `cons` works; free-list coalesce verified.  Under GS/OS
+  and GNO the heap is a locked Memory Manager handle (`__heapInitMM`);
+  bare metal uses link816's window above BSS, stopped at the $C000 I/O
+  page in banks $00/$01/$E0/$E1.  Running the heap out returns NULL
+  (smoke: bare-metal exhaustion, GS/OS 26 KB BSS + heap + NewHandle).
+- `memcpy` / `memmove` / `memset` (libgcc.s): MVN / MVP block moves at
+  7 cycles a byte (the old C byte loops were ~70 / ~100 / ~55), a 16-bit
+  `[dp],y` loop below 34 bytes, runs split at every 64 KB bank boundary
+  of source and destination, a per-call stub on the stack (interrupt- and
+  thread-safe, any code bank), DBR and D preserved.  memset is a 16-bit
+  store loop (5.9 cycles a byte).  Smoke: byte-exact model over every
+  length class / bank crossing / overlap direction, DBR+D probe, and
+  injected mid-MVN interrupts whose handler moves memory.
 - Strings: hand-rolled `strlen`, `strcmp`, `strcpy`, `strchr`, atoi/itoa
   roundtrip.
 - Soft-float (single): all four ops + comparisons, MAME-verified.
@@ -75,7 +87,16 @@ which runs correctly under MAME (apple2gs).
   cosh/tanh.  Accuracy is in the ~1e-6 range — good enough for
   typical numeric work, far short of glibc-quality.  These are
   slow (each call is dozens to hundreds of soft-double libcalls)
-  — pre-compute or cache when possible.
+  — pre-compute or cache when possible.  Exact on the bits (C99
+  Annex F special values throughout): fmod and remainder (long
+  division, any quotient), modf / modff, frexp / ldexp (subnormals,
+  rounded subnormal results, no 16-bit exponent wrap), fpclassify /
+  isnormal in the argument's own width (subnormals included).  hypot
+  scales instead of overflowing; atan2 has every signed-zero /
+  infinity case.  The soft-float itself flushes subnormal operands
+  and results to zero, so subnormals survive only these bit-level
+  functions.  Smoke: tests/fpNan/genFpTables.py tables (special,
+  Annex F, edge) compared bit for bit on MAME.
 - `setjmp` / `longjmp` from libgcc.s.
 - Static constructors via crt0's init_array walk.
 - `<stdio.h>` file I/O with two backends:
@@ -85,20 +106,22 @@ which runs correctly under MAME (apple2gs).
   - **GS/OS** — `fopen` falls through to `gsosOpen` for any path not
     in the mfs table.  Routes through the GS/OS class-1 dispatcher
     via wrappers in `runtime/src/iigsGsos.s` (Open/Read/Write/Close/
-    SetMark/GetMark/SetEOF/GetEOF).  The full stdio surface
+    Flush/SetMark/GetMark/SetEOF/GetEOF).  stdio keeps no buffer of
+    its own; `fflush` (and `fflush(NULL)`) issues GS/OS Flush, so
+    written data and the file's EOF reach the volume without fclose
+    (smoke: write, fflush, stop MAME, read the file off the image;
+    without fflush the file is empty).  The full stdio surface
     (`fread/fwrite/fseek/ftell/fclose/fgetc/fputc/fputs/fgets/ungetc/
     feof/ferror/clearerr/rewind/fprintf/vfprintf`) dispatches on
     backend.  link816 honors weak symbols so programs that don't use
     the GS/OS backend don't have to link `iigsGsos.o`.
-  - **Validation status:** code path compiles, links, and runs under
-    `runViaFinder.sh --data` injection.  `fopen` + `gsosOpen` hangs
-    when invoked under real GS/OS 6.0.2 (JSL $E100A8 doesn't return);
-    root cause not yet diagnosed.  Stub-dispatcher GS/OS smoke (the
-    existing one) validates the wrapper contract independently.  An
-    XFAIL'd end-to-end smoke is in `scripts/smokeTest.sh` gated
-    behind `GSOS_FILE_SMOKE=1` for use after the dispatcher path is
-    fixed.  `runViaFinder.sh --data /PATH=local_file` is the
-    automated-injection mechanism for runtime-test data files.
+  - **Validation status:** end to end under real GS/OS 6.0.2 via
+    `runViaFinder.sh`: fopen / fread of an injected file (smoke "GS/OS
+    fopen/fread", green since 2026-06-02 -- the old hang was crt0Gsos
+    re-zeroing BSS over GS/OS state), fwrite + fflush onto the disk
+    image (smoke "GS/OS fflush"), and a 26 KB-BSS program's file round
+    trip.  `runViaFinder.sh --data /PATH=local_file` injects data files;
+    `--save-data <file>` hands back the data disk after the run.
   - stdin/stdout/stderr route through `putchar` as before.
 - `<wchar.h>`: wcslen / wcscmp / wcsncmp / wcscpy / wcsncpy /
   wcscat / wcschr / wcsrchr; mbtowc / wctomb / mbstowcs /
@@ -454,6 +477,152 @@ which runs correctly under MAME (apple2gs).
 Work is now optimization-focused; the toolchain is feature-complete
 for the common-case C / minimal-C++ workload.  Priority is speed
 (cycle counts), not size.
+
+**Recently landed (2026-10-05, speed pass 2):**
+
+CoreMark 21800 -> 20583 ticks (-5.6%, CRCs match); Space Taxi's synced
+attract segment 699 -> 751 presents (+7.4%, stRenderFrame -21% of its
+cycles); UBER 51/51 hashes, input and sample-pixel rows +21..27%,
+sprite draw/save +5..7%, no row slower (two readings 0.3-0.4% lower are
+window quantization: traced, their per-iteration cycles went down);
+corpus .text 765695 -> 741321 bytes (-3.2%).  Each item below has a
+W65816_DISABLE_* switch.
+
+- **Global arrays are `lda G+K,x` / `sta G+K,x`** (DBR-relative abs,X;
+  i32 halves off one X) when the access is based on a sized global:
+  the index is lowered to 16 bits, K stays in the operand only for an
+  index known non-negative (GLOBAL_INDEX; global-index-abs.ll;
+  globalArrFill/Sum 6308/6479 -> 2387 cycles).
+- **Multiplies**: a product known to fit 16 bits is a 16-bit multiply
+  (`sim->spr[idx]`'s u8 x 6-byte record no longer calls __umulhisi3),
+  and an i32 times a two-signed-digit constant (6, 10, 12, 24, ...) is
+  shifts and an add (MUL_SHIFT_ADD); NarrowI32Mul does the same for
+  products it proves narrow across blocks (NARROW_PRODUCT; CoreMark's
+  bitextract -> __mulhi3, -0.34% cycles).
+- **Light calls**: libgcc.s helpers and memcpy/memmove/memset are
+  JSLlight (clobber A, X, Y, $F0 only), so values stay in IMG0..7
+  across them; loop homes take loops that call them, and run in
+  functions with more than 16 hot slots too (LIGHT_CALLS,
+  LOOP_HOMES_HOT).
+- **isLegalAddressingMode**: no negative or scaled offsets, so LSR
+  stops building `adc #0xff..` pointer math (ADDR_MODES).
+- **i8 constants** load as a 16-bit `lda #imm` (I8_IMM16).
+- **IMG8..15 homes for far pointers across calls** (StackRelToImg,
+  after the loop homes): the entry swaps each slot with a free $C0..$CE
+  word, every return swaps back, FarPtrStageReuse addresses the
+  pointer in place.  Taken only where it pays on every path (cheapest
+  path, loops once) or twice over by block frequency and a quarter on
+  every path (CALLEE_SAVED_HOMES).
+- **Miscompiles fixed**: a spill's STAfi kept the opcode's implicit
+  def of A, so MachineCopyPropagation deleted a live `$a = COPY` before
+  it (spill-stafi-no-a-def.mir); a longjmp skips the returns that give
+  callers their IMG8..15 words back -- a returns-twice call now
+  clobbers IMG8..15, so the setjmp function keeps all eight for its
+  caller (setjmp-img-clobber.ll, tests/regress/setjmpImgSave.c in smoke).
+- Rejected: coalescing heuristics (+5.9K..+16.8K instructions, CoreMark
+  +2.5..3.2%), region split off for single-register classes (+293
+  instructions), SimplifyCFG sink-common off (a new greedy fallback),
+  a wider addressing mode (sprite restore -1.1%), IMG8..15 homes
+  unconditionally (12 UBER rows down, audio tick -18%) or by expected
+  saving alone (spriteMasks, hookPerTickHigh, computeCollisions
+  +11..102%), per-loop swaps (+3.2K instructions, +1 present).
+  Left: Y-indexed versioned pointer loops; short branches where BRL
+  pairs sit today (~0.3% of Space Taxi, ~0.5% of CoreMark; link816
+  would have to relax them); CoreMark spends ~14% in multiply helpers.
+
+**Recently landed (2026-10-04, speed pass):**
+
+CoreMark 29450 -> 21800 ticks (-26% time, CRCs match); Space Taxi's
+synced attract segment 575 -> 697 presents (+21%); every timed JoeyLib
+UBER op at or above the old compiler (51/51 hashes, sprite draws +19..25%,
+input +7..14%); corpus .text 935424 -> 764879 bytes (-18%).
+
+- **Far pointer offsets and indexes ride in Y**: an i32 load/store's
+  second half peels its constant offset into `ldy #` like the first
+  (constants already lowered to REG_SEQUENCE included); a zero-extended
+  16-bit index whose known bits keep it in the bank goes into Y for
+  `[dp],y` instead of a 32-bit add (LD/ST/STB_PTR_IDX).
+- **Frame slots ordered by access density** (orderFrameObjects, loop
+  depth weighted): hot slots sit near SP, so frames past 200 bytes
+  reach them `,s` instead of through $F6 (big-frame probe -3.2%).
+- **StackSlotCleanup**: a slot that only forwards an IMG value is read
+  from the IMG (LDAimg); stores to slots nothing reads are erased and
+  the slots leave the frame (the AGI interpreter's vmStepCore frame
+  940 -> 216 bytes, agiVm .text -51%).
+- **Spills and reloads**: a virtual Wide32 spills/reloads both halves
+  by sub-register (it moved the low half only); reloads keep A when it
+  is read after them (aLiveFrom, which follows successors and reads a
+  return's uses); the far ($F6) IMG reload stored its value; the wrap
+  walk counts non-A STAfi as N/Z corrupters.
+- **Miscompile fixed: StackRelToImg's `inc dp` fold** took a tied op
+  after the store (`and #0x1ff` reading the incremented A) for a write
+  of A, so `head = (head + 1) & 511` masked the byte just copied instead:
+  JoeyLib's IIgs serial read never caught up with the ring's tail
+  (verify-iigs-serial-loss hung).  Latent; this pass's new code shape
+  exposed it.  Phase 11's STZ peephole had the same scan order
+  (dp-inc-fold-tied-use.ll).
+- **W65816SplitLoopExits** (IR): a critical loop exit into PHIs gets its
+  own block unless the value leaving is the one the loop carries
+  (core_list_find -27%).
+- **SinkLoopInc** sees through a short single-predecessor chain;
+  **NarrowI32Mul** sends sext16 x sext16 to the new `__mulhisi3`.
+- **libgcc multiplies and 16-bit divides**: 8x8 quarter squares (table
+  indexed by Y and X), eight shift-right steps when one operand is below
+  256, sixteen otherwise (a 16-bit multiplier was ~730 cycles, now ~255);
+  one 16-bit divide core keeps the remainder in A and starts a dividend
+  below 256 eight steps in.  `tests/regress/genMulDiv.py` (smoke) checks
+  every helper across operand size classes.
+- **Stack releases by cost** (W65816Helpers::emitStackRelease, a cycle
+  worth two bytes): call cleanups and epilogues pick N/2 PLY,
+  TSC/CLC/ADC/TCS (A free: void calls, void returns) or TAY ... TYA; the
+  prologue drops TAY/TYA when no argument comes in A.  It pulled up to
+  seven PLYs (35 cycles) after a call.
+- **W65816ReturnPopMerge** (pre-emit): the releases on a path into a
+  return (last call's cleanup, epilogue, often behind a BRA to a shared
+  return block) become one, with a return of its own (jlDrawPixel's call
+  path 28 -> 9 cycles of release).
+- **W65816CommuteReload** (pre-emit, last): `sta s ; lda x ; ora s`
+  (ORA/AND/EOR/ADC) is `sta s ; ora x` -- every far pointer null test.
+- Rejected: Sched::Source (greedy allocation fails in 7 corpus TUs,
+  +982 instructions where it succeeds).  Left: DP homes for loops that
+  call (Space Taxi's render loops call pasteCell per cell; `,s`
+  accesses are 24% of its cycles), Y-indexed versioned pointer loops.
+
+**Recently landed (2026-10-04):**
+
+- **Float/double compares against constants are integer tests** --
+  `combineFPSetCCConst` (W65816ISelLowering) rewrites what InstCombine
+  makes of sign-bit and magnitude tests (`x ==/!= 0.0`, `x </> 0.0`,
+  `fabs(x) < c`, `isnan`, `x == x`) into exact integer compares,
+  NaN / signed-zero / subnormal correct; each used to be a soft-float
+  libcall (float `== 0` 1347 -> 716 cycles, double `fabs(x) < 2.5`
+  1833 -> 835).  i64 SETCC/BR_CC/SELECT_CC lower as one four-word
+  CMP/SBC chain (the old lowering got 63 i64 predicates wrong).
+- **W65816SinkLoopInc** (pre-RA): a loop's pointer/counter step moves
+  below the last use of the old value, so the pointer is bumped in place
+  and the back-edge copy goes (sumPtr -31%, copy16 -20.5%, strcpy -20%).
+  Loop-local far-pointer DP homes now also cover loops whose exits are
+  shared or carry live A / flags (copy-then-call loops -26..-34%).
+- **SpillToX bridges merged spill slots** dead after the reload
+  (two-loop probe -14.8%); X live-out and a PHP inside the window are
+  now checked.
+- **Address of a weak function** takes the program bank ($BE) when the
+  function is linked and null when not (it was bank 0, so a call
+  through it crashed under GS/OS).
+- **Four older miscompiles fixed**: StackRelToImg promoted incoming
+  stack arguments of small PHA-frame functions (libc `ungetc`, so scanf
+  pushback), and its `lda n,s ; pha ; lda n,s` elision deleted callee-
+  save restores (wmemcpy, rename, fminf, 11 Lua functions returned with
+  $C0 clobbered); StackSlotCleanup's wrap walk took byte stores as flag
+  definers (5th miss of that class); LowerWide32's never-reached
+  LDAptr32S rewrite was removed.
+- Runtime: exact `math.c` edge cases, MVN `memcpy`/`memmove`/`memset`,
+  `fflush` -> GS/OS Flush, bare-metal heap stops at the I/O page (see
+  "What works").  CoreMark +2.3% over 2026-09-29, .text -1.0% across
+  the corpus.  Left: Y-indexed versioned pointer loops, DP homes for
+  non-innermost loops and $F6 frames (the largest remaining staging
+  pools: snprintf, Space Taxi's render and sim), homes across calls
+  (measured break-even).
 
 **Recently landed (2026-07-03):**
 

@@ -532,17 +532,23 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     // no help; INTERSEG is for cross-segment refs.  Reading PBR at
     // runtime via $BE is the only working mechanism on real hardware.
     //
-    // EXCEPTION — external-weak symbols: a `&weakfn` whose definition may
+    // EXCEPTION -- external-weak symbols: a `&weakfn` whose definition may
     // be absent at link time must be representable as NULL.  If we emit
     // `lda $BE` for its bank, the runtime PBR (non-zero when GS/OS loads
     // the segment in a non-zero bank) makes the pointer always non-null,
     // so `if (weakfn) weakfn()` is always taken and jumps to the
-    // unresolved (=0) target — a crash.  For an external-weak global the
-    // bank must be a literal 0 instead, so an undefined-weak ref is a
-    // genuine null and a strong link-time def still works (its low16 is
-    // non-zero so the null test passes and the direct call uses the
-    // symbol's own reloc, not this bank byte).  Defined/normal globals
-    // and compiler external symbols (libgcc helpers) keep `lda $BE`.
+    // unresolved (=0) target -- a crash.  A literal 0 bank fixed that but
+    // broke the other case: when a definition IS linked, `p = weakfn;
+    // p()` called bank 0 (the runtime's `&gsosFlush` hook crashed under
+    // GS/OS).  So the bank depends on the symbol's low 16 bits, which the
+    // linker resolves to 0 for an undefined weak:
+    //   lda #weakfn ; beq L ; lda $BE ; L:
+    // giving 0 (a null pointer) or the program bank.  A defined weak at
+    // offset 0 of its bank would read as null; nothing is placed there
+    // (the entry segment starts with crt0, and link816 sends other
+    // segments' function pointers through entry-segment trampolines).
+    // Defined/normal globals and compiler external symbols (libgcc
+    // helpers) keep the plain `lda $BE`.
     //
     // CODE symbols in a multi-segment OMF app are NOT an exception, even
     // though every overflow segment lives in its own bank: link816
@@ -554,10 +560,16 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     // on 2026-09-22 and broke every such pointer (bank of the callee +
     // offset of the trampoline).  Do not resurrect it.
     const MachineOperand &Sym = MI->getOperand(1);
-    bool WeakUndef = Sym.isGlobal() &&
-                     Sym.getGlobal()->hasExternalWeakLinkage();
-    if (WeakUndef) {
-      emitOpImm(W65816::LDA_Imm16, 0);
+    if (Sym.isGlobal() && Sym.getGlobal()->hasExternalWeakLinkage()) {
+      MCSymbol *NullSym = OutContext.createTempSymbol();
+      EmitToStreamer(*OutStreamer,
+          MCInstBuilder(W65816::LDA_Imm16)
+              .addOperand(lowerOperand(Sym, MCInstLowering)));
+      EmitToStreamer(*OutStreamer,
+          MCInstBuilder(W65816::BEQ).addExpr(
+              MCSymbolRefExpr::create(NullSym, OutContext)));
+      emitOpImm(W65816::LDA_DP, kRuntimePbrStashDP);
+      OutStreamer->emitLabel(NullSym);
     } else {
       emitOpImm(W65816::LDA_DP, kRuntimePbrStashDP);
     }
@@ -648,8 +660,11 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     // STA runs in our LDAi8imm-set M=8 mode.  Saves 4B / 6cyc per
     // hit.  We mark the next-SEP-to-skip via a per-AsmPrinter flag
     // so the SEP visit drops it.
-    emitSepM();
-    emitOpImm(W65816::LDA_Imm8, MI->getOperand(1).getImm() & 0xFF);
+    //
+    // Otherwise the byte is a 16-bit `lda #$00nn` with no mode switch at
+    // all: an i8 value's high byte is don't-care, and nothing reads the
+    // flags of a constant load (LDAi8imm models no Defs=[P]).  3 bytes /
+    // 3 cycles against SEP / LDA / REP's 6 / 8.
     bool SkipRep = false;
     // Walk past mode-neutral MIs (X-flag-only ops, branches, transfers
     // that don't touch A) to find the next SEP/REP — same idea as the
@@ -701,6 +716,13 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
       SkipRep = true;
       SkipNextSta8Wrap = true;
     }
+    static const bool Wide16Imm = !getenv("W65816_DISABLE_I8_IMM16");
+    if (!SkipRep && Wide16Imm) {
+      emitOpImm(W65816::LDA_Imm16, MI->getOperand(1).getImm() & 0xFF);
+      return;
+    }
+    emitSepM();
+    emitOpImm(W65816::LDA_Imm8, MI->getOperand(1).getImm() & 0xFF);
     if (!SkipRep) {
       emitRepM();
     }
@@ -1042,7 +1064,9 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     return;
   }
   case W65816::JSLpseudo:
-  case W65816::JSLpseudo32: {
+  case W65816::JSLpseudo32:
+  case W65816::JSLlight:
+  case W65816::JSLlight32: {
     EmitToStreamer(*OutStreamer,
         MCInstBuilder(W65816::JSL_Long)
             .addOperand(lowerOperand(MI->getOperand(0), MCInstLowering)));

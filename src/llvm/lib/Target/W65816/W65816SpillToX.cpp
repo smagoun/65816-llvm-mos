@@ -40,6 +40,7 @@
 #include "W65816.h"
 #include "W65816InstrInfo.h"
 #include "W65816Subtarget.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -47,6 +48,7 @@
 #include "llvm/CodeGen/MachineInstr.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
+#include "llvm/Support/CommandLine.h"
 
 using namespace llvm;
 
@@ -57,7 +59,8 @@ namespace {
 class W65816SpillToX : public MachineFunctionPass {
 public:
   static char ID;
-  W65816SpillToX() : MachineFunctionPass(ID) {}
+  explicit W65816SpillToX(bool SharedSlots = false)
+      : MachineFunctionPass(ID), SharedSlots(SharedSlots) {}
   StringRef getPassName() const override {
     return "W65816 spill-to-X peephole";
   }
@@ -68,17 +71,31 @@ public:
   }
 
   bool runOnMachineFunction(MachineFunction &MF) override;
+
+private:
+  // Bridge spill slots that other values share too (see the cross-block
+  // use check).  Only the run after W65816StackSlotCleanup does: that pass
+  // deletes many of the same spill/reload pairs outright, slot and all,
+  // which beats a bridge, and a bridge made first blocks it (JoeyLib's
+  // jlpGenericTileCopyMasked kept 36 frame slots instead of 26).
+  bool SharedSlots;
 };
 
 } // namespace
+
+// Run as the post-cleanup invocation (for tests driving the pass alone).
+static cl::opt<bool> SpillToXSharedSlots(
+    "w65816-spill-to-x-shared-slots", cl::Hidden, cl::init(false),
+    cl::desc("W65816 spill-to-X: also bridge spill slots shared by "
+             "stack-slot coloring"));
 
 char W65816SpillToX::ID = 0;
 
 INITIALIZE_PASS(W65816SpillToX, DEBUG_TYPE, "W65816 spill-to-X peephole",
                 false, false)
 
-FunctionPass *llvm::createW65816SpillToX() {
-  return new W65816SpillToX();
+FunctionPass *llvm::createW65816SpillToX(bool SharedSlots) {
+  return new W65816SpillToX(SharedSlots);
 }
 
 // Classifies how an MI interacts with X.
@@ -157,6 +174,43 @@ static bool referencesSlot(const MachineInstr &MI, int FI) {
   return false;
 }
 
+// True when the value spill slot FI holds just after From may still be
+// read: some path from there reaches a reference to FI before a full
+// overwrite (`STAfi $a, FI, 0`, a 16-bit store over the whole 2-byte
+// slot).  Every other reference counts as a read.
+static bool slotLiveAfter(MachineInstr &From, int FI) {
+  // -1 for a read, 1 for a full overwrite, 0 for neither.
+  auto effect = [FI](const MachineInstr &MI) {
+    if (!referencesSlot(MI, FI))
+      return 0;
+    return matchSTAfi(MI) == FI ? 1 : -1;
+  };
+  MachineBasicBlock *MBB = From.getParent();
+  for (auto I = std::next(From.getIterator()); I != MBB->end(); ++I) {
+    if (int E = effect(*I))
+      return E < 0;
+  }
+  SmallVector<MachineBasicBlock *, 8> Work(MBB->succ_begin(),
+                                           MBB->succ_end());
+  SmallPtrSet<MachineBasicBlock *, 16> Seen;
+  while (!Work.empty()) {
+    MachineBasicBlock *B = Work.pop_back_val();
+    if (!Seen.insert(B).second)
+      continue;
+    int E = 0;
+    for (MachineInstr &MI : *B) {
+      E = effect(MI);
+      if (E)
+        break;
+    }
+    if (E < 0)
+      return true;
+    if (E == 0)
+      Work.append(B->succ_begin(), B->succ_end());
+  }
+  return false;
+}
+
 bool W65816SpillToX::runOnMachineFunction(MachineFunction &MF) {
   const W65816Subtarget &STI = MF.getSubtarget<W65816Subtarget>();
   const W65816InstrInfo *TII = STI.getInstrInfo();
@@ -197,6 +251,10 @@ bool W65816SpillToX::runOnMachineFunction(MachineFunction &MF) {
         // (which would invalidate the saved value).
         if (touchesX(MI2, TRI)) { xTouched = true; break; }
         if (referencesSlot(MI2, FI)) break;
+        // Unlike the STA, the TAX sets N/Z.  A PHP in the window (the
+        // flag-save wraps exist by the second run) would save the TAX's
+        // flags instead of the test it brackets.
+        if (MI2.getOpcode() == W65816::PHP) break;
         gapEmpty = false;
       }
 
@@ -212,13 +270,21 @@ bool W65816SpillToX::runOnMachineFunction(MachineFunction &MF) {
       // a libcall later in the block expects $x intact.  Scan from just
       // past LDA to end-of-block; if any instr uses X, bail.
       bool xUsedAfter = false;
+      bool xRedefAfter = false;
       for (auto Scan = std::next(MachineBasicBlock::iterator(LdaMI));
            Scan != MBB.end(); ++Scan) {
         const MachineInstr &MI3 = *Scan;
         if (MI3.isDebugInstr()) continue;
         XEffect eff = xEffect(MI3, TRI);
         if (eff & XReads) { xUsedAfter = true; break; }
-        if (eff & XDefs) break;  // X redefined; no longer live
+        if (eff & XDefs) { xRedefAfter = true; break; }
+      }
+      // X still live at the end of the block: the TAX would clobber a
+      // value a successor reads.
+      if (!xUsedAfter && !xRedefAfter) {
+        for (MachineBasicBlock *Succ : MBB.successors()) {
+          if (Succ->isLiveIn(W65816::X)) { xUsedAfter = true; break; }
+        }
       }
       // Also bail if X is live-in to MBB and nothing has defined X
       // between MBB start and STA — the live-in value is needed past
@@ -235,29 +301,41 @@ bool W65816SpillToX::runOnMachineFunction(MachineFunction &MF) {
       }
       if (xUsedAfter) continue;
 
-      // Cross-block use check: if the slot is referenced anywhere
-      // OUTSIDE the [STA, LDA] window (including other blocks), the
-      // STA we'd erase is feeding those other reads — eliding it
-      // would silently corrupt them.  Caught by sumTable() returning
-      // a stale phi value because the loop's STA-to-merge-slot was
-      // eliminated; the merge block's LDA then read the bb.0-init 0
-      // instead of the loop's accumulated sum.
+      // Cross-block use check: the STA we'd erase must feed no read but
+      // this LDA, or eliding it would silently corrupt the others.
+      // Caught by sumTable() returning a stale phi value because the
+      // loop's STA-to-merge-slot was eliminated; the merge block's LDA
+      // then read the bb.0-init 0 instead of the loop's accumulated sum.
+      //
+      // Strictly: no reference to the slot outside the window.  In the
+      // shared-slot run, a spill slot may also have references in OTHER
+      // blocks when it is dead after the LDA: stack-slot coloring gives
+      // one slot to values with disjoint lives (two loops' counters, say),
+      // and those references never see this STA's value.  A reference in
+      // the same block still bails: there the slot takes part in a pattern
+      // the later passes rewrite in place once StackRelToImg has moved it
+      // to a DP word -- an `i32 += 1` (I32IncFold's INC_HI_IF_CARRY), a
+      // pointer bump, a 32-bit shift's `lsr dp ; ror dp` -- and a bridge
+      // breaks it (popcount went from 1159 to 2285 cycles a call).  Other
+      // slots never qualify: one whose address is taken can be read
+      // through a pointer, which no operand scan sees, and a setjmp's
+      // second return is no CFG edge.
+      bool Shared = (SharedSlots || SpillToXSharedSlots) &&
+                    MF.getFrameInfo().isSpillSlotObjectIndex(FI) &&
+                    !MF.exposesReturnsTwice();
       bool externalUse = false;
       for (auto &OtherMBB : MF) {
         for (auto &OtherMI : OtherMBB) {
           if (&OtherMI == StaMI || &OtherMI == LdaMI) continue;
-          // Walk inside-window range and skip those refs.
-          if (&OtherMBB == &MBB) {
-            // We already verified the gap doesn't reference FI; only
-            // STA/LDA themselves are allowed users in this block.
-          }
-          if (referencesSlot(OtherMI, FI)) {
+          if (referencesSlot(OtherMI, FI) && (!Shared || &OtherMBB == &MBB)) {
             externalUse = true;
             break;
           }
         }
         if (externalUse) break;
       }
+      if (!externalUse && Shared)
+        externalUse = slotLiveAfter(*LdaMI, FI);
       if (externalUse) continue;
 
       // Replace STAfi with TAX, LDAfi with TXA.

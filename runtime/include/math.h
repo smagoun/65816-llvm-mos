@@ -160,12 +160,20 @@ double scalbln (double x, long n);
 float  scalblnf(float  x, long n);
 
 // ---- Classification ------------------------------------------------
+// fpclassify classifies in the argument's own width: a float goes to
+// __fpclassify_f, so a float subnormal is FP_SUBNORMAL rather than the
+// zero the widening to double would make it (the soft-float flushes
+// subnormals).  The values must match runtime/src/math.c's copies.
 #define FP_NAN       0
 #define FP_INFINITE  1
 #define FP_NORMAL    2
 #define FP_SUBNORMAL 3
 #define FP_ZERO      4
-int fpclassify(double x);
+int (fpclassify)(double x);
+int __fpclassify_f(float x);
+#define fpclassify(x) (sizeof(x) == sizeof(float) ? \
+    __fpclassify_f((float)(x)) : (fpclassify)((double)(x)))
+#define isnormal(x)   (fpclassify(x) == FP_NORMAL)
 
 // ---- Common constants -----------------------------------------------
 // (Not in C99 strict, but defined by glibc/BSD math.h and widely used.)

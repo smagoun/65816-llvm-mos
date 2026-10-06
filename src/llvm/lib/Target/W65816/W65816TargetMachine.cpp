@@ -61,10 +61,12 @@ LLVMInitializeW65816Target() {
   initializeW65816SjLjFinalizePass(PR);
   initializeW65816LowerWide32Pass(PR);
   initializeW65816CmpSinkPass(PR);
+  initializeW65816SinkLoopIncPass(PR);
   initializeW65816I32IncFoldPass(PR);
   initializeW65816ImgCalleeSavePass(PR);
   initializeW65816NarrowI32MulPass(PR);
   initializeW65816CmpPreparePass(PR);
+  initializeW65816SplitLoopExitsPass(PR);
   initializeW65816PromoteFiToImgPass(PR);
   initializeW65816StackSlotMergePass(PR);
   initializeW65816StackRelToImgPass(PR);
@@ -211,6 +213,9 @@ void W65816PassConfig::addISelPrepare() {
   // only when optimizing: -O0 keeps the straight lowering.
   if (getOptLevel() != CodeGenOptLevel::None)
     addPass(createW65816CmpPrepare());
+  // Loop-exit edges get their own blocks, for the PHI copies on them.
+  if (getOptLevel() != CodeGenOptLevel::None)
+    addPass(createW65816SplitLoopExits());
   TargetPassConfig::addISelPrepare();
 }
 
@@ -239,6 +244,10 @@ void W65816PassConfig::addPreRegAlloc() {
   // pass walks Acc16/Idx16/Img16 vregs; running this first means they
   // see the decomposed halves uniformly.
   addPass(createW65816LowerWide32());
+  // Loop-carried increments below the old value's last use, before PHI
+  // elimination and the coalescer see them (see W65816SinkLoopInc.cpp).
+  if (getOptLevel() != CodeGenOptLevel::None)
+    addPass(createW65816SinkLoopInc());
   // Keep each compare next to its conditional branch once PHI elimination
   // has put the back-edge copies between them (see W65816CmpSink.cpp).
   if (getOptLevel() != CodeGenOptLevel::None)
@@ -277,7 +286,9 @@ void W65816PassConfig::addPostRegAlloc() {
   // SpillToX converts STA/LDA pairs to TAX/TXA bridges; StackSlotCleanup
   // then deletes still-adjacent redundant spills.  A second SpillToX
   // invocation collapses any TAX/TXA pair left adjacent by cleanup
-  // (e.g. when an inner copy between bridge endpoints went away).
+  // (e.g. when an inner copy between bridge endpoints went away), and
+  // bridges the pairs in spill slots that stack-slot coloring shares
+  // between values, once cleanup has deleted the pairs it can.
   // Diagnostic lever: W65816_DISABLE_STACKOPT=1 turns off the stack-slot
   // rewriting passes (SpillToX / StackSlotCleanup / StackSlotMerge /
   // StackRelToImg) wholesale.  Used to bisect wrong-VALUES corruption in
@@ -286,7 +297,7 @@ void W65816PassConfig::addPostRegAlloc() {
   if (!getenv("W65816_DISABLE_STACKOPT")) {
     addPass(createW65816SpillToX());
     addPass(createW65816StackSlotCleanup());
-    addPass(createW65816SpillToX());
+    addPass(createW65816SpillToX(/*SharedSlots=*/true));
   }
   // Disable MachineCopyPropagation: it eliminates `COPY $img = $a`
   // thinking the IMG dest is dead (no explicit physreg use of $img
@@ -340,6 +351,9 @@ void W65816PassConfig::addPreEmitPass() {
   // because we deliberately KEEP ADCi16imm 1 so this pass can match
   // it; the subsequent SepRepCleanup will see only the residual
   // (non-fold-eligible) ADCi16imm cases.
+  // Merge the stack releases on a path into a return (call cleanup plus
+  // epilogue) into one, before the branch distances are measured.
+  addPass(createW65816ReturnPopMerge());
   addPass(createW65816I32IncFold());
   addPass(createW65816BranchExpand());
   addPass(createW65816SepRepCleanup());
@@ -360,6 +374,9 @@ void W65816PassConfig::addPreEmitPass() {
   // stack slots promoted), so the far-pointer staging into $E0..$E3 can be
   // tracked across the whole function.  Branch distances only shrink.
   addPass(createW65816FarPtrStageReuse());
+  // A load whose only use is a commutative op with the word A was just
+  // stored to: fold it into the op.  Branch distances only shrink.
+  addPass(createW65816CommuteReload());
 }
 
 MachineFunctionInfo *W65816TargetMachine::createMachineFunctionInfo(

@@ -246,7 +246,7 @@ Each argument:
 | `--text-base 0x1000` | Where the code goes in memory.  `0x1000` is conventional (first 4 KB of bank 0 is reserved for stack + zero page). |
 | `runtime/crt0.o` | **Must come first.**  The C runtime startup — sets up the stack, calls `main`, halts cleanly on return. |
 | `runtime/libc.o` | Core C library (`printf`, `malloc`, `strlen`, etc.). |
-| `runtime/libgcc.o` | Compiler-provided helpers for things the 65816 can't do natively (16×16 multiply, 32-bit divide, etc.).  Required for almost every program. |
+| `runtime/libgcc.o` | Compiler-provided helpers for things the 65816 can't do natively (16×16 multiply, 32-bit divide, etc.), plus `memcpy` / `memmove` / `memset` (MVN / MVP block moves; the compiler emits calls to them for struct copies and clears).  Required for almost every program. |
 | `hello.o` | Your code. |
 
 `link816` will print something like:
@@ -388,7 +388,7 @@ the rest.
 | `runtime/crt0.o` | **Always.**  C runtime startup. |
 | `runtime/crt0Gsos.o` | Instead of `crt0.o` for programs launched by the GS/OS Loader. |
 | `runtime/libc.o` | `printf`, `malloc`, `strlen`, the usual.  Almost always. |
-| `runtime/libgcc.o` | Compiler helpers — multiply, divide, shift.  Almost always. |
+| `runtime/libgcc.o` | Compiler helpers — multiply, divide, shift — and `memcpy` / `memmove` / `memset`.  Almost always. |
 | `runtime/snprintf.o` | If you use `sprintf` / `snprintf` / `vsnprintf`. |
 | `runtime/sscanf.o` | If you use `sscanf` / `vsscanf` / `fscanf`. |
 | `runtime/softDouble.o` | If you use `double`-precision arithmetic anywhere. |

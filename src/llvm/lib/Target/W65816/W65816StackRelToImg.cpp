@@ -48,11 +48,13 @@
 #include "W65816Subtarget.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachineBlockFrequencyInfo.h"
 #include "llvm/CodeGen/MachineLoopInfo.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/IR/DebugInfoMetadata.h"
@@ -79,6 +81,7 @@ public:
   }
   void getAnalysisUsage(AnalysisUsage &AU) const override {
     AU.addRequired<MachineLoopInfoWrapperPass>();
+    AU.addRequired<MachineBlockFrequencyInfoWrapperPass>();
     AU.setPreservesCFG();
     MachineFunctionPass::getAnalysisUsage(AU);
   }
@@ -94,6 +97,7 @@ char W65816StackRelToImg::ID = 0;
 INITIALIZE_PASS_BEGIN(W65816StackRelToImg, DEBUG_TYPE,
                       "W65816 stack-rel to IMG", false, false)
 INITIALIZE_PASS_DEPENDENCY(MachineLoopInfoWrapperPass)
+INITIALIZE_PASS_DEPENDENCY(MachineBlockFrequencyInfoWrapperPass)
 INITIALIZE_PASS_END(W65816StackRelToImg, DEBUG_TYPE,
                     "W65816 stack-rel to IMG", false, false)
 
@@ -135,7 +139,8 @@ static bool isImgSafeCall(const MachineInstr &MI) {
     if (MO.isGlobal()) Name = MO.getGlobal()->getName();
     else if (MO.isSymbol()) Name = MO.getSymbolName();
     else continue;
-    if (Name == "__umulhisi3" || Name == "__mulhi3" ||
+    if (Name == "__umulhisi3" || Name == "__mulhisi3" ||
+        Name == "__mulhi3" ||
         Name == "__mulsi3" || Name == "__udivhi3" ||
         Name == "__umodhi3" || Name == "__divhi3" ||
         Name == "__modhi3" || Name == "__udivsi3" ||
@@ -569,15 +574,22 @@ static bool elidePlaPhaPair(MachineFunction &MF) {
 
 
 // Always-on: drop a redundant LDA when the prior LDA loaded the same
-// source and the only intervening instruction was PHA (which reads A
-// but doesn't modify it).  Emerges from i64 arg-push sequences:
+// word and the only intervening instruction was PHA (which reads A but
+// doesn't modify it).  A direct-page word keeps its address; a stack word
+// is 2 bytes further from SP once the PHA has pushed:
 //
 //     LDA off, s
 //     PHA
-//     LDA off, s   ; A still has this value — redundant
-//     PHA
+//     LDA off+2, s  ; the same word: A still has this value -- redundant
 //
-// Saves 1 instruction (3 bytes / 4 cyc) per match.
+// `LDA off, s ; PHA ; LDA off, s` reads two different words.  Matching
+// equal offsets there deleted the load of ImgCalleeSave's restore, which
+// reads its save slot inside a PHA bracket right after the return value
+// was loaded from the word above it: libc's wmemcpy / wmemmove / rename,
+// fminf and eleven Lua functions handed the caller back its callee-saved $C0
+// holding their own return value.
+//
+// Saves 1 instruction (2 bytes / 5 cyc) per match.
 static bool elideRedundantLdaAfterPha(MachineFunction &MF) {
   bool Changed = false;
   for (MachineBasicBlock &MBB : MF) {
@@ -594,7 +606,7 @@ static bool elideRedundantLdaAfterPha(MachineFunction &MF) {
       MachineOperand &S1 = It->getOperand(0);
       MachineOperand &S2 = I2->getOperand(0);
       if (!S1.isImm() || !S2.isImm()) continue;
-      if (S1.getImm() != S2.getImm()) continue;
+      if (S2.getImm() != S1.getImm() + (IsLdaSr ? 2 : 0)) continue;
       ToErase.push_back(&*I2);
     }
     for (MachineInstr *MI : ToErase) {
@@ -729,14 +741,20 @@ static bool elideDeadStaCarry(MachineFunction &MF) {
 // the return to the canonical body SP.
 static int spDelta(const MachineInstr &MI) {
   switch (MI.getOpcode()) {
+  // PUSH16X is the PHX a call argument already in X is pushed with: left
+  // out, every slot access between it and the call was taken for the
+  // neighbouring slot (luaT_init's promoted pointer words read the
+  // arguments it was pushing).
   case W65816::PHA: case W65816::PHX: case W65816::PHY:
-  case W65816::PUSH16: case W65816::PEA:
+  case W65816::PUSH16: case W65816::PUSH16X: case W65816::PEA:
+  case W65816::PHD:
     return -2;
   case W65816::PLA: case W65816::PLX: case W65816::PLY:
+  case W65816::PLD:
     return 2;
-  case W65816::PHP:
+  case W65816::PHP: case W65816::PHB: case W65816::PHK:
     return -1;
-  case W65816::PLP:
+  case W65816::PLP: case W65816::PLB:
     return 1;
   default:
     return 0;
@@ -783,6 +801,62 @@ static bool entrySpAdj(MachineFunction &MF,
     }
   }
   return true;
+}
+
+
+// The logical offset (in entrySpAdj's terms) where the caller's stack
+// arguments start: 4 bytes above the SP at function entry, past the 3-byte
+// return address.  Relative to the body SP that is FrameSize + 4, which is
+// what entrySpAdj measures from when the prologue allocates with TCS (it
+// resets the count).  A small frame's prologue allocates with leading PHAs
+// instead, and entrySpAdj counts those, so there logical offsets are
+// relative to the entry SP and the arguments start at 4.  Using
+// FrameSize + 4 for both let a PHA-frame function promote its own incoming
+// arguments to DP words nothing ever stored: libc's ungetc dereferenced a
+// FILE pointer it never loaded.  A VLA function's prologue saves SP before
+// it allocates; take the lower bound there, which only promotes less.
+// True when the function takes the address of a stack slot (TSX, or a
+// TSC that is not a frame adjust TSC ; CLC|SEC ; ADC|SBC #n ; TCS): a
+// pointer -- or a callee handed one -- may then read or write any slot.
+// (ADDframe, the LEA, is already TSC ; CLC ; ADC here, after PEI.)
+static bool takesStackAddr(const MachineFunction &MF) {
+  for (const MachineBasicBlock &MBB : MF) {
+    for (auto It = MBB.begin(), E = MBB.end(); It != E; ++It) {
+      if (It->getOpcode() == W65816::TSX)
+        return true;
+      if (It->getOpcode() != W65816::TSC)
+        continue;
+      auto N = std::next(It);
+      bool FrameAdjust =
+          N != E &&
+          (N->getOpcode() == W65816::CLC || N->getOpcode() == W65816::SEC) &&
+          ++N != E &&
+          (N->getOpcode() == W65816::ADC_Imm16 ||
+           N->getOpcode() == W65816::SBC_Imm16) &&
+          ++N != E && N->getOpcode() == W65816::TCS;
+      if (!FrameAdjust)
+        return true;
+    }
+  }
+  return false;
+}
+
+
+static int argSlotMinOff(MachineFunction &MF) {
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  int FrameSize = static_cast<int>(MFI.getStackSize());
+  if (MFI.hasVarSizedObjects())
+    return 4;
+  int Pushed = 0;
+  for (MachineInstr &MI : MF.front()) {
+    unsigned Opc = MI.getOpcode();
+    if (Opc == W65816::REP || Opc == W65816::SEP)
+      continue;
+    if (Opc != W65816::PHA || Pushed >= FrameSize)
+      break;
+    Pushed += 2;
+  }
+  return FrameSize + 4 - Pushed;
 }
 
 
@@ -840,8 +914,10 @@ static bool foldDpIncDec(MachineFunction &MF, const TargetInstrInfo *TII) {
             }
           }
           if (Cur->isCall()) defsA = true;  // caller-save
-          if (defsA) return true;
+          // A read comes first: a tied op (`$a = ANDi16imm $a, k`)
+          // both reads and writes A, and it reads the INA's result.
           if (usesA) return false;
+          if (defsA) return true;
           ++Cur;
         }
         return false;
@@ -1094,9 +1170,69 @@ static bool aDeadAtEntry(MachineBasicBlock &MBB) {
 }
 
 
+// True when MBB may end with the accumulator in 8-bit mode: its last
+// SEP / REP of the M bit is a SEP.
+static bool mayEndInM8(const MachineBasicBlock &MBB) {
+  for (auto It = MBB.rbegin(); It != MBB.rend(); ++It) {
+    unsigned Op = It->getOpcode();
+    if ((Op == W65816::SEP || Op == W65816::REP) &&
+        It->getOperand(0).isImm() && (It->getOperand(0).getImm() & 0x20))
+      return Op == W65816::SEP;
+  }
+  return false;
+}
+
+
+// True when logical slot S may be read once E is entered: some path from
+// E's start reaches an access to S before a 16-bit store over all of it.
+// The caller guarantees no access overlaps S from a neighbouring word and
+// that no slot's address is taken; blocks start in 16-bit M, as the loop
+// copies assume.
+static bool slotReadFrom(MachineBasicBlock *E, int64_t S,
+                         const DenseMap<MachineBasicBlock *, int> &EntrySp) {
+  SmallVector<MachineBasicBlock *, 8> Work{E};
+  SmallPtrSet<MachineBasicBlock *, 16> Seen;
+  while (!Work.empty()) {
+    MachineBasicBlock *B = Work.pop_back_val();
+    if (!Seen.insert(B).second)
+      continue;
+    auto It = EntrySp.find(B);
+    if (It == EntrySp.end())
+      return true;
+    int Sp = It->second;
+    bool M16 = true;
+    bool Killed = false;
+    for (MachineInstr &MI : *B) {
+      unsigned Op = MI.getOpcode();
+      if (Op == W65816::TCS) {
+        Sp = 0;
+        continue;
+      }
+      if ((Op == W65816::SEP || Op == W65816::REP) &&
+          MI.getOperand(0).isImm() && (MI.getOperand(0).getImm() & 0x20))
+        M16 = Op == W65816::REP;
+      if ((isStackRelOp(Op) || carryDpOpcode(Op) || isStackRelIndYOp(Op)) &&
+          MI.getNumOperands() >= 1 && MI.getOperand(0).isImm() &&
+          MI.getOperand(0).getImm() + Sp == S) {
+        if (Op != W65816::STA_StackRel || !M16)
+          return true;
+        Killed = true;
+        break;
+      }
+      Sp += spDelta(MI);
+    }
+    if (!Killed)
+      Work.append(B->succ_begin(), B->succ_end());
+  }
+  return false;
+}
+
+
 // Loop-local promotion, for a function the whole-function promotion
 // below cannot touch because it makes calls: any call may clobber
-// IMG0..7.  An innermost loop that makes none can still keep its hottest
+// IMG0..7.  An innermost loop that makes none -- or only calls to the
+// libgcc helpers isImgSafeCall lists, which never touch $D0..$DF (a
+// multiply in CoreMark's matrix loops) -- can still keep its hottest
 // slots -- far pointers first, into adjacent words -- in IMG words the
 // function never uses: copied in at the end of the preheader, and the
 // ones the loop writes copied back at the start of each exit.  The copies
@@ -1107,12 +1243,18 @@ static bool aDeadAtEntry(MachineBasicBlock &MBB) {
 // access.  (JoeyLib's sfx probe inlines its reference copy loop into
 // main, which calls: the whole-function promotion never reached it.)
 //
-// Conservative throughout: a loop with a preheader and dedicated exits;
-// nothing in it that calls, moves SP by more than a push, addresses the
-// stack as a pointer, or runs in a frame reached through $F6; a slot no
-// neighbour's access overlaps; the copy-in where A is dead and nothing
-// later in the preheader writes the slot; exits whose A and flags are dead
-// on entry.  Anything else leaves the loop alone.
+// Conservative throughout: a loop with a preheader; nothing in it that
+// calls, moves SP by more than a push, addresses the stack as a pointer,
+// or runs in a frame reached through $F6; a slot no neighbour's access
+// overlaps; the copy-in where A is dead and nothing later in the preheader
+// writes the slot.  A written home is copied back at an exit only when the
+// slot may be read after it; such a home needs a dedicated exit (no other
+// way in), and an exit whose A or flags may be live on entry gets its
+// copies inside PHP / PHA ... PLA / PLP.  Loops failing those two exit
+// tests used to be refused outright: a third of the corpus's in-loop far-
+// pointer staging, JoeyLib's SCB upload in jlpPresent and every `while
+// (n--)` copy (block placement merges the dedicated exit into the zero-
+// trip guard's target) among them.  Anything else leaves the loop alone.
 static bool promoteLoopLocal(MachineFunction &MF, MachineLoopInfo &MLI,
                              const TargetInstrInfo *TII, uint8_t ImgBase) {
   // A plain slot pays its copies back at a cycle per access per trip; a
@@ -1126,10 +1268,13 @@ static bool promoteLoopLocal(MachineFunction &MF, MachineLoopInfo &MLI,
   // Logical slots accessed anywhere (a candidate's neighbours must not
   // be: a 16-bit access at S +- 1 overlaps S), and the frame-pointer test.
   DenseSet<int64_t> AllSlots;
+  bool AddrTaken = false;
   for (MachineBasicBlock &MBB : MF) {
     int Sp = EntrySp.lookup(&MBB);
     for (MachineInstr &MI : MBB) {
       unsigned Op = MI.getOpcode();
+      if (Op == W65816::ADDframe)
+        AddrTaken = true;
       if (Op == W65816::TCS) {
         Sp = 0;
         continue;
@@ -1164,11 +1309,8 @@ static bool promoteLoopLocal(MachineFunction &MF, MachineLoopInfo &MLI,
     L->getUniqueExitBlocks(Exits);
     bool Ok = !Exits.empty();
     for (MachineBasicBlock *E : Exits) {
-      if (!EntrySp.count(E) || !aDeadAtEntry(*E))
+      if (!EntrySp.count(E))
         Ok = false;
-      for (MachineBasicBlock *P : E->predecessors())
-        if (!L->contains(P))
-          Ok = false;
     }
     // The loop's accesses, by logical slot.
     DenseMap<int64_t, SmallVector<MachineInstr *, 4>> Sites;
@@ -1179,7 +1321,8 @@ static bool promoteLoopLocal(MachineFunction &MF, MachineLoopInfo &MLI,
       int Sp = EntrySp.lookup(B);
       for (MachineInstr &MI : *B) {
         unsigned Op = MI.getOpcode();
-        if (MI.isCall() || MI.isInlineAsm() || isStackRelIndYOp(Op) ||
+        if ((MI.isCall() && !isImgSafeCall(MI)) || MI.isInlineAsm() ||
+            isStackRelIndYOp(Op) ||
             Op == W65816::TCS || Op == W65816::TSC || Op == W65816::TSX ||
             Op == W65816::TXS || Op == W65816::TCD || Op == W65816::PLD ||
             Op == W65816::ADDframe || Op == W65816::ALLOCAfi) {
@@ -1285,6 +1428,28 @@ static bool promoteLoopLocal(MachineFunction &MF, MachineLoopInfo &MLI,
       Home[S] = static_cast<uint8_t>(ImgBase + 2 * Idx);
       Taken.set(Idx);
     }
+    // The homes each exit copies back: written in the loop, and maybe
+    // read after it.
+    auto copiedOut = [&](MachineBasicBlock *E, int64_t S) {
+      return Written.count(S) &&
+             (AddrTaken || slotReadFrom(E, S, EntrySp));
+    };
+    // A home an exit must copy back stays on the stack when other paths
+    // enter that exit too (the copy would store a stale DP word there).
+    // Block placement merges LoopSimplify's dedicated exits into the
+    // zero-trip guard's target, so this is the common `while (n--)` shape;
+    // its pointers and counter are dead after the loop and keep their homes.
+    for (MachineBasicBlock *E : Exits) {
+      if (llvm::all_of(E->predecessors(),
+                       [&](MachineBasicBlock *P) { return L->contains(P); }))
+        continue;
+      SmallVector<int64_t, 8> Drop;
+      for (auto &KV : Home)
+        if (copiedOut(E, KV.first))
+          Drop.push_back(KV.first);
+      for (int64_t S : Drop)
+        Home.erase(S);
+    }
     // Nothing after the copy-in point may write a home's slot.
     int Sp = SpIns;
     for (auto It = InsPt; It != Pre->end(); ++It) {
@@ -1295,13 +1460,20 @@ static bool promoteLoopLocal(MachineFunction &MF, MachineLoopInfo &MLI,
       Sp = It->getOpcode() == W65816::TCS ? 0 : Sp + spDelta(*It);
     }
     // The copies address the slots from where they sit: the offsets must
-    // fit stack-relative addressing there.
+    // fit stack-relative addressing there (3 bytes further inside an
+    // exit's PHP / PHA bracket), and an exit's copies run in 16-bit M.
     for (auto &KV : Home) {
       int64_t Off = KV.first - SpIns;
       bool Fits = Off >= 0 && Off <= 0xFF;
       for (MachineBasicBlock *E : Exits) {
-        int64_t OffE = KV.first - EntrySp.lookup(E);
-        if (Written.count(KV.first) && (OffE < 0 || OffE > 0xFF))
+        if (!copiedOut(E, KV.first))
+          continue;
+        int64_t OffE = KV.first - EntrySp.lookup(E) +
+                       (aDeadAtEntry(*E) ? 0 : 3);
+        if (OffE < 0 || OffE > 0xFF ||
+            llvm::any_of(E->predecessors(), [](MachineBasicBlock *P) {
+              return mayEndInM8(*P);
+            }))
           Fits = false;
       }
       if (!Fits)
@@ -1324,17 +1496,32 @@ static bool promoteLoopLocal(MachineFunction &MF, MachineLoopInfo &MLI,
       for (MachineInstr *MI : Sites[KV.first])
         rewriteToDp(*MI, KV.second, TII);
     for (MachineBasicBlock *E : Exits) {
-      int SpE = EntrySp.lookup(E);
+      SmallVector<std::pair<int64_t, uint8_t>, 8> Out;
+      for (auto &KV : Home)
+        if (copiedOut(E, KV.first))
+          Out.push_back({KV.first, KV.second});
+      if (Out.empty())
+        continue;
+      bool Save = !aDeadAtEntry(*E);
+      int SpE = EntrySp.lookup(E) - (Save ? 3 : 0);
       auto At = E->begin();
-      for (auto &KV : Home) {
-        if (!Written.count(KV.first))
-          continue;
+      if (Save) {
+        BuildMI(*E, At, DL, TII->get(W65816::PHP));
+        BuildMI(*E, At, DL, TII->get(W65816::PHA))
+            .addReg(W65816::A, RegState::Implicit | RegState::Undef);
+      }
+      for (auto &KV : Out) {
         BuildMI(*E, At, DL, TII->get(W65816::LDA_DP))
             .addImm(KV.second)
             .addReg(W65816::A, RegState::ImplicitDefine);
         BuildMI(*E, At, DL, TII->get(W65816::STA_StackRel))
             .addImm(KV.first - SpE)
             .addReg(W65816::A, RegState::Implicit);
+      }
+      if (Save) {
+        BuildMI(*E, At, DL, TII->get(W65816::PLA))
+            .addReg(W65816::A, RegState::ImplicitDefine);
+        BuildMI(*E, At, DL, TII->get(W65816::PLP));
       }
     }
     // Debug values in the loop that name a promoted slot would read the
@@ -1361,6 +1548,314 @@ static bool promoteLoopLocal(MachineFunction &MF, MachineLoopInfo &MLI,
   if (Changed)
     foldDpIncDec(MF, TII);
   return Changed;
+}
+
+
+// The least a path through the function, entry to a return, saves: each
+// block's own saving, loops taken once (back edges ignored).
+static double minPathSaving(
+    MachineFunction &MF,
+    const std::function<double(const MachineBasicBlock &)> &Save) {
+  ReversePostOrderTraversal<MachineFunction *> RPOT(&MF);
+  DenseMap<const MachineBasicBlock *, unsigned> Order;
+  DenseMap<const MachineBasicBlock *, double> Dist;
+  unsigned N = 0;
+  for (MachineBasicBlock *MBB : RPOT)
+    Order[MBB] = N++;
+  double Best = -1;
+  Dist[&MF.front()] = 0;
+  for (MachineBasicBlock *MBB : RPOT) {
+    auto DIt = Dist.find(MBB);
+    if (DIt == Dist.end())
+      continue;
+    double D = DIt->second + Save(*MBB);
+    if (MBB->succ_empty() && (Best < 0 || D < Best))
+      Best = D;
+    for (MachineBasicBlock *S : MBB->successors()) {
+      if (Order.lookup(S) <= Order.lookup(MBB))
+        continue;
+      auto It = Dist.find(S);
+      if (It == Dist.end() || D < It->second)
+        Dist[S] = D;
+    }
+  }
+  return Best < 0 ? 0 : Best;
+}
+
+
+// Whole-function homes in IMG8..IMG15 for a function that makes calls.  A
+// far pointer the function keeps in two stack slots is staged into $E0 /
+// $E2 before every access (18 cycles); in two adjacent direct-page words
+// W65816FarPtrStageReuse addresses it where it lives.  IMG0..7 do not
+// survive a call, but IMG8..15 do -- every function that writes one gives
+// the caller its value back (W65816ImgCalleeSave) -- so a word this
+// function never touches can carry a pointer across its calls as long as
+// the function keeps the caller's value too.  It does so in the pointer's
+// own slots: the entry SWAPS each slot with its word (the caller's value
+// waits in the slot, nothing else reads it), and every return swaps the
+// caller's value back.  No frame space, no change to the layout PEI fixed.
+//
+// The swaps cost every call ~60 cycles a pair on the way in and ~25 on
+// the way out, so a pair is taken only where its accesses pay for them on
+// every path (the cheapest path through the function, loops once), or
+// pay twice over by block frequency and a quarter on every path: a big
+// function driving loops of calls through a struct pointer (Space Taxi's
+// stRenderFrame, -8% of its cycles), not one that returns early from a
+// cache hit (spriteMasks) or switches to one of nine inlined hooks
+// (hookPerTickHigh), which both ran slower when the expected saving alone
+// decided.  Loops without calls take their own IMG0..7 homes first
+// (promoteLoopLocal, paid only when the loop runs).
+//
+// Conservative: every exit an RTL, every access a stack-relative op with
+// a direct-page form, no stack address taken, no frame reached through
+// $F6, no setjmp, slots no neighbouring access overlaps, M=16 and SP at a
+// known depth where the swaps go.
+static bool promoteCalleeSavedPairs(MachineFunction &MF,
+                                    const MachineBlockFrequencyInfo &MBFI,
+                                    const TargetInstrInfo *TII) {
+  static const bool Disabled = getenv("W65816_DISABLE_CALLEE_SAVED_HOMES");
+  if (Disabled || MF.exposesReturnsTwice() || takesStackAddr(MF))
+    return false;
+  DenseMap<MachineBasicBlock *, int> EntrySp;
+  if (!entrySpAdj(MF, EntrySp))
+    return false;
+  DenseMap<int64_t, SmallVector<MachineInstr *, 8>> Sites;
+  DenseSet<int64_t> AllSlots, Blocked;
+  // Estimated cycles a home saves: a cycle per access, 9 for each load
+  // that stages the pointer into $E0 / $E2 (the stage goes).  Expected
+  // per call (block frequency), and per block for the cheapest path.
+  DenseMap<int64_t, double> Saving;
+  DenseMap<std::pair<const MachineBasicBlock *, int64_t>, double> BlockSaving;
+  for (MachineBasicBlock &MBB : MF) {
+    auto EIt = EntrySp.find(&MBB);
+    if (EIt == EntrySp.end())
+      continue;
+    int Sp = EIt->second;
+    double Freq = MBFI.getBlockFreqRelativeToEntryBlock(&MBB);
+    for (auto It = MBB.begin(); It != MBB.end(); ++It) {
+      MachineInstr &MI = *It;
+      unsigned Op = MI.getOpcode();
+      if (Op == W65816::ALLOCAfi || MI.isInlineAsm())
+        return false;
+      bool HasImm = MI.getNumOperands() >= 1 && MI.getOperand(0).isImm();
+      if (HasImm && TII->getName(Op).contains("_DPInd") &&
+          MI.getOperand(0).getImm() >= 0xF6 &&
+          MI.getOperand(0).getImm() <= 0xF8)
+        return false;
+      if (Op == W65816::TCS) {
+        Sp = 0;
+        continue;
+      }
+      if (HasImm && (isStackRelOp(Op) || carryDpOpcode(Op))) {
+        int64_t Slot = MI.getOperand(0).getImm() + Sp;
+        Sites[Slot].push_back(&MI);
+        AllSlots.insert(Slot);
+        auto Next = std::next(It);
+        bool Stages = Op == W65816::LDA_StackRel && Next != MBB.end() &&
+                      Next->getOpcode() == W65816::STA_DP &&
+                      Next->getOperand(0).isImm() &&
+                      (Next->getOperand(0).getImm() == 0xE0 ||
+                       Next->getOperand(0).getImm() == 0xE2);
+        Saving[Slot] += Freq * (Stages ? 9.0 : 1.0);
+        BlockSaving[{&MBB, Slot}] += Stages ? 9.0 : 1.0;
+        if (!getDpOpcode(Op) && !carryDpOpcode(Op))
+          Blocked.insert(Slot);
+      } else if (HasImm && isStackRelIndYOp(Op)) {
+        AllSlots.insert(MI.getOperand(0).getImm() + Sp);
+        Blocked.insert(MI.getOperand(0).getImm() + Sp);
+      }
+      Sp += spDelta(MI);
+    }
+  }
+  if (Sites.empty())
+    return false;
+
+  // M=16 at an insertion point: the block's last M switch before it is a
+  // REP (blocks start in M=16).
+  auto m16At = [](MachineBasicBlock &MBB, MachineBasicBlock::iterator Pt) {
+    bool M16 = true;
+    for (auto It = MBB.begin(); It != Pt; ++It)
+      if ((It->getOpcode() == W65816::SEP ||
+           It->getOpcode() == W65816::REP) &&
+          It->getOperand(0).isImm() && (It->getOperand(0).getImm() & 0x20))
+        M16 = It->getOpcode() == W65816::REP;
+    return M16;
+  };
+  // SP (logical) just before Pt.
+  auto spAt = [&](MachineBasicBlock &MBB, MachineBasicBlock::iterator Pt) {
+    int Sp = EntrySp.lookup(&MBB);
+    for (auto It = MBB.begin(); It != Pt; ++It)
+      Sp = It->getOpcode() == W65816::TCS ? 0 : Sp + spDelta(*It);
+    return Sp;
+  };
+
+  // The swap-in point: after the prologue's TCS, or after the leading REP
+  // and PHA run of a frame allocated by pushes.  No access to a slot may
+  // come before it.
+  MachineBasicBlock &Entry = MF.front();
+  MachineBasicBlock::iterator InPt = Entry.end();
+  for (auto It = Entry.begin(); It != Entry.end(); ++It)
+    if (It->getOpcode() == W65816::TCS) {
+      InPt = std::next(It);
+      break;
+    }
+  if (InPt == Entry.end()) {
+    InPt = Entry.begin();
+    while (InPt != Entry.end() &&
+           (InPt->isDebugInstr() || InPt->getOpcode() == W65816::REP ||
+            InPt->getOpcode() == W65816::PHA))
+      ++InPt;
+  }
+  if (InPt == Entry.end() || !m16At(Entry, InPt))
+    return false;
+  int SpIn = spAt(Entry, InPt);
+  DenseSet<MachineInstr *> BeforeIn;
+  for (auto It = Entry.begin(); It != InPt; ++It)
+    BeforeIn.insert(&*It);
+
+  // The swap-back points: every exit is an RTL, the swap goes in front of
+  // the frame release that leads to it.
+  SmallVector<std::pair<MachineBasicBlock *, MachineBasicBlock::iterator>, 4>
+      OutPts;
+  double ExitFreq = 0;
+  for (MachineBasicBlock &MBB : MF) {
+    if (!MBB.succ_empty())
+      continue;
+    auto Last = MBB.getLastNonDebugInstr();
+    if (Last == MBB.end() || Last->getOpcode() != W65816::RTL)
+      return false;
+    if (!EntrySp.count(&MBB))
+      continue;
+    MachineBasicBlock::iterator Pt = Last;
+    while (Pt != MBB.begin()) {
+      auto Prev = std::prev(Pt);
+      unsigned Op = Prev->getOpcode();
+      if (Prev->isDebugInstr() || Op == W65816::TCS || Op == W65816::TSC ||
+          Op == W65816::CLC || Op == W65816::ADC_Imm16 ||
+          Op == W65816::TAY || Op == W65816::TYA || Op == W65816::TAX ||
+          Op == W65816::TXA || Op == W65816::PLY || Op == W65816::PLX) {
+        Pt = Prev;
+        continue;
+      }
+      break;
+    }
+    if (!m16At(MBB, Pt))
+      return false;
+    // A return in the entry block must swap back after it swapped in.
+    if (&MBB == &Entry && (Pt == InPt || BeforeIn.count(&*Pt)))
+      return false;
+    OutPts.push_back({&MBB, Pt});
+    ExitFreq += MBFI.getBlockFreqRelativeToEntryBlock(&MBB);
+  }
+  if (OutPts.empty())
+    return false;
+
+  // Pairs, heaviest first, into adjacent free words.
+  BitVector Taken = usedImgWords(MF, 0xC0u);
+  DenseMap<int64_t, uint8_t> Home;
+  auto usable = [&](int64_t S) {
+    if (!Sites.count(S) || Blocked.count(S) || Home.count(S) ||
+        AllSlots.count(S - 1) || AllSlots.count(S + 1))
+      return false;
+    for (MachineInstr *MI : Sites[S])
+      if (BeforeIn.count(MI))
+        return false;
+    if (S - SpIn + 4 > 0xFF || S - SpIn + 2 < 1)
+      return false;
+    for (auto &OP : OutPts) {
+      int64_t Off = S - spAt(*OP.first, OP.second) + 2;
+      if (Off < 1 || Off > 0xFF)
+        return false;
+    }
+    return true;
+  };
+  // Swap in ~61 cycles a pair (with the A save), back ~27 a return.
+  const double PairCost = 61.0 + 27.0 * ExitFreq;
+  for (const FarPtrPair &FP : collectFarPtrPairs(MF, EntrySp, 0xC0u)) {
+    if (FP.LoIsDp || FP.HiIsDp || FP.Lo == FP.Hi || !usable(FP.Lo) ||
+        !usable(FP.Hi))
+      continue;
+    double MinSave = minPathSaving(MF, [&](const MachineBasicBlock &B) {
+      return BlockSaving.lookup({&B, FP.Lo}) + BlockSaving.lookup({&B, FP.Hi});
+    });
+    double Expected = Saving[FP.Lo] + Saving[FP.Hi];
+    if (MinSave < PairCost &&
+        (Expected < 2.0 * PairCost || MinSave < PairCost / 4))
+      continue;
+    for (unsigned Idx = 0; Idx + 1 < 8; ++Idx) {
+      if (!Taken.test(Idx) && !Taken.test(Idx + 1)) {
+        Home[FP.Lo] = static_cast<uint8_t>(0xC0u + 2 * Idx);
+        Home[FP.Hi] = static_cast<uint8_t>(0xC0u + 2 * Idx + 2);
+        Taken.set(Idx);
+        Taken.set(Idx + 1);
+        break;
+      }
+    }
+  }
+  if (Home.empty())
+    return false;
+
+  // Swap in: A kept on the stack, each word through it.
+  DebugLoc DL;
+  BuildMI(Entry, InPt, DL, TII->get(W65816::PHA))
+      .addReg(W65816::A, RegState::Implicit | RegState::Undef);
+  for (auto &KV : Home) {
+    BuildMI(Entry, InPt, DL, TII->get(W65816::LDA_DP))
+        .addImm(KV.second)
+        .addReg(W65816::A, RegState::ImplicitDefine);
+    BuildMI(Entry, InPt, DL, TII->get(W65816::PHA))
+        .addReg(W65816::A, RegState::Implicit);
+    BuildMI(Entry, InPt, DL, TII->get(W65816::LDA_StackRel))
+        .addImm(KV.first - SpIn + 4)
+        .addReg(W65816::A, RegState::ImplicitDefine);
+    BuildMI(Entry, InPt, DL, TII->get(W65816::STA_DP))
+        .addImm(KV.second)
+        .addReg(W65816::A, RegState::Implicit);
+    BuildMI(Entry, InPt, DL, TII->get(W65816::PLA))
+        .addReg(W65816::A, RegState::ImplicitDefine);
+    BuildMI(Entry, InPt, DL, TII->get(W65816::STA_StackRel))
+        .addImm(KV.first - SpIn + 2)
+        .addReg(W65816::A, RegState::Implicit);
+  }
+  BuildMI(Entry, InPt, DL, TII->get(W65816::PLA))
+      .addReg(W65816::A, RegState::ImplicitDefine);
+  // Swap back at each exit, the return value kept on the stack.
+  for (auto &OP : OutPts) {
+    int SpOut = spAt(*OP.first, OP.second);
+    BuildMI(*OP.first, OP.second, DL, TII->get(W65816::PHA))
+        .addReg(W65816::A, RegState::Implicit | RegState::Undef);
+    for (auto &KV : Home) {
+      BuildMI(*OP.first, OP.second, DL, TII->get(W65816::LDA_StackRel))
+          .addImm(KV.first - SpOut + 2)
+          .addReg(W65816::A, RegState::ImplicitDefine);
+      BuildMI(*OP.first, OP.second, DL, TII->get(W65816::STA_DP))
+          .addImm(KV.second)
+          .addReg(W65816::A, RegState::Implicit);
+    }
+    BuildMI(*OP.first, OP.second, DL, TII->get(W65816::PLA))
+        .addReg(W65816::A, RegState::ImplicitDefine);
+  }
+  for (auto &KV : Home)
+    for (MachineInstr *MI : Sites[KV.first])
+      rewriteToDp(*MI, KV.second, TII);
+  // Debug values naming a promoted slot would read the swapped-out word.
+  for (MachineBasicBlock &MBB : MF)
+    for (MachineInstr &MI : MBB) {
+      if (!MI.isDebugValue())
+        continue;
+      const DIExpression *Expr = MI.getDebugExpression();
+      int64_t Lead = 0;
+      SmallVector<uint64_t, 4> Rest;
+      if (!Expr || !Expr->extractLeadingOffset(Lead, Rest) ||
+          !Home.count(Lead))
+        continue;
+      for (MachineOperand &Op : MI.debug_operands())
+        if (Op.isReg()) {
+          Op.setReg(0);
+          Op.setSubReg(0);
+        }
+    }
+  return true;
 }
 
 
@@ -1410,15 +1905,19 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
       }
       MachineLoopInfo &MLI =
           getAnalysis<MachineLoopInfoWrapperPass>().getLI();
+      const MachineBlockFrequencyInfo &MBFI =
+          getAnalysis<MachineBlockFrequencyInfoWrapperPass>().getMBFI();
       if (isSelfCall) {
         ChangedEarly |= elideStackRelDeadStore(MF);
         ChangedEarly |= elideStoreForwarding(MF);
         ChangedEarly |= promoteLoopLocal(MF, MLI, STIp.getInstrInfo(), 0xD0u);
+        ChangedEarly |= promoteCalleeSavedPairs(MF, MBFI, STIp.getInstrInfo());
         return ChangedEarly;
       }
       if (!isImgSafeCall(MI)) {
         ChangedEarly |= elideStoreForwarding(MF);
         ChangedEarly |= promoteLoopLocal(MF, MLI, STIp.getInstrInfo(), 0xD0u);
+        ChangedEarly |= promoteCalleeSavedPairs(MF, MBFI, STIp.getInstrInfo());
         return ChangedEarly;
       }
     }
@@ -1535,16 +2034,24 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
     if (AccessCount[Off] >= kThreshold) ++HotCount;
   }
   if (HotCount > kMaxHotSlots) {
+    // Too many hot slots to pick from across the whole function -- but
+    // its innermost loops each touch few, and every call in the function
+    // leaves IMG0..7 alone (checked above), so they can keep theirs in
+    // DP as a calling function's loops do.  CoreMark's matrix kernels
+    // (a multiply per trip) landed here and kept every pointer and
+    // counter on the stack.
     ChangedEarly |= elideStoreForwarding(MF);
+    if (!getenv("W65816_DISABLE_LOOP_HOMES_HOT"))
+      ChangedEarly |= promoteLoopLocal(
+          MF, getAnalysis<MachineLoopInfoWrapperPass>().getLI(),
+          STIp.getInstrInfo(), 0xD0u);
     return ChangedEarly;
   }
   DenseMap<int64_t, uint8_t> OffsetToDp;  // logical offset -> DP byte
   BitVector Taken = UsedDp;                // DP words spoken for
-  // Caller-passed arg slots live ABOVE the return address on the stack;
-  // post-frame-alloc, they're at offsets >= frame_size + 4.  Don't
-  // promote them — caller wrote to the stack location, not to DP.
-  int FrameSize = static_cast<int>(MF.getFrameInfo().getStackSize());
-  int ArgSlotMinOff = FrameSize + 4;
+  // Caller-passed arg slots live ABOVE the return address on the stack.
+  // Don't promote them: the caller wrote to the stack location, not to DP.
+  int ArgSlotMinOff = argSlotMinOff(MF);
   // Slots Layer 2 ptr32 derefs read as a POINTER (their `(d,S),Y` uses
   // require stack-rel addressing) stay put (see PromoteBlocked).
   auto promotable = [&](int64_t Off) {
@@ -2059,7 +2566,8 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
       // Helpers that take one i16 arg in A and one i16 arg at 4,s,
       // returning i32 in A:X.  __mulhi3 returns i16 not i32 but reads
       // same arg layout.
-      if (Name == "__umulhisi3" || Name == "__mulhi3")
+      if (Name == "__umulhisi3" || Name == "__mulhisi3" ||
+          Name == "__mulhi3")
         return true;
       return false;
     }
@@ -2481,7 +2989,8 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
           (Ops[1]->getOpcode() == W65816::PHA ||
            Ops[1]->getOpcode() == W65816::PUSH16) &&
           Ops[2]->getOpcode() == W65816::LDA_StackRel &&
-          Ops[3]->getOpcode() == W65816::JSLpseudo32 &&
+          (Ops[3]->getOpcode() == W65816::JSLpseudo32 ||
+           Ops[3]->getOpcode() == W65816::JSLlight32) &&
           Ops[4]->getOpcode() == W65816::PLY &&
           Ops[5]->getOpcode() == W65816::RTL) {
         // JSL target must be a commutative 16x16-multiply helper.
@@ -2491,7 +3000,8 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
           if (MO.isGlobal()) Name = MO.getGlobal()->getName();
           else if (MO.isSymbol()) Name = MO.getSymbolName();
           else continue;
-          if (Name == "__umulhisi3" || Name == "__mulhi3") {
+          if (Name == "__umulhisi3" || Name == "__mulhisi3" ||
+              Name == "__mulhi3") {
             isCommutativeMul = true;
             break;
           }
@@ -2543,8 +3053,9 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
           }
         }
         if (Cur->isCall()) defsA = true;
-        if (defsA) return 1;
+        // A read first: a tied op both reads and writes A (Phase 6).
         if (usesA) return -1;
+        if (defsA) return 1;
         ++Cur;
       }
       return 0;
@@ -3353,31 +3864,8 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
   // takes a stack address (TSX, or a TSC that is not a frame adjust) may
   // read H through a pointer and is left alone.
   {
-    bool TakesStackAddr = false;
-    for (MachineBasicBlock &MBB : MF) {
-      for (auto It = MBB.begin(), E = MBB.end(); It != E; ++It) {
-        if (It->getOpcode() == W65816::TSX) {
-          TakesStackAddr = true;
-          break;
-        }
-        if (It->getOpcode() != W65816::TSC) continue;
-        // Frame adjust: TSC ; CLC|SEC ; ADC|SBC #n ; TCS.
-        auto N = std::next(It);
-        bool FrameAdjust =
-            N != E && (N->getOpcode() == W65816::CLC ||
-                       N->getOpcode() == W65816::SEC) &&
-            ++N != E && (N->getOpcode() == W65816::ADC_Imm16 ||
-                         N->getOpcode() == W65816::SBC_Imm16) &&
-            ++N != E && N->getOpcode() == W65816::TCS;
-        if (!FrameAdjust) {
-          TakesStackAddr = true;
-          break;
-        }
-      }
-      if (TakesStackAddr) break;
-    }
     DenseMap<MachineBasicBlock *, int> SweepEntrySp;
-    if (!TakesStackAddr && entrySpAdj(MF, SweepEntrySp)) {
+    if (!takesStackAddr(MF) && entrySpAdj(MF, SweepEntrySp)) {
       DenseSet<int64_t> IncSlots;
       DenseSet<int64_t> ReadSlots;
       // INC_HI_IF_CARRY_StackRel and STA_StackRel sites, with their

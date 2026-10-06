@@ -36,10 +36,14 @@ add_llvm_target(W65816CodeGen
   W65816SjLjFinalize.cpp
   W65816LowerWide32.cpp
   W65816I32IncFold.cpp
+  W65816ReturnPopMerge.cpp
+  W65816CommuteReload.cpp
   W65816ImgCalleeSave.cpp
   W65816NarrowI32Mul.cpp
   W65816CmpPrepare.cpp
+  W65816SplitLoopExits.cpp
   W65816CmpSink.cpp
+  W65816SinkLoopInc.cpp
   W65816PromoteFiToImg.cpp
   W65816StackRelToImg.cpp
   W65816StackSlotMerge.cpp

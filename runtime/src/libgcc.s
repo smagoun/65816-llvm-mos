@@ -2,7 +2,10 @@
 ; Provides the helpers that the LLVM backend lowers integer multiply,
 ; shift, divide, and modulo operations to.  Implementations are
 ; correct-but-unoptimised; they exist to unblock end-to-end testing,
-; not to compete with hand-tuned 65816 math libraries.
+; not to compete with hand-tuned 65816 math libraries.  The exception is
+; memcpy / memmove / memset at the end of this file (MVN / MVP block
+; moves, in their own section): the backend lowers struct copies and
+; clears to them too, so they live here rather than in libc.c.
 ;
 ; Calling convention (matches W65816ISelLowering::LowerCall):
 ;   - Arg 0 in A (16-bit M).
@@ -165,113 +168,684 @@ __heapInitMM:
 	rtl
 
 ; --------------------------------------------------------------------
-; __mulhi3 — 16-bit multiply.  A * (4,S) -> A.
-; Signed and unsigned share an implementation: only the low 16 bits of
-; the product are returned, which is identical for both.  Uses
-; shift-and-add over the multiplier bits.
+; 16x16 multiplies.  One method, inlined in __mulhi3 and __umulhisi3 and
+; a JSR subroutine (__umul16_core) for __mulhisi3 and __mulsi3: the
+; multiplier in $e0, the multiplicand in $e2, the product's low word
+; returned in A and its high word in X.  Clobbers Y and $e0..$e5 (never
+; the IMG words $c0..$df: W65816StackRelToImg keeps values there across
+; these calls).
+;   Both operands below 256: quarter squares, a*b = T[a+b] - T[|a-b|]
+;     with T[k] = k*k/4 (__umulhisi3_qsq), ~60 cycles.
+;   One below 256: eight steps with it as the multiplier, ~150 cycles.
+;   Otherwise sixteen steps, ~255 cycles.
+; A step of the shift-right method: the multiplier's next bit is in C; if
+; set, the product's high word gains the multiplicand (the carry out in
+; C); then the high word and the multiplier word shift right together,
+; the product's low bits filling the multiplier word from the top as its
+; own bits leave at the bottom.  The loop this replaced shifted the
+; multiplicand left in 32 bits and added in 32 bits, ~44 cycles a
+; multiplier bit: ~730 cycles for a 16-bit multiplier.
 ; --------------------------------------------------------------------
+
+; __mulhi3 -- 16-bit multiply, A * (4,S) -> A.  Signed and unsigned are
+; the same low word.
 	.globl __mulhi3
 __mulhi3:
-	sta	0xe0		; multiplier
-	lda	0x4, s
-	sta	0xe2		; multiplicand
-	stz	0xe4		; running product = 0
-.Lmul_loop:
-	lda	0xe0
-	beq	.Lmul_done
-	lsr	a
 	sta	0xe0
-	bcc	.Lmul_skip
-	lda	0xe4
+	ora	0x4, s
+	and	#0xff00
+	bne	.Lmh_wide
+	; Both below 256: a*b = T[a+b] - T[|a-b|], T[k] = k*k/4, the two
+	; entries indexed by Y and X.
+	lda	0xe0
 	clc
-	adc	0xe2
-	sta	0xe4
-.Lmul_skip:
-	asl	0xe2
-	bra	.Lmul_loop
-.Lmul_done:
-	lda	0xe4
-	rtl
-
-; --------------------------------------------------------------------
-; __umulhisi3 — unsigned 16x16 -> 32 multiply.  A = multiplier (16-bit),
-; (4,s) = multiplicand (16-bit).  Returns A:X = 32-bit product (A=lo,
-; X=hi).  Used by the i32-mul-of-zext-i16 DAG combine in the W65816
-; backend to avoid the full __mulsi3 (32x32 -> 32) call when the user
-; writes `(u32)a * b` with a/b as u16 (e.g. `unsigned long s += i*i;`).
-; ~16 iterations instead of 16-32 for the equivalent __mulsi3 fast path,
-; AND avoids zext/zero-fill overhead in arg setup.
-;
-; The accumulator and shifted multiplicand both need 32-bit space:
-;   $e0/$e1     multiplier (shifted right; tested for add)
-;   $e2..$e5    multiplicand (16-bit input, shifts up into the high
-;               half over the loop)
-;   $e6..$e9    32-bit product accumulator
-; --------------------------------------------------------------------
-	.globl __umulhisi3
-__umulhisi3:
-	; Fast path: if both args fit in 8 bits, use a quarter-square
-	; table for 8x8 → 16 (result hi half is always 0).  Identity:
-	;   a*b = T[a+b] - T[|a-b|]   where T[k] = floor(k²/4)
-	; 511-entry, 2-byte table = 1022 bytes ROM.  Fast path is ~55
-	; cyc vs ~150 cyc for the shift-and-add fallback at i ~ 50.
-	; Hot in `i*i` patterns where i is a loop counter ≤ 255.
-	sta	0xe0			; save arg0
-	ora	0x4, s			; OR with arg1
-	and	#0xff00			; isolate hi bytes
-	bne	.Lumulhisi_slow		; if either hi byte nonzero, fallback
-	; Both args fit in 8 bits — quarter-square path.
-	lda	0xe0			; arg0
-	clc
-	adc	0x4, s			; A = a + b
-	asl	a			; A = 2*(a+b) — word index
-	tax
-	lda	__umulhisi3_qsq, x	; T[a+b]
-	sta	0xe2			; stash
-	lda	0xe0			; arg0
+	adc	0x4, s
+	asl	a
+	tay
+	lda	0xe0
 	sec
-	sbc	0x4, s			; A = a - b
-	bpl	.Lumulhisi_qsq_pos
-	; A negative; negate to get |a-b|.
+	sbc	0x4, s
+	bcs	.Lmh_qpos
 	eor	#0xffff
 	inc	a
-.Lumulhisi_qsq_pos:
-	asl	a			; A = 2*|a-b|
+.Lmh_qpos:
+	asl	a
 	tax
-	lda	0xe2			; T[a+b]
+	lda	__umulhisi3_qsq, y
 	sec
-	sbc	__umulhisi3_qsq, x	; T[a+b] - T[|a-b|]
-	ldx	#0			; result hi half = 0
+	sbc	__umulhisi3_qsq, x
 	rtl
-.Lumulhisi_slow:
-	; Multiplier already at $e0 from the fast-path check above.
+.Lmh_wide:
 	lda	0x4, s
-	sta	0xe2			; multiplicand lo in $e2/$e3
-	stz	0xe4			; multiplicand hi (initially 0) in $e4/$e5
-	stz	0xe6			; product lo at $e6/$e7
-	stz	0xe8			; product hi at $e8/$e9
-.Lumulhisi_loop:
+	sta	0xe2
 	lda	0xe0
-	beq	.Lumulhisi_done
-	lsr	a
-	sta	0xe0
-	bcc	.Lumulhisi_skip
-	; Add 32-bit multiplicand to 32-bit product.
+	and	#0xff00
+	beq	.Lmh_m8
+	lda	0xe2
+	and	#0xff00
+	bne	.Lmh_m16
+	; The multiplicand is the short one: swap, so eight steps do.
+	lda	0xe0
+	ldx	0xe2
+	stx	0xe0
+	sta	0xe2
+.Lmh_m8:
+	lda	#0x0
+	lsr	0xe0
+	bcc	.Lmh_e0
 	clc
-	lda	0xe6
 	adc	0xe2
-	sta	0xe6
-	lda	0xe8
-	adc	0xe4
-	sta	0xe8
-.Lumulhisi_skip:
-	; Shift 32-bit multiplicand left by 1.
-	asl	0xe2
-	rol	0xe4
-	bra	.Lumulhisi_loop
-.Lumulhisi_done:
-	ldx	0xe8
-	lda	0xe6
+.Lmh_e0:
+	ror	a
+	ror	0xe0
+	bcc	.Lmh_e1
+	clc
+	adc	0xe2
+.Lmh_e1:
+	ror	a
+	ror	0xe0
+	bcc	.Lmh_e2
+	clc
+	adc	0xe2
+.Lmh_e2:
+	ror	a
+	ror	0xe0
+	bcc	.Lmh_e3
+	clc
+	adc	0xe2
+.Lmh_e3:
+	ror	a
+	ror	0xe0
+	bcc	.Lmh_e4
+	clc
+	adc	0xe2
+.Lmh_e4:
+	ror	a
+	ror	0xe0
+	bcc	.Lmh_e5
+	clc
+	adc	0xe2
+.Lmh_e5:
+	ror	a
+	ror	0xe0
+	bcc	.Lmh_e6
+	clc
+	adc	0xe2
+.Lmh_e6:
+	ror	a
+	ror	0xe0
+	bcc	.Lmh_e7
+	clc
+	adc	0xe2
+.Lmh_e7:
+	ror	a
+	ror	0xe0
+	; A = product bits 23..8, $e1 = bits 7..0.
+	sta	0xe4
+	xba
+	and	#0xff00
+	sta	0xe4
+	lda	0xe0
+	xba
+	and	#0xff
+	ora	0xe4
+	rtl
+.Lmh_m16:
+	lda	#0x0
+	lsr	0xe0
+	bcc	.Lmh_s0
+	clc
+	adc	0xe2
+.Lmh_s0:
+	ror	a
+	ror	0xe0
+	bcc	.Lmh_s1
+	clc
+	adc	0xe2
+.Lmh_s1:
+	ror	a
+	ror	0xe0
+	bcc	.Lmh_s2
+	clc
+	adc	0xe2
+.Lmh_s2:
+	ror	a
+	ror	0xe0
+	bcc	.Lmh_s3
+	clc
+	adc	0xe2
+.Lmh_s3:
+	ror	a
+	ror	0xe0
+	bcc	.Lmh_s4
+	clc
+	adc	0xe2
+.Lmh_s4:
+	ror	a
+	ror	0xe0
+	bcc	.Lmh_s5
+	clc
+	adc	0xe2
+.Lmh_s5:
+	ror	a
+	ror	0xe0
+	bcc	.Lmh_s6
+	clc
+	adc	0xe2
+.Lmh_s6:
+	ror	a
+	ror	0xe0
+	bcc	.Lmh_s7
+	clc
+	adc	0xe2
+.Lmh_s7:
+	ror	a
+	ror	0xe0
+	bcc	.Lmh_s8
+	clc
+	adc	0xe2
+.Lmh_s8:
+	ror	a
+	ror	0xe0
+	bcc	.Lmh_s9
+	clc
+	adc	0xe2
+.Lmh_s9:
+	ror	a
+	ror	0xe0
+	bcc	.Lmh_s10
+	clc
+	adc	0xe2
+.Lmh_s10:
+	ror	a
+	ror	0xe0
+	bcc	.Lmh_s11
+	clc
+	adc	0xe2
+.Lmh_s11:
+	ror	a
+	ror	0xe0
+	bcc	.Lmh_s12
+	clc
+	adc	0xe2
+.Lmh_s12:
+	ror	a
+	ror	0xe0
+	bcc	.Lmh_s13
+	clc
+	adc	0xe2
+.Lmh_s13:
+	ror	a
+	ror	0xe0
+	bcc	.Lmh_s14
+	clc
+	adc	0xe2
+.Lmh_s14:
+	ror	a
+	ror	0xe0
+	bcc	.Lmh_s15
+	clc
+	adc	0xe2
+.Lmh_s15:
+	ror	a
+	ror	0xe0
+	lda	0xe0
+	rtl
+
+; __umulhisi3 -- unsigned 16x16 -> 32: A * (4,S) -> A (low) : X (high).
+; W65816NarrowI32Mul calls it for an i32 multiply of two values whose high
+; words are known zero.
+	.globl __umulhisi3
+__umulhisi3:
+	sta	0xe0
+	ora	0x4, s
+	and	#0xff00
+	bne	.Lmu_wide
+	; Both below 256: a*b = T[a+b] - T[|a-b|], T[k] = k*k/4, the two
+	; entries indexed by Y and X.
+	lda	0xe0
+	clc
+	adc	0x4, s
+	asl	a
+	tay
+	lda	0xe0
+	sec
+	sbc	0x4, s
+	bcs	.Lmu_qpos
+	eor	#0xffff
+	inc	a
+.Lmu_qpos:
+	asl	a
+	tax
+	lda	__umulhisi3_qsq, y
+	sec
+	sbc	__umulhisi3_qsq, x
+	ldx	#0x0
+	rtl
+.Lmu_wide:
+	lda	0x4, s
+	sta	0xe2
+	lda	0xe0
+	and	#0xff00
+	beq	.Lmu_m8
+	lda	0xe2
+	and	#0xff00
+	bne	.Lmu_m16
+	; The multiplicand is the short one: swap, so eight steps do.
+	lda	0xe0
+	ldx	0xe2
+	stx	0xe0
+	sta	0xe2
+.Lmu_m8:
+	lda	#0x0
+	lsr	0xe0
+	bcc	.Lmu_e0
+	clc
+	adc	0xe2
+.Lmu_e0:
+	ror	a
+	ror	0xe0
+	bcc	.Lmu_e1
+	clc
+	adc	0xe2
+.Lmu_e1:
+	ror	a
+	ror	0xe0
+	bcc	.Lmu_e2
+	clc
+	adc	0xe2
+.Lmu_e2:
+	ror	a
+	ror	0xe0
+	bcc	.Lmu_e3
+	clc
+	adc	0xe2
+.Lmu_e3:
+	ror	a
+	ror	0xe0
+	bcc	.Lmu_e4
+	clc
+	adc	0xe2
+.Lmu_e4:
+	ror	a
+	ror	0xe0
+	bcc	.Lmu_e5
+	clc
+	adc	0xe2
+.Lmu_e5:
+	ror	a
+	ror	0xe0
+	bcc	.Lmu_e6
+	clc
+	adc	0xe2
+.Lmu_e6:
+	ror	a
+	ror	0xe0
+	bcc	.Lmu_e7
+	clc
+	adc	0xe2
+.Lmu_e7:
+	ror	a
+	ror	0xe0
+	; A = product bits 23..8, $e1 = bits 7..0.
+	sta	0xe4
+	xba
+	and	#0xff
+	tax
+	lda	0xe4
+	xba
+	and	#0xff00
+	sta	0xe4
+	lda	0xe0
+	xba
+	and	#0xff
+	ora	0xe4
+	rtl
+.Lmu_m16:
+	lda	#0x0
+	lsr	0xe0
+	bcc	.Lmu_s0
+	clc
+	adc	0xe2
+.Lmu_s0:
+	ror	a
+	ror	0xe0
+	bcc	.Lmu_s1
+	clc
+	adc	0xe2
+.Lmu_s1:
+	ror	a
+	ror	0xe0
+	bcc	.Lmu_s2
+	clc
+	adc	0xe2
+.Lmu_s2:
+	ror	a
+	ror	0xe0
+	bcc	.Lmu_s3
+	clc
+	adc	0xe2
+.Lmu_s3:
+	ror	a
+	ror	0xe0
+	bcc	.Lmu_s4
+	clc
+	adc	0xe2
+.Lmu_s4:
+	ror	a
+	ror	0xe0
+	bcc	.Lmu_s5
+	clc
+	adc	0xe2
+.Lmu_s5:
+	ror	a
+	ror	0xe0
+	bcc	.Lmu_s6
+	clc
+	adc	0xe2
+.Lmu_s6:
+	ror	a
+	ror	0xe0
+	bcc	.Lmu_s7
+	clc
+	adc	0xe2
+.Lmu_s7:
+	ror	a
+	ror	0xe0
+	bcc	.Lmu_s8
+	clc
+	adc	0xe2
+.Lmu_s8:
+	ror	a
+	ror	0xe0
+	bcc	.Lmu_s9
+	clc
+	adc	0xe2
+.Lmu_s9:
+	ror	a
+	ror	0xe0
+	bcc	.Lmu_s10
+	clc
+	adc	0xe2
+.Lmu_s10:
+	ror	a
+	ror	0xe0
+	bcc	.Lmu_s11
+	clc
+	adc	0xe2
+.Lmu_s11:
+	ror	a
+	ror	0xe0
+	bcc	.Lmu_s12
+	clc
+	adc	0xe2
+.Lmu_s12:
+	ror	a
+	ror	0xe0
+	bcc	.Lmu_s13
+	clc
+	adc	0xe2
+.Lmu_s13:
+	ror	a
+	ror	0xe0
+	bcc	.Lmu_s14
+	clc
+	adc	0xe2
+.Lmu_s14:
+	ror	a
+	ror	0xe0
+	bcc	.Lmu_s15
+	clc
+	adc	0xe2
+.Lmu_s15:
+	ror	a
+	ror	0xe0
+	tax
+	lda	0xe0
+	rtl
+
+; __umul16_core -- the same as a JSR subroutine: $e0 * $e2 -> A : X.
+__umul16_core:
+	lda	0xe0
+	ora	0xe2
+	and	#0xff00
+	bne	.Lmc_wide
+	; Both below 256: a*b = T[a+b] - T[|a-b|], T[k] = k*k/4, the two
+	; entries indexed by Y and X.
+	lda	0xe0
+	clc
+	adc	0xe2
+	asl	a
+	tay
+	lda	0xe0
+	sec
+	sbc	0xe2
+	bcs	.Lmc_qpos
+	eor	#0xffff
+	inc	a
+.Lmc_qpos:
+	asl	a
+	tax
+	lda	__umulhisi3_qsq, y
+	sec
+	sbc	__umulhisi3_qsq, x
+	ldx	#0x0
+	rts
+.Lmc_wide:
+	lda	0xe0
+	and	#0xff00
+	beq	.Lmc_m8
+	lda	0xe2
+	and	#0xff00
+	bne	.Lmc_m16
+	; The multiplicand is the short one: swap, so eight steps do.
+	lda	0xe0
+	ldx	0xe2
+	stx	0xe0
+	sta	0xe2
+.Lmc_m8:
+	lda	#0x0
+	lsr	0xe0
+	bcc	.Lmc_e0
+	clc
+	adc	0xe2
+.Lmc_e0:
+	ror	a
+	ror	0xe0
+	bcc	.Lmc_e1
+	clc
+	adc	0xe2
+.Lmc_e1:
+	ror	a
+	ror	0xe0
+	bcc	.Lmc_e2
+	clc
+	adc	0xe2
+.Lmc_e2:
+	ror	a
+	ror	0xe0
+	bcc	.Lmc_e3
+	clc
+	adc	0xe2
+.Lmc_e3:
+	ror	a
+	ror	0xe0
+	bcc	.Lmc_e4
+	clc
+	adc	0xe2
+.Lmc_e4:
+	ror	a
+	ror	0xe0
+	bcc	.Lmc_e5
+	clc
+	adc	0xe2
+.Lmc_e5:
+	ror	a
+	ror	0xe0
+	bcc	.Lmc_e6
+	clc
+	adc	0xe2
+.Lmc_e6:
+	ror	a
+	ror	0xe0
+	bcc	.Lmc_e7
+	clc
+	adc	0xe2
+.Lmc_e7:
+	ror	a
+	ror	0xe0
+	; A = product bits 23..8, $e1 = bits 7..0.
+	sta	0xe4
+	xba
+	and	#0xff
+	tax
+	lda	0xe4
+	xba
+	and	#0xff00
+	sta	0xe4
+	lda	0xe0
+	xba
+	and	#0xff
+	ora	0xe4
+	rts
+.Lmc_m16:
+	lda	#0x0
+	lsr	0xe0
+	bcc	.Lmc_s0
+	clc
+	adc	0xe2
+.Lmc_s0:
+	ror	a
+	ror	0xe0
+	bcc	.Lmc_s1
+	clc
+	adc	0xe2
+.Lmc_s1:
+	ror	a
+	ror	0xe0
+	bcc	.Lmc_s2
+	clc
+	adc	0xe2
+.Lmc_s2:
+	ror	a
+	ror	0xe0
+	bcc	.Lmc_s3
+	clc
+	adc	0xe2
+.Lmc_s3:
+	ror	a
+	ror	0xe0
+	bcc	.Lmc_s4
+	clc
+	adc	0xe2
+.Lmc_s4:
+	ror	a
+	ror	0xe0
+	bcc	.Lmc_s5
+	clc
+	adc	0xe2
+.Lmc_s5:
+	ror	a
+	ror	0xe0
+	bcc	.Lmc_s6
+	clc
+	adc	0xe2
+.Lmc_s6:
+	ror	a
+	ror	0xe0
+	bcc	.Lmc_s7
+	clc
+	adc	0xe2
+.Lmc_s7:
+	ror	a
+	ror	0xe0
+	bcc	.Lmc_s8
+	clc
+	adc	0xe2
+.Lmc_s8:
+	ror	a
+	ror	0xe0
+	bcc	.Lmc_s9
+	clc
+	adc	0xe2
+.Lmc_s9:
+	ror	a
+	ror	0xe0
+	bcc	.Lmc_s10
+	clc
+	adc	0xe2
+.Lmc_s10:
+	ror	a
+	ror	0xe0
+	bcc	.Lmc_s11
+	clc
+	adc	0xe2
+.Lmc_s11:
+	ror	a
+	ror	0xe0
+	bcc	.Lmc_s12
+	clc
+	adc	0xe2
+.Lmc_s12:
+	ror	a
+	ror	0xe0
+	bcc	.Lmc_s13
+	clc
+	adc	0xe2
+.Lmc_s13:
+	ror	a
+	ror	0xe0
+	bcc	.Lmc_s14
+	clc
+	adc	0xe2
+.Lmc_s14:
+	ror	a
+	ror	0xe0
+	bcc	.Lmc_s15
+	clc
+	adc	0xe2
+.Lmc_s15:
+	ror	a
+	ror	0xe0
+	tax
+	lda	0xe0
+	rts
+
+; __mulhisi3 -- signed 16x16 -> 32: A * (4,S) -> A (low) : X (high).
+; W65816NarrowI32Mul calls it for an i32 multiply of two sign-extended
+; 16-bit values (and __mulsi3 jumps here for them).  The magnitudes go
+; through the unsigned core, so small negative operands take its short
+; paths too; the product is negated when the signs differ.
+	.globl __mulhisi3
+__mulhisi3:
+	sta	0xe0
+	eor	0x4, s
+	sta	0xe6		; bit 15: the product is negative
+	lda	0xe0
+	bpl	.Lmhs_apos
+	eor	#0xffff
+	inc	a
+	sta	0xe0
+.Lmhs_apos:
+	lda	0x4, s
+	bpl	.Lmhs_bpos
+	eor	#0xffff
+	inc	a
+.Lmhs_bpos:
+	sta	0xe2
+	jsr	__umul16_core
+	ldy	0xe6
+	bpl	.Lmhs_done
+	eor	#0xffff
+	clc
+	adc	#0x1
+	sta	0xe4
+	txa
+	eor	#0xffff
+	adc	#0x0
+	tax
+	lda	0xe4
+.Lmhs_done:
 	rtl
 
 ; --------------------------------------------------------------------
@@ -334,149 +908,107 @@ __ashrhi3:
 	rtl
 
 ; --------------------------------------------------------------------
-; __udivhi3 — A unsigned / (4,S) -> A.
-; Restoring shift-subtract division.  Common helper; __umodhi3 reuses
-; the algorithm and returns the remainder instead.
-; Scratch:  $e6 = numerator,  $e8 = denominator,
-;           $ea = quotient,   $ec = remainder.
+; 16-bit divide and modulo.  __udivmod16 (JSR): $e0 / $e2 -> quotient in
+; $e0, remainder in A.  Each step shifts the dividend's top bit into the
+; remainder, held in A; a 17th bit carried out of A means the remainder is
+; past any divisor, so it subtracts without comparing.  The quotient's
+; bits enter $e0 from the bottom as the dividend's leave at the top.  A
+; dividend below 256 starts eight bits in.  ~28 cycles a step (the loop
+; this replaced shifted three words a step, ~45).
+; Signed: magnitudes through the same core; the quotient negated when the
+; signs differ, the remainder given the dividend's sign (C99).
 ; --------------------------------------------------------------------
+__udivmod16:
+	ldy	#0x10
+	lda	0xe0
+	and	#0xff00
+	bne	.Lud16_go
+	lda	0xe0
+	xba
+	sta	0xe0
+	ldy	#0x8
+.Lud16_go:
+	lda	#0x0
+.Lud16_loop:
+	asl	0xe0
+	rol	a
+	bcs	.Lud16_sub
+	cmp	0xe2
+	bcc	.Lud16_skip
+.Lud16_sub:
+	sbc	0xe2
+	inc	0xe0
+.Lud16_skip:
+	dey
+	bne	.Lud16_loop
+	rts
+
 	.globl __udivhi3
 __udivhi3:
-	; Public entry: A=dividend, (4,S)=divisor.  Set up scratch and
-	; call the same JSR-based core used by signed divide.
-	sta	0xe6
+	sta	0xe0
 	lda	0x4, s
-	sta	0xe8
-	jsr	__udivmod_core
-	lda	0xea
+	sta	0xe2
+	jsr	__udivmod16
+	lda	0xe0
 	rtl
 
 	.globl __umodhi3
 __umodhi3:
-	sta	0xe6
+	sta	0xe0
 	lda	0x4, s
-	sta	0xe8
-	jsr	__udivmod_core
-	lda	0xec
+	sta	0xe2
+	jsr	__udivmod16
 	rtl
 
-; --------------------------------------------------------------------
-; __divhi3 / __modhi3 — signed 16-bit divide and modulo.  Strategy:
-; - Stash sign of dividend in $ee bit 0 (used by modulo).
-; - Stash result sign of quotient (sign(a) XOR sign(b)) in $ee bit 1
-;   (used by divide).
-; - Take absolute values, run the unsigned core, then negate the
-;   appropriate result if its sign bit is set.
-; C99: quotient truncates toward zero; remainder takes the sign of the
-; dividend.
-; --------------------------------------------------------------------
 	.globl __divhi3
 __divhi3:
-	jsr	__divmod_setup
-	jsr	__udivmod_core
-	; Quotient is in $ea.  Negate if bit 1 of $ee is set.
-	pei	0xea
-	lda	0xee
-	and	#0x2
-	beq	.Ldiv_pos
-	pla
+	sta	0xe0
+	eor	0x4, s
+	sta	0xe4		; bit 15: the quotient is negative
+	lda	0xe0
+	bpl	.Ldh_apos
 	eor	#0xffff
-	clc
-	adc	#0x1
-	rtl
-.Ldiv_pos:
-	pla
+	inc	a
+	sta	0xe0
+.Ldh_apos:
+	lda	0x4, s
+	bpl	.Ldh_bpos
+	eor	#0xffff
+	inc	a
+.Ldh_bpos:
+	sta	0xe2
+	jsr	__udivmod16
+	lda	0xe0
+	ldy	0xe4
+	bpl	.Ldh_done
+	eor	#0xffff
+	inc	a
+.Ldh_done:
 	rtl
 
 	.globl __modhi3
 __modhi3:
-	jsr	__divmod_setup
-	jsr	__udivmod_core
-	; Remainder is in $ec.  Negate if bit 0 of $ee is set (dividend
-	; was negative).
-	pei	0xec
-	lda	0xee
-	and	#0x1
-	beq	.Lmod_pos
-	pla
+	sta	0xe0
+	sta	0xe4		; bit 15: the dividend (and remainder) is negative
+	lda	0xe0
+	bpl	.Lmh_apos
 	eor	#0xffff
-	clc
-	adc	#0x1
+	inc	a
+	sta	0xe0
+.Lmh_apos:
+	lda	0x4, s
+	bpl	.Lmh_bpos
+	eor	#0xffff
+	inc	a
+.Lmh_bpos:
+	sta	0xe2
+	jsr	__udivmod16
+	ldy	0xe4
+	bpl	.Lmh_done
+	eor	#0xffff
+	inc	a
+.Lmh_done:
 	rtl
-.Lmod_pos:
-	pla
-	rtl
-
-; --------------------------------------------------------------------
-; __divmod_setup — common prologue for __divhi3/__modhi3.  Reads
-; A=dividend and (4,S)=divisor (the public-entry stack frame is intact
-; because we used JSR not JSL, so (4,S) still points to the user's
-; pushed arg1 relative to the original JSL).  Computes |a| -> $e6,
-; |b| -> $e8, and sign tracker -> $ee:
-;   bit 0 = 1 if dividend was negative (modulo result sign)
-;   bit 1 = 1 if dividend XOR divisor signs differ (quotient sign)
-; Uses JSR/RTS, same bank.
-; --------------------------------------------------------------------
-__divmod_setup:
-	; Sign tracker.  STZ doesn't touch A — preserves the value
-	; we still need below.
-	stz	0xee
-	; Dividend sign + abs value.
-	cmp	#0x8000
-	bcc	.Lset_a_pos
-	; Negative: set bits 0 and 1 (dividend sign, result sign so far).
-	pha
-	lda	0xee
-	ora	#0x3
-	sta	0xee
-	pla
-	eor	#0xffff
-	clc
-	adc	#0x1
-.Lset_a_pos:
-	sta	0xe6
-	; Divisor sign + abs value.  After our JSR (pushed 2 bytes of
-	; near-return), the user's arg1 has shifted up by 2 from (4,S)
-	; to (6,S).
-	lda	0x6, s
-	cmp	#0x8000
-	bcc	.Lset_b_pos
-	; Negative: flip bit 1 of $ee (XOR with sign of dividend).
-	pha
-	lda	0xee
-	eor	#0x2
-	sta	0xee
-	pla
-	eor	#0xffff
-	clc
-	adc	#0x1
-.Lset_b_pos:
-	sta	0xe8
-	rts
-
-; --------------------------------------------------------------------
-; __udivmod_core — internal restoring divide.  Inputs at $e6/$e8,
-; outputs quotient at $ea, remainder at $ec.  JSR/RTS local helper.
-; --------------------------------------------------------------------
-__udivmod_core:
-	stz	0xea
-	stz	0xec
-	ldx	#0x10
-.Lcore_loop:
-	asl	0xe6
-	rol	0xec
-	asl	0xea
-	lda	0xec
-	cmp	0xe8
-	bcc	.Lcore_skip
-	sec
-	sbc	0xe8
-	sta	0xec
-	inc	0xea
-.Lcore_skip:
-	dex
-	bne	.Lcore_loop
-	rts
 
 ; ====================================================================
 ; 32-bit (long / si) helpers.
@@ -499,166 +1031,78 @@ __udivmod_core:
 ; ====================================================================
 
 ; --------------------------------------------------------------------
-; __mulsi3 — 32-bit multiply.  Shift-and-add over 32 bits of the
-; multiplier.  Result = (a * b) mod 2^32.
+; __mulsi3 -- 32-bit multiply, (a * b) mod 2^32.
 ;
 ; ABI: A = a_lo, X = a_hi (the i32-first-arg in A:X convention),
 ;      (4,s) = b_lo, (6,s) = b_hi.  Result returned in A:X (lo:hi).
+;
+; Both high words zero: one 16x16 multiply.  Both operands sign-extended
+; 16-bit values (`(long)s16 * s16`, and the small negatives the old
+; 32-step loop paid ~1100 cycles for): __mulhisi3, whose (4,s) is our
+; b_lo.  Otherwise a_lo*b_lo + ((a_lo*b_hi + a_hi*b_lo) << 16), three
+; trips through __umul16_core.
 ; --------------------------------------------------------------------
 	.globl __mulsi3
 __mulsi3:
-	; Stash a (multiplier) into $e0/$e2.
-	sta	0xe0
-	stx	0xe2
-	; Stash b (multiplicand) into $e4/$e6.
+	sta	0xe8		; a_lo
+	stx	0xea		; a_hi
 	lda	0x4, s
-	sta	0xe4
+	sta	0xec		; b_lo
 	lda	0x6, s
-	sta	0xe6
-	; Clear running product at $e8/$ea.
-	stz	0xe8
-	stz	0xea
-	; Asymmetric-size swap: the loop iterates based on the multiplier's
-	; bit width.  If a is large (a_hi != 0) but b is small (b_hi == 0),
-	; swap so the small one becomes the multiplier — the early-exit
-	; check (lda 0xe0; beq done) then fires sooner.  Saves a lot for
-	; djb2-style `h * 33` patterns where h grows but the constant
-	; multiplier is small.  Cost: ~12 cyc unconditional check; benefit:
-	; ~10 cyc per saved iter × ~10 iters = 100 cyc.
-	lda	0xe2
-	beq	.Lmulsi_no_swap		; a_hi == 0, no need to swap (or already covered by u16 path below)
-	lda	0xe6
-	bne	.Lmulsi_no_swap		; b_hi != 0, both large, no benefit
-	; Swap (a_lo, a_hi) ↔ (b_lo, b_hi).  Both are at DP; XOR-swap or
-	; load/store; we use load/store with A scratch since the values are
-	; 16 bits each.
-	lda	0xe0
-	ldx	0xe4
-	stx	0xe0
-	sta	0xe4
-	lda	0xe2
-	ldx	0xe6
-	stx	0xe2
-	sta	0xe6
-.Lmulsi_no_swap:
-	; Fast path: if multiplier's high half ($e2) is 0, we only
-	; need 16 loop iterations AND we can drop the multiplier-hi
-	; shift step entirely (lsr $e2 + bcc + ora #$8000) — that step
-	; only ever fires when hi has bits to shift out, which it
-	; doesn't here.  Saves ~8 cyc/iter × 16 iters = ~128 cyc/call
-	; vs the generic 16-iter path.  Common in C code where both
-	; source operands are zext'd from i16 (e.g. `i*i` with i a
-	; `unsigned short`) — sumOfSquares benchmark hits this on every
-	; iteration.
-	lda	0xe2
-	bne	.Lmulsi_full
-	; Quarter-square fast path: when BOTH args fit in 8 bits (e2==0
-	; already verified, e6==0, e0<256, e4<256), use the same T[k]=k^2/4
-	; table that __umulhisi3 uses to compute a*b = T[a+b] - T[|a-b|]
-	; in ~50 cyc vs the u16 loop's ~150-250 cyc for small multipliers.
-	; Common when dotProduct etc. sign-extend small i16 values to i32.
-	lda	0xe6
-	bne	.Lmulsi_u16_entry
-	lda	0xe0
-	ora	0xe4
-	and	#0xff00
-	bne	.Lmulsi_u16_entry
-	; T[a+b] -> $e8 (product lo).
-	lda	0xe0
-	clc
-	adc	0xe4
+	sta	0xee		; b_hi
+	ora	0xea
+	bne	.Lmsi_wide
+	lda	0xe8
+	sta	0xe0
+	lda	0xec
+	sta	0xe2
+	jsr	__umul16_core
+	rtl
+.Lmsi_wide:
+	; a_hi == sign(a_lo) and b_hi == sign(b_lo)?  `asl ; lda #0 ; adc
+	; #$ffff ; eor #$ffff` makes $ffff from a set bit 15, 0 from a clear one.
+	lda	0xe8
 	asl	a
-	tax
-	lda	__umulhisi3_qsq, x
-	sta	0xe8
-	; |a-b| as word index.
-	lda	0xe0
-	sec
-	sbc	0xe4
-	bpl	.Lmulsi_qsq_pos
+	lda	#0x0
+	adc	#0xffff
 	eor	#0xffff
-	inc	a
-.Lmulsi_qsq_pos:
+	cmp	0xea
+	bne	.Lmsi_full
+	lda	0xec
 	asl	a
+	lda	#0x0
+	adc	#0xffff
+	eor	#0xffff
+	cmp	0xee
+	bne	.Lmsi_full
+	lda	0xe8
+	brl	__mulhisi3
+.Lmsi_full:
+	lda	0xe8
+	sta	0xe0
+	lda	0xee
+	sta	0xe2
+	jsr	__umul16_core	; a_lo * b_hi, low word
+	sta	0xe6
+	lda	0xea
+	sta	0xe0
+	lda	0xec
+	sta	0xe2
+	jsr	__umul16_core	; a_hi * b_lo, low word
+	clc
+	adc	0xe6
+	sta	0xe6
+	lda	0xe8
+	sta	0xe0
+	lda	0xec
+	sta	0xe2
+	jsr	__umul16_core	; a_lo * b_lo
+	sta	0xe4
+	txa
+	clc
+	adc	0xe6
 	tax
-	lda	0xe8
-	sec
-	sbc	__umulhisi3_qsq, x
-	ldx	#0
-	rtl
-.Lmulsi_u16_entry:
-	ldy	#0x10
-.Lmulsi_u16_loop:
-	; Shift multiplier right; bit-out tested for add.  Bottom of loop
-	; checks multiplier==0 BEFORE the multiplicand shift, so on the
-	; iter that clears the multiplier we save 14 cyc of unused
-	; asl/rol on the multiplicand.  Combined with the early-exit
-	; saves ~30 cyc/call on small multipliers (1-50 range typical
-	; for sumOfSquares).
-	lda	0xe0
-	lsr	a
-	sta	0xe0
-	bcc	.Lmulsi_u16_noadd
-	clc
-	lda	0xe8
-	adc	0xe4
-	sta	0xe8
-	lda	0xea
-	adc	0xe6
-	sta	0xea
-.Lmulsi_u16_noadd:
-	lda	0xe0
-	beq	.Lmulsi_done
-	asl	0xe4
-	rol	0xe6
-	dey
-	bne	.Lmulsi_u16_loop
-.Lmulsi_done:
-	ldx	0xea
-	lda	0xe8
-	rtl
-.Lmulsi_full:
-	ldy	#0x20
-.Lmulsi_loop:
-	; Test bit 0 of multiplier (lo word).
-	lda	0xe0
-	lsr	a
-	sta	0xe0
-	bcc	.Lmulsi_noadd
-	; Add multiplicand to product (32-bit).
-	clc
-	lda	0xe8
-	adc	0xe4
-	sta	0xe8
-	lda	0xea
-	adc	0xe6
-	sta	0xea
-.Lmulsi_noadd:
-	; Stream multiplier hi's LSB into lo's MSB so subsequent iters
-	; test bits 16..31 via the same lo-bit test.
-	lsr	0xe2
-	bcc	.Lmulsi_no_borrow
-	lda	0xe0
-	ora	#0x8000
-	sta	0xe0
-.Lmulsi_no_borrow:
-	; Early exit: if BOTH halves of multiplier are 0, no more bits
-	; remain.  Saves the multiplicand shift on the terminating iter
-	; AND the rest of the loop on small multipliers.
-	lda	0xe0
-	bne	.Lmulsi_shift_mc
-	lda	0xe2
-	beq	.Lmulsi_full_done
-.Lmulsi_shift_mc:
-	; Shift multiplicand left for the next iter's potential add.
-	asl	0xe4
-	rol	0xe6
-	dey
-	bne	.Lmulsi_loop
-.Lmulsi_full_done:
-	; Result is in $e8 (lo) / $ea (hi).
-	ldx	0xea
-	lda	0xe8
+	lda	0xe4
 	rtl
 
 ; --------------------------------------------------------------------
@@ -734,56 +1178,93 @@ __ashrsi3:
 	rtl
 
 ; --------------------------------------------------------------------
-; __udivmodsi_core — internal 32-bit unsigned divide.  Inputs in
-; $e0/$e2 (numerator) and $e4/$e6 (denominator); outputs quotient in
-; $e8/$ea and remainder in $ec/$ee.  32-iteration restoring divide.
-; JSR/RTS local helper.
+; __udivmodsi_core -- internal 32-bit unsigned divide (JSR / RTS).
+; Dividend in $e0/$e2, divisor in $e4/$e6; quotient out in $e0/$e2,
+; remainder in $e8/$ea.
+;
+; A divisor below 2^16 keeps the remainder in A, as __udivmod16 does:
+; the dividend's high word first (skipped, quotient high word 0, when it
+; is already below the divisor), then its low word, 16 steps each.  A
+; divisor of 2^16 or more makes a quotient below 2^16: the remainder
+; starts as the dividend's high word and 16 steps shift the low word
+; through a 32-bit remainder (a bit carried out of it means the remainder
+; is past the divisor).  ~450..900 cycles for the first form and ~1000
+; for the second, against ~2400 for the 32 three-word steps before.
 ; --------------------------------------------------------------------
 __udivmodsi_core:
-	stz	0xe8
-	stz	0xea
-	stz	0xec
-	stz	0xee                  ; was `sta 0xee` — A held b_hi at entry,
-	                              ; so for divisors > 0xFFFF (b_hi != 0)
-	                              ; the remainder started contaminated and
-	                              ; produced wrong quotients.  Bug masked
-	                              ; for b_hi==0 (e.g. /60, /1000) because
-	                              ; sta-of-zero == stz.  Caught by /86400.
-	ldy	#0x20
-.Lcoresi_loop:
-	; Shift numerator left through remainder.
-	asl	0xe0
-	rol	0xe2
-	rol	0xec
-	rol	0xee
-	; Shift quotient left.
-	asl	0xe8
-	rol	0xea
-	; Compare remainder to denominator (32-bit).
-	lda	0xee
-	cmp	0xe6
-	bcc	.Lcoresi_skip
-	bne	.Lcoresi_take
-	lda	0xec
+	lda	0xe6
+	bne	.Lud32_wide
+	lda	0xe2
 	cmp	0xe4
-	bcc	.Lcoresi_skip
-.Lcoresi_take:
-	; Remainder >= denominator: subtract and set quotient bit 0.
-	sec
-	lda	0xec
+	bcs	.Lud32_hi
+	stz	0xe2
+	bra	.Lud32_lo
+.Lud32_hi:
+	lda	#0x0
+	ldy	#0x10
+.Lud32_hloop:
+	asl	0xe2
+	rol	a
+	bcs	.Lud32_hsub
+	cmp	0xe4
+	bcc	.Lud32_hskip
+.Lud32_hsub:
 	sbc	0xe4
-	sta	0xec
-	lda	0xee
-	sbc	0xe6
-	sta	0xee
-	inc	0xe8
-.Lcoresi_skip:
+	inc	0xe2
+.Lud32_hskip:
 	dey
-	bne	.Lcoresi_loop
+	bne	.Lud32_hloop
+.Lud32_lo:
+	ldy	#0x10
+.Lud32_lloop:
+	asl	0xe0
+	rol	a
+	bcs	.Lud32_lsub
+	cmp	0xe4
+	bcc	.Lud32_lskip
+.Lud32_lsub:
+	sbc	0xe4
+	inc	0xe0
+.Lud32_lskip:
+	dey
+	bne	.Lud32_lloop
+	sta	0xe8
+	stz	0xea
+	rts
+.Lud32_wide:
+	lda	0xe2
+	sta	0xe8
+	stz	0xea
+	stz	0xe2
+	ldy	#0x10
+.Lud32_wloop:
+	asl	0xe0
+	rol	0xe8
+	rol	0xea
+	bcs	.Lud32_wsub
+	lda	0xea
+	cmp	0xe6
+	bcc	.Lud32_wskip
+	bne	.Lud32_wsub
+	lda	0xe8
+	cmp	0xe4
+	bcc	.Lud32_wskip
+.Lud32_wsub:
+	lda	0xe8
+	sec
+	sbc	0xe4
+	sta	0xe8
+	lda	0xea
+	sbc	0xe6
+	sta	0xea
+	inc	0xe0
+.Lud32_wskip:
+	dey
+	bne	.Lud32_wloop
 	rts
 
 ; --------------------------------------------------------------------
-; __udivsi3 — unsigned 32/32 -> 32 divide.
+; __udivsi3 -- unsigned 32/32 -> 32 divide.
 ; --------------------------------------------------------------------
 	.globl __udivsi3
 __udivsi3:
@@ -795,12 +1276,12 @@ __udivsi3:
 	lda	0x6, s
 	sta	0xe6
 	jsr	__udivmodsi_core
-	ldx	0xea
-	lda	0xe8
+	ldx	0xe2
+	lda	0xe0
 	rtl
 
 ; --------------------------------------------------------------------
-; __umodsi3 — unsigned 32/32 -> 32 modulo.
+; __umodsi3 -- unsigned 32/32 -> 32 modulo.
 ; --------------------------------------------------------------------
 	.globl __umodsi3
 __umodsi3:
@@ -811,12 +1292,12 @@ __umodsi3:
 	lda	0x6, s
 	sta	0xe6
 	jsr	__udivmodsi_core
-	ldx	0xee
-	lda	0xec
+	ldx	0xea
+	lda	0xe8
 	rtl
 
 ; --------------------------------------------------------------------
-; __divsi3 / __modsi3 — signed 32-bit divide / modulo.  Strategy mirrors
+; __divsi3 / __modsi3 -- signed 32-bit divide / modulo.  Strategy mirrors
 ; the i16 helpers: stash signs, take abs, run unsigned core, negate
 ; result(s) as needed.  Sign tracker bits in $f0:
 ;   bit 0 = dividend was negative (modulo result sign)
@@ -826,11 +1307,33 @@ __umodsi3:
 __divsi3:
 	jsr	__divmodsi_setup
 	jsr	__udivmodsi_core
-	; Quotient at $e8/$ea.  Negate if bit 1 of $f0 is set.
+	; Quotient at $e0/$e2.  Negate if bit 1 of $f0 is set.
 	lda	0xf0
 	and	#0x2
 	beq	.Ldivsi_pos
-	; 32-bit two's complement of quotient.
+	lda	0xe0
+	eor	#0xffff
+	clc
+	adc	#0x1
+	sta	0xe0
+	lda	0xe2
+	eor	#0xffff
+	adc	#0x0
+	sta	0xe2
+.Ldivsi_pos:
+	ldx	0xe2
+	lda	0xe0
+	rtl
+
+	.globl __modsi3
+__modsi3:
+	jsr	__divmodsi_setup
+	jsr	__udivmodsi_core
+	; Remainder at $e8/$ea.  Negate if bit 0 of $f0 set (dividend
+	; was negative -- C99 remainder takes dividend's sign).
+	lda	0xf0
+	and	#0x1
+	beq	.Lmodsi_pos
 	lda	0xe8
 	eor	#0xffff
 	clc
@@ -840,32 +1343,9 @@ __divsi3:
 	eor	#0xffff
 	adc	#0x0
 	sta	0xea
-.Ldivsi_pos:
+.Lmodsi_pos:
 	ldx	0xea
 	lda	0xe8
-	rtl
-
-	.globl __modsi3
-__modsi3:
-	jsr	__divmodsi_setup
-	jsr	__udivmodsi_core
-	; Remainder at $ec/$ee.  Negate if bit 0 of $f0 set (dividend
-	; was negative — C99 remainder takes dividend's sign).
-	lda	0xf0
-	and	#0x1
-	beq	.Lmodsi_pos
-	lda	0xec
-	eor	#0xffff
-	clc
-	adc	#0x1
-	sta	0xec
-	lda	0xee
-	eor	#0xffff
-	adc	#0x0
-	sta	0xee
-.Lmodsi_pos:
-	ldx	0xee
-	lda	0xec
 	rtl
 
 ; --------------------------------------------------------------------
@@ -1567,3 +2047,510 @@ __umulhisi3_qsq:
 	.short	0xf040, 0xf138, 0xf231, 0xf32a, 0xf424, 0xf51e, 0xf619, 0xf714
 	.short	0xf810, 0xf90c, 0xfa09, 0xfb06, 0xfc04, 0xfd02, 0xfe01
 
+
+; --------------------------------------------------------------------
+; memcpy / memmove / memset -- block moves with MVN / MVP.
+;
+; C signatures (size_t is 32 bits):
+;   void *memcpy (void *dst, const void *src, size_t n);
+;   void *memmove(void *dst, const void *src, size_t n);
+;   void *memset (void *dst, int c, size_t n);
+; dst arrives in A (offset) : X (bank, pad byte 0); the other arguments
+; are on the stack after the 3-byte return address: src at 4,s and n at
+; 8,s, or c at 4,s and n at 6,s.  All three return dst in A:X.
+;
+; Counts below MEM_SHORT copy through [dp],y with 16-bit loads and stores
+; (10.5 cycles a byte): MVN's setup costs as much as that many bytes of
+; the loop.  A long-indirect-indexed address is a full 24-bit sum, so
+; these loops cross bank boundaries on their own.
+;
+; Longer copies run MVN (forward) or MVP (backward), 7 cycles a byte.
+; Both wrap X and Y inside their banks, so a copy is cut into runs that
+; stop at every 64 KB boundary of the source and of the destination (most
+; copies are one run).  The bank operands are immediates, so each call
+; builds its own 4-byte stub on the stack -- MVN/MVP, dst bank, src bank,
+; RTL -- and RTLs into it; the stack is always bank 0, so this works from
+; any code bank.  Nothing shared is modified: an interrupt that lands
+; mid-move (MVN/MVP resume after RTI) may itself call these routines, as
+; may another GNO thread, without disturbing the interrupted move.  MVN /
+; MVP set DBR to the destination bank; the caller's DBR is saved on entry
+; and restored on exit.  D is never changed; the direct-page bytes used
+; are the $E0-$EB libcall scratch, so an interrupt handler that runs C
+; must switch D (or save that scratch) like it must for any C code.
+;
+; memset needs no block move: a 16-bit store loop fills at 5.9 cycles a
+; byte, faster than MVN, without its setup.  It fills in passes of at
+; most MEM_PASS bytes so the 16-bit index never wraps.
+; --------------------------------------------------------------------
+
+MEM_SRC   = 0xe0            ; DP: source (memset: fill) far pointer
+MEM_DST   = 0xe4            ; DP: destination far pointer, the result
+MEM_REM   = 0xe8            ; DP: memset bytes still to fill, 32 bits
+MEM_SHORT = 34              ; from this count on, copies use MVN / MVP
+MEM_PASS  = 0x8000          ; memset pass length for fills of 64 KB up
+OP_MVN    = 0x54
+OP_MVP    = 0x44
+OP_RTL    = 0x6b
+OP_FWD    = 0x10            ; the opcode bit that tells MVN from MVP
+
+; The multi-run frame, as stack offsets from its base S0 (the stack
+; pointer at the top of every run).
+F_CNT     = 1               ; bytes - 1 in this run (MVN/MVP's A)
+F_REM     = 3               ; bytes still to move, 32 bits
+F_STUB    = 7               ; stub: opcode, dst bank, src bank, RTL
+F_DBR     = 11              ; the caller's DBR
+
+	.section .text.memcpy,"ax",@progbits
+	.globl memcpy
+	.globl memmove
+	.globl memset
+
+memcpy:
+	rep #0x30
+	sta MEM_DST
+	stx MEM_DST+2
+	lda 4, s
+	sta MEM_SRC
+	lda 6, s
+	sta MEM_SRC+2
+	lda 10, s                   ; n.hi
+	bne .LmemFwdFar
+	lda 8, s                    ; n.lo
+	cmp #MEM_SHORT
+	bcs .LmemFwdLong
+	tay
+	beq .LmemRet
+; Copy [0, Y) top down in words, an odd last byte first: right for any
+; copy but an overlapping one with dst below src.  Y < $8000.
+.LmemDown:
+	tya
+	lsr a                       ; C = odd count
+	bcc .LmemDownPair
+	dey
+	sep #0x20
+	.a8
+	lda [MEM_SRC], y
+	sta [MEM_DST], y
+	rep #0x20
+	.a16
+.LmemDownPair:
+	dey
+	dey                         ; the last whole word, or $FFFE: none left
+	bmi .LmemRet
+.LmemDownWords:
+	lda [MEM_SRC], y
+	sta [MEM_DST], y
+	dey
+	dey
+	bpl .LmemDownWords
+.LmemRet:
+	lda MEM_DST
+	ldx MEM_DST+2
+	rtl
+
+; One MVN when neither block crosses a bank boundary.  A = n < 64 KB.
+.LmemFwdLong:
+	dec a
+	tax                         ; n - 1
+	clc
+	adc MEM_SRC
+	bcs .LmemFwdFar
+	txa
+	clc
+	adc MEM_DST
+	bcs .LmemFwdFar
+	ldx MEM_SRC
+	ldy MEM_DST
+	lda #OP_MVN
+; One MVN / MVP (A = its opcode) of n bytes from X to Y, in the source's
+; and the destination's banks.  The stub's RTL returns to .LmemOneBack.
+.LmemOne:
+	phb
+	sep #0x20
+	.a8
+	xba                         ; keep the opcode in B
+	lda #OP_RTL
+	pha
+	lda MEM_SRC+2
+	pha
+	lda MEM_DST+2
+	pha
+	xba
+	pha                         ; the stub is 4,s..7,s from here
+	phk
+	per .LmemOneBack-1
+	lda #0
+	pha                         ; the stack's bank
+	rep #0x20
+	.a16
+	tsc
+	clc
+	adc #4                      ; the stub's address - 1
+	pha
+	lda 19, s                   ; n.lo (n was 8,s on entry, 11 bytes ago)
+	dec a
+	rtl
+.LmemOneBack:
+	pla                         ; drop the stub
+	pla
+	plb
+	lda MEM_DST
+	ldx MEM_DST+2
+	rtl
+.LmemFwdFar:
+	brl .LmemFwdRuns
+
+memmove:
+	rep #0x30
+	sta MEM_DST
+	stx MEM_DST+2
+	lda 4, s
+	sta MEM_SRC
+	lda 6, s
+	sta MEM_SRC+2
+	; dst below src moves forward, dst above src backward; the pad
+	; bytes above the banks take no part in the compare.
+	sep #0x20
+	.a8
+	lda MEM_DST+2
+	cmp MEM_SRC+2
+	rep #0x20
+	.a16
+	bne .LmemOrdered
+	lda MEM_DST
+	cmp MEM_SRC
+	beq .LmemMoveRet
+.LmemOrdered:
+	bcc .LmemMoveUp
+	lda 10, s                   ; n.hi
+	bne .LmemBwdRuns
+	lda 8, s                    ; n.lo
+	cmp #MEM_SHORT
+	bcs .LmemBwdLong
+	tay
+	beq .LmemMoveRet
+	brl .LmemDown
+.LmemMoveUp:
+	lda 10, s                   ; n.hi
+	bne .LmemMoveFwdRuns
+	lda 8, s                    ; n.lo
+	cmp #MEM_SHORT
+	bcs .LmemMoveFwdLong
+	tay
+	beq .LmemMoveRet
+; Copy [0, n) bottom up in words, an odd last byte last: right for an
+; overlapping copy with dst below src.  A = n; C survives the loop.
+	ldy #0
+	lsr a                       ; C = odd count, A = whole words
+	tax
+	beq .LmemUpOdd
+.LmemUpWords:
+	lda [MEM_SRC], y
+	sta [MEM_DST], y
+	iny
+	iny
+	dex
+	bne .LmemUpWords
+.LmemUpOdd:
+	bcc .LmemMoveRet
+	sep #0x20
+	.a8
+	lda [MEM_SRC], y
+	sta [MEM_DST], y
+	rep #0x20
+	.a16
+.LmemMoveRet:
+	lda MEM_DST
+	ldx MEM_DST+2
+	rtl
+.LmemMoveFwdLong:
+	brl .LmemFwdLong
+.LmemMoveFwdRuns:
+	brl .LmemFwdRuns
+
+; One MVP from the last bytes when neither block crosses a bank
+; boundary.  A = n < 64 KB.
+.LmemBwdLong:
+	dec a
+	tay                         ; n - 1
+	clc
+	adc MEM_SRC
+	bcs .LmemBwdRuns
+	tax                         ; the source's last byte
+	tya
+	clc
+	adc MEM_DST
+	bcs .LmemBwdRuns
+	tay                         ; the destination's last byte
+	lda #OP_MVP
+	brl .LmemOne
+
+; Several runs, backward: X / Y = the last byte's offset in its bank, the
+; stub's bank bytes = that byte's bank.
+.LmemBwdRuns:
+	phb
+	pea OP_RTL << 8
+	pea OP_MVP
+	; S0 + 6 here: the stub is 1,s..4,s and n 13,s..16,s.
+	lda MEM_SRC
+	clc
+	adc 13, s
+	tax
+	sep #0x20
+	.a8
+	lda MEM_SRC+2
+	adc 15, s
+	sta 3, s
+	rep #0x20
+	.a16
+	txa
+	bne .LmemBwdSrc
+	sep #0x20
+	.a8
+	lda 3, s
+	dec a
+	sta 3, s
+	rep #0x20
+	.a16
+.LmemBwdSrc:
+	dex
+	lda MEM_DST
+	clc
+	adc 13, s
+	tay
+	sep #0x20
+	.a8
+	lda MEM_DST+2
+	adc 15, s
+	sta 2, s
+	rep #0x20
+	.a16
+	tya
+	bne .LmemBwdDst
+	sep #0x20
+	.a8
+	lda 2, s
+	dec a
+	sta 2, s
+	rep #0x20
+	.a16
+.LmemBwdDst:
+	dey
+	bra .LmemRem
+
+; Several runs, forward: X / Y = the first byte's offset.
+.LmemFwdRuns:
+	phb
+	pea OP_RTL << 8
+	pea OP_MVN
+	sep #0x20
+	.a8
+	lda MEM_SRC+2
+	sta 3, s
+	lda MEM_DST+2
+	sta 2, s
+	rep #0x20
+	.a16
+	ldx MEM_SRC
+	ldy MEM_DST
+.LmemRem:
+	lda 15, s                   ; n.hi
+	pha
+	lda 15, s                   ; n.lo
+	pha
+	pha                         ; F_CNT
+; One run: as many bytes as fit before the source or the destination
+; leaves its bank, or the rest of the copy if that is less.
+.LmemRun:
+	lda F_STUB, s
+	and #OP_FWD
+	beq .LmemRunDown
+	txa
+	eor #0xffff                 ; bytes - 1 up to the source bank's end
+	sta F_CNT, s
+	tya
+	eor #0xffff                 ; and to the destination bank's end
+	bra .LmemRunMin
+.LmemRunDown:
+	txa                         ; bytes - 1 down to the source bank's start
+	sta F_CNT, s
+	tya                         ; and to the destination bank's start
+.LmemRunMin:
+	cmp F_CNT, s
+	bcs .LmemRunRem
+	sta F_CNT, s
+.LmemRunRem:
+	lda F_REM+2, s
+	bne .LmemRunGo              ; 64 KB or more to go: a bank edge is first
+	lda F_REM, s
+	dec a
+	cmp F_CNT, s
+	bcs .LmemRunGo
+	sta F_CNT, s
+.LmemRunGo:
+	lda F_CNT, s
+	eor #0xffff                 ; -(bytes in this run)
+	clc
+	adc F_REM, s
+	sta F_REM, s
+	lda F_REM+2, s
+	adc #0xffff
+	sta F_REM+2, s
+	; RTL into the stub (bank 0), whose RTL comes back here.
+	phk
+	per .LmemRunBack-1
+	sep #0x20
+	.a8
+	lda #0
+	pha
+	rep #0x20
+	.a16
+	tsc
+	clc
+	adc #F_STUB+3               ; S0 - 4 now: the stub's address - 1
+	pha
+	lda F_CNT+6, s
+	rtl
+.LmemRunBack:
+	lda F_REM, s
+	ora F_REM+2, s
+	beq .LmemRunsDone
+	; X / Y wrapped to 0 (forward) or $FFFF (backward) where the source /
+	; destination left its bank: step that bank byte.
+	lda F_STUB, s
+	and #OP_FWD
+	sep #0x20
+	.a8
+	beq .LmemStepDown
+	cpx #0
+	bne .LmemStepUpDst
+	lda F_STUB+2, s
+	inc a
+	sta F_STUB+2, s
+.LmemStepUpDst:
+	cpy #0
+	bne .LmemStepDone
+	lda F_STUB+1, s
+	inc a
+	sta F_STUB+1, s
+	bra .LmemStepDone
+.LmemStepDown:
+	cpx #0xffff
+	bne .LmemStepDownDst
+	lda F_STUB+2, s
+	dec a
+	sta F_STUB+2, s
+.LmemStepDownDst:
+	cpy #0xffff
+	bne .LmemStepDone
+	lda F_STUB+1, s
+	dec a
+	sta F_STUB+1, s
+.LmemStepDone:
+	rep #0x20
+	.a16
+	bra .LmemRun
+.LmemRunsDone:
+	tsc
+	clc
+	adc #F_DBR-1                ; drop the run count, the rest and the stub
+	tcs
+	plb
+	lda MEM_DST
+	ldx MEM_DST+2
+	rtl
+
+memset:
+	rep #0x30
+	sta MEM_DST
+	stx MEM_DST+2
+	sta MEM_SRC                 ; the fill pointer moves; MEM_DST is the result
+	stx MEM_SRC+2
+	lda 4, s                    ; c: only its low byte counts
+	sep #0x20
+	.a8
+	xba
+	lda 4, s
+	rep #0x20
+	.a16
+	tax                         ; X = the fill byte, twice
+	lda 8, s                    ; n.hi
+	sta MEM_REM+2
+	bne .LmemSetBig
+	lda 6, s                    ; n.lo
+	tay
+	beq .LmemSetRet
+; Fill [0, Y) top down: an odd last byte, words down to a multiple of 8
+; bytes, then 8 bytes a loop.
+.LmemSetFill:
+	tya
+	lsr a                       ; C = odd count
+	bcc .LmemSetPeel
+	dey
+	txa
+	sep #0x20
+	.a8
+	sta [MEM_SRC], y
+	rep #0x20
+	.a16
+.LmemSetPeel:
+	tya
+	bit #0x0006
+	beq .LmemSetOcts
+	txa
+	dey
+	dey
+	sta [MEM_SRC], y
+	bra .LmemSetPeel
+.LmemSetOcts:
+	txa
+	cpy #0
+	beq .LmemSetDone
+.LmemSetOct:
+	dey
+	dey
+	sta [MEM_SRC], y
+	dey
+	dey
+	sta [MEM_SRC], y
+	dey
+	dey
+	sta [MEM_SRC], y
+	dey
+	dey
+	sta [MEM_SRC], y
+	bne .LmemSetOct
+.LmemSetDone:
+	lda MEM_REM+2
+	bne .LmemSetStep
+.LmemSetRet:
+	lda MEM_DST
+	ldx MEM_DST+2
+	rtl
+; 64 KB or more: MEM_PASS bytes a pass while the rest's high word is
+; nonzero (so it is nonzero after every such pass's fill), then the rest.
+.LmemSetBig:
+	lda 6, s                    ; n.lo
+	sta MEM_REM
+.LmemSetPass:
+	ldy #MEM_PASS
+	bra .LmemSetFill
+.LmemSetStep:
+	lda MEM_SRC
+	clc
+	adc #MEM_PASS
+	sta MEM_SRC
+	lda MEM_SRC+2
+	adc #0
+	sta MEM_SRC+2
+	lda MEM_REM
+	sec
+	sbc #MEM_PASS
+	sta MEM_REM
+	lda MEM_REM+2
+	sbc #0
+	sta MEM_REM+2
+	bne .LmemSetPass
+	ldy MEM_REM
+	bne .LmemSetFill
+	bra .LmemSetRet

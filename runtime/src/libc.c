@@ -1,6 +1,6 @@
 // Minimal libc for the W65816 backend.  Provides:
-//   string.h: memcpy, memset, memmove, memcmp, strlen, strcpy, strcmp,
-//             strncpy, strncmp, strchr, strrchr
+//   string.h: memcmp, strlen, strcpy, strcmp, strncpy, strncmp, strchr,
+//             strrchr (memcpy, memmove and memset are in libgcc.s)
 //   ctype.h:  isdigit, isalpha, isalnum, isspace, isupper, islower,
 //             toupper, tolower, isxdigit, isprint, ispunct
 //   stdlib.h: abs, labs, atoi
@@ -150,6 +150,7 @@ extern u16 gsosOpen   (__GsosOpenParm    *p) __attribute__((weak, retain, used))
 extern u16 gsosRead   (__GsosIORecGS     *p) __attribute__((weak, retain, used));
 extern u16 gsosWrite  (__GsosIORecGS     *p) __attribute__((weak, retain, used));
 extern u16 gsosClose  (__GsosRefNumRecGS *p) __attribute__((weak, retain, used));
+extern u16 gsosFlush  (__GsosRefNumRecGS *p) __attribute__((weak, retain, used));
 extern u16 gsosGetEOF (__GsosEOFRecGS    *p) __attribute__((weak, retain, used));
 extern u16 gsosSetEOF (__GsosSetPosRecGS *p) __attribute__((weak, retain, used));
 extern u16 gsosSetMark(__GsosSetPosRecGS *p) __attribute__((weak, retain, used));
@@ -169,7 +170,7 @@ extern u16 gsosGetDirEntry(__GsosDirEntryParm *p) __attribute__((weak, retain, u
 // source of truth that distinguishes "real GS/OS available" from
 // "stub linked" from "no GS/OS surface at all", so newly-added
 // wrappers can refuse to silently lie about success.
-extern int __gsosIsRealImpl __attribute__((weak, retain, used));
+extern int __gsosIsRealImpl __attribute__((weak));
 
 int __gsosAvailable(void) {
     if (&__gsosIsRealImpl == (int *)0) {
@@ -179,31 +180,11 @@ int __gsosAvailable(void) {
 }
 
 // ---- string.h ----
-
-void *memcpy(void *dst, const void *src, size_t n) {
-    char *d = (char *)dst;
-    const char *s = (const char *)src;
-    while (n--) *d++ = *s++;
-    return dst;
-}
-
-void *memmove(void *dst, const void *src, size_t n) {
-    char *d = (char *)dst;
-    const char *s = (const char *)src;
-    if (d < s) {
-        while (n--) *d++ = *s++;
-    } else {
-        d += n; s += n;
-        while (n--) *--d = *--s;
-    }
-    return dst;
-}
-
-void *memset(void *dst, int c, size_t n) {
-    char *d = (char *)dst;
-    while (n--) *d++ = (char)c;
-    return dst;
-}
+//
+// memcpy, memmove and memset are MVN / MVP block moves in libgcc.s.
+void *memcpy(void *dst, const void *src, size_t n);
+void *memmove(void *dst, const void *src, size_t n);
+void *memset(void *dst, int c, size_t n);
 
 int memcmp(const void *a, const void *b, size_t n) {
     const u8 *p = (const u8 *)a;
@@ -519,8 +500,8 @@ char *stpncpy(char *dst, const char *src, size_t n) {
 
 // Linker-supplied weak symbols; fallback to fixed defaults so a static
 // link without crt0 still has SOMETHING.
-extern char __heap_start[] __attribute__((weak, retain, used));
-extern char __heap_end[]   __attribute__((weak, retain, used));
+extern char __heap_start[] __attribute__((weak));
+extern char __heap_end[]   __attribute__((weak));
 
 #define HEAP_DEFAULT_START  ((char *)0x4000)
 #define HEAP_DEFAULT_END    ((char *)0xBF00)
@@ -554,10 +535,34 @@ static void heapSetWindow(char *start, char *end) {
 }
 
 
+// Banks $00, $01, $E0 and $E1 have the I/O page at $C000-$CFFF.  link816's
+// heap window runs from the end of BSS to $FFFE of the entry bank, which is
+// plain RAM under GS/OS (where __heapInitMM replaces the window with a
+// Memory Manager handle anyway), but a bare-metal crt0.s program lives in
+// bank 0, where the window spanned the soft switches: running the heap
+// out zeroed them and took the machine down instead of returning NULL.  A
+// window in such a bank stops at the I/O page.
+#define IO_PAGE_START 0xC000UL
+#define BANK_MASK     0xFF0000UL
+#define OFFSET_MASK   0x00FFFFUL
+
+static int bankHasIoPage(unsigned long a) {
+    unsigned long bank = a & BANK_MASK;
+    return bank == 0x000000UL || bank == 0x010000UL ||
+           bank == 0xE00000UL || bank == 0xE10000UL;
+}
+
+
 static void mallocInitOnce(void) {
     if (bumpPtr) return;
-    heapSetWindow(__heap_start ? __heap_start : HEAP_DEFAULT_START,
-                  __heap_end   ? __heap_end   : HEAP_DEFAULT_END);
+    char          *start = __heap_start ? __heap_start : HEAP_DEFAULT_START;
+    char          *end   = __heap_end   ? __heap_end   : HEAP_DEFAULT_END;
+    unsigned long  s     = (unsigned long)(void *)start;
+    if (bankHasIoPage(s) && (s & OFFSET_MASK) < IO_PAGE_START &&
+        ((unsigned long)(void *)end & OFFSET_MASK) > IO_PAGE_START) {
+        end = (char *)(void *)((s & BANK_MASK) | IO_PAGE_START);
+    }
+    heapSetWindow(start, end);
 }
 
 // GS/OS and GNO: back the malloc heap with a locked Memory-Manager handle
@@ -1178,7 +1183,7 @@ typedef struct __sFILE {
 // Zero-cost when nothing fails; lets an app report WHY a write/read died
 // (fwrite itself can only say "short") without a debugger on the target.
 // __gsosLastOp values: 1=Open 2=Create 3=Read 4=Write 5=SetEOF 6=SetMark
-// 7=Close 8=GetEOF 9=GetMark.
+// 7=Close 8=GetEOF 9=GetMark 10=Flush.
 u16 __gsosLastErr;
 u16 __gsosLastOp;
 u16 __gsosLastRefNum;
@@ -1318,7 +1323,50 @@ int fputs(const char *s, FILE *stream) {
     return -1;
 }
 
-int fflush(FILE *stream) { (void)stream; return 0; }
+// fflush's way to GS/OS Flush ($2015), installed by fopen's GS/OS path, so
+// a program that never opens a GS/OS file does not link the dispatch
+// wrappers through fflush (as __autoDeleteFn below does for remove).
+// `volatile` for the same reason as __autoDeleteFn.
+typedef u16 (*__GsosFlushFn)(__GsosRefNumRecGS *p);
+static __GsosFlushFn volatile __gsosFlushFn = (__GsosFlushFn)0;
+
+
+// stdio keeps no buffer of its own -- fputc / fwrite hand every byte to
+// GS/OS at once -- but the FST keeps written blocks and the file's EOF in
+// memory until Flush or Close, so a crash or a power-off loses whatever
+// was written since the open.  fflush issues Flush for a GS/OS stream;
+// other streams have nothing to push.  Returns 0, or EOF (-1) with the
+// stream's error flag set and __gsosLastOp = 10 when GS/OS fails.
+static int fflushOne(FILE *stream) {
+    if (stream->kind != FILE_KIND_GSOS || !__gsosFlushFn) {
+        return 0;
+    }
+    __GsosRefNumRecGS r = { 1, stream->refNum };
+    u16 rc = __gsosFlushFn(&r);
+    if (rc != 0) {
+        stream->err = 1;
+        __gsosLatch(10, rc, stream->refNum, 0, 0);
+        return -1;
+    }
+    return 0;
+}
+
+
+// fflush(NULL) flushes every open stream.
+int fflush(FILE *stream) {
+    if (stream) {
+        return fflushOne(stream);
+    }
+    int rc = 0;
+    // Kept a loop: unrolled it is 21 calls for a rarely used form.
+    #pragma clang loop unroll(disable)
+    for (int i = 3; i < MFS_MAX_FILES; i++) {
+        if (fflushOne(&__mfs[i]) != 0) {
+            rc = -1;
+        }
+    }
+    return rc;
+}
 
 // Indirect hook for tmpfile-auto-delete on fclose.  When `tmpfile()`
 // is called it installs `remove` here; programs that never call
@@ -1627,6 +1675,7 @@ FILE *fopen(const char *path, const char *mode) {
     f->unget    = -1;
     f->path     = path;
     f->refNum   = op.refNum;
+    __gsosFlushFn = gsosFlush;
     if (truncate) {
         // "w" / "w+" — truncate to zero length.
         __GsosSetPosRecGS e = { 3, op.refNum, 0, 0 };

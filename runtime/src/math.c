@@ -49,6 +49,28 @@ static float fFromBits(uint32_t b) {
 #define D_SIGN   0x8000000000000000ULL
 #define D_INF    0x7FF0000000000000ULL
 #define D_ONE    0x3FF0000000000000ULL
+#define D_MANT   0x000FFFFFFFFFFFFFULL  // the stored mantissa bits
+#define D_LEAD   0x0010000000000000ULL  // the implicit leading 1
+#define D_HUGE2  0x7FE0000000000000ULL  // 2^1023: doubling it overflows
+#define D_TINY2  0x0020000000000000ULL  // 2^-1021: halving it loses a bit
+#define D_BIAS   1023
+#define D_EMAX   1023                   // the largest finite exponent
+#define D_EMIN   (-1022)                // the smallest normal exponent
+#define D_MBITS  52                     // stored mantissa bits
+#define F_SIGN   0x80000000UL
+#define F_MANT   0x007FFFFFUL
+#define F_EXP    0xFFu                  // a float's biased exponent field
+#define F_BIAS   127
+#define F_MBITS  23
+
+// fpclassify's answers.  MUST stay in lock-step with math.h, which this
+// file cannot include (the smoke test builds it without the runtime's
+// include path, where <math.h> would be the host's).
+#define FP_NAN       0
+#define FP_INFINITE  1
+#define FP_NORMAL    2
+#define FP_SUBNORMAL 3
+#define FP_ZERO      4
 
 
 // Used before their definitions (this file does not include math.h).
@@ -98,6 +120,56 @@ static int isNanBits(uint64_t b) {
 static int isZeroBits(uint64_t b) {
     return (((unsigned)(b >> 48) & 0x7FFFu) | (unsigned)(b >> 32) |
             (unsigned)(b >> 16) | (unsigned)b) == 0u;
+}
+
+
+// The mantissa of the finite, nonzero magnitude a with its leading 1 at
+// bit 52, and its unbiased exponent: a subnormal is shifted up until it
+// has one (the soft-float flushes subnormals, so this works on the bits).
+static uint64_t dUnpack(uint64_t a, int *eOut) {
+    int      e = (int)(a >> D_MBITS);
+    uint64_t m = a & D_MANT;
+    if (e == 0) {
+        e = 1;
+        while ((m & D_LEAD) == 0) {
+            m <<= 1;
+            e--;
+        }
+    } else {
+        m |= D_LEAD;
+    }
+    *eOut = e - D_BIAS;
+    return m;
+}
+
+
+// sign | m * 2^(e - 52), m's leading 1 at bit 52.  Past the largest
+// exponent it is an infinity; below the smallest normal one it is rounded
+// to nearest, ties to even, into a subnormal or zero (a carry into bit 52
+// lands on the smallest normal, as it should).  e is a long so that huge
+// ldexp scales cannot wrap a 16-bit int.
+static double dBuild(uint64_t sign, uint64_t m, long e) {
+    unsigned shift;
+    uint64_t q;
+    uint64_t rest;
+    uint64_t half;
+    if (e > D_EMAX) {
+        return dFromBits(sign | D_INF);
+    }
+    if (e >= D_EMIN) {
+        return dFromBits(sign | ((uint64_t)(e + D_BIAS) << D_MBITS) | (m & D_MANT));
+    }
+    if (e < D_EMIN - D_MBITS - 1) {
+        return dFromBits(sign);         // under half the smallest subnormal
+    }
+    shift = (unsigned)(D_EMIN - e);
+    q     = m >> shift;
+    rest  = m & (((uint64_t)1 << shift) - 1);
+    half  = (uint64_t)1 << (shift - 1);
+    if (rest > half || (rest == half && (q & 1))) {
+        q++;
+    }
+    return dFromBits(sign | q);
 }
 
 
@@ -182,10 +254,9 @@ NO_SHRINK(ceil) float ceilf(float x) {
 }
 
 
-// fmod(x, y) = x - trunc(x / y) * y, which takes the sign of x.  The
-// special cases follow C99 Annex F: a NaN operand, an infinite x or a zero
-// y give NaN; an infinite y or a zero x give x back.  They are screened on
-// the bits, which also replaced a `y == 0.0` libcall compare.
+// fmod's special cases follow C99 Annex F: a NaN operand, an infinite x or
+// a zero y give NaN; an infinite y gives x back.  They are screened on the
+// bits, which also replaced a `y == 0.0` libcall compare.
 static COLD double fmodSpecial(double x, double y) {
     uint64_t xb = dToBits(x);
     uint64_t yb = dToBits(y);
@@ -195,31 +266,59 @@ static COLD double fmodSpecial(double x, double y) {
     if (isNonFinite(xb) || isZeroBits(yb)) {
         return __builtin_nan("");           // domain error
     }
-    return x;                               // infinite y, or a zero x
+    return x;                               // infinite y
 }
 
 
+// fmod(x, y) is always exactly representable, so it is computed exactly:
+// long division of the mantissas, one quotient bit a step, keeping only
+// the remainder (as musl and fdlibm do).  It takes x's sign, a zero one
+// included.  x - trunc(x / y) * y, used before, was off by whole multiples
+// of y once x / y rounded (fmod(1e20, 0.1), fmod(-1e300, 7)).  The loop
+// runs once per bit of exponent difference, so fmod(DBL_MAX, 1e-300) is
+// slow but exact.
 double fmod(double x, double y) {
     uint64_t xb = dToBits(x);
     uint64_t yb = dToBits(y);
-    if (isNonFinite(xb) || isNonFinite(yb) || isZeroBits(yb) || isZeroBits(xb)) {
+    uint64_t sign;
+    uint64_t xa;
+    uint64_t ya;
+    uint64_t mx;
+    uint64_t my;
+    int      ex;
+    int      ey;
+    if (isNonFinite(xb) || isNonFinite(yb) || isZeroBits(yb)) {
         return fmodSpecial(x, y);
     }
-    double q = x / y;
-    // trunc: floor for positives, ceil for negatives.  The sign test reads
-    // the bits, which is cheaper than a `<` libcall compare.
-    double t;
-    if (dToBits(q) >> 63) {
-        t = -floor(-q);
-    } else {
-        t = floor(q);
+    sign = xb & D_SIGN;
+    xa   = xb & ~D_SIGN;
+    ya   = yb & ~D_SIGN;
+    if (xa <= ya) {
+        // |x| < |y| is its own remainder (a zero x too); |x| == |y| leaves 0.
+        return (xa == ya) ? dFromBits(sign) : x;
     }
-    double r = x - t * y;
-    // An exact multiple leaves x + -x, which is +0; the result takes x's sign.
-    if (isZeroBits(dToBits(r))) {
-        return (xb >> 63) ? -0.0 : 0.0;
+    mx = dUnpack(xa, &ex);
+    my = dUnpack(ya, &ey);
+    for (; ex > ey; ex--) {
+        if (mx >= my) {
+            mx -= my;
+            if (mx == 0) {
+                return dFromBits(sign);
+            }
+        }
+        mx <<= 1;
     }
-    return r;
+    if (mx >= my) {
+        mx -= my;
+        if (mx == 0) {
+            return dFromBits(sign);
+        }
+    }
+    while ((mx & D_LEAD) == 0) {
+        mx <<= 1;
+        ex--;
+    }
+    return dBuild(sign, mx, ex);
 }
 
 
@@ -399,6 +498,8 @@ float powf(float x, float y) {
 #define M_PI       3.14159265358979323846
 #define M_2PI      6.28318530717958647692
 #define M_HALF_PI  1.57079632679489661923
+#define M_QUART_PI 0.78539816339744830962
+#define M_3QUAR_PI 2.35619449019234492885
 #define M_LN2      0.69314718055994530942
 
 
@@ -523,6 +624,18 @@ float expf(float x) {
 }
 
 
+// 1/(2n+1) for the log and atan series: a table of the correctly rounded
+// constants (the run-time division gave the same values at ~60000 cycles
+// each).
+#define LOG_TERMS    8
+#define ATAN_TERMS   18                 // ~1e-15 at tan(pi/8)
+static const double kInvOdd[ATAN_TERMS + 1] = {
+    1.0, 1.0 / 3.0, 1.0 / 5.0, 1.0 / 7.0, 1.0 / 9.0, 1.0 / 11.0, 1.0 / 13.0,
+    1.0 / 15.0, 1.0 / 17.0, 1.0 / 19.0, 1.0 / 21.0, 1.0 / 23.0, 1.0 / 25.0,
+    1.0 / 27.0, 1.0 / 29.0, 1.0 / 31.0, 1.0 / 33.0, 1.0 / 35.0, 1.0 / 37.0
+};
+
+
 // log: x = 2^k * m where m in [1, 2).  log(x) = k*ln2 + log(m).
 // log(m) for m in [1,2) computed via the substitution u = (m-1)/(m+1)
 // giving log(m) = 2 * (u + u^3/3 + u^5/5 + ...) — converges fast for
@@ -546,17 +659,11 @@ double log(double x) {
     b = (b & ~((uint64_t)0x7FF << 52)) | ((uint64_t)1023 << 52);
     double m;
     __builtin_memcpy(&m, &b, sizeof(m));
-    // 1/(2n+1) for the series: a table of the correctly rounded constants
-    // (the run-time division gave the same values at ~60000 cycles each).
-    static const double kInvOdd[9] = {
-        1.0, 1.0 / 3.0, 1.0 / 5.0, 1.0 / 7.0, 1.0 / 9.0, 1.0 / 11.0,
-        1.0 / 13.0, 1.0 / 15.0, 1.0 / 17.0
-    };
     double u  = (m - 1.0) / (m + 1.0);
     double u2 = u * u;
     double term = u;
     double s    = term;
-    for (int n = 1; n <= 8; n++) {
+    for (int n = 1; n <= LOG_TERMS; n++) {
         term = term * u2;
         s    = s + term * kInvOdd[n];
     }
@@ -569,37 +676,50 @@ float logf(float x) {
 }
 
 
-// atan: range-reduce |x| > 1 via atan(x) = pi/2 - atan(1/x), then
-// further reduce via atan(x) = 2*atan(x / (1 + sqrt(1 + x*x))).
-// For the reduced argument, Taylor: x - x^3/3 + x^5/5 - ...
+// atan: |x| >= 1 goes through atan(x) = pi/2 - atan(1/x), and from
+// tan(pi/8) on, atan(t) = pi/4 + atan((t - 1) / (t + 1)), which leaves
+// |t| <= tan(pi/8) ~ 0.414 for the series t - t^3/3 + t^5/5 - ..., whose
+// terms then shrink 0.17x apiece.  Without the pi/4 step (which the old
+// comment promised but the code never did) the series ran at |t| up to 1,
+// where 25 terms are only ~1% accurate: atan(1) was 0.795, not 0.785.
+#define ATAN_SHIFT_TOP 0x3FDAu          // top word of 0.40625, just under tan(pi/8)
 double atan(double x) {
-    uint64_t b;
-    __builtin_memcpy(&b, &x, sizeof(b));
-    int sign = (int)(b >> 63) & 1;
-    if (sign) {
-        b ^= ((uint64_t)1 << 63);
-        __builtin_memcpy(&x, &b, sizeof(x));
+    uint64_t b      = dToBits(x);
+    int      sign   = (int)(b >> 63) & 1;
+    int      invert = 0;
+    int      shift  = 0;
+    double   x2;
+    double   term;
+    double   s;
+    if (isNanBits(b)) {
+        return x + x;
     }
-    int invert = 0;
-    // Test |x| > 1 via bit pattern: exponent > 1023 means value >= 1.
-    int e = (int)((b >> 52) & 0x7FF) - 1023;
-    if (e >= 0) {
+    if (sign) {
+        b ^= D_SIGN;
+        x = dFromBits(b);
+    }
+    // |x| >= 1 from the bits: the exponent is 1023 or more.
+    if (((topWord(b) >> 4) & 0x7FFu) >= (unsigned)D_BIAS) {
         x = 1.0 / x;
         invert = 1;
     }
-    // Taylor for |x| <= 1: x - x^3/3 + x^5/5 - x^7/7 + x^9/9 - ...
-    // Need many terms when |x| close to 1; cap at 30 for ~1e-6 accuracy.
-    double x2 = x * x;
-    double term = x;
-    double s    = term;
-    for (int n = 1; n <= 25; n++) {
+    if (topWord(dToBits(x)) >= ATAN_SHIFT_TOP) {
+        x = (x - 1.0) / (x + 1.0);
+        shift = 1;
+    }
+    x2   = x * x;
+    term = x;
+    s    = term;
+    for (int n = 1; n <= ATAN_TERMS; n++) {
         term = term * x2;
-        double denom = (double)(2 * n + 1);
         if (n & 1) {
-            s = s - term / denom;
+            s = s - term * kInvOdd[n];
         } else {
-            s = s + term / denom;
+            s = s + term * kInvOdd[n];
         }
+    }
+    if (shift) {
+        s = M_QUART_PI + s;
     }
     if (invert) {
         s = M_HALF_PI - s;
@@ -616,24 +736,47 @@ float atanf(float x) {
 }
 
 
-double atan2(double y, double x) {
-    // Quadrant adjustment.
-    uint64_t xb, yb;
-    __builtin_memcpy(&xb, &x, sizeof(xb));
-    __builtin_memcpy(&yb, &y, sizeof(yb));
-    int xNeg = (int)(xb >> 63) & 1;
-    int yNeg = (int)(yb >> 63) & 1;
-    // Strip sign of x for the quotient; restore quadrant later.
-    uint64_t xa = xb & ~((uint64_t)1 << 63);
-    if (xa == 0) {
-        // x == 0 (handles +0 and -0): return ±pi/2
-        return yNeg ? -M_HALF_PI : M_HALF_PI;
+// atan2 with a zero, an infinity or a NaN, per C99 F.9.1.4: a NaN operand
+// gives NaN; otherwise the result takes y's sign and its magnitude is
+//   y = inf:   pi/4 (x = +inf), 3pi/4 (x = -inf), pi/2 (x finite);
+//   x = inf:   0 (x = +inf) or pi (x = -inf) for a finite y;
+//   y = 0:     0 for x > 0 or x = +0, pi for x < 0 or x = -0;
+//   x = 0:     pi/2 for a finite, nonzero y.
+// Every x = +-0 case used to give +-pi/2 (atan2(0, 0) too), and the
+// infinite pairs went through inf / inf to NaN.
+static COLD double atan2Special(double y, double x, uint64_t yb, uint64_t xb) {
+    uint64_t ya   = yb & ~D_SIGN;
+    uint64_t xa   = xb & ~D_SIGN;
+    int      xNeg = (int)(xb >> 63);
+    double   r;
+    if (isNanBits(xb) || isNanBits(yb)) {
+        return x + y;
     }
-    double a = atan(y / x);
-    if (!xNeg) {
+    if (ya == D_INF) {
+        r = (xa == D_INF) ? (xNeg ? M_3QUAR_PI : M_QUART_PI) : M_HALF_PI;
+    } else if (xa == D_INF || ya == 0) {
+        r = xNeg ? M_PI : 0.0;
+    } else {
+        r = M_HALF_PI;
+    }
+    return (yb >> 63) ? -r : r;
+}
+
+
+// atan2: atan(y / x) moved to x's half-plane.  A y / x that overflows or
+// underflows still lands right (atan(+-inf) is +-pi/2, atan(+-0) +-0).
+double atan2(double y, double x) {
+    uint64_t xb = dToBits(x);
+    uint64_t yb = dToBits(y);
+    double   a;
+    if (isNonFinite(xb) || isNonFinite(yb) || isZeroBits(xb) || isZeroBits(yb)) {
+        return atan2Special(y, x, yb, xb);
+    }
+    a = atan(y / x);
+    if ((xb >> 63) == 0) {
         return a;
     }
-    return yNeg ? a - M_PI : a + M_PI;
+    return (yb >> 63) ? a - M_PI : a + M_PI;
 }
 
 
@@ -822,39 +965,21 @@ float fdimf(float x, float y) { return (float)fdim((double)x, (double)y); }
 
 // ---- FP decomposition ----------------------------------------------
 
-// ldexp(x, n) = x * 2^n. Implemented by adjusting the exponent field
-// in place. Handles subnormals and overflow only crudely (overflow →
-// infinity; underflow → zero).
+// ldexp(x, n) = x * 2^n on the bits: exact unless the result leaves the
+// double range, where it is +-inf or a correctly rounded subnormal / zero.
+// It used to multiply a zero or subnormal x by 2 n times (ldexp(0, 30000)
+// ran 30000 soft multiplies, and the soft-float flushed the subnormal to
+// 0 on the first), and its 16-bit exponent sum wrapped: ldexp(1, 32767)
+// was 0, not inf.
 double ldexp(double x, int n) {
     uint64_t b = dToBits(x);
-    int e = (int)((b >> 52) & 0x7FF);
-    if (e == 0 || e == 0x7FF) {
-        // 0 or denorm or inf/nan — return as-is for inf/nan, else
-        // fall back to multiplication (handles subnormals correctly
-        // enough for typical use).
-        if (e == 0x7FF) return x;
-        // For zero / subnormal, multiply by 2^n via repeated *2.
-        if (n > 0) {
-            while (n--) x *= 2.0;
-            return x;
-        }
-        if (n < 0) {
-            while (n++) x *= 0.5;
-            return x;
-        }
+    uint64_t m;
+    int      e;
+    if (isNonFinite(b) || isZeroBits(b)) {
         return x;
     }
-    int newE = e + n;
-    if (newE >= 0x7FF) {
-        // Overflow → ±infinity.
-        return (b >> 63) ? -1e308 * 1e308 : 1e308 * 1e308;
-    }
-    if (newE <= 0) {
-        // Underflow → ±0 (skip subnormal handling).
-        return (b >> 63) ? -0.0 : 0.0;
-    }
-    b = (b & 0x800FFFFFFFFFFFFFULL) | ((uint64_t)newE << 52);
-    return dFromBits(b);
+    m = dUnpack(b & ~D_SIGN, &e);
+    return dBuild(b & D_SIGN, m, (long)e + n);
 }
 
 
@@ -865,15 +990,19 @@ float ldexpf(float x, int n) {
 
 // frexp(x, *e): split x into normalized fraction in [0.5, 1) (or 0)
 // and integer exponent. x = frac * 2^e.
+// A subnormal x is normalized first (it used to come back unchanged with
+// *eOut = 0); zeros, infinities and NaNs come back as they are, *eOut 0.
 double frexp(double x, int *eOut) {
     uint64_t b = dToBits(x);
-    int e = (int)((b >> 52) & 0x7FF);
-    if (e == 0) { *eOut = 0; return x; }       // zero or subnormal
-    if (e == 0x7FF) { *eOut = 0; return x; }   // inf or nan
-    *eOut = e - 1022;                          // bias adjustment for [0.5,1)
-    // Force exponent to 1022 (so result is in [0.5, 1)).
-    b = (b & 0x800FFFFFFFFFFFFFULL) | ((uint64_t)1022 << 52);
-    return dFromBits(b);
+    uint64_t m;
+    int      e;
+    if (isNonFinite(b) || isZeroBits(b)) {
+        *eOut = 0;
+        return x;
+    }
+    m     = dUnpack(b & ~D_SIGN, &e);
+    *eOut = e + 1;
+    return dFromBits((b & D_SIGN) | ((uint64_t)(D_BIAS - 1) << D_MBITS) | (m & D_MANT));
 }
 
 
@@ -884,19 +1013,54 @@ float frexpf(float x, int *eOut) {
 
 
 // modf(x, *iptr): split into integer and fractional parts, both with
-// the same sign as x.
+// the same sign as x, on the bits.  x - trunc(x) made modf(+-inf) a NaN
+// (inf - inf) and gave a +0 fraction for -2.0 and -0.0.  C99 F.9.3.12:
+// modf(+-inf) is +-0 with *iptr = +-inf; a NaN is both parts.
 double modf(double x, double *iptr) {
-    double ip = trunc(x);
-    *iptr = ip;
-    return x - ip;
+    uint64_t b    = dToBits(x);
+    uint64_t sign = b & D_SIGN;
+    int      e    = (int)((topWord(b) >> 4) & 0x7FFu) - D_BIAS;
+    uint64_t frac;
+    if (e >= D_MBITS) {
+        *iptr = x;                      // integral, infinite or NaN
+        return isNanBits(b) ? x : dFromBits(sign);
+    }
+    if (e < 0) {
+        *iptr = dFromBits(sign);        // |x| < 1, subnormals included
+        return x;
+    }
+    frac = D_MANT >> e;                 // the bits below the unit
+    if ((b & frac) == 0) {
+        *iptr = x;
+        return dFromBits(sign);
+    }
+    *iptr = dFromBits(b & ~frac);
+    return x - *iptr;                   // exact
 }
 
 
+// modff on the float's own bits: through double, a subnormal float
+// flushed to zero on the widening.
 float modff(float x, float *iptr) {
-    double ipd;
-    double frac = modf((double)x, &ipd);
-    *iptr = (float)ipd;
-    return (float)frac;
+    uint32_t b    = fToBits(x);
+    uint32_t sign = b & F_SIGN;
+    int      e    = (int)((b >> F_MBITS) & F_EXP) - F_BIAS;
+    uint32_t frac;
+    if (e >= F_MBITS) {
+        *iptr = x;
+        return ((b & ~F_SIGN) > ((uint32_t)F_EXP << F_MBITS)) ? x : fFromBits(sign);
+    }
+    if (e < 0) {
+        *iptr = fFromBits(sign);
+        return x;
+    }
+    frac = F_MANT >> e;
+    if ((b & frac) == 0) {
+        *iptr = x;
+        return fFromBits(sign);
+    }
+    *iptr = fFromBits(b & ~frac);
+    return x - *iptr;
 }
 
 
@@ -948,22 +1112,51 @@ float  expm1f(float x) { return (float)expm1((double)x); }
 
 // ---- hypot ---------------------------------------------------------
 //
-// hypot(x, y) = sqrt(x*x + y*y).  This implementation does NOT scale
-// to avoid overflow — for |x|, |y| < ~1e150 the naive form is fine,
-// past that you'd want the standard scale-by-max trick.
+// hypot(x, y) = sqrt(x*x + y*y), with both operands first scaled (on the
+// bits, exactly) by the power of two that brings the larger into [1, 2),
+// so neither square can overflow or underflow: hypot(1e200, 1e200) was
+// +inf and hypot(1e-200, 1e-200) was 0.  The result is scaled back with
+// dBuild, which rounds into the subnormals.  A smaller operand more than
+// HYPOT_SPAN binary orders below the larger cannot change the rounded
+// result.  C99 F.9.4.3: an infinite operand gives +inf even when the
+// other is a NaN.
+#define HYPOT_SPAN 60
 
 double hypot(double x, double y) {
-    uint64_t xb = dToBits(x);
-    uint64_t yb = dToBits(y);
-    // C99 F.9.4.3: an infinite operand gives +inf even when the other is a
-    // NaN; otherwise a NaN operand gives NaN (through the arithmetic).
-    if ((xb & ~D_SIGN) == D_INF || (yb & ~D_SIGN) == D_INF) {
+    uint64_t xa = dToBits(x) & ~D_SIGN;
+    uint64_t ya = dToBits(y) & ~D_SIGN;
+    uint64_t t;
+    uint64_t mx;
+    uint64_t my;
+    uint64_t mr;
+    int      ex;
+    int      ey;
+    int      er;
+    double   sx;
+    double   sy;
+    if (xa == D_INF || ya == D_INF) {
         return __builtin_inf();
     }
-    double xx = x * x;
-    double yy = y * y;
-    double s  = xx + yy;
-    return sqrt(s);
+    if (xa > D_INF || ya > D_INF) {
+        return x + y;                   // a NaN, quieted
+    }
+    if (xa < ya) {
+        t  = xa;
+        xa = ya;
+        ya = t;
+    }
+    if (ya == 0) {
+        return dFromBits(xa);
+    }
+    mx = dUnpack(xa, &ex);
+    my = dUnpack(ya, &ey);
+    if (ex - ey > HYPOT_SPAN) {
+        return dFromBits(xa);
+    }
+    sx = dFromBits(D_ONE | (mx & D_MANT));
+    sy = dFromBits(((uint64_t)(D_BIAS + ey - ex) << D_MBITS) | (my & D_MANT));
+    mr = dUnpack(dToBits(sqrt(sx * sx + sy * sy)), &er);
+    return dBuild(0, mr, (long)er + ex);
 }
 
 
@@ -1012,22 +1205,50 @@ float cbrtf(float x) {
 // have.  Callers who depend on extra precision must use Kahan summation
 // or similar.
 
+// From 2^28 up, x * x + 1 (or - 1) is x * x and log(x + sqrt(x * x)) is
+// log(2x) = log(x) + ln 2; computing it that way also keeps x * x from
+// overflowing (asinh(1e200) and acosh(1e200) were +inf).
+#define HYPER_BIG 0x41B0000000000000ULL
+
+// asinh is odd, so it runs on |x| and takes x's sign: log(x + sqrt(x * x
+// + 1)) for a negative x cancels to log(0) = -inf (asinh(-1e10) was -inf,
+// asinh(-inf) NaN, asinh(-0) +0).
 double asinh(double x) {
-    // asinh(x) = log(x + sqrt(x*x + 1)) — stable for all finite x.
-    return log(x + sqrt(x * x + 1.0));
+    uint64_t b  = dToBits(x);
+    uint64_t a  = b & ~D_SIGN;
+    double   ax = dFromBits(a);
+    double   r;
+    if (isZeroBits(b)) {
+        return x;
+    }
+    if (isNonFinite(b)) {
+        return x + x;
+    }
+    if (a >= HYPER_BIG) {
+        r = log(ax) + M_LN2;
+    } else {
+        r = log(ax + sqrt(ax * ax + 1.0));
+    }
+    return (b >> 63) ? -r : r;
 }
 
 
+// acosh(x) = log(x + sqrt(x*x - 1)) for x >= 1, NaN below 1 (and for a
+// NaN: the big-x branch takes it, as its bits compare above HYPER_BIG).
 double acosh(double x) {
-    // acosh(x) = log(x + sqrt(x*x - 1)) for x >= 1.  Returns NaN for x < 1.
     if (x < 1.0) return __builtin_nanf("");
+    if (dToBits(x) >= HYPER_BIG) {
+        return log(x) + M_LN2;
+    }
     return log(x + sqrt(x * x - 1.0));
 }
 
 
 double atanh(double x) {
     // atanh(x) = 0.5 * log((1+x)/(1-x)) for |x| < 1.  Returns +/-inf
-    // at x = +/-1 and NaN outside [-1, 1].
+    // at x = +/-1 and NaN outside [-1, 1]; atanh(+-0) is +-0 (the formula
+    // gives +0 for both).
+    if (isZeroBits(dToBits(x))) return x;
     if (x >= 1.0)  return (x == 1.0)  ?  __builtin_inff() : __builtin_nan("");
     if (x <= -1.0) return (x == -1.0) ? -__builtin_inff() : __builtin_nan("");
     return 0.5 * log((1.0 + x) / (1.0 - x));
@@ -1059,18 +1280,48 @@ double nan(const char *tagp) {
 float nanf(const char *tagp) { (void)tagp; return __builtin_nanf(""); }
 
 
+// IEEE 754 remainder: x - n*y where n = x/y rounded to nearest, ties to
+// even.  Exact, like fmod, which it starts from (fdlibm's method): r =
+// fmod(x, 2|y|) is x - n*y for the even n just below, then one or two
+// subtractions of |y| (exact: r is within a factor of two of |y|) land on
+// the nearest, ties going to the even n.  A |y| so small that |y| / 2 is
+// subnormal is scaled up first (ldexp is exact), because the soft-float
+// flushes subnormal operands to zero.  x - rint(x / y) * y, used before,
+// rounded x / y (remainder(1e20, 0.1) was off by units of 0.1) and gave
+// remainder(-4, 2) = +0, not -0: a zero result takes x's sign.  C99
+// F.9.7.2: a NaN operand, an infinite x or a zero y give NaN;
+// remainder(x, +-inf) is x for a finite x.
+#define REM_SCALE 64
+
 double remainder(double x, double y) {
-    // IEEE 754 remainder: x - n*y where n = round-to-nearest-even(x/y),
-    // which is rint (round() rounded ties away: remainder(5, 2) was -1).
-    // remainder(x, +-inf) is x for a finite x (C99 F.9.7.2); x / y would
-    // make it 0 * inf = NaN.
-    if (y == 0.0)                return __builtin_nanf("");
-    uint64_t yb = dToBits(y);
-    if ((yb & ~D_SIGN) == D_INF && !isNonFinite(dToBits(x))) {
-        return x;
+    uint64_t xb     = dToBits(x);
+    uint64_t yb     = dToBits(y);
+    uint64_t sign   = xb & D_SIGN;
+    uint64_t ya     = yb & ~D_SIGN;
+    int      scaled = ya < D_TINY2;
+    double   ay     = dFromBits(ya);
+    double   r;
+    double   half;
+    if (isNonFinite(xb) || isNonFinite(yb) || isZeroBits(yb)) {
+        return fmodSpecial(x, y);
     }
-    double quotient = rint(x / y);
-    return x - quotient * y;
+    r = (ya < D_HUGE2) ? fmod(x, ldexp(ay, 1)) : x;
+    r = fabs(r);
+    if (scaled) {
+        r  = ldexp(r, REM_SCALE);
+        ay = ldexp(ay, REM_SCALE);
+    }
+    half = ay * 0.5;
+    if (r > half) {
+        r = r - ay;
+        if (r >= half) {
+            r = r - ay;
+        }
+    }
+    if (scaled) {
+        r = ldexp(r, -REM_SCALE);
+    }
+    return dFromBits(dToBits(r) ^ sign);
 }
 
 
@@ -1138,11 +1389,31 @@ double scalbln(double x, long n)      { return ldexp(x, (int)n); }
 float  scalblnf(float  x, long n)     { return ldexpf(x, (int)n); }
 
 
+// fpclassify on the bits, in the argument's own width (math.h's macro
+// sends a float to __fpclassify_f).  Subnormals are FP_SUBNORMAL: a double
+// one used to be FP_NORMAL (nothing told them apart), and a float one
+// FP_ZERO, because the widening to double flushed it to zero first.
 int fpclassify(double x) {
-    if (__isnan_d(x))                       return 0;  // FP___builtin_nanf("")
-    if (__isinf_d(x))                       return 1;  // FP_INFINITE
-    if (x == 0.0)                           return 4;  // FP_ZERO
-    return 2;                                          // FP_NORMAL
-    // FP_SUBNORMAL (= 3) not distinguished from normal in this minimal
-    // implementation — subnormals are valid but classified as normal.
+    uint64_t b = dToBits(x);
+    unsigned e = (topWord(b) >> 4) & 0x7FFu;
+    if (e == 0x7FFu) {
+        return (b & D_MANT) ? FP_NAN : FP_INFINITE;
+    }
+    if (e != 0u) {
+        return FP_NORMAL;
+    }
+    return isZeroBits(b) ? FP_ZERO : FP_SUBNORMAL;
+}
+
+
+int __fpclassify_f(float x) {
+    uint32_t b = fToBits(x);
+    uint32_t e = (b >> F_MBITS) & F_EXP;
+    if (e == F_EXP) {
+        return (b & F_MANT) ? FP_NAN : FP_INFINITE;
+    }
+    if (e != 0u) {
+        return FP_NORMAL;
+    }
+    return (b & ~F_SIGN) ? FP_SUBNORMAL : FP_ZERO;
 }

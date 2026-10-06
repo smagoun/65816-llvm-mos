@@ -7,7 +7,7 @@
 # invalidating its "A still holds slot N" fact, on the strength of that bracket.
 # The far path used to emit a bare `LDA dp`, so an IMG-source STAfi in a >0xFF
 # frame silently clobbered A and the cleanup then deleted the FOLLOWING reload.
-# Live symptom: the LDAptr32S inserter built its far pointer with the pointer's
+# Live symptom: the LDAptr32 inserter built its far pointer with the pointer's
 # BANK byte in the offset half, so `lda [$E0],y` read a stray address -- JoeyLib's
 # Space Taxi read a nonzero byte for a zero struct field and never ran its
 # physics.
@@ -17,7 +17,14 @@
 # far_acc:  offset > 0xFF, A source    -> NO bracket (A is the source; the
 #           +7 cycles would be pure cost).
 #
-# RUN: llc -mtriple=w65816 -run-pass=prologepilog -o - %s | FileCheck %s
+# The returns read A (a value-returning function), so A is live across the
+# store; the bracket is left out where nothing reads A after it.
+#
+# The frame layout is pinned with W65816_DISABLE_FRAME_ORDER: the far cases
+# need their 2-byte slot above the big array, where creation order puts it
+# and the access-density order would not.
+#
+# RUN: env W65816_DISABLE_FRAME_ORDER=1 llc -mtriple=w65816 -run-pass=prologepilog -o - %s | FileCheck %s
 --- |
   target triple = "w65816"
   define void @far_img() { ret void }
@@ -41,7 +48,7 @@ stack:
 body: |
   bb.0:
     STAfi $img8, %stack.0, 0, implicit-def $a
-    RTL
+    RTL implicit $a
 ...
 ---
 # CHECK-LABEL: name: near_img
@@ -57,7 +64,7 @@ stack:
 body: |
   bb.0:
     STAfi $img8, %stack.0, 0, implicit-def $a
-    RTL
+    RTL implicit $a
 ...
 ---
 # A is already the source, so the far store needs no bracket at all.

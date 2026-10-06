@@ -5,6 +5,7 @@
 #
 #   python3 tests/fpNan/genFpTables.py cmp       # kFBits / kDBits / kExp
 #   python3 tests/fpNan/genFpTables.py special   # kCases
+#   python3 tests/fpNan/genFpTables.py edge      # kEdge
 #
 # Comparisons come from Python's own float compares, which are IEEE 754
 # (every ordered compare with a NaN is false).  Float operands are widened
@@ -23,6 +24,14 @@
 # pow with a non-integer exponent, sinh, cbrt, ...) are only ~1e-6
 # accurate, so their ordinary-value cases carry an `approx` flag: the check
 # accepts a result within 1e-6 relative of the host's value.
+#
+# The edge table is math.c's exact and bit-level functions, checked bit for
+# bit against Python's (C99 Annex F) answers: fmod and remainder must be
+# exact for any quotient, modf / modff keep the sign of zero and split the
+# infinities, atan2 has every signed-zero and infinity case, fpclassify /
+# isnormal tell subnormals apart in both widths, hypot scales instead of
+# overflowing or underflowing, frexp / ldexp handle subnormals and huge
+# exponents, and asinh / acosh / atanh keep signs and do not overflow.
 
 import math
 import struct
@@ -583,7 +592,177 @@ def annexFCases():
     return out
 
 
+# ---- math.c edge table -------------------------------------------------
+
+EDGE_OPS = ['modfFrac', 'modfInt', 'modffFrac', 'modffInt', 'atan2',
+            'clsD', 'clsF', 'hypot', 'fmod', 'remainder', 'frexpM', 'frexpE',
+            'ldexp', 'asinh', 'acosh', 'atanh']
+
+FP_NAN_CLS, FP_INFINITE_CLS, FP_NORMAL_CLS, FP_SUBNORMAL_CLS, FP_ZERO_CLS = 0, 1, 2, 3, 4
+D_MIN_SUB = 5e-324
+F_MIN_SUB_BITS = 0x00000001
+F_MAX_SUB_BITS = 0x007FFFFF
+D_MAX_SUB = dval(0x000FFFFFFFFFFFFF)
+
+
+def clsBits(bits, expBits, mantBits):
+    e = (bits >> mantBits) & ((1 << expBits) - 1)
+    m = bits & ((1 << mantBits) - 1)
+    if e == (1 << expBits) - 1:
+        c = FP_NAN_CLS if m else FP_INFINITE_CLS
+    elif e:
+        c = FP_NORMAL_CLS
+    else:
+        c = FP_SUBNORMAL_CLS if m else FP_ZERO_CLS
+    return c | ((1 if c == FP_NORMAL_CLS else 0) << 4)
+
+
+def cmodf(x):
+    if math.isnan(x):
+        return (NAN, NAN)
+    return math.modf(x)
+
+
+def cfmodExact(x, y):
+    if math.isnan(x) or math.isnan(y) or math.isinf(x) or y == 0:
+        return NAN
+    if math.isinf(y):
+        return x
+    return math.fmod(x, y)
+
+
+def catan2(y, x):
+    return NAN if math.isnan(x) or math.isnan(y) else math.atan2(y, x)
+
+
+def chypot(x, y):
+    if math.isinf(x) or math.isinf(y):
+        return INF
+    return math.hypot(x, y)
+
+
+def cldexp(x, n):
+    try:
+        return math.ldexp(x, n)
+    except OverflowError:
+        return math.copysign(INF, x)
+
+
+def cacosh(x):
+    return NAN if math.isnan(x) or x < 1 else math.acosh(x)
+
+
+def catanh(x):
+    if math.isnan(x) or abs(x) > 1:
+        return NAN
+    if abs(x) == 1:
+        return math.copysign(INF, x)
+    return math.atanh(x)
+
+
+# (op, a, b, approx); a and b are doubles, or floats for the float ops.
+EDGE_CASES = [
+    ('modfFrac', -2.0, 0, 0), ('modfInt', -2.0, 0, 0), ('modfFrac', -0.0, 0, 0),
+    ('modfInt', -0.0, 0, 0), ('modfFrac', INF, 0, 0), ('modfInt', INF, 0, 0),
+    ('modfFrac', -INF, 0, 0), ('modfInt', -INF, 0, 0), ('modfFrac', NAN, 0, 0),
+    ('modfInt', NAN, 0, 0), ('modfFrac', -3.75, 0, 0), ('modfInt', -3.75, 0, 0),
+    ('modfFrac', 0.5, 0, 0), ('modfInt', 0.5, 0, 0), ('modfFrac', 1e300, 0, 0),
+    ('modfInt', 4503599627370497.5, 0, 0), ('modfFrac', 4503599627370497.5, 0, 0),
+    ('modfFrac', D_MIN_SUB, 0, 0), ('modfInt', -D_MIN_SUB, 0, 0),
+    ('modffFrac', -2.0, 0, 0), ('modffInt', -2.0, 0, 0), ('modffFrac', -0.0, 0, 0),
+    ('modffFrac', INF, 0, 0), ('modffInt', -INF, 0, 0), ('modffFrac', NAN, 0, 0),
+    ('modffInt', NAN, 0, 0), ('modffFrac', -3.75, 0, 0), ('modffInt', -3.75, 0, 0),
+    ('modffFrac', 8388609.5, 0, 0), ('modffFrac', 1e-45, 0, 0),
+    ('atan2', 0.0, 0.0, 0), ('atan2', 0.0, -0.0, 0), ('atan2', -0.0, 0.0, 0),
+    ('atan2', -0.0, -0.0, 0), ('atan2', 0.0, -1.0, 0), ('atan2', -0.0, -1.0, 0),
+    ('atan2', 0.0, 1.0, 0), ('atan2', -0.0, 1.0, 0), ('atan2', 1.0, 0.0, 0),
+    ('atan2', -1.0, -0.0, 0), ('atan2', 1.0, -INF, 0), ('atan2', -1.0, -INF, 0),
+    ('atan2', 1.0, INF, 0), ('atan2', -1.0, INF, 0), ('atan2', INF, 1.0, 0),
+    ('atan2', -INF, -1.0, 0), ('atan2', INF, -INF, 0), ('atan2', -INF, -INF, 0),
+    ('atan2', INF, INF, 0), ('atan2', -INF, INF, 0), ('atan2', NAN, 1.0, 0),
+    ('atan2', 1.0, NAN, 0), ('atan2', 1.0, 1.0, 1), ('atan2', -1.0, -2.0, 1),
+    ('atan2', 2.0, -1.0, 1), ('atan2', 1e300, 1e-300, 0), ('atan2', 1e-300, -1e300, 0),
+    ('clsD', 1.0, 0, 0), ('clsD', -0.0, 0, 0), ('clsD', D_MIN_SUB, 0, 0),
+    ('clsD', -D_MAX_SUB, 0, 0), ('clsD', 2.2250738585072014e-308, 0, 0),
+    ('clsD', INF, 0, 0), ('clsD', NAN, 0, 0), ('clsD', -1e300, 0, 0),
+    ('clsF', 1.0, 0, 0), ('clsF', -0.0, 0, 0), ('clsF', fval(F_MIN_SUB_BITS), 0, 0),
+    ('clsF', -fval(F_MAX_SUB_BITS), 0, 0), ('clsF', 1.1754943508222875e-38, 0, 0),
+    ('clsF', INF, 0, 0), ('clsF', NAN, 0, 0), ('clsF', -3e38, 0, 0),
+    ('hypot', 1e200, 1e200, 1), ('hypot', 3e200, -4e200, 1), ('hypot', 1e-200, 1e-200, 1),
+    ('hypot', -3e-300, 4e-300, 1), ('hypot', 1e308, 1e308, 0), ('hypot', 1e300, 1.0, 0),
+    ('hypot', D_MIN_SUB, D_MIN_SUB, 0), ('hypot', -0.0, -0.0, 0), ('hypot', -0.0, -5.0, 0),
+    ('hypot', -INF, NAN, 0), ('hypot', NAN, 2.0, 0), ('hypot', 3.0, 4.0, 1),
+    ('fmod', 1e300, 3.0, 0), ('fmod', -1e300, 7.0, 0), ('fmod', 1e20, 0.1, 0),
+    ('fmod', 5.5, -2.0, 0), ('fmod', -5.5, -2.0, 0), ('fmod', -6.0, 3.0, 0),
+    ('fmod', 6.0, -3.0, 0), ('fmod', 1.0, 3.0, 0), ('fmod', 3 * D_MIN_SUB, 2 * D_MIN_SUB, 0),
+    ('fmod', 1.5, D_MIN_SUB, 0), ('fmod', 1.7976931348623157e308, 1e-300, 0),
+    ('fmod', 2.0 ** 60 + 2.0 ** 8, 2.0 ** -40, 0), ('fmod', 7.5, 2.0, 0),
+    ('fmod', -0.0, 3.0, 0), ('fmod', 1.0, -INF, 0), ('fmod', INF, 1.0, 0),
+    ('fmod', NAN, 1.0, 0), ('fmod', 1.0, 0.0, 0),
+    ('remainder', 1e300, 3.0, 0), ('remainder', -1e300, 7.0, 0), ('remainder', 1e20, 0.1, 0),
+    ('remainder', -4.0, 2.0, 0), ('remainder', 4.0, -2.0, 0), ('remainder', 3.0, 2.0, 0),
+    ('remainder', -3.0, 2.0, 0), ('remainder', 5.0, -2.0, 0), ('remainder', 1.5, 1e-300, 0),
+    ('remainder', 3 * D_MIN_SUB, 2 * D_MIN_SUB, 0), ('remainder', 1.7976931348623157e308, -1.7e308, 0),
+    ('remainder', 1.0, INF, 0), ('remainder', INF, 1.0, 0), ('remainder', 1.0, -0.0, 0),
+    ('frexpM', D_MIN_SUB, 0, 0), ('frexpE', D_MIN_SUB, 0, 0), ('frexpM', -D_MAX_SUB, 0, 0),
+    ('frexpE', -D_MAX_SUB, 0, 0), ('frexpM', 1e300, 0, 0), ('frexpE', 1e300, 0, 0),
+    ('frexpM', -0.0, 0, 0), ('frexpE', -0.0, 0, 0), ('frexpM', -INF, 0, 0),
+    ('frexpM', 0.75, 0, 0), ('frexpE', 0.75, 0, 0),
+    ('ldexp', 1.0, 1023, 0), ('ldexp', 1.0, 1024, 0), ('ldexp', -1.0, 32767, 0),
+    ('ldexp', 1.0, -32768, 0), ('ldexp', 0.0, 30000, 0), ('ldexp', -0.0, -30000, 0),
+    ('ldexp', 1.0, -1074, 0), ('ldexp', 1.5, -1074, 0), ('ldexp', 1.0, -1075, 0),
+    ('ldexp', 3.0, -1075, 0), ('ldexp', D_MIN_SUB, 1074, 0), ('ldexp', -D_MAX_SUB, 1, 0),
+    ('ldexp', 0.75, -1022, 0), ('ldexp', INF, -5, 0), ('ldexp', NAN, 5, 0),
+    ('asinh', -0.0, 0, 0), ('asinh', 0.0, 0, 0), ('asinh', -INF, 0, 0), ('asinh', INF, 0, 0),
+    ('asinh', NAN, 0, 0), ('asinh', -1e10, 0, 1), ('asinh', 1e200, 0, 1), ('asinh', -1e300, 0, 1),
+    ('asinh', 0.5, 0, 1), ('asinh', -2.0, 0, 1),
+    ('acosh', 1e200, 0, 1), ('acosh', INF, 0, 0), ('acosh', 1.0, 0, 0), ('acosh', 0.5, 0, 0),
+    ('acosh', -INF, 0, 0), ('acosh', NAN, 0, 0), ('acosh', 2.0, 0, 1),
+    ('atanh', -0.0, 0, 0), ('atanh', 0.0, 0, 0), ('atanh', -0.5, 0, 1), ('atanh', 1.0, 0, 0),
+]
+
+EDGE_MODEL = {
+    'modfFrac': lambda x, y: cmodf(x)[0], 'modfInt': lambda x, y: cmodf(x)[1],
+    'atan2': catan2, 'hypot': chypot, 'fmod': cfmodExact, 'remainder': cremainder,
+    'frexpM': lambda x, y: x if not math.isfinite(x) else math.frexp(x)[0],
+    'ldexp': lambda x, n: x if not math.isfinite(x) else cldexp(x, n),
+    'asinh': lambda x, y: math.asinh(x), 'acosh': lambda x, y: cacosh(x),
+    'atanh': lambda x, y: catanh(x),
+}
+
+
+def edgeCase(name, x, y, approx):
+    op = EDGE_OPS.index(name)
+    if name in ('modffFrac', 'modffInt'):
+        xf = fround32(x)
+        r = cmodf(xf)[0 if name == 'modffFrac' else 1]
+        return (op, fbits(xf), 0, nanFold(fbits(fround32(r)), True), approx)
+    if name == 'clsF':
+        b = fbits(fround32(x)) if not math.isnan(x) else F_DNAN
+        return (op, b, 0, clsBits(b, 8, 23), approx)
+    if name == 'clsD':
+        b = dbits(x) if not math.isnan(x) else D_DNAN
+        return (op, b, 0, clsBits(b, 11, 52), approx)
+    if name == 'frexpE':
+        return (op, dbits(x), 0, math.frexp(x)[1] & 0xFFFF, approx)
+    if name == 'ldexp':
+        return (op, dbits(x), y & 0xFFFF, nanFold(dbits(EDGE_MODEL[name](x, y)), False), approx)
+    want = EDGE_MODEL[name](x, y)
+    return (op, dbits(x), dbits(y), nanFold(dbits(want), False), approx)
+
+
+def emitEdge():
+    table = [edgeCase(*c) for c in EDGE_CASES]
+    print('#define NE %d' % len(table))
+    print('static const CaseT kEdge[NE] = {')
+    for op, a, b, want, approx in table:
+        print('    { %-14s 0x%016XULL, 0x%016XULL, 0x%016XULL, %d },' %
+              ('E_' + EDGE_OPS[op].upper() + ',', a, b, want, approx))
+    print('};')
+
+
 if __name__ == '__main__':
-    if len(sys.argv) != 2 or sys.argv[1] not in ('cmp', 'special'):
-        sys.exit('usage: genFpTables.py cmp|special')
-    emitCmp() if sys.argv[1] == 'cmp' else emitSpecial()
+    modes = {'cmp': emitCmp, 'special': emitSpecial, 'edge': emitEdge}
+    if len(sys.argv) != 2 or sys.argv[1] not in modes:
+        sys.exit('usage: genFpTables.py cmp|special|edge')
+    modes[sys.argv[1]]()

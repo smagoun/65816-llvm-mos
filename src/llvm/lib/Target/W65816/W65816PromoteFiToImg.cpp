@@ -261,7 +261,8 @@ bool W65816PromoteFiToImg::runOnMachineFunctionDisabled(MachineFunction &MF) {
       else continue;
       // libgcc.s multiply/divide/shift helpers — verified to only use
       // $E0..$E9 internally, no IMG0..7 touch.
-      if (Name == "__umulhisi3" || Name == "__mulhi3" ||
+      if (Name == "__umulhisi3" || Name == "__mulhisi3" ||
+          Name == "__mulhi3" ||
           Name == "__mulsi3" || Name == "__udivhi3" ||
           Name == "__umodhi3" || Name == "__divhi3" ||
           Name == "__modhi3" || Name == "__udivsi3" ||

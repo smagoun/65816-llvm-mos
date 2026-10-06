@@ -1,0 +1,74 @@
+# Pin: a spill STAfi the register allocator inserts names no def of A.
+# STAfi carries Defs = [A] as an over-approximation (it never changes A:
+# eliminateFrameIndex moves an IMG / X / Y source through A inside PHA /
+# PLA when A is still read), but the spiller places spills without
+# checking A's interference.  Here ten values outlive a call that keeps
+# only IMG8..15, so two go to the stack through $img0 while the incoming
+# A is still live (it is copied again right after the spill).  With the
+# implicit def on the spill, A looked clobbered in the middle of its own
+# live range, and post-RA MachineCopyPropagation deleted an earlier
+# `$a = COPY` it took as overwritten -- snprintf's format() lost its
+# format pointer's bank and stopped at the first conversion.
+#
+# RUN: llc -mtriple=w65816 -run-pass=greedy,virtregrewriter -o - %s | FileCheck %s
+
+# CHECK-LABEL: name: f
+# CHECK:       $img0 = COPY $a
+# CHECK-NEXT:  STAfi killed $img0, %stack.{{[0-9]+}}, 0{{$}}
+# CHECK-NEXT:  $img0 = COPY killed $a
+# CHECK-NEXT:  STAfi killed $img0, %stack.{{[0-9]+}}, 0{{$}}
+# CHECK:       $img0 = LDAfi %stack.{{[0-9]+}}, 0
+--- |
+  target datalayout = "e-m:e-p:32:16-i16:16-i32:16-i64:16-f32:16-f64:16-a:8-n8:16-S8"
+  target triple = "w65816"
+  declare void @ext()
+  define i16 @f(i16 %a) { ret i16 %a }
+...
+---
+name:            f
+tracksRegLiveness: true
+registers:
+  - { id: 0, class: acc16 }
+  - { id: 1, class: acc16 }
+  - { id: 10, class: img16 }
+  - { id: 11, class: img16 }
+  - { id: 12, class: img16 }
+  - { id: 13, class: img16 }
+  - { id: 14, class: img16 }
+  - { id: 15, class: img16 }
+  - { id: 16, class: img16 }
+  - { id: 17, class: img16 }
+  - { id: 18, class: img16 }
+  - { id: 19, class: img16 }
+stack:
+  - { id: 0, size: 2, alignment: 2 }
+body:             |
+  bb.0:
+    liveins: $a
+    %0:acc16 = COPY $a
+    %10:img16 = COPY %0
+    %11:img16 = COPY %0
+    %12:img16 = COPY %0
+    %13:img16 = COPY %0
+    %14:img16 = COPY %0
+    %15:img16 = COPY %0
+    %16:img16 = COPY %0
+    %17:img16 = COPY %0
+    %18:img16 = COPY %0
+    %19:img16 = COPY %0
+    ADJCALLSTACKDOWN 0, 0, implicit-def dead $sp, implicit $sp
+    JSLpseudo32 @ext, implicit-def dead $a, implicit-def dead $x, implicit-def dead $y, implicit-def dead $dpf0, implicit-def dead $img0, implicit-def dead $img1, implicit-def dead $img2, implicit-def dead $img3, implicit-def dead $img4, implicit-def dead $img5, implicit-def dead $img6, implicit-def dead $img7
+    ADJCALLSTACKUP 0, 0, implicit-def dead $sp, implicit $sp
+    STAfi %10, %stack.0, 0, implicit-def dead $a
+    STAfi %11, %stack.0, 0, implicit-def dead $a
+    STAfi %12, %stack.0, 0, implicit-def dead $a
+    STAfi %13, %stack.0, 0, implicit-def dead $a
+    STAfi %14, %stack.0, 0, implicit-def dead $a
+    STAfi %15, %stack.0, 0, implicit-def dead $a
+    STAfi %16, %stack.0, 0, implicit-def dead $a
+    STAfi %17, %stack.0, 0, implicit-def dead $a
+    STAfi %18, %stack.0, 0, implicit-def dead $a
+    STAfi %19, %stack.0, 0, implicit-def dead $a
+    $a = COPY %0
+    RTL implicit $a
+...

@@ -7,9 +7,9 @@
       "num": 1,
       "name": "SEG1",
       "base": "0x001000",
-      "size": 44531,
+      "size": 45004,
       "bss_start": "0x00e300",
-      "bss_size": 4248,
+      "bss_size": 4252,
       "image": "luaTest.bin",
       "entry_offset": "0x0000"
     },
@@ -17,7 +17,7 @@
       "num": 2,
       "name": "SEG2",
       "base": "0x040000",
-      "size": 44940,
+      "size": 44949,
       "bss_start": "0x000000",
       "bss_size": 0,
       "image": "luaTest.seg2.bin",
@@ -27,20 +27,10 @@
       "num": 3,
       "name": "SEG3",
       "base": "0x050000",
-      "size": 41839,
+      "size": 32420,
       "bss_start": "0x000000",
       "bss_size": 0,
       "image": "luaTest.seg3.bin",
-      "entry_offset": "0x0000"
-    },
-    {
-      "num": 4,
-      "name": "SEG4",
-      "base": "0x060000",
-      "size": 28814,
-      "bss_start": "0x000000",
-      "bss_size": 0,
-      "image": "luaTest.seg4.bin",
       "entry_offset": "0x0000"
     }
   ]

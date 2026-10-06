@@ -49,6 +49,18 @@ static int imgRegToDP(Register R) {
   }
 }
 
+// Whether A's value may still be read after MI, before something
+// overwrites it: whether an LDAfi / STAfi that has to move a non-A
+// register's value through A must save A around itself.  Spill and reload
+// code is inserted where the allocator has a value of its own in A (a
+// compare's operand kept across a reloaded pointer's copy), so the old
+// fixed `lda d,s ; sta dp` reload clobbered it, and the PHA / PLA every
+// non-A spill paid is needed only here.
+static bool aLiveAfter(const MachineInstr &MI) {
+  return W65816Helpers::aLiveFrom(*MI.getParent(),
+                                  std::next(MI.getIterator()));
+}
+
 // Far FI elim via DP frame-pointer ($F6/$F7).  Called when an FI's
 // effective offset exceeds 0xFF and the function reserved an FP at
 // prologue time (StackSize > 200).  Stack is always bank 0, so
@@ -69,6 +81,14 @@ static bool expandFarFI(MachineInstr &MI, int FPOff,
   switch (Opc) {
   case W65816::LDAfi: {
     Register Dst = MI.getOperand(0).getReg();
+    // A non-A destination is reached through A (an IMG one by `sta dp`
+    // after the load, which this path used to leave out: the reload landed
+    // in A only).  Save A around it when A is read afterwards.
+    int DstDP = imgRegToDP(Dst);
+    bool SaveA = Dst != W65816::A && aLiveAfter(MI);
+    if (SaveA)
+      BuildMI(MBB, II, DL, TII.get(W65816::PHA))
+          .addReg(W65816::A, RegState::Implicit);
     // Mark Y use as Undef: if Y is dead at this insertion point, the
     // value we save is "don't care" — we restore the same garbage byte
     // later.  Without Undef, the verifier rejects when no def reaches
@@ -89,6 +109,11 @@ static bool expandFarFI(MachineInstr &MI, int FPOff,
       BuildMI(MBB, II, DL, TII.get(W65816::TAX));
     else if (Dst == W65816::Y)
       BuildMI(MBB, II, DL, TII.get(W65816::TAY));
+    else if (DstDP >= 0)
+      BuildMI(MBB, II, DL, TII.get(W65816::STA_DP)).addImm(DstDP);
+    if (SaveA)
+      BuildMI(MBB, II, DL, TII.get(W65816::PLA))
+          .addReg(W65816::A, RegState::ImplicitDefine);
     return true;
   }
   case W65816::STAfi: {
@@ -101,7 +126,7 @@ static bool expandFarFI(MachineInstr &MI, int FPOff,
     // Without it here, an IMG-source STAfi in a >0xFF frame silently
     // clobbered A and the cleanup then deleted the *following* reload,
     // so the next `sta $E0` parked the source's value where the caller
-    // wanted something else.  Live symptom: the LDAptr32S inserter
+    // wanted something else.  Live symptom: the LDAptr32 inserter
     // built its far pointer with the pointer's BANK byte in the offset
     // half, and `lda [$E0],y` read a stray address -- Space Taxi's
     // stSimTick read a nonzero byte for sim->collisionPhase and never
@@ -248,6 +273,8 @@ static bool expandFarFI(MachineInstr &MI, int FPOff,
 #define GET_REGINFO_TARGET_DESC
 #include "W65816GenRegisterInfo.inc"
 
+
+
 W65816RegisterInfo::W65816RegisterInfo() : W65816GenRegisterInfo(W65816::PC) {}
 
 const MCPhysReg *
@@ -345,9 +372,15 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
       }
       report_fatal_error("W65816: frame offset out of stack-relative range");
     }
+    // A non-A destination is reached through A: save A around it when A
+    // is still read afterwards (see aLiveAfter).
+    bool SaveA = Dst != W65816::A && aLiveAfter(MI);
+    if (SaveA)
+      BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(W65816::PHA))
+          .addReg(W65816::A, RegState::Implicit);
     BuildMI(*MI.getParent(), II, MI.getDebugLoc(),
             TII.get(W65816::LDA_StackRel))
-        .addImm(Offset)
+        .addImm(SaveA ? Offset + 2 : Offset)  // PHA moved S down 2
         .addReg(W65816::A, RegState::ImplicitDefine);
     if (Dst == W65816::X) {
       BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(W65816::TAX));
@@ -387,6 +420,9 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
                 TII.get(W65816::STA_DP)).addImm(dstDP);
       }
     }
+    if (SaveA)
+      BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(W65816::PLA))
+          .addReg(W65816::A, RegState::ImplicitDefine);
     MI.eraseFromParent();
     return true;
   }
@@ -446,7 +482,25 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     // 16-bit load of the extra byte is a harmless read (the high byte of an i8 value is ignored), so
     // LDAfi is left 16-bit.  The load side never corrupts anything.
     bool ByteSlot = MFI.getObjectSize(FI) == 1;
-    if (srcDP >= 0 || Src == W65816::X || Src == W65816::Y) {
+    if ((srcDP >= 0 || Src == W65816::X || Src == W65816::Y) &&
+        !aLiveAfter(MI)) {
+      // A is overwritten before anything reads it: no need to keep it.
+      if (srcDP >= 0) {
+        BuildMI(*MI.getParent(), II, MI.getDebugLoc(),
+                TII.get(W65816::LDA_DP)).addImm(srcDP);
+      } else {
+        unsigned XferOp = (Src == W65816::X) ? W65816::TXA : W65816::TYA;
+        BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(XferOp));
+      }
+      if (ByteSlot)
+        BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(W65816::SEP)).addImm(0x20);
+      BuildMI(*MI.getParent(), II, MI.getDebugLoc(),
+              TII.get(W65816::STA_StackRel))
+          .addImm(Offset)
+          .addReg(W65816::A, RegState::Implicit);
+      if (ByteSlot)
+        BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII.get(W65816::REP)).addImm(0x20);
+    } else if (srcDP >= 0 || Src == W65816::X || Src == W65816::Y) {
       // STAfi with non-A source: must clobber A to land the value in
       // A and then `sta d,s`.  PHA-bracket so A's incoming value is
       // preserved across the spill — without this, a regalloc-emitted

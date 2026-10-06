@@ -1767,8 +1767,11 @@ struct Linker {
         // __heap_start / __heap_end: everything from bss_end to the top
         // of the entry segment's BANK.
         //
-        // There is no IO window and no language card to dodge here. Those
-        // exist only in banks $00/$01/$E0/$E1; GS/OS places bank-aligned
+        // Under GS/OS there is no IO window and no language card to dodge
+        // here. (A bare-metal link -- crt0.s, loaded at $00:1000 -- DOES put
+        // this window in bank 0, across the $C000-$CFFF I/O page; libc's
+        // heap init stops such a window at $C000 in banks $00/$01/$E0/$E1.)
+        // Those exist only in banks $00/$01/$E0/$E1; GS/OS places bank-aligned
         // OMF segments in free banks (measured under MAME: joeylib's
         // examples run in $08-$0B, and bank $00 shows up only in ROM and
         // GS/OS glue), and crt0Gsos points DBR at the entry segment's

@@ -56,6 +56,16 @@ public:
 
   SDValue LowerOperation(SDValue Op, SelectionDAG &DAG) const override;
 
+  void AdjustInstrPostInstrSelection(MachineInstr &MI,
+                                     SDNode *Node) const override;
+
+  // SELECT_CC is Custom for i64 so that the type legalizer hands its i64
+  // compare operands to LowerSELECT_CC.  A SELECT_CC with an i64 result
+  // asks here first; leaving Results empty keeps the default expansion,
+  // which splits it into i32 selects that come back through LowerOperation.
+  void ReplaceNodeResults(SDNode *N, SmallVectorImpl<SDValue> &Results,
+                          SelectionDAG &DAG) const override {}
+
   // Lock i16 shift amounts to i16 (not i32) even when i32 is a legal
   // type.  Without this, the DAG combiner promotes i16 shift amounts
   // to i32 once i32 is registered as legal, leaving (sra i16, i32:K)
@@ -177,6 +187,10 @@ public:
   // a libcall is ~12 instructions, while `(mul x, 3)` -> `(add x, (shl
   // x, 1))` is 5.  i32 stays libcall — the per-half shift+add+chain
   // expansion comes out larger than the __mulsi3 call.
+  bool isLegalAddressingMode(const DataLayout &DL, const AddrMode &AM,
+                             Type *Ty, unsigned AS,
+                             Instruction *I = nullptr) const override;
+
   bool decomposeMulByConstant(LLVMContext &Context, EVT VT,
                               SDValue C) const override {
     return VT == MVT::i16;

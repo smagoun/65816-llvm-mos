@@ -14,6 +14,7 @@
 #include "W65816InstrInfo.h"
 #include "W65816.h"
 #include "W65816Subtarget.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -36,6 +37,12 @@ void W65816InstrInfo::anchor() {}
 // REP coalescer and the AsmPrinter's LDAi8imm mode-tracking behave exactly
 // as they did for the old three-instruction form.
 bool W65816InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+  if (MI.getOpcode() == W65816::LDAimg) {
+    BuildMI(*MI.getParent(), MI, MI.getDebugLoc(), get(W65816::LDA_DP))
+        .addImm(W65816Helpers::imgDPAddr(MI.getOperand(1).getReg()));
+    MI.eraseFromParent();
+    return true;
+  }
   unsigned Access;
   switch (MI.getOpcode()) {
   case W65816::STB_DPIndLongY:
@@ -149,6 +156,195 @@ bool hasTiedAcc16Src(const MachineInstr &MI) {
     if (MI.isRegTiedToDefOperand(i)) return true;
   }
   return false;
+}
+
+
+// One block of aLiveFrom: 1 when A is read from From on, 0 when it is
+// overwritten first, -1 when the scan reaches the end of the block.
+// Conservative -- anything not known to leave A alone or to write all of
+// it without reading it counts as a read, as does a SEP / REP (an 8-bit
+// load writes half of A).  A non-A LDAfi / STAfi further on counts as
+// leaving A alone: it saves A itself when A is read after it, and when A
+// is not, A is dead here too.
+static int scanALive(const MachineBasicBlock &MBB,
+                     MachineBasicBlock::const_iterator From) {
+  const TargetRegisterInfo *TRI =
+      MBB.getParent()->getSubtarget().getRegisterInfo();
+  for (auto It = From; It != MBB.end(); ++It) {
+    const MachineInstr &N = *It;
+    if (N.isDebugInstr())
+      continue;
+    switch (N.getOpcode()) {
+    case W65816::LDAfi:
+      if (N.getOperand(0).getReg() == W65816::A)
+        return 0;
+      continue;
+    case W65816::STAfi:
+    case W65816::STA8fi:
+      if (N.getOperand(0).getReg() == W65816::A)
+        return 1;
+      continue;
+    // Write all of A (in 16-bit M) and read nothing of it.
+    case W65816::LDA_StackRel: case W65816::LDA_DP: case W65816::LDA_Abs:
+    case W65816::LDA_Long: case W65816::LDA_Imm16: case W65816::LDAi16imm:
+    case W65816::LDAi16imm_bank: case W65816::LDAabs:
+    case W65816::LDA_DPIndLongY: case W65816::LDAimg:
+    case W65816::TXA: case W65816::TYA: case W65816::TSC: case W65816::TDC:
+    case W65816::PLA:
+      return 0;
+    // Leave A alone.
+    case W65816::LDX_Imm16: case W65816::LDX_DP: case W65816::LDX_Abs:
+    case W65816::LDY_Imm16: case W65816::LDY_DP: case W65816::LDY_Abs:
+    case W65816::LDXi16imm:
+    case W65816::STX_DP: case W65816::STX_Abs:
+    case W65816::STY_DP: case W65816::STY_Abs:
+    case W65816::STZ_DP: case W65816::STZ_Abs:
+    case W65816::INX: case W65816::DEX: case W65816::INY: case W65816::DEY:
+    case W65816::PHX: case W65816::PHY: case W65816::PLX: case W65816::PLY:
+    case W65816::CLC: case W65816::SEC: case W65816::PHP: case W65816::PLP:
+      continue;
+    default:
+      break;
+    }
+    if (N.readsRegister(W65816::A, TRI))
+      return 1;
+    // A call that clobbers A (by def or register mask) ends its life; one
+    // that preserves it, like a direct branch, leaves A alone.
+    if (N.isCall()) {
+      if (N.modifiesRegister(W65816::A, TRI))
+        return 0;
+      continue;
+    }
+    if (N.isReturn())
+      return 0;
+    if (N.isBranch() && !N.isIndirectBranch())
+      continue;
+    if (N.isCopy()) {
+      Register Dst = N.getOperand(0).getReg();
+      Register Src = N.getOperand(1).getReg();
+      if (Src == W65816::A)
+        return 1;
+      if (Dst == W65816::A)
+        return 0;
+      // IMG <-> IMG / X / Y copies leave A alone (IMG to IMG goes
+      // through A inside PHA / PLA); X <-> Y goes through A.
+      if ((Dst == W65816::X || Dst == W65816::Y) &&
+          (Src == W65816::X || Src == W65816::Y))
+        return 1;
+      continue;
+    }
+    return 1;
+  }
+  return -1;
+}
+
+
+bool aLiveFrom(const MachineBasicBlock &MBB,
+               MachineBasicBlock::const_iterator From) {
+  int R = scanALive(MBB, From);
+  if (R >= 0)
+    return R == 1;
+  // Off the end: live when any successor reads A before writing it.  A
+  // block re-entered from the top was already scanned from there, so a
+  // loop back adds nothing; past the budget, assume a read.
+  SmallVector<const MachineBasicBlock *, 8> Work;
+  SmallPtrSet<const MachineBasicBlock *, 8> Seen;
+  const MachineBasicBlock *B = &MBB;
+  unsigned Budget = 8;
+  for (;;) {
+    if (B->succ_empty())
+      return true;
+    for (const MachineBasicBlock *S : B->successors())
+      if (Seen.insert(S).second)
+        Work.push_back(S);
+    do {
+      if (Work.empty())
+        return false;
+      if (Budget-- == 0)
+        return true;
+      B = Work.pop_back_val();
+      R = scanALive(*B, B->begin());
+      if (R == 1)
+        return true;
+    } while (R == 0);
+  }
+}
+
+
+namespace {
+// The ways to release stack, in the order a tie in cost prefers them.
+enum ReleaseForm { RelNone, RelPly, RelPlx, RelAdc, RelAdcY, RelAdcX, RelAdcDp };
+} // namespace
+
+// Cycle and byte counts in 16-bit M and X: PLY / PLX 5 and 1 for two
+// bytes; TSC / CLC / ADC # / TCS 9 and 6; TAY / TYA or TAX / TXA around
+// that 13 and 8; STA $E0 / LDA $E0 around it 17 and 10.
+static ReleaseForm pickRelease(int64_t Bytes, bool KeepA, bool KeepX,
+                               bool KeepY, unsigned &Cost) {
+  Cost = 0;
+  if (Bytes <= 0)
+    return RelNone;
+  ReleaseForm Best = RelAdcDp;
+  Cost = cycleByteCost(17, 10);
+  auto Try = [&](ReleaseForm F, unsigned Cycles, unsigned Size) {
+    unsigned C = cycleByteCost(Cycles, Size);
+    if (C < Cost) {
+      Cost = C;
+      Best = F;
+    }
+  };
+  unsigned Pulls = Bytes / 2;
+  if (Bytes % 2 == 0 && Bytes <= 32) {
+    if (!KeepY)
+      Try(RelPly, 5 * Pulls, Pulls);
+    else if (!KeepX)
+      Try(RelPlx, 5 * Pulls, Pulls);
+  }
+  if (!KeepA)
+    Try(RelAdc, 9, 6);
+  else if (!KeepY)
+    Try(RelAdcY, 13, 8);
+  else if (!KeepX)
+    Try(RelAdcX, 13, 8);
+  return Best;
+}
+
+
+unsigned stackReleaseCost(int64_t Bytes, bool KeepA, bool KeepX, bool KeepY) {
+  unsigned Cost;
+  pickRelease(Bytes, KeepA, KeepX, KeepY, Cost);
+  return Cost;
+}
+
+
+void emitStackRelease(MachineBasicBlock &MBB, MachineBasicBlock::iterator I,
+                      const DebugLoc &DL, const TargetInstrInfo &TII,
+                      int64_t Bytes, bool KeepA, bool KeepX, bool KeepY) {
+  unsigned Cost;
+  ReleaseForm F = pickRelease(Bytes, KeepA, KeepX, KeepY, Cost);
+  if (F == RelNone)
+    return;
+  if (F == RelPly || F == RelPlx) {
+    for (int64_t i = 0; i < Bytes / 2; ++i)
+      BuildMI(MBB, I, DL, TII.get(F == RelPly ? W65816::PLY : W65816::PLX));
+    return;
+  }
+  if (F == RelAdcY)
+    BuildMI(MBB, I, DL, TII.get(W65816::TAY));
+  else if (F == RelAdcX)
+    BuildMI(MBB, I, DL, TII.get(W65816::TAX));
+  else if (F == RelAdcDp)
+    BuildMI(MBB, I, DL, TII.get(W65816::STA_DP)).addImm(0xE0);
+  BuildMI(MBB, I, DL, TII.get(W65816::TSC));
+  BuildMI(MBB, I, DL, TII.get(W65816::CLC));
+  BuildMI(MBB, I, DL, TII.get(W65816::ADC_Imm16)).addImm(Bytes);
+  BuildMI(MBB, I, DL, TII.get(W65816::TCS));
+  if (F == RelAdcY)
+    BuildMI(MBB, I, DL, TII.get(W65816::TYA));
+  else if (F == RelAdcX)
+    BuildMI(MBB, I, DL, TII.get(W65816::TXA));
+  else if (F == RelAdcDp)
+    BuildMI(MBB, I, DL, TII.get(W65816::LDA_DP)).addImm(0xE0);
 }
 
 } // namespace W65816Helpers
@@ -349,68 +545,77 @@ void W65816InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   llvm_unreachable("W65816: cross-class copyPhysReg not yet implemented");
 }
 
+// A STAfi for a spill.  The opcode carries Defs = [A] as an over-
+// approximation (see its definition), but STAfi never changes A:
+// eliminateFrameIndex moves a non-A source through A inside PHA / PLA
+// whenever A is still read.  The allocator places spills without checking
+// A's interference, so one can land after `$a = COPY $img0` with A live
+// into the next block; with the implicit def in place, post-RA
+// MachineCopyPropagation took the copy as overwritten and deleted it (a
+// loop header then read whatever A last held).  A spill names no def of A.
+MachineInstrBuilder W65816InstrInfo::spillSTAfi(MachineBasicBlock &MBB,
+                                                MachineBasicBlock::iterator MI,
+                                                const DebugLoc &DL) const {
+  MachineInstrBuilder B = BuildMI(MBB, MI, DL, get(W65816::STAfi));
+  MachineInstr *NewMI = B.getInstr();
+  for (unsigned I = NewMI->getNumOperands(); I-- > 0;) {
+    const MachineOperand &MO = NewMI->getOperand(I);
+    if (MO.isReg() && MO.isImplicit() && MO.isDef() &&
+        MO.getReg() == W65816::A)
+      NewMI->removeOperand(I);
+  }
+  return B;
+}
+
 void W65816InstrInfo::storeRegToStackSlot(
     MachineBasicBlock &MBB, MachineBasicBlock::iterator MI, Register SrcReg,
     bool isKill, int FrameIdx, const TargetRegisterClass *RC, Register VReg,
     MachineInstr::MIFlag Flags) const {
   // STAfi gets eliminated by W65816RegisterInfo::eliminateFrameIndex into
-  // a real STA d,S.  Source is implicit A; emit the pseudo with the FI
-  // and zero offset.  When regalloc hands us a spill from X or Y, bridge
-  // through A (TXA / TYA) — same rationale as loadRegFromStackSlot.
+  // a real STA d,S, moving a source other than A through A.
   DebugLoc DL = MI != MBB.end() ? MI->getDebugLoc() : DebugLoc();
-  // Wide32 spill: split into 2 i16 stores at offsets 0 and 2 of the
-  // 4-byte spill slot.  Bridge each half through A using copyPhysReg.
+  // Wide32 spill: two i16 stores, offsets 0 and 2 of the 4-byte slot,
+  // each STAfi straight from its half (eliminateFrameIndex moves a non-A
+  // half through A, keeping A when it is still read).  The allocator
+  // spills a VIRTUAL Wide32 register through here too (the vregs
+  // W65816LowerWide32 cannot split -- the pointer PHIs of a loop nest);
+  // the old code took that for the unpaired-physreg case and stored the
+  // low half only, so the reload brought back a pointer with whatever
+  // bank its register pair last held: CoreMark's core_list_mergesort,
+  // once its loop exits got blocks of their own, walked off the list.
   if (RC == &W65816::Wide32RegClass || RC == &W65816::Acc32RegClass ||
       RC == &W65816::AnyWide32RegClass) {
-    Register Lo, Hi;
-    switch (SrcReg) {
-    case W65816::AX32:    Lo = W65816::A;     Hi = W65816::X;     break;
-    case W65816::IMG01:   Lo = W65816::IMG0;  Hi = W65816::IMG1;  break;
-    case W65816::IMG23:   Lo = W65816::IMG2;  Hi = W65816::IMG3;  break;
-    case W65816::IMG45:   Lo = W65816::IMG4;  Hi = W65816::IMG5;  break;
-    case W65816::IMG67:   Lo = W65816::IMG6;  Hi = W65816::IMG7;  break;
-    case W65816::IMG89:   Lo = W65816::IMG8;  Hi = W65816::IMG9;  break;
-    case W65816::IMG1011: Lo = W65816::IMG10; Hi = W65816::IMG11; break;
-    case W65816::IMG1213: Lo = W65816::IMG12; Hi = W65816::IMG13; break;
-    case W65816::IMG1415: Lo = W65816::IMG14; Hi = W65816::IMG15; break;
-    default:
-      // Regalloc occasionally hands us an UNPAIRED single i16 physreg
-      // (Acc16 / Img16 / Idx16) for a Wide32-class spill — happens when
-      // only one sub-reg is live at the spill point and the regalloc
-      // decides to spill it through the Wide32 path anyway.  Treat as
-      // a single i16 store of the lone half at offset 0; the matching
-      // reload mirrors this (only the lo half is read back).  The hi
-      // half slot at offset 2 is left unwritten — the reload's hi load
-      // reads zero-init stack memory which is fine because nothing
-      // genuinely needed the hi value (otherwise the regalloc would
-      // have allocated a real pair).
-      if (SrcReg != W65816::A) {
-        copyPhysReg(MBB, MI, DL, W65816::A, SrcReg, false);
-      }
-      BuildMI(MBB, MI, DL, get(W65816::STAfi))
-          .addReg(W65816::A).addFrameIndex(FrameIdx).addImm(0);
+    if (SrcReg.isVirtual()) {
+      spillSTAfi(MBB, MI, DL)
+          .addReg(SrcReg, {}, llvm::sub_lo)
+          .addFrameIndex(FrameIdx).addImm(0);
+      spillSTAfi(MBB, MI, DL)
+          .addReg(SrcReg, getKillRegState(isKill), llvm::sub_hi)
+          .addFrameIndex(FrameIdx).addImm(2);
       return;
     }
-    // Bridge lo through A, store at offset 0; bridge hi through A,
-    // store at offset 2.  This is brittle in the face of regalloc
-    // expectations — Wide32 spills are best avoided by keeping the
-    // pair in registers if at all possible.
-    if (Lo != W65816::A) {
-      copyPhysReg(MBB, MI, DL, W65816::A, Lo, false);
+    Register Lo = getRegisterInfo().getSubReg(SrcReg, llvm::sub_lo);
+    Register Hi = getRegisterInfo().getSubReg(SrcReg, llvm::sub_hi);
+    if (!Lo || !Hi) {
+      // Regalloc occasionally hands us an UNPAIRED single i16 physreg for
+      // a Wide32-class spill (only one half live at the spill point).
+      // Store the lone half at offset 0; the reload mirrors this.
+      spillSTAfi(MBB, MI, DL)
+          .addReg(SrcReg, getKillRegState(isKill))
+          .addFrameIndex(FrameIdx).addImm(0);
+      return;
     }
-    BuildMI(MBB, MI, DL, get(W65816::STAfi))
-        .addReg(W65816::A).addFrameIndex(FrameIdx).addImm(0);
-    copyPhysReg(MBB, MI, DL, W65816::A, Hi, false);
-    BuildMI(MBB, MI, DL, get(W65816::STAfi))
-        .addReg(W65816::A).addFrameIndex(FrameIdx).addImm(2);
+    spillSTAfi(MBB, MI, DL)
+        .addReg(Lo, getKillRegState(isKill))
+        .addFrameIndex(FrameIdx).addImm(0);
+    spillSTAfi(MBB, MI, DL)
+        .addReg(Hi, getKillRegState(isKill))
+        .addFrameIndex(FrameIdx).addImm(2);
     return;
   }
-  if (SrcReg == W65816::X || SrcReg == W65816::Y) {
-    unsigned XferOp = (SrcReg == W65816::X) ? W65816::TXA : W65816::TYA;
-    BuildMI(MBB, MI, DL, get(XferOp));
-    SrcReg = W65816::A;
-  }
-  BuildMI(MBB, MI, DL, get(W65816::STAfi))
+  // X / Y sources included: eliminateFrameIndex transfers them through A
+  // (a TXA / TYA here clobbered A behind the allocator's back).
+  spillSTAfi(MBB, MI, DL)
       .addReg(SrcReg, getKillRegState(isKill))
       .addFrameIndex(FrameIdx)
       .addImm(0);
@@ -422,66 +627,44 @@ void W65816InstrInfo::loadRegFromStackSlot(MachineBasicBlock &MBB,
                                            const TargetRegisterClass *RC,
                                            Register VReg, unsigned SubReg,
                                            MachineInstr::MIFlag Flags) const {
-  // LDAfi only knows how to put the value in A.  If regalloc asks for
-  // a spill into X or Y, we have to bridge through A: LDA d,S then
-  // TAX / TAY.  Without this, the MIR has `$x = LDAfi` but the asm
-  // printer emits just `LDA d,S` (which writes A, not X) — a silent
-  // miscompile that surfaced as i64 subtract chains using stale X
-  // values for the second word (caught by udivmod's `a - q*b` mod
-  // computation).
+  // LDAfi loads through A; eliminateFrameIndex adds the TAX / TAY / STA dp
+  // for an X, Y or IMG destination.  (Before that existed, `$x = LDAfi`
+  // printed as a bare `LDA d,S`: i64 subtract chains used stale X words.)
   DebugLoc DL = MI != MBB.end() ? MI->getDebugLoc() : DebugLoc();
-  // Wide32 reload: 2 i16 loads at offsets 0 and 2 of the 4-byte slot.
+  // Wide32 reload: two i16 loads, the high half first so an AX32 pair's
+  // X load (through A) comes before A takes the low half.  A virtual
+  // Wide32 register is reloaded by sub-register (see storeRegToStackSlot);
+  // a physical half other than A is loaded through A by
+  // eliminateFrameIndex, which keeps A when it is still read (an `lda d,s
+  // ; tax` / `lda d,s ; sta dp` here clobbered it behind the allocator's
+  // back).
   if (RC == &W65816::Wide32RegClass || RC == &W65816::Acc32RegClass ||
       RC == &W65816::AnyWide32RegClass) {
-    Register Lo, Hi;
-    switch (DestReg) {
-    case W65816::AX32:    Lo = W65816::A;     Hi = W65816::X;     break;
-    case W65816::IMG01:   Lo = W65816::IMG0;  Hi = W65816::IMG1;  break;
-    case W65816::IMG23:   Lo = W65816::IMG2;  Hi = W65816::IMG3;  break;
-    case W65816::IMG45:   Lo = W65816::IMG4;  Hi = W65816::IMG5;  break;
-    case W65816::IMG67:   Lo = W65816::IMG6;  Hi = W65816::IMG7;  break;
-    case W65816::IMG89:   Lo = W65816::IMG8;  Hi = W65816::IMG9;  break;
-    case W65816::IMG1011: Lo = W65816::IMG10; Hi = W65816::IMG11; break;
-    case W65816::IMG1213: Lo = W65816::IMG12; Hi = W65816::IMG13; break;
-    case W65816::IMG1415: Lo = W65816::IMG14; Hi = W65816::IMG15; break;
-    default:
-      // Mirror of the unpaired-spill case in storeRegToStackSlot:
-      // regalloc handed us a single physreg for a Wide32 reload.
-      // Just load the lo half from offset 0 into the dest.
-      BuildMI(MBB, MI, DL, get(W65816::LDAfi), W65816::A)
+    if (DestReg.isVirtual()) {
+      BuildMI(MBB, MI, DL, get(W65816::LDAfi))
+          .addReg(DestReg, RegState::Define | RegState::Undef, llvm::sub_hi)
+          .addFrameIndex(FrameIdx).addImm(2);
+      BuildMI(MBB, MI, DL, get(W65816::LDAfi))
+          .addReg(DestReg, RegState::Define, llvm::sub_lo)
           .addFrameIndex(FrameIdx).addImm(0);
-      if (DestReg != W65816::A)
-        copyPhysReg(MBB, MI, DL, DestReg, W65816::A, false);
       return;
     }
-    // Lo half: LDA from offset 0, transfer to Lo if needed.
-    BuildMI(MBB, MI, DL, get(W65816::LDAfi), W65816::A)
-        .addFrameIndex(FrameIdx).addImm(0);
-    if (Lo != W65816::A)
-      copyPhysReg(MBB, MI, DL, Lo, W65816::A, false);
-    // Hi half: LDA from offset 2, transfer to Hi.
-    BuildMI(MBB, MI, DL, get(W65816::LDAfi), W65816::A)
+    Register Lo = getRegisterInfo().getSubReg(DestReg, llvm::sub_lo);
+    Register Hi = getRegisterInfo().getSubReg(DestReg, llvm::sub_hi);
+    if (!Lo || !Hi) {
+      // Mirror of the unpaired-spill case in storeRegToStackSlot.
+      BuildMI(MBB, MI, DL, get(W65816::LDAfi), DestReg)
+          .addFrameIndex(FrameIdx).addImm(0);
+      return;
+    }
+    BuildMI(MBB, MI, DL, get(W65816::LDAfi), Hi)
         .addFrameIndex(FrameIdx).addImm(2);
-    if (Hi != W65816::A)
-      copyPhysReg(MBB, MI, DL, Hi, W65816::A, false);
+    BuildMI(MBB, MI, DL, get(W65816::LDAfi), Lo)
+        .addFrameIndex(FrameIdx).addImm(0);
     return;
   }
-  if (DestReg == W65816::A) {
-    BuildMI(MBB, MI, DL, get(W65816::LDAfi), DestReg)
-        .addFrameIndex(FrameIdx)
-        .addImm(0);
-    return;
-  }
-  if (DestReg == W65816::X || DestReg == W65816::Y) {
-    // Load via A, then transfer.  A is implicitly clobbered.
-    BuildMI(MBB, MI, DL, get(W65816::LDAfi), W65816::A)
-        .addFrameIndex(FrameIdx)
-        .addImm(0);
-    unsigned XferOp = (DestReg == W65816::X) ? W65816::TAX : W65816::TAY;
-    BuildMI(MBB, MI, DL, get(XferOp));
-    return;
-  }
-  // Fallback: assume A path (covers Acc16 / Wide16 vregs by class).
+  // Any destination class: eliminateFrameIndex loads A, X, Y or an IMG
+  // word.
   BuildMI(MBB, MI, DL, get(W65816::LDAfi), DestReg)
       .addFrameIndex(FrameIdx)
       .addImm(0);
@@ -761,7 +944,16 @@ unsigned W65816InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   // JSLpseudo: jsl is 4 bytes.
   case W65816::JSLpseudo:
   case W65816::JSLpseudo32:
+  case W65816::JSLlight:
+  case W65816::JSLlight32:
     return 4;
+  // LDAi16imm_bank: `lda $BE` (2), or for an external-weak symbol
+  // `lda #sym ; beq L ; lda $BE` (3 + 2 + 2).
+  case W65816::LDAi16imm_bank:
+    return MI.getOperand(1).isGlobal() &&
+                   MI.getOperand(1).getGlobal()->hasExternalWeakLinkage()
+               ? 7
+               : 2;
   default:
     break;
   }

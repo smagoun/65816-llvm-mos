@@ -819,25 +819,39 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
           Opc == W65816::BVC || Opc == W65816::BVS)
         Branches.push_back(&MI);
     }
+    // Every store: a store sets no flag, and the byte-store pseudos'
+    // SEP / REP touch only the M bit.  A store missing here was taken for
+    // the flag-defining test by isFlagDefining's default, and the walk
+    // stopped at it: `cmp #K ; <SRL8A> ; <STA8long> ; lda #0 ; beq` got
+    // its wrap around the LDA alone, and the BEQ read the SRL8A's AND
+    // (llvm816's demos/randProbe.c compared rand() with 0x41C6 so).
     auto isFlagPreserving = [VLAFunc](unsigned Opc) {
       if (VLAFunc) {
         // FI store pseudos are flag-corrupting under VLA expansion.
         if (Opc == W65816::STAfi || Opc == W65816::STAfi_indY ||
-            Opc == W65816::STA8fi)
+            Opc == W65816::STA8fi || Opc == W65816::STA8fi_indY)
           return false;
       }
-      return Opc == W65816::STA_StackRel ||
-             Opc == W65816::STA_StackRelIndY ||
-             Opc == W65816::STAfi ||
-             Opc == W65816::STAfi_indY ||
-             Opc == W65816::STA8fi ||
-             Opc == W65816::STA_DP ||
-             Opc == W65816::STA_Abs ||
-             Opc == W65816::STA_Long ||
-             Opc == W65816::STX_DP ||
-             Opc == W65816::STX_Abs ||
-             Opc == W65816::STY_DP ||
-             Opc == W65816::STY_Abs;
+      switch (Opc) {
+      case W65816::STA_StackRel: case W65816::STA_StackRelIndY:
+      case W65816::STAfi: case W65816::STAfi_indY:
+      case W65816::STA8fi: case W65816::STA8fi_indY:
+      case W65816::STA_DP: case W65816::STA_DPX:
+      case W65816::STA_DPInd: case W65816::STA_DPIndX:
+      case W65816::STA_DPIndY: case W65816::STA_DPIndLong:
+      case W65816::STA_DPIndLongY: case W65816::STB_DPIndLongY:
+      case W65816::STA_Abs: case W65816::STA_AbsX: case W65816::STA_AbsY:
+      case W65816::STA_Long: case W65816::STA_LongX:
+      case W65816::STAabs: case W65816::STA8abs: case W65816::STA8absX:
+      case W65816::STA8long:
+      case W65816::STX_DP: case W65816::STX_DPY: case W65816::STX_Abs:
+      case W65816::STY_DP: case W65816::STY_DPX: case W65816::STY_Abs:
+      case W65816::STZ_DP: case W65816::STZ_DPX: case W65816::STZ_Abs:
+      case W65816::STZ_AbsX:
+        return true;
+      default:
+        return false;
+      }
     };
     auto isFlagDefining = [](const MachineInstr &MI) {
       // Anything that physically writes A, X, Y, or P updates N/Z (or
@@ -852,6 +866,7 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
       case W65816::TCS: case W65816::TXS:
       case W65816::TCD:
       case W65816::JSLpseudo: case W65816::JSLpseudo32:
+      case W65816::JSLlight: case W65816::JSLlight32:
       case W65816::JSL_Long:
       case W65816::JSR_Abs:
       case W65816::JMP_Abs:
@@ -922,6 +937,7 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
              // Pseudo wrappers that lower to LDA #imm.
              Opc == W65816::LDAfi ||
              Opc == W65816::LDAfi_indY ||
+             Opc == W65816::LDAimg ||
              // Pure-logic NZ-setters: AND / ORA / EOR against an immediate
              // or absolute operand.  These physically set N/Z but
              // deliberately do NOT model Defs=[P] (see W65816InstrInfo.td:
@@ -1066,8 +1082,21 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
       MachineInstr *LastCorrupt = nullptr;
       for (auto It = std::prev(Br->getIterator()); ; --It) {
         MachineInstr &MI = *It;
+        // An FI store of anything but A moves the value through A (`lda
+        // dp` / TXA / TYA, perhaps inside PHA ... PLA): it sets N and Z,
+        // whatever the other stores do.  A spill of an IMG register
+        // between a compare and its BEQ was taken as flag-preserving.
+        bool NonAStore =
+            (MI.getOpcode() == W65816::STAfi ||
+             MI.getOpcode() == W65816::STA8fi) &&
+            MI.getOperand(0).isReg() && MI.getOperand(0).getReg() != W65816::A;
         if (!MI.isDebugInstr()) {
-          if (isFlagPreserving(MI.getOpcode())) {
+          if (NonAStore) {
+            if (TestsNZ) {
+              if (!LastCorrupt) LastCorrupt = &MI;
+              FirstCorrupt = &MI;
+            }
+          } else if (isFlagPreserving(MI.getOpcode())) {
             // skip
           } else if (isCarryCorrupting(MI.getOpcode()) ||
                      (TestsNZ && isLdaLike(MI.getOpcode()))) {
@@ -2195,6 +2224,103 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
     for (MachineInstr *StaMI : Stores)
       if (tryEliminateDeadStore(MBB, *StaMI))
         Changed = true;
+  }
+
+  // Pass 2.4: a temp slot that only carries an IMG word to A.
+  //   STAfi $imgN, %T, 0  ...  $a = LDAfi %T, 0
+  // with nothing else touching T and imgN's DP word unchanged in between
+  // (no def, no call, no direct-page access to it): the reload becomes
+  // `lda dp` (a cycle less) and Pass 2.5 drops the store.  The far-pointer staging inserters route a pointer word to
+  // $E0 / $E2 this way; with the word in an IMG register and A live, the
+  // store alone was `pha ; lda dp ; sta n,s ; pla` (400 such slots in
+  // Lua's luaV_execute, snprintf's format and CoreMark's list code).
+  {
+    const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
+    MachineFrameInfo &FrameInfo = MF.getFrameInfo();
+    DenseMap<int, unsigned> SlotRefs;
+    for (MachineBasicBlock &MBB : MF)
+      for (MachineInstr &MI : MBB)
+        if (!MI.isDebugInstr())
+          for (const MachineOperand &MO : MI.operands())
+            if (MO.isFI())
+              ++SlotRefs[MO.getIndex()];
+    for (MachineBasicBlock &MBB : MF) {
+      for (MachineInstr &St : MBB) {
+        if (St.getOpcode() != W65816::STAfi || !St.getOperand(0).isReg() ||
+            !St.getOperand(2).isImm() || St.getOperand(2).getImm() != 0)
+          continue;
+        Register Img = St.getOperand(0).getReg();
+        int Dp = W65816Helpers::imgDPAddr(Img);
+        int FI = St.getOperand(1).getIndex();
+        if (Dp < 0 || FrameInfo.isFixedObjectIndex(FI) || SlotRefs[FI] != 2)
+          continue;
+        for (auto J = std::next(St.getIterator()); J != MBB.end(); ++J) {
+          if (J->isDebugInstr())
+            continue;
+          if (J->getOpcode() == W65816::LDAfi && J->getOperand(1).isFI() &&
+              J->getOperand(1).getIndex() == FI &&
+              J->getOperand(2).isImm() && J->getOperand(2).getImm() == 0 &&
+              J->getOperand(0).isReg() &&
+              J->getOperand(0).getReg() == W65816::A) {
+            // LDAimg, not a COPY: see its definition.
+            BuildMI(MBB, J, J->getDebugLoc(), TII->get(W65816::LDAimg),
+                    W65816::A)
+                .addReg(Img);
+            St.getOperand(0).setIsKill(false);
+            J->eraseFromParent();
+            Changed = true;
+            break;
+          }
+          bool Touches = J->modifiesRegister(Img, TRI);
+          for (const MachineOperand &MO : J->operands())
+            if (MO.isFI() && MO.getIndex() == FI)
+              Touches = true;
+          if (TII->getName(J->getOpcode()).contains("_DP"))
+            for (const MachineOperand &MO : J->operands())
+              if (MO.isImm() && (MO.getImm() == Dp || MO.getImm() == Dp + 1 ||
+                                 MO.getImm() + 1 == Dp ||
+                                 MO.getImm() + 2 == Dp))
+                Touches = true;
+          if (Touches)
+            break;
+        }
+      }
+    }
+  }
+
+  // Pass 2.5: stores to a local stack object that nothing reads.  The
+  // far-pointer deref inserters spill the pointer pair to a fresh object
+  // to stage it into $E0 / $E2 from there; when a later deref reuses the
+  // staging already in place (the consecutive-deref CSE), its reloads go
+  // but the stores stay -- and with the pointer in an IMG word and A
+  // live, each costs `pha ; lda dp ; sta n,s ; pla` (CoreMark's list
+  // reversal loop paid two such pairs per node).  Any frame-index operand
+  // on anything but a plain store counts as a read (address taken
+  // included); fixed objects are the caller's.  Pass 3 then drops the
+  // emptied objects from the frame.
+  {
+    MachineFrameInfo &FrameInfo = MF.getFrameInfo();
+    DenseSet<int> ReadSlots;
+    SmallVector<MachineInstr *, 16> SlotStores;
+    for (MachineBasicBlock &MBB : MF)
+      for (MachineInstr &MI : MBB) {
+        if (MI.isDebugInstr())
+          continue;
+        bool PlainStore = MI.getOpcode() == W65816::STAfi ||
+                          MI.getOpcode() == W65816::STA8fi;
+        for (const MachineOperand &MO : MI.operands())
+          if (MO.isFI() && !PlainStore)
+            ReadSlots.insert(MO.getIndex());
+        if (PlainStore)
+          SlotStores.push_back(&MI);
+      }
+    for (MachineInstr *MI : SlotStores) {
+      int FI = MI->getOperand(1).getIndex();
+      if (FrameInfo.isFixedObjectIndex(FI) || ReadSlots.count(FI))
+        continue;
+      MI->eraseFromParent();
+      Changed = true;
+    }
   }
 
   // Pass 3: zero-size unused local frame objects so the

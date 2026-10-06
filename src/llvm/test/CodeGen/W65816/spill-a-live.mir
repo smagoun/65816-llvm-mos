@@ -1,0 +1,87 @@
+# Pin: eliminateFrameIndex moves a non-A STAfi (a spill of an IMG word, X
+# or Y) through A and keeps A around it -- PHA ... PLA, the store 2 bytes
+# further up -- only when A's value is still read afterwards (aLiveAfter).
+# Every such spill used to pay the PHA / PLA; the reloads, the other half
+# of the change, kept none and clobbered A where the allocator had a value
+# of its own in it (wide32-spill-subreg.ll pins that through CoreMark's
+# core_list_mergesort: a non-A LDAfi is not legal MIR input here).
+#
+# spill_a_dead:     A rewritten first: `lda dp ; sta d,s`, no bracket.
+# spill_a_live:     A read after: bracketed, offset + 2.
+# nona_store_wrap:  the store sets N and Z through A, so between a compare
+#                   and its BNE it is wrapped in PHP / PLP (the wrap pass
+#                   took every store for flag-preserving).
+#
+# RUN: llc -mtriple=w65816 -run-pass=prologepilog -o - %s | FileCheck %s
+# RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-cleanup -o - %s | FileCheck %s --check-prefix=WRAP
+--- |
+  target triple = "w65816"
+  define void @spill_a_dead() { ret void }
+  define void @spill_a_live() { ret void }
+  define void @nona_store_wrap() { ret void }
+...
+---
+# CHECK-LABEL: name: spill_a_dead
+# CHECK:       TCS
+# CHECK-NOT:   PHA
+# CHECK:       LDA_DP 210
+# CHECK-NEXT:  STA_StackRel 9
+# CHECK-NEXT:  $a = LDAi16imm 0
+name: spill_a_dead
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+  - { id: 1, size: 8, alignment: 1 }
+body: |
+  bb.0:
+    STAfi $img1, %stack.0, 0, implicit-def $a
+    $a = LDAi16imm 0
+    STA_DP 224, implicit $a
+    RTL
+...
+---
+# CHECK-LABEL: name: spill_a_live
+# CHECK:       PHA
+# CHECK-NEXT:  LDA_DP 210
+# CHECK-NEXT:  STA_StackRel 11
+# CHECK-NEXT:  PLA
+name: spill_a_live
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+  - { id: 1, size: 8, alignment: 1 }
+body: |
+  bb.0:
+    $a = LDAi16imm 5
+    STAfi $img1, %stack.0, 0, implicit-def $a
+    STA_DP 224, implicit $a
+    RTL
+...
+---
+# WRAP-LABEL: name: nona_store_wrap
+# WRAP:       CMPi16imm killed $a, 3, implicit-def $p
+# WRAP-NEXT:  PHP
+# WRAP-NEXT:  STAfi $img1, %stack.1, 0
+# WRAP-NEXT:  PLP
+# WRAP-NEXT:  BNE %bb.1, implicit $p
+name: nona_store_wrap
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+  - { id: 1, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 3, implicit-def $p
+    STAfi $img1, %stack.1, 0, implicit-def $a
+    BNE %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    liveins: $x
+    $a = LDAfi %stack.1, 0
+    RTL
+  bb.2:
+    liveins: $x
+    RTL
+...

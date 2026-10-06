@@ -9,9 +9,12 @@
 ; every byte.
 ;
 ; walk:       calls before and after the loop: promoted.
-; call_in_loop: the loop calls: left alone (still staged through $E0).
+; call_in_loop: the loop calls: no loop home (still staged through $E0)
+;   -- the pointer takes an IMG8..15 home for the whole function instead
+;   (callee-saved-homes.ll), so the pin needs that switched off.
 ;
 ; RUN: llc -mtriple=w65816 -O2 < %s | FileCheck %s
+; RUN: env W65816_DISABLE_CALLEE_SAVED_HOMES=1 llc -mtriple=w65816 -O2 < %s | FileCheck %s --check-prefix=NOSWAP
 
 target datalayout = "e-m:e-p:32:16-i16:16-i32:16-i64:16-f32:16-f64:16-a:8-n8:16-S16"
 
@@ -52,9 +55,12 @@ exit:
 
 define void @call_in_loop(ptr %p, i16 %n) {
 ; CHECK-LABEL: call_in_loop:
-; CHECK:       sta 0xe0
-; CHECK:       lda [0xe0], y
+; CHECK:       lda [0xc0], y
 ; CHECK:       jsl use
+; NOSWAP-LABEL: call_in_loop:
+; NOSWAP:       sta 0xe0
+; NOSWAP:       lda [0xe0], y
+; NOSWAP:       jsl use
 entry:
   br label %loop
 loop:

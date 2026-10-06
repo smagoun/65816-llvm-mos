@@ -18,6 +18,14 @@
 # 2+ for safe data writes (bank 0 zero page is scribbled by IIgs ROM
 # during execution).
 #
+# Optional environment:
+#   MAME_CHECK_FRAME  frame of the checks (default 300; the load is at 30).
+#   MAME_SECS         emulated seconds before MAME quits (default 6).
+#   MAME_LUA_EXTRA    a Lua file appended to the autoboot script, for a
+#                     check that needs its own hooks (write taps, injected
+#                     interrupts).  It runs once at startup, like the rest;
+#                     its MAME-* prints reach the output.
+#
 # Exit 0 if all reads match, 1 otherwise.
 
 set -euo pipefail
@@ -118,6 +126,9 @@ $LUA_CHECKS
     end
 end)
 EOF
+if [ -n "${MAME_LUA_EXTRA:-}" ]; then
+    cat "$MAME_LUA_EXTRA" >> "$LUA_PATH"
+fi
 
 # MAME and MAME_ROMPATH let a client project (joeylib) supply its own
 # patched MAME and ROM set instead of the ones installMame.sh sets up.

@@ -46,6 +46,7 @@ typedef struct { uint16_t pCount; void *oldPathname; void *newPathname; } GnoCha
 #define GSOS_READ        0x2012
 #define GSOS_WRITE       0x2013
 #define GSOS_CLOSE       0x2014
+#define GSOS_FLUSH       0x2015
 #define GSOS_SETMARK     0x2016
 #define GSOS_GETMARK     0x2017
 #define GSOS_SETEOF      0x2018
@@ -75,6 +76,7 @@ KEEP uint16_t gsosOpen(GnoOpenParm *p)    { return __gnoGsosCall(p, GSOS_OPEN); 
 KEEP uint16_t gsosRead(GnoIORec *p)       { return __gnoGsosCall(p, GSOS_READ); }
 KEEP uint16_t gsosWrite(GnoIORec *p)      { return __gnoGsosCall(p, GSOS_WRITE); }
 KEEP uint16_t gsosClose(GnoRefNumRec *p)  { return __gnoGsosCall(p, GSOS_CLOSE); }
+KEEP uint16_t gsosFlush(GnoRefNumRec *p)  { return __gnoGsosCall(p, GSOS_FLUSH); }
 KEEP uint16_t gsosGetEOF(GnoEOFRec *p)    { return __gnoGsosCall(p, GSOS_GETEOF); }
 KEEP uint16_t gsosSetEOF(GnoEOFRec *p)    { return __gnoGsosCall(p, GSOS_SETEOF); }
 KEEP uint16_t gsosSetMark(GnoMarkRec *p)  { return __gnoGsosCall(p, GSOS_SETMARK); }

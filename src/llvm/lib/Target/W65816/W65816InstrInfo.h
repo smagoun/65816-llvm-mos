@@ -14,6 +14,7 @@
 #define LLVM_LIB_TARGET_W65816_W65816INSTRINFO_H
 
 #include "W65816RegisterInfo.h"
+#include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 
 #define GET_INSTRINFO_HEADER
@@ -59,6 +60,29 @@ bool isTiedAcc16Consumer(unsigned Opc);
 // per-MI operand check the bridge passes perform on every candidate.
 bool hasTiedAcc16Src(const MachineInstr &MI);
 
+// Whether A's value may still be read from From on, before something
+// overwrites it.  Follows the CFG through a few successor blocks and reads
+// a return's implicit uses; anything it does not know counts as a read.
+bool aLiveFrom(const MachineBasicBlock &MBB,
+               MachineBasicBlock::const_iterator From);
+
+// Release Bytes of stack (SP += Bytes) before I in 16-bit M and X, keeping
+// A, X and Y as asked, in the cheapest form for the 65816: N/2 PLY or PLX,
+// TSC/CLC/ADC/TCS, that bracketed by TAY/TYA or TAX/TXA, or through DP $E0.
+// Clobbers the flags.
+void emitStackRelease(MachineBasicBlock &MBB, MachineBasicBlock::iterator I,
+                      const DebugLoc &DL, const TargetInstrInfo &TII,
+                      int64_t Bytes, bool KeepA, bool KeepX, bool KeepY);
+
+// The cost model the stack-release choices share: a cycle is worth two
+// bytes of code.
+inline unsigned cycleByteCost(unsigned Cycles, unsigned Bytes) {
+  return 2 * Cycles + Bytes;
+}
+
+// Cost of what emitStackRelease emits for the same request.
+unsigned stackReleaseCost(int64_t Bytes, bool KeepA, bool KeepX, bool KeepY);
+
 } // namespace W65816Helpers
 
 class W65816InstrInfo : public W65816GenInstrInfo {
@@ -79,6 +103,10 @@ public:
       MachineBasicBlock &MBB, MachineBasicBlock::iterator MI, Register SrcReg,
       bool isKill, int FrameIndex, const TargetRegisterClass *RC, Register VReg,
       MachineInstr::MIFlag Flags = MachineInstr::NoFlags) const override;
+  // A spill's STAfi, without the opcode's Defs = [A] (see the .cpp).
+  MachineInstrBuilder spillSTAfi(MachineBasicBlock &MBB,
+                                 MachineBasicBlock::iterator MI,
+                                 const DebugLoc &DL) const;
   void loadRegFromStackSlot(
       MachineBasicBlock &MBB, MachineBasicBlock::iterator MI, Register DestReg,
       int FrameIdx, const TargetRegisterClass *RC, Register VReg,

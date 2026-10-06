@@ -11,9 +11,7 @@
 // functions (`RegAllocBase` crashes during `allocatePhysRegs`) because
 // the i64-via-2-i32-via-Wide32 chain produces too many simultaneously
 // live register-pair vregs.  After this pass, only i16 vregs remain at
-// the regalloc input — Wide32 lives only inside this pass and the new
-// LDAptr32S / STAptr32S / STBptr32S pseudos that take 2 i16 ptr operands
-// directly.
+// the regalloc input.
 //
 // Walks the MIR and:
 //   1. Finds REG_SEQUENCE producing Wide32 / Acc32 / AnyWide32; records
@@ -23,9 +21,11 @@
 //      mapped Wide32 vreg; chains the (lo, hi) mapping forward.
 //   3. Rewrites EXTRACT_SUBREG of mapped Wide32 vregs by replacing the
 //      destination vreg with the appropriate half (sub_lo or sub_hi).
-//   4. Rewrites LDAptr32 / STAptr32 / STBptr32 with a mapped Wide32 ptr
-//      to the corresponding LDAptr32S / STAptr32S / STBptr32S pseudo
-//      with two separate i16 operands.
+//
+// The far-pointer pseudos (LDAptr32 / STAptr32 / STBptr32) never reach
+// this pass: they have custom inserters, which finalize-isel runs right
+// after instruction selection, and those take their Wide32 pointer apart
+// with sub-register COPYs (rewritten in step 3's partial-COPY case).
 //
 // Bail / safety: any Wide32 vreg whose def we can't decompose is left
 // in place — regalloc may still struggle but no miscompile.
@@ -343,53 +343,19 @@ bool W65816LowerWide32::runOnMachineFunction(MachineFunction &MF) {
           auto [Lo, Hi] = wideMap[SrcOp.getReg()];
           Register Half = (SubIdx == llvm::sub_lo) ? Lo : Hi;
           forwardHalf(MI, DstOp.getReg(), Half);
-          continue;
-        }
-      }
-
-      // LDAptr32 / STAptr32 / STBptr32 with a mapped Wide32 ptr:
-      // rewrite to LDAptr32S / STAptr32S / STBptr32S.
-      unsigned Opc = MI->getOpcode();
-      bool isPtrOp = (Opc == W65816::LDAptr32 || Opc == W65816::STAptr32 ||
-                      Opc == W65816::STBptr32);
-      if (isPtrOp) {
-        Register Ptr = MI->getOperand(1).getReg();
-        if (Ptr.isVirtual() && wideMap.count(Ptr)) {
-          Register Lo = current(wideMap[Ptr].first);
-          Register Hi = current(wideMap[Ptr].second);
-          unsigned NewOpc = (Opc == W65816::LDAptr32) ? W65816::LDAptr32S
-                          : (Opc == W65816::STAptr32) ? W65816::STAptr32S
-                                                      : W65816::STBptr32S;
-          DebugLoc DL = MI->getDebugLoc();
-          MachineBasicBlock *ParentMBB = MI->getParent();
-          if (Opc == W65816::LDAptr32) {
-            Register Dst = MI->getOperand(0).getReg();
-            BuildMI(*ParentMBB, MI->getIterator(), DL, TII.get(NewOpc), Dst)
-                .addReg(Lo)
-                .addReg(Hi);
-          } else {
-            Register Val = MI->getOperand(0).getReg();
-            BuildMI(*ParentMBB, MI->getIterator(), DL, TII.get(NewOpc))
-                .addReg(Val)
-                .addReg(Lo)
-                .addReg(Hi);
-          }
-          useToErase.push_back(MI);
-          continue;
         }
       }
     }
   }
 
-  // Erase use-side instructions (EXTRACT_SUBREG, LDAptr32-family) first
+  // Erase use-side instructions (EXTRACT_SUBREG, partial COPYs) first
   // so the Wide32 vreg becomes dead.
   //
   // DBG_VALUE preservation: MRI.replaceRegWith above already redirected
   // any debug operands to the new half-vreg (replaceRegWith walks
   // reg_operands which includes debug ops).  No further work needed for
   // the EXTRACT_SUBREG / partial-COPY paths since the user-visible value
-  // is preserved in the half vreg.  For LDAptr32 rewrites we don't move
-  // a user-named value so DBG_VALUE attribution is unaffected.
+  // is preserved in the half vreg.
   for (auto *MI : useToErase)
     MI->eraseFromParent();
 

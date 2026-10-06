@@ -102,7 +102,7 @@ FunctionPass *createW65816WidenAcc16();
 // Targets fast-regalloc's habit of spilling A unnecessarily; the
 // 3x speedup is the biggest single per-iteration win we can get
 // without switching to a smarter allocator.  See W65816SpillToX.cpp.
-FunctionPass *createW65816SpillToX();
+FunctionPass *createW65816SpillToX(bool SharedSlots = false);
 
 // Pre-emit peephole: rewrite `LDY #neg ; (LDA|STA) (sr,S),Y` to
 // pre-add the offset to the pointer with Y=0.  The 65816 spec for
@@ -130,6 +130,11 @@ FunctionPass *createW65816NarrowI32Mul();
 // branch split into per-half i16 compares SelectionDAGBuilder branches on
 // one at a time.  See W65816CmpPrepare.cpp.
 FunctionPass *createW65816CmpPrepare();
+
+// IR pass before ISel: split each critical edge out of a loop into a block
+// with PHIs, so PHI elimination's copies run once per exit instead of on
+// every trip.  See W65816SplitLoopExits.cpp.
+FunctionPass *createW65816SplitLoopExits();
 
 // Pre-RA pass, inserted right after the register coalescer: moves the
 // instruction that sets a conditional branch's flags down past the back-
@@ -176,10 +181,13 @@ FunctionPass *createW65816StackRelToImg();
 // vregs.  Without this, greedy/basic regalloc can't fit the pair-
 // pressure of i64-via-2-i32-via-Wide32 traffic in i64-heavy
 // functions (RegAllocBase crashes during allocatePhysRegs).  After
-// this pass, only i16 vregs reach regalloc, and the pair structure
-// lives only in the LDAptr32S / STAptr32S / STBptr32S pseudos which
-// take 2 i16 ptr operands directly.
+// this pass, only i16 vregs reach regalloc.
 FunctionPass *createW65816LowerWide32();
+
+// Pre-RA, SSA: move a loop-carried increment below the last use of the
+// value it increments so the coalescer can merge the two (no back-edge
+// copy of a bumped pointer).  See W65816SinkLoopInc.cpp.
+FunctionPass *createW65816SinkLoopInc();
 
 // Pre-emit peephole: detect the post-PEI 6-instruction `i32 += 1`
 // pattern (LDA-ADCi16imm-STA-LDA-ADCEi16imm-STA on consecutive i16
@@ -187,6 +195,17 @@ FunctionPass *createW65816LowerWide32();
 // Saves ~13 cyc per pointer increment in the common no-carry path.
 // See W65816I32IncFold.cpp.
 FunctionPass *createW65816I32IncFold();
+
+// Pre-emit: where a path to a return is only stack releases (the last
+// call's argument cleanup, then the epilogue, often behind a branch to a
+// shared return block), give the block one release for the total and a
+// return of its own.  See W65816ReturnPopMerge.cpp.
+FunctionPass *createW65816ReturnPopMerge();
+
+// Pre-emit, last: `sta slot ; lda x ; op slot` with a commutative op
+// (ORA / AND / EOR / ADC) becomes `sta slot ; op x`.  See
+// W65816CommuteReload.cpp.
+FunctionPass *createW65816CommuteReload();
 
 // Post-RA, pre-PEI pass that emits prologue save + epilogue restore for
 // IMG8..IMG15 if the function uses them.  Makes IMG8..IMG15 behave as
@@ -228,7 +247,9 @@ void initializeW65816LowerWide32Pass(PassRegistry &);
 void initializeW65816ImgCalleeSavePass(PassRegistry &);
 void initializeW65816NarrowI32MulPass(PassRegistry &);
 void initializeW65816CmpPreparePass(PassRegistry &);
+void initializeW65816SplitLoopExitsPass(PassRegistry &);
 void initializeW65816CmpSinkPass(PassRegistry &);
+void initializeW65816SinkLoopIncPass(PassRegistry &);
 void initializeW65816PromoteFiToImgPass(PassRegistry &);
 void initializeW65816StackSlotMergePass(PassRegistry &);
 void initializeW65816StackRelToImgPass(PassRegistry &);

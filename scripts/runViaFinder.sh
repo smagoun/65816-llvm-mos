@@ -4,6 +4,7 @@
 # specific frames to verify the program executed.
 #
 # Usage: runViaFinder.sh <omf-file> [--data /VOL/PATH/NAME=local_file]...
+#                                   [--save-data <file>]
 #                                   --check <addr>=<value>...
 # The OMF file is injected as /DATA/HELLO on a separate 800K data
 # disk; Lua drives Finder to open the Data volume and launch HELLO.
@@ -18,6 +19,10 @@
 # is dropped as a ProDOS type=$06 (BIN) so GS/OS treats it as a plain
 # readable file via gsosOpen.  Pass multiple `--data` options to inject
 # more than one file.
+#
+# --save-data copies the data disk to <file> once MAME has stopped (MAME
+# writes the floppy image back when it exits), so a caller can read what
+# the program left on it -- e.g. with `cadius EXTRACTFILE`.
 #
 # Memory checks happen at frame 5400 (~90s emulated, well after the
 # launch path completes) and exit 0 / 1 depending on whether each
@@ -34,14 +39,20 @@ OMF="$1"
 shift
 [ -f "$OMF" ] || { echo "missing: $OMF" >&2; exit 2; }
 
-# Collect optional --data injections before --check.
+# Collect optional --data injections and --save-data before --check.
+USAGE="usage: $0 <omf> [--data /VOL/PATH/NAME=path]... [--save-data <file>] --check <addr>=<val>..."
 DATA_INJECTS=()
-while [ $# -gt 0 ] && [ "$1" = "--data" ]; do
-    [ $# -ge 2 ] || { echo "usage: $0 <omf> [--data /VOL/PATH/NAME=path]... --check <addr>=<val>..." >&2; exit 2; }
-    DATA_INJECTS+=("$2")
+SAVE_DATA=""
+while [ $# -gt 0 ] && { [ "$1" = "--data" ] || [ "$1" = "--save-data" ]; }; do
+    [ $# -ge 2 ] || { echo "$USAGE" >&2; exit 2; }
+    if [ "$1" = "--data" ]; then
+        DATA_INJECTS+=("$2")
+    else
+        SAVE_DATA="$2"
+    fi
     shift 2
 done
-[ "${1:-}" = "--check" ] || { echo "usage: $0 <omf> [--data /VOL/PATH/NAME=path]... --check <addr>=<val>..." >&2; exit 2; }
+[ "${1:-}" = "--check" ] || { echo "$USAGE" >&2; exit 2; }
 shift
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -162,6 +173,9 @@ OUT=$(SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 150 mame apple2gs -rom
     -video none -nothrottle -sound none \
     -seconds_to_run 130 -flop3 "$WORK/disk.po" -flop4 "$WORK/data.po" \
     -autoboot_script "$WORK/finder.lua" </dev/null 2>&1)
+if [ -n "$SAVE_DATA" ]; then
+    cp "$WORK/data.po" "$SAVE_DATA"
+fi
 
 # Verify each expected value.
 fail=0
