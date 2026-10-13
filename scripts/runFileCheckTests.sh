@@ -23,6 +23,7 @@ TEST_DIR="$PROJECT_ROOT/src/llvm/test/CodeGen/W65816"
 LLC="$PROJECT_ROOT/tools/llvm-mos-build/bin/llc"
 FILECHECK="$PROJECT_ROOT/tools/llvm-mos-build/bin/FileCheck"
 NOT="$PROJECT_ROOT/tools/llvm-mos-build/bin/not"
+OBJDUMP="$PROJECT_ROOT/tools/llvm-mos-build/bin/llvm-objdump"
 
 [ -x "$LLC" ]       || { echo "missing $LLC" >&2; exit 2; }
 [ -x "$FILECHECK" ] || { echo "missing $FILECHECK; build with 'ninja FileCheck not'" >&2; exit 2; }
@@ -56,6 +57,7 @@ for f in "${files[@]}"; do
         cmd=${cmd//llc/$LLC}
         cmd=${cmd//FileCheck/$FILECHECK}
         cmd=${cmd//not /$NOT }
+        cmd=${cmd//llvm-objdump/$OBJDUMP}
         out=$(bash -c "$cmd" 2>&1) || {
             ok=0
             echo "FAIL $name"

@@ -433,7 +433,9 @@ which runs correctly under MAME (apple2gs).
   when X dead); `StackSlotCleanup` (deletes redundant adjacent
   spills); `NegYIndY` (rewrites negative-Y indirect-Y stack-rel
   ops to avoid the 24-bit-add bank-cross).
-- Pre-emit: `BranchExpand` (long Bxx → INV_Bxx skip; BRA target);
+- Pre-emit: `BranchCleanup` (Bxx next ; BRA other → INV_Bxx other,
+  dead conditionals, branches to the next block; branch LENGTHS are
+  the assembler's relaxation: BRA → BRL, Bxx → INV_Bxx +3 ; BRL);
   `SepRepCleanup` (coalesces adjacent SEP/REP toggles, plus a
   cross-mode-neutral coalesce that drops REP/SEP pairs sandwiching
   X-flag-only ops, branches, transfers — saves 4B / 12cyc per
@@ -477,6 +479,66 @@ which runs correctly under MAME (apple2gs).
 Work is now optimization-focused; the toolchain is feature-complete
 for the common-case C / minimal-C++ workload.  Priority is speed
 (cycle counts), not size.
+
+**Recently landed (2026-10-06, what round 5 left):**
+
+CoreMark 20583 -> 20449 ticks (-0.65%, CRCs validated); Space Taxi's
+synced attract segment 753 -> 757 presents (+0.5%; 753 re-measured on
+the old compiler, round 5 had 751); corpus .text 753388 -> 747351 bytes
+(-0.80%, 201 TUs, sources frozen for the A/B); UBER 51/51 hashes, no
+row slower (jlDrawCircle r=16 +7%, jlDrawPixel +1.4%, jlSamplePixel
++1.2%; jlStagePresent full read 849 -> 846 with the same 226 iterations
+in 16 frames, i.e. the millisecond window).  FileCheck 71/71, smoke
+217/217, Lua OK, every JoeyLib IIgs gate (golden, iigs-verify, visual,
+tilebank, input, audio, serial, save, loss, disk).
+
+- **Branch lengths are the assembler's.**  Branch fixups are now
+  PC-relative (`MCFixup` PCRel), so the assembler resolves a branch to
+  a label in its own section itself -- before, EVERY branch went to
+  link816 as an R_PCREL8/16 relocation, and BRA's relaxation compared
+  the target's offset in the section (not the displacement) with 127:
+  any BRA past a function's first 128 bytes became a BRL (46 of
+  joeyDraw.s's 59 source BRAs were BRLs).  W65816AsmBackend now
+  relaxes a BRA to BRL and a conditional Bxx to `INV_Bxx +3 ; BRL`
+  (BEQ_Long .. BVC_Long, isCodeGenOnly, 5 bytes) only when the final
+  displacement needs it, layout iterating to a fixed point.  The pre-
+  emit BranchExpand pass, which lengthened conditionals from size
+  estimates taken before StackRelToImg / FarPtrStageReuse still moved
+  code (90-byte margin), is now W65816BranchCleanup (its fall-through
+  inversion, dead-conditional and branch-to-next steps); in the old
+  output 2649 of 8250 BRLs and 1380 of 5621 `Bxx +3 ; BRL` pairs could
+  have been short.  Hand asm keeps every byte except the bogus BRLs
+  (now BRA) and PER/branches it resolved through link816 (now in the
+  assembler, same targets: checked branch by branch over JoeyLib's and
+  the runtime's .s).  An unresolved target (another section, a global
+  symbol) stays short; link816 range-checks it as before.  Test
+  branch-relax.ll (120-byte Bxx stays short, 130-byte relaxes, a late
+  BRA stays BRA; fails on the old compiler).
+- **promoteLoopLocal's address-taken test deleted.**  It looked for
+  ADDframe, which PEI has expanded by then, so it never fired -- and it
+  is unnecessary: a stack-relative access only names an i16 frame
+  index (spill slot, named stack argument, backend slot; addr_fi),
+  while an alloca, the va_list area and anything IR can point at is an
+  i32 frame index reached through [$E0],y, so no pointer reaches a
+  loop home.  Checked over the corpus: 243 loops take homes, 116 of
+  them in functions that take a stack address; all 1449 LEAs in those
+  functions land in an alloca or the va_list area, no home in either.
+  Matching the real shape (takesStackAddr) and forcing copy-outs would
+  have dropped 34 of the 243 promotions.  FarPtrStageReuse's ADDframe
+  checks were dead the same way and went too.  Test
+  loop-homes-addr-taken.ll.
+- **Y-indexed pointer loops: measured, rejected.**  A post-LSR IR pass
+  rewrote a loop's same-stride pointer walks onto one 16-bit offset
+  (`base + zext(off + K)`, peelPtr32Index's Y form) when SCEV bounded
+  the trip count: CoreMark 20449 -> 20416 (-0.16%), corpus +754
+  instructions.  The bases lose the DP pairs LSR's pointer PHIs got
+  (a loop-invariant argument is rematerialized from its stack slot and
+  staged into $E0/$E2 per access), and the offset lives in a DP word
+  (`lda off ; tay` per access, `lda off ; clc ; adc #K ; tay` per
+  constant offset), so unrolled bodies got worse.  It would pay with
+  the offset kept in Y across the loop (an Idx16 class + INY for the
+  step, no other Y use in the body) and loop-local homes for argument
+  pairs in call-free functions; versioning was not attempted.
 
 **Recently landed (2026-10-05, speed pass 2):**
 

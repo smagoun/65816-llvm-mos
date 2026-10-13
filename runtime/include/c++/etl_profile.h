@@ -1,3 +1,7 @@
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // etl_profile.h — ETL configuration for the W65816 / Apple IIgs target.
 //
 // Picked up by etl/platform.h via __has_include("etl_profile.h").  This

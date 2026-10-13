@@ -1,3 +1,7 @@
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // C95 / C11 wctype.h — wide-character classification + case folding.
 //
 // On the W65816 runtime wchar_t is 16-bit but text is Latin-1; the

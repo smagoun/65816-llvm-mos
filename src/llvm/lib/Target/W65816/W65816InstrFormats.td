@@ -154,6 +154,15 @@ def pcrel16 : Operand<OtherVT> {
   let DecoderMethod    = "decodePCRel16";
 }
 
+// The target of a long conditional branch (InstPCRelLongCond): the BRL's
+// displacement, three bytes into the instruction.  Only the assembler's
+// relaxation makes one, so it is never parsed or decoded.
+def pcrelLongCond : Operand<OtherVT> {
+  let OperandType   = "OPERAND_PCREL";
+  let PrintMethod   = "printPCRel16";
+  let EncoderMethod = "encodePCRelLongCond";
+}
+
 //===----------------------------------------------------------------------===//
 // Size-classified base instructions.  Size is in bytes including opcode.
 //===----------------------------------------------------------------------===//
@@ -438,6 +447,22 @@ class InstPCRel16<bits<8> op, string mnem>
   bits<24> Inst;
   let Inst{7-0}  = op;
   let Inst{23-8} = dest;
+}
+
+// A conditional branch past an 8-bit displacement's reach, as the
+// assembler relaxes one (the 65816 has no long conditional branch): the
+// inverted branch skips a BRL, `invOp +3 ; brl dest`.
+class InstPCRelLongCond<bits<8> invOp, string mnem>
+    : W65816Inst<(outs), (ins pcrelLongCond:$dest),
+                 !strconcat(mnem, "\t$dest")> {
+  let Size = 5;
+  let isCodeGenOnly = 1;
+  bits<16> dest;
+  bits<40> Inst;
+  let Inst{7-0}   = invOp;
+  let Inst{15-8}  = 0x03;
+  let Inst{23-16} = 0x82;
+  let Inst{39-24} = dest;
 }
 
 // Branch / return / call flags are applied at the def site via `let`

@@ -1,3 +1,7 @@
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // Tiny string.h / stdlib.h helpers — kept out of libc.c because
 // adding to that translation unit shifts vprintf's internal branch
 // distances and randomly breaks BranchExpand (same precedent as

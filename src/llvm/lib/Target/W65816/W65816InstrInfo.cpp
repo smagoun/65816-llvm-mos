@@ -891,8 +891,8 @@ unsigned W65816InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   // gets lowered to TXA/TYA/TAY/TAX or LDA/STA, KILL/IMPLICIT_DEF/
   // BUNDLE/CFI_INSTRUCTION/DBG_VALUE leave no bytes.  For COPY we
   // could be more precise (1 or 2 bytes depending on transfer) but
-  // returning 0 is fine: the size estimate just needs to be a lower
-  // bound for the BranchExpand pass's distance estimate.
+  // nothing here decides a branch length (the assembler does), so an
+  // estimate is enough.
   if (MI.isMetaInstruction()) return 0;
 
   unsigned Opc = MI.getOpcode();
@@ -903,8 +903,7 @@ unsigned W65816InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
     return 8;
 
   // Pseudo expansions handled by AsmPrinter that emit multiple
-  // bytes need explicit estimates; a missing case underestimates
-  // and risks branch-range errors.  Rough byte counts below mirror
+  // bytes need explicit estimates.  Rough byte counts below mirror
   // each pseudo's expansion in W65816AsmPrinter::emitInstruction.
   switch (Opc) {
   // i8 immediate ops wrap with SEP/REP: SEP(2) + op(2) + REP(2) = 6.

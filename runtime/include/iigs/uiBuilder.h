@@ -1,3 +1,7 @@
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // iigs/uiBuilder.h - declarative UI scaffolding for desktop demos.
 //
 // Replaces hand-rolled ">> Menu \N3\r--Item\N250*Xx\r.\r" strings,

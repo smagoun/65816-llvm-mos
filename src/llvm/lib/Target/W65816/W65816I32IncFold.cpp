@@ -1,5 +1,11 @@
 //===-- W65816I32IncFold.cpp - Fold i32 +/- 1 into INC/DEC + skip ---------===//
 //
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
 // Pre-emit peephole: detect the post-PEI 6-instruction sequence emitted
 // for `i32 += 1` or `i32 -= 1` on a value whose halves live in two stack-
 // relative or direct-page slots, and rewrite it so the high half is only

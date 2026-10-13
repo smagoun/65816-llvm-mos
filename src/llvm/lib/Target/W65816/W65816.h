@@ -72,12 +72,10 @@ FunctionPass *createW65816SepRepCleanup();
 // W65816FarPtrStageReuse.cpp.
 FunctionPass *createW65816FarPtrStageReuse();
 
-// Pre-emit pass: expands long conditional branches into the
-// `INVERTED_Bxx skip ; BRA target ; skip:` pattern when the byte
-// distance to the target exceeds the +/-128 reach of an 8-bit-PCREL
-// branch.  The unconditional BRA is then auto-relaxed to BRL by
-// the assembler when its target is also far.  See W65816BranchExpand.cpp.
-FunctionPass *createW65816BranchExpand();
+// Pre-emit pass: inverts a conditional branch into a fall-through, drops
+// dead conditionals and branches to the next block.  Branch lengths are
+// left to the assembler's relaxation.  See W65816BranchCleanup.cpp.
+FunctionPass *createW65816BranchCleanup();
 
 // Pre-RA pass: when a tied-def Acc16 instruction has a source vreg
 // whose value is also used after the consumer, fast regalloc fails
@@ -235,7 +233,7 @@ void initializeW65816StackSlotCleanupPass(PassRegistry &);
 void initializeW65816I32IncFoldPass(PassRegistry &);
 void initializeW65816SepRepCleanupPass(PassRegistry &);
 void initializeW65816FarPtrStageReusePass(PassRegistry &);
-void initializeW65816BranchExpandPass(PassRegistry &);
+void initializeW65816BranchCleanupPass(PassRegistry &);
 void initializeW65816TiedDefSpillPass(PassRegistry &);
 void initializeW65816ABridgeViaXPass(PassRegistry &);
 void initializeW65816UnLSRPass(PassRegistry &);

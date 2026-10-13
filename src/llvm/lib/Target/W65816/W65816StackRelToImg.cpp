@@ -1185,9 +1185,9 @@ static bool mayEndInM8(const MachineBasicBlock &MBB) {
 
 // True when logical slot S may be read once E is entered: some path from
 // E's start reaches an access to S before a 16-bit store over all of it.
-// The caller guarantees no access overlaps S from a neighbouring word and
-// that no slot's address is taken; blocks start in 16-bit M, as the loop
-// copies assume.
+// The caller guarantees no access overlaps S from a neighbouring word (no
+// pointer reaches a stack-relative slot: see promoteLoopLocal); blocks
+// start in 16-bit M, as the loop copies assume.
 static bool slotReadFrom(MachineBasicBlock *E, int64_t S,
                          const DenseMap<MachineBasicBlock *, int> &EntrySp) {
   SmallVector<MachineBasicBlock *, 8> Work{E};
@@ -1255,6 +1255,18 @@ static bool slotReadFrom(MachineBasicBlock *E, int64_t S,
 // pointer staging, JoeyLib's SCB upload in jlpPresent and every `while
 // (n--)` copy (block placement merges the dedicated exit into the zero-
 // trip guard's target) among them.  Anything else leaves the loop alone.
+//
+// A stack address the function takes (TSC ; CLC ; ADC #n, the LEA) never
+// reaches a home: a stack-relative access only ever names an i16 frame
+// index -- a spill slot, a named stack argument or a backend slot
+// (addr_fi) -- while an alloca, the va_list area and anything else IR can
+// point at is an i32 frame index, reached through [$E0],y.  So a pointer
+// cannot read or write a home behind the loop's back, and an exit copies a
+// home back only where slotReadFrom finds a read.  (Checked over the
+// corpus: 243 loops take homes, 116 of them in functions that take a stack
+// address; every one of those functions' 1449 LEAs lands in an alloca or
+// the va_list area, no home in either.  The test that once guarded this
+// matched ADDframe, which PEI has already expanded here.)
 static bool promoteLoopLocal(MachineFunction &MF, MachineLoopInfo &MLI,
                              const TargetInstrInfo *TII, uint8_t ImgBase) {
   // A plain slot pays its copies back at a cycle per access per trip; a
@@ -1268,13 +1280,10 @@ static bool promoteLoopLocal(MachineFunction &MF, MachineLoopInfo &MLI,
   // Logical slots accessed anywhere (a candidate's neighbours must not
   // be: a 16-bit access at S +- 1 overlaps S), and the frame-pointer test.
   DenseSet<int64_t> AllSlots;
-  bool AddrTaken = false;
   for (MachineBasicBlock &MBB : MF) {
     int Sp = EntrySp.lookup(&MBB);
     for (MachineInstr &MI : MBB) {
       unsigned Op = MI.getOpcode();
-      if (Op == W65816::ADDframe)
-        AddrTaken = true;
       if (Op == W65816::TCS) {
         Sp = 0;
         continue;
@@ -1325,7 +1334,7 @@ static bool promoteLoopLocal(MachineFunction &MF, MachineLoopInfo &MLI,
             isStackRelIndYOp(Op) ||
             Op == W65816::TCS || Op == W65816::TSC || Op == W65816::TSX ||
             Op == W65816::TXS || Op == W65816::TCD || Op == W65816::PLD ||
-            Op == W65816::ADDframe || Op == W65816::ALLOCAfi) {
+            Op == W65816::ALLOCAfi) {
           Ok = false;
           break;
         }
@@ -1431,8 +1440,7 @@ static bool promoteLoopLocal(MachineFunction &MF, MachineLoopInfo &MLI,
     // The homes each exit copies back: written in the loop, and maybe
     // read after it.
     auto copiedOut = [&](MachineBasicBlock *E, int64_t S) {
-      return Written.count(S) &&
-             (AddrTaken || slotReadFrom(E, S, EntrySp));
+      return Written.count(S) && slotReadFrom(E, S, EntrySp);
     };
     // A home an exit must copy back stays on the stack when other paths
     // enter that exit too (the copy would store a stale DP word there).
@@ -2923,7 +2931,7 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
       // All pattern-matched.  Rewrite:
       //   1. Change entry's BNE %preheader to BNE %merge.
       //   2. Empty preheader and saturate MBBs (their CFG-effects
-      //      stay; the BranchExpand / MBB-layout passes will clean up).
+      //      stay; the BranchCleanup / MBB-layout passes will clean up).
       //   3. Erase the DEC_DP in merge.
       //
       // To stay safe with CFG, we just clear the MBBs' contents (kept

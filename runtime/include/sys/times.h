@@ -1,3 +1,7 @@
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // sys/times.h -- process CPU-time accounting for the GNO/ME runtime.
 //
 // Layout byte-matches GNO's own <sys/times.h> (tools/gno kernel fills it):

@@ -7,9 +7,9 @@
 //===----------------------------------------------------------------------===//
 //
 // W65816 assembler backend.  Implements applyFixup for the
-// R_W65816_* relocation family, BRA -> BRL relaxation when the 8-bit
-// signed displacement won't fit, and writeNopData using 65816 NOP
-// ($EA) bytes.
+// R_W65816_* relocation family, branch relaxation when the 8-bit signed
+// displacement won't fit (BRA -> BRL, Bxx -> inverted Bxx over a BRL),
+// and writeNopData using 65816 NOP ($EA) bytes.
 //
 //===----------------------------------------------------------------------===//
 
@@ -40,6 +40,31 @@ static constexpr int kBranch8Max =  127;
 using namespace llvm;
 
 namespace {
+
+// The long form of a conditional branch (W65816InstrInfo.td's
+// InstPCRelLongCond), 0 for any other opcode.
+unsigned longCondOpcode(unsigned Opcode) {
+  switch (Opcode) {
+  case W65816::BEQ:
+    return W65816::BEQ_Long;
+  case W65816::BNE:
+    return W65816::BNE_Long;
+  case W65816::BCS:
+    return W65816::BCS_Long;
+  case W65816::BCC:
+    return W65816::BCC_Long;
+  case W65816::BMI:
+    return W65816::BMI_Long;
+  case W65816::BPL:
+    return W65816::BPL_Long;
+  case W65816::BVS:
+    return W65816::BVS_Long;
+  case W65816::BVC:
+    return W65816::BVC_Long;
+  default:
+    return 0;
+  }
+}
 
 class W65816AsmBackend : public MCAsmBackend {
   uint8_t OSABI;
@@ -112,6 +137,13 @@ public:
       return;
     }
 
+    // A resolved branch displacement counts from the end of the
+    // instruction, which the operand ends: Value is measured from the
+    // operand's first byte.
+    if (Fixup.getKind() == W65816::fixup_8_pcrel ||
+        Fixup.getKind() == W65816::fixup_16_pcrel)
+      Value -= Width;
+
     // PCRel8 (Bxx / BRA) takes a signed 8-bit offset.  If the resolved
     // displacement won't fit, the encoded byte is meaningless — the
     // branch would land somewhere unintended.  Diagnose explicitly
@@ -171,45 +203,42 @@ public:
   }
 
   // ----------------------------------------------------------------
-  // Relaxation: BRA (signed-8 displacement) -> BRL (signed-16).  When
-  // the assembler determines that a forward/backward BRA's target lies
-  // beyond +/-128 bytes, it asks us first via mayNeedRelaxation /
-  // fixupNeedsRelaxation, then via relaxInstruction to materialise the
-  // longer form.  Both BRA (0x80 dd) and BRL (0x82 dd dd) have the
-  // same operand semantics (PC-relative) so the rewrite is just an
-  // opcode swap with the fixup kind upgraded from fixup_8_pcrel to
-  // fixup_16_pcrel.
+  // Relaxation.  A branch starts short; when its target lies beyond an
+  // 8-bit displacement the assembler asks fixupNeedsRelaxation, then
+  // relaxInstruction for the long form: BRA (0x80 dd) becomes BRL (0x82
+  // dd dd), and a conditional Bxx, which has no long form on the 65816,
+  // becomes its inversion over a BRL (`inv +3 ; brl dd dd`, the _Long
+  // opcodes).  Layout iterates until every branch fits, so a branch is
+  // long only where it must be -- the code generator leaves every
+  // distance to this.
   //
-  // We do NOT relax conditional Bxx instructions yet: the 65816 has
-  // no long conditional branch, so the standard trick is to invert
-  // and span: `BNE l: ... -> BEQ skip; BRL l; skip:`.  That requires
-  // emitting two instructions in place of one and shifting all
-  // subsequent fixup offsets, which the layered MCAsmBackend API
-  // doesn't support cleanly.  A higher-level codegen pass (or a
-  // pre-emit MIR pass) is the right place for that.  Until then,
-  // out-of-range conditional branches still error out via the
-  // applyFixup diagnostic above.
+  // A target the assembler cannot resolve (another section, a global
+  // symbol) stays short: link816 resolves its R_PCREL8 and stops on one
+  // out of range.
   bool mayNeedRelaxation(unsigned Opcode, ArrayRef<MCOperand> Operands,
                          const MCSubtargetInfo &STI) const override {
-    return Opcode == W65816::BRA;
+    return Opcode == W65816::BRA || longCondOpcode(Opcode) != 0;
   }
 
   bool fixupNeedsRelaxationAdvanced(const MCFragment &F, const MCFixup &Fixup,
                                     const MCValue &Target, uint64_t Value,
                                     bool Resolved) const override {
-    if (Fixup.getKind() != W65816::fixup_8_pcrel)
+    if (!Resolved || Fixup.getKind() != W65816::fixup_8_pcrel)
       return false;
-    int64_t Signed = static_cast<int64_t>(Value);
+    // Value counts from the displacement byte, the branch from the
+    // instruction's end one byte later (as applyFixup).
+    int64_t Signed = static_cast<int64_t>(Value) - 1;
     return Signed < kBranch8Min || Signed > kBranch8Max;
   }
 
   void relaxInstruction(MCInst &Inst,
                         const MCSubtargetInfo &STI) const override {
-    if (Inst.getOpcode() == W65816::BRA) {
+    // The operand (the target expression) stays; the encoder emits the
+    // long form's fixup_16_pcrel.
+    if (Inst.getOpcode() == W65816::BRA)
       Inst.setOpcode(W65816::BRL);
-      // Operand stays the same (the symbol/expression).  The encoder
-      // will pick the BRL encoding (3 bytes) and emit fixup_16_pcrel.
-    }
+    else if (unsigned Long = longCondOpcode(Inst.getOpcode()))
+      Inst.setOpcode(Long);
   }
 };
 

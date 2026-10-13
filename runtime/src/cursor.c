@@ -1,3 +1,7 @@
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // cursor.c - iigs/cursor.h implementation.  Push/pop stack of
 // CursorRecord COPIES so transient cursor swaps (busy, I-beam, etc.)
 // can be installed and restored without the caller juggling pointers

@@ -1,3 +1,7 @@
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // iigs/cursor.h - convenience wrappers for the QuickDraw Cursor Mgr.
 //
 // What's here today: a small push/pop stack of CursorRecord COPIES so

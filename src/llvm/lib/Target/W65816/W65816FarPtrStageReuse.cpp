@@ -1,5 +1,11 @@
 //===-- W65816FarPtrStageReuse.cpp - Drop redundant $E0..$E3 staging ------===//
 //
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
 // Pre-emit pass (runs last).  Every far-pointer access built by the
 // LDAptr32 / STAptr32 / STBptr32 inserters (W65816ISelLowering.cpp) stages
 // the pointer into DP $E0 (low word) and $E2 (bank word) and then goes
@@ -339,7 +345,7 @@ Effects W65816FarPtrStageReuse::effects(const MachineInstr &MI,
   if (N == "ADJCALLSTACKDOWN" || N == "ADJCALLSTACKUP")
     return E;  // left in place only when there is nothing to pop: a no-op
   // Full definitions (these do not read the register).
-  if (N == "ADDframe" || N == "ALLOCAfi") {
+  if (N == "ALLOCAfi") {
     Known = false;
   } else if (startsWithAny(N, {"LDA_", "LDAi16imm", "LDAi8imm", "LDAabs", "LDA8",
                         "LDAptr", "PLA", "TXA", "TYA", "TDC", "TSC"})) {
@@ -823,14 +829,12 @@ void W65816FarPtrStageReuse::transfer(MachineInstr &MI, FlowState &S,
 
   if (N == "ADJCALLSTACKDOWN" || N == "ADJCALLSTACKUP")
     return;  // no-ops once PEI has left them in place
-  if (N == "ADDframe" || N == "ALLOCAfi") {
-    // TSC-based frame address (ALLOCAfi also moves S): forget the stack.
+  if (N == "ALLOCAfi") {
+    // A TSC-based frame address that also moves S: forget the stack.
     setA(0);
     C.SR.clear();
-    if (N == "ALLOCAfi") {
-      C.SPKnown = false;
-      C.Pushes.clear();
-    }
+    C.SPKnown = false;
+    C.Pushes.clear();
     C.Carry = -1;
     return;
   }
@@ -1115,7 +1119,7 @@ bool W65816FarPtrStageReuse::deleteDeadStackStores() {
       Width XW = modeX(MI);
       int64_t Imm = 0;
       bool HasImm = firstImm(MI, Imm);
-      if (N == "ADDframe" || N == "ALLOCAfi")
+      if (N == "ALLOCAfi")
         return false;  // a stack address is formed
       if (isStackRel(N) || N.ends_with("StackRelIndY")) {
         if (!HasImm)

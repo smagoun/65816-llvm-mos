@@ -51,7 +51,7 @@ LLVMInitializeW65816Target() {
   initializeW65816StackSlotCleanupPass(PR);
   initializeW65816SepRepCleanupPass(PR);
   initializeW65816FarPtrStageReusePass(PR);
-  initializeW65816BranchExpandPass(PR);
+  initializeW65816BranchCleanupPass(PR);
   initializeW65816TiedDefSpillPass(PR);
   initializeW65816ABridgeViaXPass(PR);
   initializeW65816UnLSRPass(PR);
@@ -321,9 +321,7 @@ void W65816PassConfig::addPreEmitPass() {
   if (!getenv("W65816_DISABLE_STACKOPT")) {
     addPass(createW65816SpillToX());
   }
-  // Rewrite negative-Y indirect-Y stack-rel ops.  Must run BEFORE
-  // BranchExpand because the rewrite expands one instruction into
-  // several and shifts branch distances.  The pass internally checks
+  // Rewrite negative-Y indirect-Y stack-rel ops.  The pass internally checks
   // X-liveness and saves/restores X via DP $E0 when SpillToX has
   // a value parked there; without that check, the rewrite's TAX
   // would clobber spill-bridged values (caught by `addOff(p,i) {
@@ -336,26 +334,21 @@ void W65816PassConfig::addPreEmitPass() {
   // in tree but disabled — re-enable if a new code path starts
   // emitting (sr,s),Y again.
   // addPass(createW65816NegYIndY());
-  // Branch expansion runs after that so the BRA introduced for long
-  // conditional branches gets seen by SepRepCleanup (which can
-  // coalesce SEP/REP brackets across the new bridge MBBs).
-  // Distance estimation now uses TII::getInstSizeInBytes so it's
-  // byte-accurate; the 110-byte threshold leaves margin without
-  // expanding short branches that would otherwise survive as Bxx.
   // Detect i32 += 1 patterns (LDA/ADC #1/STA/LDA/ADCE #0/STA) and
   // rewrite to a tighter LDA/INA/STA + INC_HI_IF_CARRY form that
-  // skips the hi half on the no-carry path.  Must run BEFORE
-  // BranchExpand so the inserted conditional skip's distances are
-  // covered by the branch-distance estimator.  Also before
+  // skips the hi half on the no-carry path.  Before
   // SepRepCleanup (which has the existing ADC #±1 → INA peephole)
   // because we deliberately KEEP ADCi16imm 1 so this pass can match
   // it; the subsequent SepRepCleanup will see only the residual
   // (non-fold-eligible) ADCi16imm cases.
   // Merge the stack releases on a path into a return (call cleanup plus
-  // epilogue) into one, before the branch distances are measured.
+  // epilogue) into one.
   addPass(createW65816ReturnPopMerge());
   addPass(createW65816I32IncFold());
-  addPass(createW65816BranchExpand());
+  // Branch lengths are the assembler's (W65816AsmBackend relaxes a branch
+  // only when its final displacement needs it), so every later pass may
+  // move code freely.
+  addPass(createW65816BranchCleanup());
   addPass(createW65816SepRepCleanup());
   // Merge value-equivalent stack slots last.  Runs AFTER SepRepCleanup's
   // PHI-copy hoist so the LDA-X ; STA-Y pair has been pulled out of
@@ -372,10 +365,10 @@ void W65816PassConfig::addPreEmitPass() {
   }
   // Last: only now is every instruction concrete (far frames decided,
   // stack slots promoted), so the far-pointer staging into $E0..$E3 can be
-  // tracked across the whole function.  Branch distances only shrink.
+  // tracked across the whole function.
   addPass(createW65816FarPtrStageReuse());
   // A load whose only use is a commutative op with the word A was just
-  // stored to: fold it into the op.  Branch distances only shrink.
+  // stored to: fold it into the op.
   addPass(createW65816CommuteReload());
 }
 

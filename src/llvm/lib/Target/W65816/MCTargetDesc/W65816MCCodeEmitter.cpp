@@ -18,6 +18,10 @@
 // tracking the per-instruction byte offset so block-move and other
 // multi-operand instructions get correctly-positioned fixups.
 //
+// Branch displacements are PC-relative fixups, so the assembler resolves
+// a branch to a label in its own section itself, and its relaxation
+// (W65816AsmBackend) sees the real displacement.
+//
 //===----------------------------------------------------------------------===//
 
 #include "MCTargetDesc/W65816FixupKinds.h"
@@ -37,6 +41,10 @@
 #define DEBUG_TYPE "mccodeemitter"
 
 namespace llvm {
+
+// Where a long conditional branch (`inv +3 ; brl dest`) keeps the BRL's
+// displacement: after the inverted branch and the BRL opcode.
+static constexpr unsigned kLongCondDispOffset = 3;
 
 class W65816MCCodeEmitter : public MCCodeEmitter {
   MCContext &Ctx;
@@ -84,13 +92,18 @@ class W65816MCCodeEmitter : public MCCodeEmitter {
   unsigned encodePCRel16(const MCInst &MI, unsigned OpIdx,
                          SmallVectorImpl<MCFixup> &Fixups,
                          const MCSubtargetInfo &STI) const;
+  unsigned encodePCRelLongCond(const MCInst &MI, unsigned OpIdx,
+                               SmallVectorImpl<MCFixup> &Fixups,
+                               const MCSubtargetInfo &STI) const;
 
   // Shared implementation for every encode* helper.  `width` is the number
   // of bytes of the operand as it appears in the instruction stream; it
   // both advances the per-instruction offset and selects the fixup kind.
+  // `pcRel` marks a branch displacement.
   unsigned encodeOperand(const MCInst &MI, unsigned OpIdx, unsigned width,
                          W65816::Fixups fixupKind,
-                         SmallVectorImpl<MCFixup> &Fixups) const;
+                         SmallVectorImpl<MCFixup> &Fixups,
+                         bool pcRel = false) const;
 
 public:
   W65816MCCodeEmitter(MCContext &Ctx, const MCInstrInfo &MCII)
@@ -136,7 +149,8 @@ W65816MCCodeEmitter::getMachineOpValue(const MCInst &MI, const MCOperand &MO,
 unsigned W65816MCCodeEmitter::encodeOperand(const MCInst &MI, unsigned OpIdx,
                                             unsigned width,
                                             W65816::Fixups fixupKind,
-                                            SmallVectorImpl<MCFixup> &Fixups) const {
+                                            SmallVectorImpl<MCFixup> &Fixups,
+                                            bool pcRel) const {
   const MCOperand &MO = MI.getOperand(OpIdx);
   unsigned offsetForThisOperand = OperandOffset;
   OperandOffset += width;
@@ -147,7 +161,7 @@ unsigned W65816MCCodeEmitter::encodeOperand(const MCInst &MI, unsigned OpIdx,
 
   assert(MO.isExpr() && "unexpected operand kind for encoded operand");
   Fixups.push_back(MCFixup::create(offsetForThisOperand, MO.getExpr(),
-                                   MCFixupKind(fixupKind)));
+                                   MCFixupKind(fixupKind), pcRel));
   return 0;
 }
 
@@ -190,13 +204,21 @@ unsigned W65816MCCodeEmitter::encodeAddr24(const MCInst &MI, unsigned OpIdx,
 unsigned W65816MCCodeEmitter::encodePCRel8(const MCInst &MI, unsigned OpIdx,
                                            SmallVectorImpl<MCFixup> &Fixups,
                                            const MCSubtargetInfo &STI) const {
-  return encodeOperand(MI, OpIdx, 1, W65816::fixup_8_pcrel, Fixups);
+  return encodeOperand(MI, OpIdx, 1, W65816::fixup_8_pcrel, Fixups, true);
 }
 
 unsigned W65816MCCodeEmitter::encodePCRel16(const MCInst &MI, unsigned OpIdx,
                                             SmallVectorImpl<MCFixup> &Fixups,
                                             const MCSubtargetInfo &STI) const {
-  return encodeOperand(MI, OpIdx, 2, W65816::fixup_16_pcrel, Fixups);
+  return encodeOperand(MI, OpIdx, 2, W65816::fixup_16_pcrel, Fixups, true);
+}
+
+unsigned
+W65816MCCodeEmitter::encodePCRelLongCond(const MCInst &MI, unsigned OpIdx,
+                                         SmallVectorImpl<MCFixup> &Fixups,
+                                         const MCSubtargetInfo &STI) const {
+  OperandOffset = kLongCondDispOffset;
+  return encodeOperand(MI, OpIdx, 2, W65816::fixup_16_pcrel, Fixups, true);
 }
 
 MCCodeEmitter *createW65816MCCodeEmitter(const MCInstrInfo &MCII,

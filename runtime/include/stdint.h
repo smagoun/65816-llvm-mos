@@ -1,3 +1,7 @@
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // Minimal stdint.h for the W65816 runtime.  Standalone (does not
 // include the host clang's stdint.h, which pulls in glibc headers
 // and breaks the build).  Sizes per the W65816 backend's view:

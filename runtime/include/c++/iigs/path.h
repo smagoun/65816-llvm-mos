@@ -1,3 +1,7 @@
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // iigs/path.h - ProDOS / GS/OS aware path operations for C++ (Phase 5.4).
 //
 // ProDOS and GS/OS impose a small set of structural rules on pathnames

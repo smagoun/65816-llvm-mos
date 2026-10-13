@@ -1831,6 +1831,16 @@ def BMI : InstPCRel8<0x30, "bmi">;
 def BPL : InstPCRel8<0x10, "bpl">;
 def BVS : InstPCRel8<0x70, "bvs">;
 def BVC : InstPCRel8<0x50, "bvc">;
+// What W65816AsmBackend relaxes each of the above to when its target is
+// out of an 8-bit displacement's reach: the inverted branch over a BRL.
+def BEQ_Long : InstPCRelLongCond<0xD0, "beq">;
+def BNE_Long : InstPCRelLongCond<0xF0, "bne">;
+def BCS_Long : InstPCRelLongCond<0x90, "bcs">;
+def BCC_Long : InstPCRelLongCond<0xB0, "bcc">;
+def BMI_Long : InstPCRelLongCond<0x10, "bmi">;
+def BPL_Long : InstPCRelLongCond<0x30, "bpl">;
+def BVS_Long : InstPCRelLongCond<0x50, "bvs">;
+def BVC_Long : InstPCRelLongCond<0x70, "bvc">;
 }
 
 let isBranch = 1, isTerminator = 1, isBarrier = 1, mayLoad = 0, mayStore = 0 in {

@@ -144,9 +144,8 @@ public:
                               int &FrameIndex) const override;
 
   // Byte-accurate size of an instruction (or an upper bound for
-  // pseudos that AsmPrinter expands to multiple MC instructions).
-  // Used by W65816BranchExpand to compute branch distances precisely
-  // enough to decide when to lengthen a conditional branch.  Real
+  // pseudos that AsmPrinter expands to multiple MC instructions), for
+  // LLVM's generic users (insertBranch / removeBranch byte counts).  Real
   // instructions with a Size set in tablegen get that value;
   // pseudos that emit nothing (PHI, COPY, ADJCALLSTACKDOWN/UP,
   // KILL, IMPLICIT_DEF, REG_SEQUENCE, BUNDLE, etc.) report 0 bytes;

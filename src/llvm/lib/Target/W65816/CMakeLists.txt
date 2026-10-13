@@ -27,7 +27,7 @@ add_llvm_target(W65816CodeGen
   W65816StackSlotCleanup.cpp
   W65816SepRepCleanup.cpp
   W65816FarPtrStageReuse.cpp
-  W65816BranchExpand.cpp
+  W65816BranchCleanup.cpp
   W65816TiedDefSpill.cpp
   W65816ABridgeViaX.cpp
   W65816WidenAcc16.cpp

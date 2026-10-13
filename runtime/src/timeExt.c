@@ -1,3 +1,7 @@
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // time.h additions (struct tm, gmtime, localtime, mktime, asctime,
 // ctime, difftime, strftime). Split out from libc.c to keep that
 // translation unit's frame size below the W65816 stack-relative range.

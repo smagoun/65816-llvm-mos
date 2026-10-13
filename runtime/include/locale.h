@@ -1,3 +1,7 @@
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // Minimal locale.h for the W65816 runtime.  No real locale support —
 // just enough to let portable code compile.  setlocale() always
 // returns "C" and ignores its argument; localeconv() returns a

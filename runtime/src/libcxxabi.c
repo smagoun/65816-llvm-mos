@@ -1,3 +1,7 @@
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // Minimal libcxxabi shim for the W65816 backend.
 //
 // Provides just enough of the Itanium C++ ABI to make `dynamic_cast`

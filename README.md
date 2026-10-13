@@ -151,5 +151,17 @@ backend internals.
 
 ## License
 
-Apache 2.0 (matching the LLVM project's license). See
-`tools/llvm-mos/LICENSE.TXT` after install.
+The Apache License v2.0 with LLVM Exceptions, the license of llvm-mos and
+the LLVM project (`LICENSE.TXT`, llvm-mos's own, from the commit in
+`llvmMosCommit.txt`). It covers the runtime too: by the LLVM Exceptions, a
+program the runtime is compiled into may be shipped without meeting the
+license's notice conditions (sections 4(a), 4(b) and 4(d)).
+
+Third-party code in this repository keeps its own license:
+
+| Path | What | License |
+|---|---|---|
+| `runtime/include/c++/etl/` | The Embedded Template Library | MIT (its `LICENSE`) |
+| `tests/lua/lua-5.1.5/` | Lua 5.1.5 | MIT (its `COPYRIGHT`) |
+| `tests/coremark/coremark-src/` | CoreMark | Apache 2.0, plus EEMBC's acceptable use agreement for the CoreMark trademark (its `LICENSE.md`) |
+| `demos/frame.c`, `demos/minicad.c`, `demos/reversi.c` | Ports of Byte Works' 1989 ORCA/C samples (Mike Westerfield, Barbara Allred) | Byte Works' copyright; license Unknown |

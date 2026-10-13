@@ -1,3 +1,7 @@
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // W65816 setjmp/longjmp — saves SP, return address (24-bit), and DP.
 // jmp_buf is 8 bytes of opaque storage.
 #ifndef _SETJMP_H

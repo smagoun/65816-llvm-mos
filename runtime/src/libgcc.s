@@ -1,3 +1,7 @@
+; Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+; See https://llvm.org/LICENSE.txt for license information.
+; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+;
 ; Minimal libgcc-equivalent runtime for the W65816 / Apple IIgs.
 ; Provides the helpers that the LLVM backend lowers integer multiply,
 ; shift, divide, and modulo operations to.  Implementations are

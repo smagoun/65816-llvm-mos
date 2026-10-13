@@ -1,5 +1,9 @@
 // link816 — minimal flat-binary linker for W65816 ELF .o files.
 //
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // Reads one or more ELF32 object files (produced by llvm-mc / clang -c
 // with the W65816 backend), concatenates their .text* / .rodata* /
 // .data* sections at consecutive addresses starting from a given base,

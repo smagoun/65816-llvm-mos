@@ -1,3 +1,7 @@
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // iigs/desktop.h - Full Window Manager desktop startup helper.
 //
 // Equivalent to ORCA-C's `startdesk` library function: brings up the

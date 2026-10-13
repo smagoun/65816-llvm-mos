@@ -1,3 +1,7 @@
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // unistd.h -- POSIX process, credential, job-control + timing glue for the
 // GNO/ME runtime.  These wrap the GNO kernel toolset $03 primitives (see
 // gno/kernel.h) into POSIX names; the bodies live in runtime/src/libcGno.c.

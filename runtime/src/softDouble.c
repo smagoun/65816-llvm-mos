@@ -1,3 +1,7 @@
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // Real double-precision IEEE 754 soft-float for the W65816.  Treats
 // a `double` as `unsigned long long` (64-bit) and operates on its
 // bit pattern.  Returns by-value at the i64 ABI A:X:Y:DP[$F0].

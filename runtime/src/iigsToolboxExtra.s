@@ -1,3 +1,7 @@
+; Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+; See https://llvm.org/LICENSE.txt for license information.
+; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+;
 ; iigsToolboxExtra.s — hand-written toolbox wrappers that don't fit the
 ; standard genToolbox.py shape and therefore aren't auto-generated.
 ; Anything in this file is preserved across regenerations of

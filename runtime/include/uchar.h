@@ -1,3 +1,7 @@
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // C11 uchar.h — char16_t / char32_t plus minimal conversion helpers.
 //
 // The W65816 runtime treats text as Latin-1 (8-bit) throughout, so

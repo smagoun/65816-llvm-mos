@@ -1,3 +1,7 @@
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // strtol / strtoul — kept in their own translation unit because adding
 // them to libc.c bumped the libc.s layout enough that vprintf's branch
 // distances exceeded our BranchExpand threshold (caught by printf("%d

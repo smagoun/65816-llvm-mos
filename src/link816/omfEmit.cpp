@@ -1,6 +1,10 @@
 // omfEmit — wrap a flat binary (or a multi-segment manifest from
 // link816) in an Apple IIgs OMF v2.1 container.
 //
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // Single-segment mode (legacy): one CODE segment with KIND=0,
 // no INTERSEG opcodes, ORG=0 (loader picks bank).  Header layout
 // per OMF 2.1 spec: 44-byte fixed header + 10-byte LOAD_NAME +

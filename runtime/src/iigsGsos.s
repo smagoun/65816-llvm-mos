@@ -1,3 +1,7 @@
+; Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+; See https://llvm.org/LICENSE.txt for license information.
+; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+;
 ; iigsGsos.s — INLINE-form GS/OS class-1 wrappers for bare-metal apps.
 ;
 ; Real GS/OS 6.0.2 / 6.0.4 at $E100A8 expects the INLINE form:

@@ -1,3 +1,7 @@
+; Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+; See https://llvm.org/LICENSE.txt for license information.
+; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+;
 ; crt0 — C runtime startup for the W65816 backend.
 ;
 ; Entry point invoked by the loader (or the OMF dispatcher).  Sets up

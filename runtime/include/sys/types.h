@@ -1,3 +1,7 @@
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // sys/types.h -- primitive POSIX id/size typedefs for the GNO/ME runtime.
 //
 // Single source of truth for the scalar types struct stat and the file

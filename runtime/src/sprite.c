@@ -1,3 +1,7 @@
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // sprite.c - 16x16 fixed-shape 4bpp packed sprite engine for SHR 320
 // mode.  See runtime/include/iigs/sprite.h for the API contract and
 // the $C035-shadow-gotcha discussion.

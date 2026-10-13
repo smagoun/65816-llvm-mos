@@ -1,3 +1,7 @@
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
 // Minimal inttypes.h for the W65816 runtime.  Pulls in stdint.h's
 // fixed-width types and adds the printf/scanf format-string macros
 // for those types.  Standalone (does not include the host clang's
