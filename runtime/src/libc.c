@@ -1700,33 +1700,40 @@ FILE *fopen(const char *path, const char *mode) {
 size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
     if (!stream) return 0;
     if (size == 0 || nmemb == 0) return 0;
-    // size_t is u32 here, so the multiply itself can't overflow.  The
-    // 0xFFFE cap is a "single 64KB bank" limit -- the underlying
-    // mem/GSOS backends address by 16-bit offset, so any single fread
-    // must fit in one bank.
-    if (nmemb > (size_t)0xFFFE / size) nmemb = (size_t)0xFFFE / size;
+    // size_t is u32 here, so the multiply itself can't overflow.
     if (stream->kind == FILE_KIND_GSOS) {
         // Drain unget byte first if present.
         char *out = (char *)ptr;
         unsigned long total = (unsigned long)size * (unsigned long)nmemb;
         unsigned long offset = 0;
         if (stream->unget >= 0 && total > 0) {
-            *out++ = (char)stream->unget;
+            *out = (char)stream->unget;
             stream->unget = -1;
             offset = 1;
         }
-        if (offset >= total) return offset / size;
-        __GsosIORecGS r = {
-            4, stream->refNum, out, total - offset, 0
-        };
-        u16 rc = gsosRead(&r);
-        unsigned long got = offset + r.transferCount;
-        if (rc != 0 || r.transferCount < total - offset) {
-            stream->eof = 1;
-            if (rc != 0 && rc != 0x4C) { stream->err = 1; __gsosLatch(3, rc, stream->refNum, total - offset, r.transferCount); }
+        // GS/OS Read in pieces of at most 0xFFFE bytes (one bank's worth,
+        // as the stream layer has always asked for), until the whole
+        // request is in or a read comes back short: one capped call used
+        // to return a short count for any request past 64 KB, which a
+        // caller reads as the end of the file.
+        while (offset < total) {
+            unsigned long want = total - offset;
+            if (want > 0xFFFEul) want = 0xFFFEul;
+            __GsosIORecGS r = {
+                4, stream->refNum, out + offset, want, 0
+            };
+            u16 rc = gsosRead(&r);
+            offset += r.transferCount;
+            if (rc != 0 || r.transferCount < want) {
+                stream->eof = 1;
+                if (rc != 0 && rc != 0x4C) { stream->err = 1; __gsosLatch(3, rc, stream->refNum, want, r.transferCount); }
+                break;
+            }
         }
-        return (size_t)(got / size);
+        return (size_t)(offset / size);
     }
+    // The memory stream addresses its buffer by 16-bit offset: one bank.
+    if (nmemb > (size_t)0xFFFE / size) nmemb = (size_t)0xFFFE / size;
     if (stream->kind != FILE_KIND_MEM) return 0;
     char *out = (char *)ptr;
     size_t items = 0;
@@ -1753,11 +1760,7 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
 size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
     if (!stream) return 0;
     if (size == 0 || nmemb == 0) return 0;
-    // size_t is u32 here, so the multiply itself can't overflow.  The
-    // 0xFFFE cap is a "single 64KB bank" limit -- the underlying
-    // mem/GSOS backends address by 16-bit offset, so any single fwrite
-    // must fit in one bank.
-    if (nmemb > (size_t)0xFFFE / size) nmemb = (size_t)0xFFFE / size;
+    // size_t is u32 here, so the multiply itself can't overflow.
     const char *in = (const char *)ptr;
     if (stream->kind == FILE_KIND_STDOUT || stream->kind == FILE_KIND_STDERR) {
         size_t items = 0;
@@ -1770,18 +1773,29 @@ size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
     if (stream->kind == FILE_KIND_GSOS) {
         if (!stream->writable) { stream->err = 1; return 0; }
         unsigned long total = (unsigned long)size * (unsigned long)nmemb;
-        __GsosIORecGS r = { 4, stream->refNum, (void *)in, total, 0 };
-        u16 wrc = gsosWrite(&r);
-        if (wrc != 0) {
-            stream->err = 1;
-            __gsosLatch(4, wrc, stream->refNum, total, r.transferCount);
-            return (size_t)(r.transferCount / size);
+        unsigned long done = 0;
+        // GS/OS Write in pieces of at most 0xFFFE bytes, until the whole
+        // request is out or a write comes back short (see fread).
+        while (done < total) {
+            unsigned long want = total - done;
+            if (want > 0xFFFEul) want = 0xFFFEul;
+            __GsosIORecGS r = { 4, stream->refNum, (void *)(in + done), want, 0 };
+            u16 wrc = gsosWrite(&r);
+            done += r.transferCount;
+            if (wrc != 0) {
+                stream->err = 1;
+                __gsosLatch(4, wrc, stream->refNum, want, r.transferCount);
+                break;
+            }
+            if (r.transferCount < want) {
+                __gsosLatch(4, 0, stream->refNum, want, r.transferCount);
+                break;
+            }
         }
-        if (r.transferCount < total) {
-            __gsosLatch(4, 0, stream->refNum, total, r.transferCount);
-        }
-        return (size_t)(r.transferCount / size);
+        return (size_t)(done / size);
     }
+    // The memory stream addresses its buffer by 16-bit offset: one bank.
+    if (nmemb > (size_t)0xFFFE / size) nmemb = (size_t)0xFFFE / size;
     if (stream->kind != FILE_KIND_MEM) return 0;
     if (!stream->writable) { stream->err = 1; return 0; }
     size_t items = 0;

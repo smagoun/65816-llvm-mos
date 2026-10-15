@@ -1,0 +1,100 @@
+# Pin: the shift pseudos (ASLA16 / LSRA16 / ASLA8 / LSRA8 / ASRA16 and the
+# *15A forms) count as flag CORRUPTION -- of N/Z and of C -- in the PHP/PLP
+# wrap (W65816StackSlotCleanup Pass -2.5), not as the flag-defining test.
+#
+# They lower in the AsmPrinter to ASL A / LSR A (ASRA16: CMP #$8000 ; ROR A;
+# the *15A forms: a shift, LDA #0 and a rotate), which rewrite N, Z and C,
+# but model no Defs=[P].  Being cheap, Machine CSE's PRE hoisted one to the
+# end of a dominating block -- between its CMP and the terminator -- and
+# isFlagDefining's default then took the shift for THE test: the walk
+# stopped there and the pass declined to wrap.
+#
+# Live symptom (JoeyLib's IIgs sprite interpreter, 2026-10-13): a loop guard
+# `row < h` after `dstByteStart = dx >> 1` lowered to
+#   cmp #$8001 ; lda n,s ; lsr a ; sta m,s ; bcc exit
+# so the BCC read bit 0 of dx and every even-x draw skipped its rows.
+#
+# lsra16_carry: the reported shape under a BCC.  The reload in front of the
+#               shift only corrupts N/Z, harmless to a carry branch, so the
+#               wrap covers the shift alone; the spill after it stays outside.
+# asla16_nz:    an ASLA16 under a BNE: the reload corrupts Z too, so the wrap
+#               starts at it.
+#
+# Each case reads %stack.2 after the branch so its store survives the pass's
+# never-read slot sweep, and the branch targets take X live in, so the wrap
+# cannot be replaced by the TAX ... CPX #k form (cmp-via-x.mir).
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-cleanup -o - %s | FileCheck %s
+--- |
+  target triple = "w65816"
+  define void @lsra16_carry() { ret void }
+  define void @asla16_nz() { ret void }
+...
+---
+# CHECK-LABEL: name: lsra16_carry
+# CHECK:      CMPi16imm killed $a, 32769, implicit-def $p
+# CHECK-NEXT: $a = LDAfi %stack.1, 0
+# CHECK-NEXT: PHP
+# CHECK-NEXT: $a = LSRA16 killed $a
+# CHECK-NEXT: PLP
+# CHECK-NEXT: STAfi killed $a, %stack.2, 0
+# CHECK-NEXT: BCC %bb.1, implicit $p
+name: lsra16_carry
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+  - { id: 1, size: 2, alignment: 1 }
+  - { id: 2, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 32769, implicit-def $p
+    $a = LDAfi %stack.1, 0
+    $a = LSRA16 killed $a
+    STAfi killed $a, %stack.2, 0, implicit-def $a
+    BCC %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    liveins: $x
+    $a = LDAfi %stack.2, 0
+    RTL
+  bb.2:
+    liveins: $x
+    $a = LDAfi %stack.2, 0
+    RTL
+...
+---
+# CHECK-LABEL: name: asla16_nz
+# CHECK:      CMPi16imm killed $a, 3, implicit-def $p
+# CHECK-NEXT: PHP
+# CHECK-NEXT: $a = LDAfi %stack.1, 0
+# CHECK-NEXT: $a = ASLA16 killed $a
+# CHECK-NEXT: PLP
+# CHECK-NEXT: STAfi killed $a, %stack.2, 0
+# CHECK-NEXT: BNE %bb.1, implicit $p
+name: asla16_nz
+tracksRegLiveness: false
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+  - { id: 1, size: 2, alignment: 1 }
+  - { id: 2, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAfi %stack.0, 0
+    CMPi16imm killed $a, 3, implicit-def $p
+    $a = LDAfi %stack.1, 0
+    $a = ASLA16 killed $a
+    STAfi killed $a, %stack.2, 0, implicit-def $a
+    BNE %bb.1, implicit $p
+    BRA %bb.2
+  bb.1:
+    liveins: $x
+    $a = LDAfi %stack.2, 0
+    RTL
+  bb.2:
+    liveins: $x
+    $a = LDAfi %stack.2, 0
+    RTL
+...

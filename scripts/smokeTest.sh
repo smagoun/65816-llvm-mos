@@ -9350,6 +9350,94 @@ EOF
     rm -rf "$bbDir"
 fi
 
+# GS/OS fwrite and fread move a request past 64 KB in one call: libc issues
+# GS/OS Write / Read in pieces of at most 0xFFFE bytes until the whole
+# request is done.  It used to cap the request itself at 0xFFFE bytes, so
+# one fwrite of 66 KB wrote 65534 bytes and returned short (JoeyLib's
+# jlSaveWrite of anything past 64 KB failed).  66 KB puts 2050 bytes in the
+# second piece and keeps the run inside runViaFinder's 90 s check (an
+# 80 KB one with a multiply per byte did not finish).  $70 = 0x55 the
+# write returned the full count, $71 = 0x66 the read did and the bytes
+# match.  Skips under SMOKE_SKIP_GSOSBIGIO=1.
+if [ "${SMOKE_SKIP_GSOSBIGIO:-0}" != "1" ] \
+    && [ -x "$CLANG" ] && [ -x "$CADIUS" ] && [ -f "$SYSDISK" ] \
+    && command -v mame >/dev/null 2>&1; then
+    log "check: GS/OS fwrite/fread of 66 KB in one call"
+    bioDir="$(mktemp -d)"
+    cat > "$bioDir/bigIo.c" <<'EOF'
+// One fwrite and one fread of 66 KB to a GS/OS file, from Memory Manager
+// blocks.  $70 = 0x55 the write returned the full count, $71 = 0x66 the
+// read did and the bytes match what was written.
+#include <stdio.h>
+#include <string.h>
+#include <iigs/toolbox.h>
+typedef unsigned char  u8;
+typedef unsigned short u16;
+typedef unsigned long  u32;
+#define MB        ((volatile u8 *)0x70)
+#define FILE_LEN  0x10800UL
+#define NH_LOCKED 0x8000u
+
+
+static u8 pat(u32 i) {
+    return (u8)((u8)i * 7u + (u8)(i >> 8));
+}
+
+
+int main(void) {
+    u16    id = MMStartUp();
+    void **hw = (void **)NewHandle(FILE_LEN, id, NH_LOCKED, 0);
+    void **hr = (void **)NewHandle(FILE_LEN, id, NH_LOCKED, 0);
+    u8    *wr;
+    u8    *rd;
+    u32    i;
+    FILE  *f;
+    if (!hw || !hr || !*hw || !*hr) {
+        return 0;
+    }
+    wr = (u8 *)*hw;
+    rd = (u8 *)*hr;
+    for (i = 0; i < FILE_LEN; i++) {
+        wr[i] = pat(i);
+        rd[i] = 0;
+    }
+    f = fopen("/DATA/BIGIO", "w");
+    if (f && fwrite(wr, 1u, FILE_LEN, f) == FILE_LEN && fclose(f) == 0) {
+        MB[0] = 0x55u;
+        f = fopen("/DATA/BIGIO", "r");
+        if (f && fread(rd, 1u, FILE_LEN, f) == FILE_LEN && fclose(f) == 0 &&
+            memcmp(rd, wr, FILE_LEN) == 0) {
+            MB[1] = 0x66u;
+        }
+    }
+    return 0;
+}
+EOF
+    "$CLANG" --target=w65816 -I"$PROJECT_ROOT/runtime/include" -O2 -ffunction-sections \
+        -c "$bioDir/bigIo.c" -o "$bioDir/bigIo.o"
+    "$PROJECT_ROOT/tools/link816" -o "$bioDir/bigIo.bin" --text-base 0x1000 --full-bank \
+        --map "$bioDir/bigIo.map" --reloc-out "$bioDir/bigIo.reloc" \
+        "$PROJECT_ROOT/runtime/crt0Gsos.o" "$bioDir/bigIo.o" \
+        "$PROJECT_ROOT/runtime/libc.o" \
+        "$PROJECT_ROOT/runtime/snprintf.o" \
+        "$PROJECT_ROOT/runtime/extras.o" \
+        "$PROJECT_ROOT/runtime/softFloat.o" \
+        "$PROJECT_ROOT/runtime/softDouble.o" \
+        "$PROJECT_ROOT/runtime/iigsGsos.o" \
+        "$PROJECT_ROOT/runtime/iigsToolbox.o" "$PROJECT_ROOT/runtime/iigsToolboxExtra.o" \
+        "$PROJECT_ROOT/runtime/libgcc.o" >/dev/null \
+        || die "GS/OS 66 KB I/O smoke: link failed"
+    "$PROJECT_ROOT/tools/omfEmit" --input "$bioDir/bigIo.bin" --map "$bioDir/bigIo.map" \
+        --base 0x1000 --entry __start --output "$bioDir/bigIo.omf" \
+        --name HELLO --expressload --relocs "$bioDir/bigIo.reloc" >/dev/null 2>&1
+    [ -s "$bioDir/bigIo.omf" ] || die "GS/OS 66 KB I/O smoke: omfEmit produced no OMF"
+    if ! bash "$PROJECT_ROOT/scripts/runViaFinder.sh" "$bioDir/bigIo.omf" \
+              --check 0x70=0x55 0x71=0x66 >/dev/null 2>&1; then
+        die "GS/OS 66 KB I/O smoke FAILED (\$70 fwrite count, \$71 fread count + bytes)"
+    fi
+    rm -rf "$bioDir"
+fi
+
 # GS/OS program exit: returning from main is exit(main's value), which must
 # run the atexit handlers (last registered first), then the C++ dtors, then
 # QUIT back to the Finder.  crt0Gsos used to issue QUIT with the pointer

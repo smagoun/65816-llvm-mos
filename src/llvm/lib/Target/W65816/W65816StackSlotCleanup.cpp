@@ -956,8 +956,8 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
              // real CMP.  NOTE: the *fi variants (ANDfi/ORAfi/EORfi) and
              // ADC/SBC DO model Defs=[P] and can legitimately be the branch's
              // flag source, so they are handled by $p liveness and are NOT
-             // listed here; same for the shifts, which the shift-carry idiom
-             // reads directly.
+             // listed here.  (The one-bit shift pseudos are listed below:
+             // they model no Defs=[P] either.)
              Opc == W65816::EORi16imm || Opc == W65816::EORabs ||
              // INC/DEC in every form. None of them models Defs=[P] either,
              // so at this pass's point no branch can take its flags from
@@ -1015,6 +1015,22 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
              // the BNE read the last AND's Z, so the break never fired
              // (JoeyLib's IIgs serial-loss probe, 2026-09-28).
              Opc == W65816::SRL8A || Opc == W65816::SHL8A ||
+             // The shift pseudos, which lower in the AsmPrinter to ASL A /
+             // LSR A (ASRA16: CMP #$8000 ; ROR A; the *15A forms: a shift,
+             // LDA #0 and a rotate).  They rewrite N, Z and C, model no
+             // Defs=[P], and are cheap, so Machine CSE's PRE hoists one to
+             // the end of a dominating block -- between its CMP and the
+             // terminator.  Live symptom: `for (row = 0; row < h; row++)`
+             // after `dstByteStart = dx >> 1` lowered to
+             // `cmp #$8001 ; lda n,s ; lsr a ; sta m,s ; bcc exit`; the BCC
+             // read bit 0 of dx, so every even-x interpreted sprite draw
+             // skipped its rows (JoeyLib's IIgs sprite interpreter,
+             // 2026-10-13).  They are carry corrupters too (below).
+             Opc == W65816::ASLA16 || Opc == W65816::LSRA16 ||
+             Opc == W65816::ASLA8 || Opc == W65816::LSRA8 ||
+             Opc == W65816::ASRA16 ||
+             Opc == W65816::SRL15A || Opc == W65816::SHL15A ||
+             Opc == W65816::SRA15A ||
              Opc == W65816::XBA || Opc == W65816::XBA16 ||
              Opc == W65816::NEGA16 || Opc == W65816::NEGA8 ||
              // Every other load, pseudo or already lowered: a load is never
@@ -1051,10 +1067,16 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
              Opc == W65816::CMP_StackRel;
     };
     // The subset of corrupters that also rewrite C/V, and so must be
-    // wrapped even for a BCC/BCS/BVC/BVS.  Only ADDframe today: every
-    // other entry in isLdaLike touches N/Z alone.
+    // wrapped even for a BCC/BCS/BVC/BVS: ADDframe (TSC ; CLC ; ADC) and
+    // the shift pseudos (see isLdaLike). Every other entry in isLdaLike
+    // touches N/Z alone.
     auto isCarryCorrupting = [](unsigned Opc) {
-      return Opc == W65816::ADDframe;
+      return Opc == W65816::ADDframe ||
+             Opc == W65816::ASLA16 || Opc == W65816::LSRA16 ||
+             Opc == W65816::ASLA8 || Opc == W65816::LSRA8 ||
+             Opc == W65816::ASRA16 ||
+             Opc == W65816::SRL15A || Opc == W65816::SHL15A ||
+             Opc == W65816::SRA15A;
     };
     for (MachineInstr *Br : Branches) {
       unsigned BrOpc = Br->getOpcode();
