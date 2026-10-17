@@ -1336,6 +1336,14 @@ SDValue W65816TargetLowering::LowerSELECT_CC(SDValue Op,
   ISD::CondCode CC = cast<CondCodeSDNode>(Op.getOperand(4))->get();
   SDLoc DL(Op);
 
+  // Both arms the same value: no select.  The i32 splits below make these
+  // -- a 0/1 boolean widened to i32 has 0 in both high halves -- and the
+  // DAG combiner never sees them, as the legalizer lowers each new i16
+  // SELECT_CC at once.  Left alone, each is a CMP, a branch to the next
+  // instruction and a spilled PHI.
+  if (TVal == FVal)
+    return TVal;
+
   // i32 / i64 SELECT_CC.  An i8/i16 result selects straight on the CMP/SBC
   // chain's flags (or on the equivalent i16 compare).  An i32 result needs
   // two per-half selects and a glue value has only one consumer, so it

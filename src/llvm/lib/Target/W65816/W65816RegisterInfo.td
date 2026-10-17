@@ -50,10 +50,13 @@ def P   : W65816Reg<8, "p">,   DwarfRegNum<[8]>;
 // registers with cheap LDA/STA dp inter-register moves.  This
 // relieves pressure on the single Acc16 register (A) so greedy
 // regalloc can succeed on functions with multiple simultaneously-
-// live i16 vregs.  Caller-save: callees may freely overwrite them,
-// so regalloc spills around any call that might touch them.  Their
-// HWEncoding is never emitted (asmprinter translates IMGn references
-// into LDA/STA dp with the right address).
+// live i16 vregs.  IMG0..IMG7 are caller-save: a call clobbers them,
+// so regalloc spills around any call.  IMG8..IMG15 are callee-saved:
+// W65816ImgCalleeSave saves and restores them in any function that
+// writes them, and callers keep values in them across calls, so hand
+// asm called from C must not overwrite them without doing the same.
+// Their HWEncoding is never emitted (asmprinter translates IMGn
+// references into LDA/STA dp with the right address).
 //
 // Layout: IMG0..IMG7 at $D0..$DE (legacy slot block); IMG8..IMG15
 // at $C0..$CE.  Avoid stepping on user DP allocations below $C0.

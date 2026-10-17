@@ -70,6 +70,7 @@ define i16 @f_fabs_olt(float %x) {
 ; CHECK-NOT:   jsl
 ; CHECK:       and #0x7fff
 ; CHECK:       cmp #0x4020
+; CHECK-NEXT:  lda #0x1
 ; CHECK-NEXT:  bcc
 ; CHECK:       rtl
   %a = call float @llvm.fabs.f32(float %x)
@@ -84,6 +85,7 @@ define i16 @f_ogt0(float %x) {
 ; CHECK:       adc #0xffff
 ; CHECK:       adc #0xffff
 ; CHECK:       cmp #0x7f80
+; CHECK-NEXT:  lda #0x1
 ; CHECK-NEXT:  bcc
 ; CHECK:       rtl
   %c = fcmp ogt float %x, 0.0
