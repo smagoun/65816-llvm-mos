@@ -547,10 +547,12 @@ void mmioStore(unsigned char v) { *(volatile unsigned char *)0xC035 = v; }
 unsigned char mmioLoad(void)    { return *(volatile unsigned char *)0xC035; }
 EOF
     "$CLANG" --target=w65816 -O2 -S "$cFileC" -o "$sFileC"
-    # Must contain `sta 0xc035` AND `lda 0xc035` (long form chosen by addr).
-    # Must NOT contain `sta [` or `lda [` (the old [dp],Y route).
-    if ! grep -qE 'sta	0xc035' "$sFileC" \
-       || ! grep -qE 'lda	0xc035' "$sFileC" \
+    # Must contain `sta >0xc035` AND `lda >0xc035` (long form chosen by
+    # addr; the printer's `>` keeps a long under 0x10000 long when the text
+    # is assembled again). Must NOT contain `sta [` or `lda [` (the old
+    # [dp],Y route).
+    if ! grep -qE 'sta	>0xc035' "$sFileC" \
+       || ! grep -qE 'lda	>0xc035' "$sFileC" \
        || grep -qE '(sta|lda)	\[' "$sFileC"; then
         cat "$sFileC" >&2
         die "i8 const-addr store/load: expected STA8long/LDA8long, got [dp],Y route"

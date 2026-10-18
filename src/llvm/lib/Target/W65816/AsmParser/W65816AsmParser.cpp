@@ -100,6 +100,13 @@ class W65816Operand : public MCParsedAsmOperand {
   // narrowed to STA_DP/STA_Abs by value fit.
   bool ForceLong = false;
 
+  // Set only for k_Addr operands carrying an explicit force-absolute prefix
+  // (`|expr`, ORCA/M's and WDC's spelling).  When true the operand matches
+  // ONLY the 16-bit absolute class (AddrAbs), so `sta |0,x` reaches
+  // STA_AbsX (0x9D), DBR-relative, instead of being narrowed by value fit
+  // to STA_DPX (0x95), which addresses bank 0 through D.
+  bool ForceAbs = false;
+
 public:
   W65816Operand(StringRef T, SMLoc S)
       : Kind(k_Tok), Tok({T.data(), (unsigned)T.size()}), Start(S),
@@ -107,8 +114,8 @@ public:
   W65816Operand(unsigned R, SMLoc S, SMLoc E)
       : Kind(k_Reg), RegNum(R), Start(S), End(E) {}
   W65816Operand(KindTy K, const MCExpr *E, SMLoc S, SMLoc E2,
-                bool ForceLong = false)
-      : Kind(K), Start(S), End(E2), ForceLong(ForceLong) {
+                bool ForceLong = false, bool ForceAbs = false)
+      : Kind(K), Start(S), End(E2), ForceLong(ForceLong), ForceAbs(ForceAbs) {
     if (K == k_Imm)
       Imm = E;
     else
@@ -133,8 +140,10 @@ public:
 
   static std::unique_ptr<W65816Operand> createAddr(const MCExpr *Val, SMLoc S,
                                                    SMLoc E,
-                                                   bool ForceLong = false) {
-    return std::make_unique<W65816Operand>(k_Addr, Val, S, E, ForceLong);
+                                                   bool ForceLong = false,
+                                                   bool ForceAbs = false) {
+    return std::make_unique<W65816Operand>(k_Addr, Val, S, E, ForceLong,
+                                           ForceAbs);
   }
 
   // --- MCParsedAsmOperand hooks ------------------------------------------
@@ -165,7 +174,8 @@ public:
   // for absolute addresses and PC-relative branches, falling through
   // narrower variants only when the value is a constant that fits.
   // 24-bit `long` and `pcrel16` are opt-in (only constants in the wider
-  // range, or future explicit addressing-mode syntax).
+  // range, or the `>` prefix); the `|` prefix keeps a small constant on the
+  // 16-bit absolute form.
 
   static bool constFitsUnsigned(const MCExpr *Expr, unsigned width) {
     if (const auto *CE = dyn_cast<MCConstantExpr>(Expr)) {
@@ -198,7 +208,7 @@ public:
   }
 
   bool isAddrDP()   const {
-    return Kind == k_Addr && !ForceLong &&
+    return Kind == k_Addr && !ForceLong && !ForceAbs &&
            isConstant(Addr) && constFitsUnsigned(Addr, 8);
   }
   bool isAddrAbs()  const {
@@ -206,7 +216,7 @@ public:
            (!isConstant(Addr) || constFitsUnsigned(Addr, 16));
   }
   bool isAddrLong() const {
-    if (Kind != k_Addr)
+    if (Kind != k_Addr || ForceAbs)
       return false;
     // Explicit `>expr` prefix forces the long form for any value that fits
     // in 24 bits (or any symbol), and the narrower AddrDP/AddrAbs predicates
@@ -617,6 +627,16 @@ bool W65816AsmParser::parseOperand(OperandVector &Operands) {
     ForceLong = true;
   }
 
+  // Force-absolute prefix: `|expr` selects the 16-bit absolute form even
+  // when the value fits in a byte, where the matcher would otherwise narrow
+  // to direct page -- a different bank (DBR vs 0) for the indexed forms.
+  // ('|' cannot begin an expression either.)
+  bool ForceAbs = false;
+  if (!ForceLong && getLexer().is(AsmToken::Pipe)) {
+    Parser.Lex(); // eat '|'
+    ForceAbs = true;
+  }
+
   // Anything else is an address / branch-target / block-move byte.  We
   // rely on the standard LLVM asm expression parser, which accepts
   // identifiers (labels), decimal integers, hex ($... via MCAsmInfo
@@ -626,7 +646,10 @@ bool W65816AsmParser::parseOperand(OperandVector &Operands) {
   if (Parser.parseExpression(Val))
     return Error(S, "expected expression");
   SMLoc E = getLexer().getLoc();
-  Operands.push_back(W65816Operand::createAddr(Val, S, E, ForceLong));
+  if (ForceAbs && isa<MCConstantExpr>(Val) &&
+      !W65816Operand::constFitsUnsigned(Val, 16))
+    return Error(S, "absolute address does not fit in 16 bits");
+  Operands.push_back(W65816Operand::createAddr(Val, S, E, ForceLong, ForceAbs));
   return false;
 }
 

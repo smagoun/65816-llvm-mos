@@ -129,6 +129,18 @@ def addrAbs : Operand<i16> {
   let DecoderMethod    = "decodeAddr16";
 }
 
+// addrAbs in an indirect jump (JMP/JSR (abs), (abs, x), [abs]): parsed
+// the same, but no narrower form of these exists, so it prints bare,
+// without the `|` printAddrAbs keeps a small constant absolute with.
+def addrAbsInd : Operand<i16> {
+  let ParserMatchClass = W65816AddrOp<"AddrAbs">;
+  let OperandType      = "OPERAND_MEMORY";
+  let Type             = i16;
+  let PrintMethod      = "printAddrAbsInd";
+  let EncoderMethod    = "encodeAddr16";
+  let DecoderMethod    = "decodeAddr16";
+}
+
 def addrLong : Operand<i32> {
   let ParserMatchClass = W65816AddrOp<"AddrLong">;
   let OperandType      = "OPERAND_MEMORY";
@@ -344,7 +356,7 @@ class InstDPIndX<bits<8> op, string mnem>
 // Used by the indirect-call trampoline in crt0/libgcc to dispatch
 // through a function-pointer slot.
 class InstAbsInd<bits<8> op, string mnem>
-    : W65816Inst<(outs), (ins addrAbs:$addr),
+    : W65816Inst<(outs), (ins addrAbsInd:$addr),
                  !strconcat(mnem, "\t(${addr})")> {
   let Size = 3;
   bits<16> addr;
@@ -358,7 +370,7 @@ class InstAbsInd<bits<8> op, string mnem>
 // jumps there.  Useful for jump tables when the base address is known
 // at assembly time.
 class InstAbsIndX<bits<8> op, string mnem>
-    : W65816Inst<(outs), (ins addrAbs:$addr),
+    : W65816Inst<(outs), (ins addrAbsInd:$addr),
                  !strconcat(mnem, "\t(${addr}, x)")> {
   let Size = 3;
   bits<16> addr;
@@ -372,7 +384,7 @@ class InstAbsIndX<bits<8> op, string mnem>
 // offset address.  Square brackets distinguish from the 16-bit
 // indirect form.
 class InstAbsIndLong<bits<8> op, string mnem>
-    : W65816Inst<(outs), (ins addrAbs:$addr),
+    : W65816Inst<(outs), (ins addrAbsInd:$addr),
                  !strconcat(mnem, "\t[${addr}]")> {
   let Size = 3;
   bits<16> addr;

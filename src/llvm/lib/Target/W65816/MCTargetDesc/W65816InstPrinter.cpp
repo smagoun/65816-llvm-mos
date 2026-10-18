@@ -67,12 +67,22 @@ void W65816InstPrinter::printOperand(const MCInst *MI, unsigned OpNo,
 // the stock LLVM expression lexer) can round-trip our output.  Teaching
 // the lexer about `$` is a future cleanup; until then the printed form
 // is compatible-with-itself rather than idiomatic WDC syntax.
+//
+// A constant that would fit a narrower form carries the prefix that keeps
+// this one when the text is assembled again: `|` (absolute) below 0x100,
+// `>` (long) below 0x10000.  The parser narrows a bare constant by value,
+// and the narrower forms address another bank (dp: bank 0 through D).
 static void printAddrImm(const MCOperand &Op, unsigned width, raw_ostream &O,
                          const MCAsmInfo &MAI) {
   if (Op.isImm()) {
     uint64_t mask = width >= 64 ? ~uint64_t(0) : ((uint64_t(1) << width) - 1);
+    uint64_t value = Op.getImm() & mask;
+    if (width == 16 && value < 0x100)
+      O << "|";
+    else if (width == 24 && value < 0x10000)
+      O << ">";
     O << "0x";
-    O.write_hex(Op.getImm() & mask);
+    O.write_hex(value);
     return;
   }
   assert(Op.isExpr() && "unknown address operand kind");
@@ -87,6 +97,17 @@ void W65816InstPrinter::printAddrDP(const MCInst *MI, unsigned OpNo,
 void W65816InstPrinter::printAddrAbs(const MCInst *MI, unsigned OpNo,
                                      raw_ostream &O) {
   printAddrImm(MI->getOperand(OpNo), 16, O, MAI);
+}
+
+void W65816InstPrinter::printAddrAbsInd(const MCInst *MI, unsigned OpNo,
+                                        raw_ostream &O) {
+  const MCOperand &Op = MI->getOperand(OpNo);
+  if (Op.isImm()) {
+    O << "0x";
+    O.write_hex(Op.getImm() & 0xffff);
+    return;
+  }
+  printAddrImm(Op, 16, O, MAI);
 }
 
 void W65816InstPrinter::printAddrLong(const MCInst *MI, unsigned OpNo,

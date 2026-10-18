@@ -935,6 +935,32 @@ The `.byte` form is needed when llvm-mc can't yet parse an opcode
 literally (some 65816 addressing modes still have gaps in the
 assembler).  Hand-encoding is a stopgap; report opcodes that need it.
 
+### Operand widths (inline asm and `.s` files)
+
+The 65816 encodes an operand's width in the opcode, and the assembler
+picks the narrowest form a constant fits:
+
+| You write | You get | Addresses |
+|---|---|---|
+| `sta 0x12` / `sta 0x12, x` | direct page (2 bytes) | bank 0, through D |
+| `sta 0x1234` / `sta 0x1234, x` | absolute (3 bytes) | the data bank (DBR) |
+| `sta 0x012000` | long (4 bytes) | that bank |
+| `sta \|0x12, x` | absolute, forced | the data bank (DBR) |
+| `sta >0x12` | long, forced | bank 0 |
+
+So a bare `sta 0, x` with X holding an address is a direct-page store
+into bank 0, not the DBR-relative absolute store it may look like;
+write `sta |0, x`.  Symbols (labels, globals) always take the absolute
+form unless prefixed.  `llc -S` and `llvm-mc` print the prefixes back
+where a constant would otherwise narrow, so their text assembles to the
+same bytes.  (`lda`/`sta n, y` has no direct-page form and is always
+absolute.)
+
+Immediates follow the assembler's idea of the M and X flags, not the
+`sep`/`rep` instructions before them: after `sep #0x20`, write `.a8`
+(and `.a16` after `rep #0x20`; `.i8`/`.i16` for X) or `lda #0` still
+assembles as a 3-byte immediate.
+
 ---
 
 ## Tools reference

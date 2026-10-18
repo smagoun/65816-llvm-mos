@@ -40,6 +40,7 @@ private:
   void printOperand(const MCInst *MI, unsigned OpNo, raw_ostream &O);
   void printAddrDP(const MCInst *MI, unsigned OpNo, raw_ostream &O);
   void printAddrAbs(const MCInst *MI, unsigned OpNo, raw_ostream &O);
+  void printAddrAbsInd(const MCInst *MI, unsigned OpNo, raw_ostream &O);
   void printAddrLong(const MCInst *MI, unsigned OpNo, raw_ostream &O);
   void printPCRel8(const MCInst *MI, uint64_t Address, unsigned OpNo,
                    raw_ostream &O);
