@@ -1984,7 +1984,13 @@ longjmp:
 ; __umulhisi3_qsq: quarter-square lookup table.
 ; T[k] = floor(k² / 4) for k ∈ [0, 510].  Used by __umulhisi3's fast
 ; 8x8 path: a*b = T[a+b] - T[|a-b|].  511 entries × 2 bytes = 1022 B.
+; In .rodata, not .text: the multiplies read it `abs,y` / `abs,x`, through
+; DBR, and link816 keeps .rodata in the data bank.  In .text it was in the
+; code bank, which in a multi-segment program (--segment-cap) is not DBR's,
+; and every product of two numbers below 256 came out wrong.
 ; --------------------------------------------------------------------
+	.section .rodata.__umulhisi3_qsq,"a",@progbits
+	.globl	__umulhisi3_qsq
 __umulhisi3_qsq:
 	.short	0x0000, 0x0000, 0x0001, 0x0002, 0x0004, 0x0006, 0x0009, 0x000c
 	.short	0x0010, 0x0014, 0x0019, 0x001e, 0x0024, 0x002a, 0x0031, 0x0038
@@ -2050,6 +2056,7 @@ __umulhisi3_qsq:
 	.short	0xe890, 0xe984, 0xea79, 0xeb6e, 0xec64, 0xed5a, 0xee51, 0xef48
 	.short	0xf040, 0xf138, 0xf231, 0xf32a, 0xf424, 0xf51e, 0xf619, 0xf714
 	.short	0xf810, 0xf90c, 0xfa09, 0xfb06, 0xfc04, 0xfd02, 0xfe01
+	.text
 
 
 ; --------------------------------------------------------------------
