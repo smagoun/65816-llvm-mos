@@ -30,6 +30,13 @@ int    posix_memalign(void **memptr, size_t alignment, size_t size);
 int    abs(int n);
 long   labs(long n);
 long long llabs(long long n);
+// abs and labs inline, as builtins, also under -fno-builtin and
+// -ffreestanding, which would otherwise make each a call (C allows a library
+// function to be a macro as well; the functions stay, for (abs) and &abs).
+// An i16 abs is a sign test and a negate, about a third of the call's
+// cycles.
+#define abs(n)  __builtin_abs(n)
+#define labs(n) __builtin_labs(n)
 int    atoi(const char *s);
 long   atol(const char *s);
 long long atoll(const char *s);

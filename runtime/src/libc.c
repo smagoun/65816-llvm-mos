@@ -274,8 +274,8 @@ int tolower(int c) { return isupper(c) ? c + 32 : c; }
 
 // ---- stdlib.h ----
 
-int abs(int n)        { return n < 0 ? -n : n; }
-long labs(long n)     { return n < 0 ? -n : n; }
+int (abs)(int n)      { return n < 0 ? -n : n; }   // (abs): stdlib.h's macro
+long (labs)(long n)   { return n < 0 ? -n : n; }
 
 // div/ldiv/lldiv: return both quotient and remainder in one struct.
 // Useful for code that wants a single libcall instead of paired / and %.
