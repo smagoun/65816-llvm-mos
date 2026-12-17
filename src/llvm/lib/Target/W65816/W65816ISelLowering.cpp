@@ -2608,6 +2608,79 @@ SDValue W65816TargetLowering::LowerDynamicStackalloc(SDValue Op,
   return DAG.getMergeValues({Ptr, NewChain}, DL);
 }
 
+// sdiv x, +-2^k for i16, without __divhi3 (about 540 cycles): C's division
+// rounds toward zero, so a negative x is biased by 2^k - 1 before the
+// arithmetic shift,
+//   q = (x + ((x >>s 15) >>u (16 - k))) >>s k,   negated for a negative divisor.
+// Every shift here has a constant count, which LowerShift and the patterns
+// keep inline (>>s 15 is four instructions).  `x / 2` is x plus its sign
+// bit, shifted once.  Other types keep the node for the libcall, as before.
+SDValue W65816TargetLowering::BuildSDIVPow2(SDNode *N, const APInt &Divisor,
+                                            SelectionDAG &DAG,
+                                            SmallVectorImpl<SDNode *> &Created)
+    const {
+  EVT VT = N->getValueType(0);
+  if (VT != MVT::i16)
+    return SDValue(N, 0);
+  SDLoc DL(N);
+  SDValue X = N->getOperand(0);
+  bool Neg = Divisor.isNegative();
+  unsigned K = Divisor.abs().countr_zero();
+  SDValue Q = X;
+  if (K > 0) {
+    SDValue Bias;
+    if (K == 1) {
+      Bias = DAG.getNode(ISD::SRL, DL, VT, X, DAG.getConstant(15, DL, VT));
+    } else {
+      SDValue Sign = DAG.getNode(ISD::SRA, DL, VT, X, DAG.getConstant(15, DL, VT));
+      Created.push_back(Sign.getNode());
+      Bias = DAG.getNode(ISD::SRL, DL, VT, Sign, DAG.getConstant(16 - K, DL, VT));
+    }
+    Created.push_back(Bias.getNode());
+    SDValue Sum = DAG.getNode(ISD::ADD, DL, VT, X, Bias);
+    Created.push_back(Sum.getNode());
+    Q = DAG.getNode(ISD::SRA, DL, VT, Sum, DAG.getConstant(K, DL, VT));
+  }
+  if (Neg) {
+    if (K > 0)
+      Created.push_back(Q.getNode());
+    Q = DAG.getNode(ISD::SUB, DL, VT, DAG.getConstant(0, DL, VT), Q);
+  }
+  return Q;
+}
+
+// srem x, +-2^k for i16 (the sign of the divisor does not matter): the same
+// bias, the low k bits, the bias taken off again,
+//   r = ((x + bias) & (2^k - 1)) - bias.
+SDValue W65816TargetLowering::BuildSREMPow2(SDNode *N, const APInt &Divisor,
+                                            SelectionDAG &DAG,
+                                            SmallVectorImpl<SDNode *> &Created)
+    const {
+  EVT VT = N->getValueType(0);
+  if (VT != MVT::i16)
+    return SDValue(N, 0);
+  SDLoc DL(N);
+  SDValue X = N->getOperand(0);
+  unsigned K = Divisor.abs().countr_zero();
+  if (K == 0)
+    return DAG.getConstant(0, DL, VT);
+  SDValue Bias;
+  if (K == 1) {
+    Bias = DAG.getNode(ISD::SRL, DL, VT, X, DAG.getConstant(15, DL, VT));
+  } else {
+    SDValue Sign = DAG.getNode(ISD::SRA, DL, VT, X, DAG.getConstant(15, DL, VT));
+    Created.push_back(Sign.getNode());
+    Bias = DAG.getNode(ISD::SRL, DL, VT, Sign, DAG.getConstant(16 - K, DL, VT));
+  }
+  Created.push_back(Bias.getNode());
+  SDValue Sum = DAG.getNode(ISD::ADD, DL, VT, X, Bias);
+  Created.push_back(Sum.getNode());
+  SDValue Low = DAG.getNode(ISD::AND, DL, VT, Sum,
+                            DAG.getConstant((1u << K) - 1, DL, VT));
+  Created.push_back(Low.getNode());
+  return DAG.getNode(ISD::SUB, DL, VT, Low, Bias);
+}
+
 SDValue W65816TargetLowering::LowerShift(SDValue Op, SelectionDAG &DAG) const {
   // i8 shifts: promote to i16, shift, truncate.  SRA promotes via SEXT
   // (preserves sign for arithmetic right shift); SHL/SRL via ZEXT

@@ -112,22 +112,15 @@ public:
     return true;
   }
 
-  // Disable LLVM's magic-constant expansion of sdiv/srem by power-of-2.
-  // The default expansion generates BUILD_VECTOR (used as a "splat shifter"
-  // intermediate) which we can't lower; without an override, every sdiv/srem
-  // by a pow2 constant crashes ISel.  Returning the original node leaves it
-  // intact for the libcall lowering path (SDIV/SREM are LibCall in our
-  // ctor — see setOperationAction calls above).
+  // sdiv/srem by a power of 2 (W65816ISelLowering.cpp): inline shifts for
+  // i16; other types keep the node for the libcall.  LLVM's generic
+  // expansion builds a BUILD_VECTOR intermediate we cannot lower.
   SDValue BuildSDIVPow2(SDNode *N, const APInt &Divisor,
                         SelectionDAG &DAG,
-                        SmallVectorImpl<SDNode *> &Created) const override {
-    return SDValue(N, 0);
-  }
+                        SmallVectorImpl<SDNode *> &Created) const override;
   SDValue BuildSREMPow2(SDNode *N, const APInt &Divisor,
                         SelectionDAG &DAG,
-                        SmallVectorImpl<SDNode *> &Created) const override {
-    return SDValue(N, 0);
-  }
+                        SmallVectorImpl<SDNode *> &Created) const override;
 
   SDValue PerformDAGCombine(SDNode *N, DAGCombinerInfo &DCI) const override;
 
