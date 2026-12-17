@@ -39,7 +39,7 @@ cc() {
     # auto-retries with basic regalloc instead of hard-failing the build.
     "$PROJECT_ROOT/scripts/ccRegallocFallback.sh" "$CLANG" \
         -target w65816 -O2 -ffunction-sections \
-        "${extra[@]}" \
+        ${extra[@]+"${extra[@]}"} \
         -I"$PROJECT_ROOT/runtime/include" \
         -c "$c" -o "$o"
 }
