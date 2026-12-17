@@ -1,0 +1,55 @@
+diff --git a/clang/include/clang/Lex/LiteralSupport.h b/clang/include/clang/Lex/LiteralSupport.h
+index ea5f63bc2..55f1e87cc 100644
+--- a/clang/include/clang/Lex/LiteralSupport.h
++++ b/clang/include/clang/Lex/LiteralSupport.h
+@@ -197,6 +197,7 @@ class CharLiteralParser {
+   uint64_t Value;
+   tok::TokenKind Kind;
+   bool IsMultiChar;
++  bool IsLongMultiChar = false;
+   bool HadError;
+   SmallString<32> UDSuffixBuf;
+   unsigned UDSuffixOffset;
+@@ -212,6 +213,8 @@ public:
+   bool isUTF16() const { return Kind == tok::utf16_char_constant; }
+   bool isUTF32() const { return Kind == tok::utf32_char_constant; }
+   bool isMultiChar() const { return IsMultiChar; }
++  /// A multi-character constant typed long (W65816, as THINK C / ORCA/C).
++  bool isLongMultiChar() const { return IsLongMultiChar; }
+   uint64_t getValue() const { return Value; }
+   StringRef getUDSuffix() const { return UDSuffixBuf; }
+   unsigned getUDSuffixOffset() const {
+diff --git a/clang/lib/Lex/LiteralSupport.cpp b/clang/lib/Lex/LiteralSupport.cpp
+index 482146ccf..359d76c24 100644
+--- a/clang/lib/Lex/LiteralSupport.cpp
++++ b/clang/lib/Lex/LiteralSupport.cpp
+@@ -1910,7 +1910,15 @@ CharLiteralParser::CharLiteralParser(const char *begin, const char *end,
+     IsMultiChar = false;
+   }
+ 
+-  llvm::APInt LitVal(PP.getTargetInfo().getIntWidth(), 0);
++  // W65816: as THINK C and ORCA/C (#pragma ignore bit 1) do, a narrow
++  // multi-character constant with more characters than an int holds is a
++  // long and keeps every character ('CvPc' is 0x43765063, not 0x5063).
++  const TargetInfo &TI = PP.getTargetInfo();
++  IsLongMultiChar = isOrdinary() && isMultiChar() &&
++                    TI.getTriple().getArch() == llvm::Triple::w65816 &&
++                    NumCharsSoFar > TI.getIntWidth() / 8;
++  llvm::APInt LitVal(IsLongMultiChar ? TI.getLongWidth() : TI.getIntWidth(),
++                     0);
+ 
+   // Narrow character literals act as though their value is concatenated
+   // in this implementation, but warn on overflow.
+diff --git a/clang/lib/Sema/SemaExpr.cpp b/clang/lib/Sema/SemaExpr.cpp
+index 006853df6..25b1ae043 100644
+--- a/clang/lib/Sema/SemaExpr.cpp
++++ b/clang/lib/Sema/SemaExpr.cpp
+@@ -3693,6 +3693,8 @@ ExprResult Sema::ActOnCharacterConstant(const Token &Tok, Scope *UDLScope) {
+     Ty = Context.Char16Ty; // u'x' -> char16_t in C11 and C++11.
+   else if (Literal.isUTF32())
+     Ty = Context.Char32Ty; // U'x' -> char32_t in C11 and C++11.
++  else if (Literal.isLongMultiChar())
++    Ty = Context.LongTy;  // W65816: 'CvPc' -> long, as THINK C / ORCA/C.
+   else if (!getLangOpts().CPlusPlus || Literal.isMultiChar())
+     Ty = Context.IntTy;   // 'x' -> int in C, 'wxyz' -> int in C++.
+   else
