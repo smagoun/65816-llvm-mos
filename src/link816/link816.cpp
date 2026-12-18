@@ -213,7 +213,18 @@ static uint32_t requestedSegment(const std::string &name) {
 }
 
 
+// Far data (`.bss.far*`, `.data.far*`, `.rodata.far*`): the compiler
+// reaches it with 24-bit addresses, so a multi-segment link
+// (--segment-cap) packs it into data segments of its own after the text
+// segments, outside the 64K that DBR covers.  A single-segment link keeps
+// it with the other data.
+static bool gFarSegments = false;
+
 static std::string sectionKind(const std::string &name) {
+    if (gFarSegments && (name.rfind(".rodata.far", 0) == 0 ||
+                         name.rfind(".data.far",   0) == 0 ||
+                         name.rfind(".bss.far",    0) == 0))
+        return "far";
     if (name == ".text"   || name.rfind(".text.",   0) == 0) return "text";
     if (name == ".rodata" || name.rfind(".rodata.", 0) == 0) return "rodata";
     if (name == ".data"   || name.rfind(".data.",   0) == 0) return "rodata";
@@ -408,6 +419,7 @@ struct TextSeg {
     uint32_t segNum    = 1;        // 1-based; 1 is the bank-0 segment
     uint32_t base      = 0;        // 24-bit load address
     uint32_t size      = 0;        // bytes occupied
+    bool     farData   = false;    // holds .far data, not text
     std::vector<uint8_t> body;     // patched bytes ready to write
 };
 
@@ -867,21 +879,37 @@ static void applyTextReloc(std::vector<uint8_t> &buf, uint32_t off,
     // (3-byte JSL/JML/STAlong/LDAlong/DATA32) is supported.  IMM16
     // cross-seg refs can't be safely patched at load time (the bank
     // byte the Loader could write doesn't fit), so they're rejected.
+    // The exception is far data: its 16-bit half and its bank are separate
+    // immediates (`lda #sym`, `lda #^sym`), and the Loader patches each.
     if (targetSeg != patchSeg) {
-        if (rtype != R_W65816_IMM24 && rtype != R_W65816_DATA32) {
-            char msg[200];
+        const bool toFarData = segments[targetSeg - 1].farData;
+        const bool isHalf = rtype == R_W65816_IMM16 || rtype == R_W65816_BANK16;
+        // So is the address of a segment 1 function taken in another
+        // segment: `lda #func` with the bank from $BE, segment 1's.  A near
+        // jump or call there would use its own bank and stays refused.
+        const uint8_t opc = off ? buf[off - 1] : 0;
+        const bool nearJump = opc == 0x20 || opc == 0x4C || opc == 0x6C ||
+                              opc == 0x7C || opc == 0xDC || opc == 0xFC;
+        const bool toSeg1 = targetSeg == 1 && isHalf &&
+                            (rtype == R_W65816_BANK16 || !nearJump);
+        if (rtype != R_W65816_IMM24 && rtype != R_W65816_DATA32 &&
+            !(toFarData && isHalf) && !toSeg1) {
+            char msg[320];
             std::snprintf(msg, sizeof(msg),
-                "cross-segment reloc to '%s' uses %u-byte form; only "
+                "seg %u+0x%x: type %u cross-segment reloc to '%s' (seg %u+0x%x) "
+                "uses %u-byte form; only "
                 "IMM24 / DATA32 (3-byte JSL/JML/STAlong/LDAlong) supports "
                 "cINTERSEG patching under dynamic Loader placement",
-                symName.c_str(), relocWidth(rtype));
+                patchSeg, patchAddr - pseg.base, rtype, symName.c_str(),
+                targetSeg, target - segments[targetSeg - 1].base,
+                relocWidth(rtype));
             die(msg);
         }
-        // Zero the 3 bytes so the Loader's cINTERSEG ADD doesn't
+        // Zero the bytes so the Loader's cINTERSEG ADD doesn't
         // double-count.  DATA32's high byte (the pad) stays untouched.
-        buf[off]     = 0;
-        buf[off + 1] = 0;
-        buf[off + 2] = 0;
+        const uint8_t cnt = isHalf ? 2 : 3;
+        for (uint8_t i = 0; i < cnt; ++i)
+            buf[off + i] = 0;
         if (gRecordSites) {
             const TextSeg &tseg = segments[targetSeg - 1];
             InterImm24Site s;
@@ -889,8 +917,8 @@ static void applyTextReloc(std::vector<uint8_t> &buf, uint32_t off,
             s.patchOff  = static_cast<uint16_t>(patchAddr - pseg.base);
             s.targetSeg = static_cast<uint8_t>(targetSeg);
             s.targetOff = static_cast<uint16_t>(target - tseg.base);
-            s.byteCnt   = 3;
-            s.bitShift  = 0;
+            s.byteCnt   = cnt;
+            s.bitShift  = (rtype == R_W65816_BANK16) ? 16 : 0;
             gInterImm24Sites.push_back(s);
         }
         return;
@@ -1216,7 +1244,7 @@ struct Linker {
             const auto &refSec = obj.sections[sym.shndx];
             std::string kind = sectionKind(refSec.name);
             uint32_t base = 0;
-            if (kind == "text") {
+            if (kind == "text" || kind == "far") {
                 auto wIt = oo.textWithin.find(sym.shndx);
                 auto sIt = oo.textSegOf.find(sym.shndx);
                 uint32_t segNum = (sIt == oo.textSegOf.end()) ? 1 : sIt->second;
@@ -1272,6 +1300,58 @@ struct Linker {
         target = sIt->second + r.addend;
         resolvedName = sym.name;
         return true;
+    }
+
+    // Code compiled without seeing a variable's ".far" section reaches for
+    // it in the DBR bank.  Refuse a 16-bit operand that is not an
+    // immediate, and warn about an address whose bank half does not come
+    // from the symbol (`lda $BE` instead of `lda #^sym`).
+    void checkFarRefs(const InputObject &obj, const ObjOffsets &oo,
+                      uint32_t textIdx, const std::vector<Reloc> &relocs,
+                      const std::vector<TextSeg> &segments) const {
+        std::map<std::string, bool> hasBank;   // far symbols by low half
+        const uint8_t *code = obj.sectionData(textIdx);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const Reloc &r : relocs) {
+                if (r.type != (pass ? R_W65816_BANK16 : R_W65816_IMM16) &&
+                    !(pass && r.type == R_W65816_IMM8))
+                    continue;
+                uint32_t target;
+                std::string name;
+                if (!resolveSym(obj, oo, r, target, name)) continue;
+                uint32_t seg = findSegContaining(target, segments);
+                if (seg == 0 || !segments[seg - 1].farData) continue;
+                if (pass) {
+                    auto hIt = hasBank.find(name);
+                    if (hIt != hasBank.end()) hIt->second = true;
+                    continue;
+                }
+                uint8_t opc = r.offset ? code[r.offset - 1] : 0;
+                switch (opc) {
+                case 0x09: case 0x29: case 0x49: case 0x69: case 0x89:
+                case 0xA9: case 0xC9: case 0xE9: case 0xA0: case 0xA2:
+                case 0xC0: case 0xE0: case 0xF4:
+                    hasBank.emplace(name, false);
+                    break;
+                default: {
+                    char msg[300];
+                    std::snprintf(msg, sizeof(msg),
+                        "%s: %s+0x%x: opcode 0x%02X reaches far symbol '%s' "
+                        "with a 16-bit address; is its .far section attribute "
+                        "missing from the declaration this file used?",
+                        obj.path.c_str(), obj.sections[textIdx].name.c_str(),
+                        r.offset, opc, name.c_str());
+                    die(msg);
+                }
+                }
+            }
+        }
+        for (const auto &kv : hasBank)
+            if (!kv.second)
+                std::fprintf(stderr,
+                    "link816: warning: %s: %s takes the low half of far "
+                    "symbol '%s' but never its bank\n", obj.path.c_str(),
+                    obj.sections[textIdx].name.c_str(), kv.first.c_str());
     }
 
     Layout link(std::vector<uint8_t> &outImage) {
@@ -1356,6 +1436,29 @@ struct Linker {
                 curText += sz;
             }
         }
+
+        // Far data sections go into segments of their own, first fit, one
+        // bank at most each.
+        const size_t numTextSegs = segSizes.size();
+        for (size_t fi = 0; fi < objs.size(); ++fi) {
+            ObjOffsets &oo = objOff[fi];
+            for (uint32_t idx : objs[fi]->sectionsByKind("far")) {
+                if (!isLive(fi, idx)) continue;
+                uint32_t sz = objs[fi]->sections[idx].size;
+                if (sz > 0x10000u)
+                    die(objs[fi]->path + ": far section '" +
+                        objs[fi]->sections[idx].name + "' is " +
+                        std::to_string(sz) + " bytes; one bank is the limit");
+                size_t k = numTextSegs;
+                while (k < segSizes.size() && segSizes[k] + sz > 0x10000u) ++k;
+                if (k == segSizes.size()) segSizes.push_back(0);
+                oo.textSegOf[idx]  = static_cast<uint32_t>(k + 1);
+                oo.textWithin[idx] = segSizes[k];
+                segSizes[k] += sz;
+            }
+        }
+        if (segSizes.size() > 255)
+            die("more than 255 segments");
 
         for (size_t fi = 0; fi < objs.size(); ++fi) {
             ObjOffsets &oo = objOff[fi];
@@ -1542,6 +1645,7 @@ struct Linker {
             segments[k].segNum = static_cast<uint32_t>(k + 1);
             segments[k].base   = segmentBankBase + 0x10000u * (k - 1);
             segments[k].size   = segSizes[k];
+            segments[k].farData = k >= numTextSegs;
         }
 
         Layout L;
@@ -1836,7 +1940,7 @@ struct Linker {
                 const auto &sec = obj.sections[sym.shndx];
                 std::string kind = sectionKind(sec.name);
                 uint32_t addr = 0;
-                if (kind == "text") {
+                if (kind == "text" || kind == "far") {
                     auto it = oo.textWithin.find(sym.shndx);
                     auto sIt = oo.textSegOf.find(sym.shndx);
                     uint32_t segNum = (sIt == oo.textSegOf.end()) ? 1 : sIt->second;
@@ -1912,6 +2016,18 @@ struct Linker {
                 auto &buf = segTextBufs[segNum - 1];
                 buf.insert(buf.end(), p, p + objs[fi]->sections[idx].size);
             }
+            // Far data.  Its bss is written as zeros: no startup code
+            // clears a bank the Loader chose.
+            for (uint32_t idx : objs[fi]->sectionsByKind("far")) {
+                if (!isLive(fi, idx)) continue;
+                uint32_t segNum = oo.textSegOf.at(idx);
+                auto &buf = segTextBufs[segNum - 1];
+                buf.resize(L.segments[segNum - 1].size, 0);
+                const Section &sec = objs[fi]->sections[idx];
+                if (sec.type != SHT_NOBITS)
+                    std::memcpy(buf.data() + oo.textWithin.at(idx),
+                                objs[fi]->sectionData(idx), sec.size);
+            }
         }
         // ---- Emit the cross-seg trampoline table at the end of seg 1's text.
         // Each entry is `JML func` (0x5C + 24-bit target).  Under ExpressLoad
@@ -1959,10 +2075,17 @@ struct Linker {
         for (size_t fi = 0; fi < objs.size(); ++fi) {
             const auto &obj = *objs[fi];
             const auto &oo  = objOff[fi];
-            for (uint32_t textIdx : obj.sectionsByKind("text")) {
+            std::vector<uint32_t> patched = obj.sectionsByKind("text");
+            const size_t numText = patched.size();
+            for (uint32_t idx : obj.sectionsByKind("far"))
+                patched.push_back(idx);
+            for (size_t pi = 0; pi < patched.size(); ++pi) {
+                uint32_t textIdx = patched[pi];
                 if (!isLive(fi, textIdx)) continue;
                 auto it = obj.relocs.find(textIdx);
                 if (it == obj.relocs.end()) continue;
+                if (pi < numText)
+                    checkFarRefs(obj, oo, textIdx, it->second, L.segments);
                 auto sIt = oo.textSegOf.find(textIdx);
                 uint32_t segNum = (sIt == oo.textSegOf.end()) ? 1 : sIt->second;
                 uint32_t inSeg = oo.textWithin.at(textIdx);
@@ -2556,6 +2679,7 @@ int main(int argc, char **argv) {
     // --expressload, which emits cINTERSEG 0xF6 opcodes so the GS/OS
     // Loader patches cross-seg JSLs after picking banks dynamically).
     gMultiSegRelocMode = linker.multiSegExpressLoad;
+    gFarSegments = linker.segmentCap != 0;
 
     std::vector<uint8_t> image;
     Layout L = linker.link(image);

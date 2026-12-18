@@ -17,6 +17,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/IR/GlobalVariable.h"
 #include "llvm/Support/ErrorHandling.h"
 
 using namespace llvm;
@@ -126,6 +127,33 @@ unsigned getDpOpcodeForStackRel(unsigned Opc) {
   }
 }
 
+bool isFarGlobal(const GlobalValue *GV) {
+  const auto *Var =
+      dyn_cast_or_null<GlobalVariable>(GV ? GV->getAliaseeObject() : nullptr);
+  return Var && Var->hasSection() && Var->getSection().contains(".far");
+}
+
+unsigned getLongOpcodeForAbs(unsigned Opc) {
+  switch (Opc) {
+  case W65816::LDA_Abs:  return W65816::LDA_Long;
+  case W65816::STA_Abs:  return W65816::STA_Long;
+  case W65816::ADC_Abs:  return W65816::ADC_Long;
+  case W65816::SBC_Abs:  return W65816::SBC_Long;
+  case W65816::CMP_Abs:  return W65816::CMP_Long;
+  case W65816::AND_Abs:  return W65816::AND_Long;
+  case W65816::ORA_Abs:  return W65816::ORA_Long;
+  case W65816::EOR_Abs:  return W65816::EOR_Long;
+  case W65816::LDA_AbsX: return W65816::LDA_LongX;
+  case W65816::STA_AbsX: return W65816::STA_LongX;
+  case W65816::ADC_AbsX: return W65816::ADC_LongX;
+  case W65816::SBC_AbsX: return W65816::SBC_LongX;
+  case W65816::CMP_AbsX: return W65816::CMP_LongX;
+  case W65816::AND_AbsX: return W65816::AND_LongX;
+  case W65816::ORA_AbsX: return W65816::ORA_LongX;
+  case W65816::EOR_AbsX: return W65816::EOR_LongX;
+  default: return 0;
+  }
+}
 
 bool isTiedAcc16Consumer(unsigned Opc) {
   switch (Opc) {
@@ -946,9 +974,11 @@ unsigned W65816InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   case W65816::JSLlight:
   case W65816::JSLlight32:
     return 4;
-  // LDAi16imm_bank: `lda $BE` (2), or for an external-weak symbol
-  // `lda #sym ; beq L ; lda $BE` (3 + 2 + 2).
+  // LDAi16imm_bank: `lda $BE` (2), `lda #^sym` for a far global (3), or
+  // for an external-weak symbol `lda #sym ; beq L ; lda $BE` (3 + 2 + 2).
   case W65816::LDAi16imm_bank:
+    if (W65816Helpers::isFarGlobalOperand(MI.getOperand(1)))
+      return 3;
     return MI.getOperand(1).isGlobal() &&
                    MI.getOperand(1).getGlobal()->hasExternalWeakLinkage()
                ? 7

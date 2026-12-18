@@ -66,6 +66,19 @@ bool hasTiedAcc16Src(const MachineInstr &MI);
 bool aLiveFrom(const MachineBasicBlock &MBB,
                MachineBasicBlock::const_iterator From);
 
+// A far global: a variable whose section name contains ".far"
+// (.bss.far*, .data.far*, .rodata.far*).  The linker puts it in a bank of
+// its own choosing, not the one DBR holds, so it is reached with 24-bit
+// addresses and the bank half of its address is a linked immediate.
+bool isFarGlobal(const GlobalValue *GV);
+inline bool isFarGlobalOperand(const MachineOperand &MO) {
+  return MO.isGlobal() && isFarGlobal(MO.getGlobal());
+}
+
+// The absolute-long form (_Long / _LongX) of an _Abs / _AbsX opcode, or 0
+// when the 65816 has none.
+unsigned getLongOpcodeForAbs(unsigned Opc);
+
 // Release Bytes of stack (SP += Bytes) before I in 16-bit M and X, keeping
 // A, X and Y as asked, in the cheapest form for the 65816: N/2 PLY or PLX,
 // TSC/CLC/ADC/TCS, that bracketed by TAY/TYA or TAX/TXA, or through DP $E0.

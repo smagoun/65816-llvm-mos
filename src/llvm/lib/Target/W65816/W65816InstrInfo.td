@@ -1571,7 +1571,7 @@ def LDA_DPIndLong  : InstDPIndLong <0xA7, "lda"> { let Defs = [A]; }
 // dead-code-eliminated COPYs that were supposed to materialise the
 // next pointer in A — silent miscompile in mySwap-style helpers.
 def LDA_DPIndLongY : InstDPIndLongY<0xB7, "lda"> { let Defs = [A]; let Uses = [Y]; }
-def LDA_LongX  : InstAbsLongX<0xBF, "lda">;
+def LDA_LongX  : InstAbsLongX<0xBF, "lda"> { let Defs = [A]; let Uses = [X]; }
 
 //---------------------------------------------------------------- STA (store A)
 def STA_DP   : InstDP<0x85, "sta">;
@@ -1587,7 +1587,7 @@ def STA_DPIndLong  : InstDPIndLong <0x87, "sta"> { let Uses = [A]; }
 // STA [dp],Y: reads A (the value to store) and Y (the index).  Mark
 // both so regalloc keeps A's value live across this instruction.
 def STA_DPIndLongY : InstDPIndLongY<0x97, "sta"> { let Uses = [A, Y]; }
-def STA_LongX  : InstAbsLongX<0x9F, "sta">;
+def STA_LongX  : InstAbsLongX<0x9F, "sta"> { let Uses = [A, X]; }
 
 //---------------------------------------------------------------- LDX (load X)
 let hasSideEffects = 0, mayLoad = 0, mayStore = 0, isReMaterializable = 1, isAsCheapAsAMove = 1 in {
@@ -1978,15 +1978,20 @@ def : Pat<(br bb:$dest), (BRA bb:$dest)>;
 
 // Memory inc/dec: `*p = *p + 1` → `INC abs`.  Single-instruction RMW
 // instead of LDA → CLC → ADC #1 → STA.
+// There is no `inc long`, so a far global keeps the load and the store.
+def nearWrapper : PatFrag<(ops node:$g), (W65816Wrapper node:$g), [{
+  auto *GA = dyn_cast<GlobalAddressSDNode>(N->getOperand(0));
+  return GA && !W65816Helpers::isFarGlobal(GA->getGlobal());
+}]>;
 def : Pat<(store
            (i16 (add (i16 (load (W65816Wrapper tglobaladdr:$g))),
                      (i16 1))),
-           (W65816Wrapper tglobaladdr:$g)),
+           (nearWrapper tglobaladdr:$g)),
           (INC_Abs tglobaladdr:$g)>;
 def : Pat<(store
            (i16 (add (i16 (load (W65816Wrapper tglobaladdr:$g))),
                      (i16 -1))),
-           (W65816Wrapper tglobaladdr:$g)),
+           (nearWrapper tglobaladdr:$g)),
           (DEC_Abs tglobaladdr:$g)>;
 
 // Direct call to a global / external symbol.  We use JSL (24-bit

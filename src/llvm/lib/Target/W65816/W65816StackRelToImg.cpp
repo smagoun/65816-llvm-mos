@@ -2425,9 +2425,12 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
       auto Fwd = std::next(It);
       while (Fwd != MBB.end()) {
         if (Fwd->isDebugInstr()) { ++Fwd; continue; }
-        if (Fwd->getOpcode() == W65816::STA_DP ||
-            Fwd->getOpcode() == W65816::STAabs ||
-            Fwd->getOpcode() == W65816::STA_Abs) {
+        // STZ has no 24-bit form, so a store to a far global stays.
+        if ((Fwd->getOpcode() == W65816::STA_DP ||
+             Fwd->getOpcode() == W65816::STAabs ||
+             Fwd->getOpcode() == W65816::STA_Abs) &&
+            llvm::none_of(Fwd->operands(),
+                          W65816Helpers::isFarGlobalOperand)) {
           Stas.push_back(Fwd);
           ++Fwd;
           continue;

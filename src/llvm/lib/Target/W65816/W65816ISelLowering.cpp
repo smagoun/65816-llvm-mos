@@ -1597,9 +1597,10 @@ static SDValue lowWord(SelectionDAG &DAG, const SDLoc &DL, SDValue X,
   return DAG.getNode(ISD::TRUNCATE, DL, MVT::i16, X);
 }
 
-// `Ptr = G + K + X` for a global variable G that the DBR-relative abs-16
-// forms reach (every global but a `.far` one lives in the bank crt0 pins
-// to DBR, the bank `lda $BE` supplies for &G).  The access becomes
+// `Ptr = G + K + X` for a global variable G: one the DBR-relative abs-16
+// forms reach (it lives in the bank crt0 pins to DBR, the bank `lda $BE`
+// supplies for &G), or a far one, for which the AsmPrinter prints the
+// long,x form of the same access.  The access becomes
 // `lda G+K,x` with X = the low word of X: the CPU adds X to the 24-bit
 // DBR:(G+K), the same sum the i32 pointer add makes, provided that X is
 // exactly G's offset less K -- i.e. below 0x10000 and not negative.
@@ -1665,7 +1666,6 @@ static bool matchGlobalIndex(SelectionDAG &DAG, const SDLoc &DL, SDValue Ptr,
       continue;
     auto *GV = dyn_cast<GlobalVariable>(GA->getGlobal());
     if (!GV || GV->isThreadLocal() || GV->getAddressSpace() != 0 ||
-        (GV->hasSection() && GV->getSection().contains(".far")) ||
         !GV->getValueType()->isSized())
       return false;
     uint64_t Size = DAG.getDataLayout().getTypeAllocSize(GV->getValueType());

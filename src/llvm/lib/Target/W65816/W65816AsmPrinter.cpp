@@ -119,12 +119,7 @@ static constexpr const char *kFrameSection  = ".debug_frame_w65816";
 // programs whose data overflows the small-data bank (DBR is pinned at
 // the BSS-seg-0 bank by crt0; large rodata/BSS in other banks needs
 // long-form addressing).
-static bool isFarGlobalOperand(const llvm::MachineOperand &MO) {
-  if (!MO.isGlobal()) return false;
-  const llvm::GlobalValue *GV = MO.getGlobal();
-  if (!GV->hasSection()) return false;
-  return GV->getSection().find(".far") != llvm::StringRef::npos;
-}
+using W65816Helpers::isFarGlobalOperand;
 
 namespace {
 
@@ -372,6 +367,25 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
 
   W65816MCInstLower MCInstLowering(OutContext, *this);
 
+  // An MC-level abs / abs,x access to a far global (the indexed forms are
+  // selected directly): print the 24-bit form.  An opcode without one would
+  // silently read or write the DBR bank, so it is an error.
+  if (!MI->isPseudo() && MI->getNumExplicitOperands() == 1 &&
+      isFarGlobalOperand(MI->getOperand(0)) && MI->mayLoadOrStore()) {
+    unsigned Opc = MI->getOpcode();
+    if (unsigned Long = W65816Helpers::getLongOpcodeForAbs(Opc))
+      Opc = Long;
+    else if (MI->getDesc().getSize() != 4)
+      report_fatal_error("W65816: " +
+                         Twine(MF->getSubtarget().getInstrInfo()->getName(Opc)) +
+                         " cannot reach the far global '" +
+                         MI->getOperand(0).getGlobal()->getName() + "'");
+    EmitToStreamer(*OutStreamer,
+        MCInstBuilder(Opc)
+            .addOperand(lowerOperand(MI->getOperand(0), MCInstLowering)));
+    return;
+  }
+
   // Expand codegen pseudos into their MC-layer realisations.  Keep this
   // switch in sync with the pseudo defs at the bottom of
   // W65816InstrInfo.td.  All single-output pseudos here have operand
@@ -559,8 +573,19 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     // that offset.  A per-function bank slot read from .data was tried
     // on 2026-09-22 and broke every such pointer (bank of the callee +
     // offset of the trampoline).  Do not resurrect it.
+    //
+    // FAR GLOBALS (section ".far*") are in a bank link816 chose for them,
+    // which neither DBR nor $BE holds, so theirs is the linked immediate:
+    // `lda #^sym` with a BANK16 relocation.  (The loader result above came
+    // from the relocation's shift byte: the OMF shift is signed, positive
+    // = left, so >>16 is $F0, not $10.  omfEmit now writes $F0, which is
+    // what ORCA's linker writes for `#^label`.)
     const MachineOperand &Sym = MI->getOperand(1);
-    if (Sym.isGlobal() && Sym.getGlobal()->hasExternalWeakLinkage()) {
+    if (isFarGlobalOperand(Sym)) {
+      EmitToStreamer(*OutStreamer,
+          MCInstBuilder(W65816::LDA_Imm16_Bank)
+              .addOperand(lowerOperand(Sym, MCInstLowering)));
+    } else if (Sym.isGlobal() && Sym.getGlobal()->hasExternalWeakLinkage()) {
       MCSymbol *NullSym = OutContext.createTempSymbol();
       EmitToStreamer(*OutStreamer,
           MCInstBuilder(W65816::LDA_Imm16)
@@ -601,8 +626,10 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
       // 3-byte and would drop a non-zero bank byte.  When the user
       // writes `*(uint16 *)0xE19E00UL = 0` we MUST keep the
       // LDA #0 + STA_Long pair so the bank-explicit form survives.
-      bool AddrFitsIn16 = !It->getOperand(1).isImm() ||
-                          (It->getOperand(1).getImm() & kBankByteMask) == 0;
+      bool AddrFitsIn16 =
+          It->getOperand(1).isImm()
+              ? (It->getOperand(1).getImm() & kBankByteMask) == 0
+              : !isFarGlobalOperand(It->getOperand(1));
       if (AddrFitsIn16) {
         EmitToStreamer(*OutStreamer,
             MCInstBuilder(W65816::STZ_Abs)
@@ -772,10 +799,7 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
         return;
       }
     }
-    bool IsFarGlobal = AddrOp.isGlobal() &&
-                       AddrOp.getGlobal()->hasSection() &&
-                       AddrOp.getGlobal()->getSection().find(".far") !=
-                           StringRef::npos;
+    bool IsFarGlobal = isFarGlobalOperand(AddrOp);
     EmitToStreamer(*OutStreamer,
         MCInstBuilder(IsFarGlobal ? OpLong : OpAbs)
             .addOperand(lowerOperand(AddrOp, MCInstLowering)));
