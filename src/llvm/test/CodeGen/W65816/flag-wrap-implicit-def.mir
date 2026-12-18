@@ -1,0 +1,37 @@
+# RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-cleanup -o - %s | FileCheck %s
+#
+# An IMPLICIT_DEF between a compare and its branch emits nothing: it is not
+# the test, and the loads before it need the PHP / PLP as well as the one
+# after.  The BEQ read the first load's Z, and was always taken.  (X is used,
+# so that the compare cannot go through it.)
+
+# CHECK-LABEL: name: wrap
+# CHECK: CMPi16imm
+# CHECK-NEXT: PHP
+# CHECK-NEXT: LDAi16imm 0
+# CHECK: LDAi16imm 1
+# CHECK-NEXT: PLP
+# CHECK-NEXT: BEQ
+---
+name:            wrap
+tracksRegLiveness: true
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+body:             |
+  bb.0:
+    liveins: $a, $x
+    CMPi16imm killed $a, -1, implicit-def $p
+    $a = LDAi16imm 0
+    STAfi killed $a, %stack.0, 0, implicit-def dead $a
+    $img1213 = IMPLICIT_DEF
+    $a = LDAi16imm 1
+    BEQ %bb.2, implicit $p
+
+  bb.1:
+    liveins: $x
+    $a = LDAfi %stack.0, 0
+
+  bb.2:
+    liveins: $a, $x
+    RTL implicit $a, implicit $x
+...

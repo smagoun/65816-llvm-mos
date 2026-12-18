@@ -1112,7 +1112,11 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
             (MI.getOpcode() == W65816::STAfi ||
              MI.getOpcode() == W65816::STA8fi) &&
             MI.getOperand(0).isReg() && MI.getOperand(0).getReg() != W65816::A;
-        if (!MI.isDebugInstr()) {
+        // Nor is an instruction that emits no code (IMPLICIT_DEF, KILL) the
+        // test: `cmp #k ; lda #0 ; sta n,s ; <IMPLICIT_DEF> ; lda #1 ; beq`
+        // got its wrap around the second LDA alone, and the BEQ read the
+        // first one's Z, always taken.
+        if (!MI.isMetaInstruction()) {
           if (NonAStore) {
             if (TestsNZ) {
               if (!LastCorrupt) LastCorrupt = &MI;
