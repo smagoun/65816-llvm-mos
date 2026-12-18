@@ -1,0 +1,43 @@
+# RUN: llc -mtriple=w65816 -run-pass=prologepilog -o - %s | FileCheck %s
+#
+# A select among a call's arguments splits the block between
+# ADJCALLSTACKDOWN and the PUSH16s.  The frame index loaded after the first
+# push in the later block is two bytes further from S than the one before it.
+
+# CHECK-LABEL: name: split
+# CHECK: bb.2:
+# CHECK-NOT: ADJCALLSTACKDOWN
+# CHECK: LDA_StackRel 3,
+# CHECK-NEXT: PUSH16
+# CHECK-NEXT: LDA_StackRel 5,
+# CHECK-NEXT: PUSH16
+# CHECK: JSLpseudo
+---
+name:            split
+tracksRegLiveness: true
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+  - { id: 1, size: 2, alignment: 1 }
+body:             |
+  bb.0:
+    liveins: $a
+    STAfi $a, %stack.0, 0, implicit-def $a
+    STAfi $a, %stack.1, 0, implicit-def $a
+    ADJCALLSTACKDOWN 4, 0, implicit-def dead $sp, implicit $sp
+    CMPi16imm killed $a, 0, implicit-def $p
+    BEQ %bb.2, implicit $p
+
+  bb.1 (call-frame-size 4):
+    $a = LDAi16imm 7
+    STAfi killed $a, %stack.1, 0, implicit-def dead $a
+
+  bb.2 (call-frame-size 4):
+    $a = LDAfi %stack.0, 0
+    PUSH16 implicit-def $sp, implicit $a, implicit $sp
+    $a = LDAfi %stack.0, 0
+    PUSH16 implicit-def $sp, implicit $a, implicit $sp
+    $a = LDAi16imm 1
+    JSLpseudo &g, implicit-def dead $a, implicit $sp, implicit $a
+    ADJCALLSTACKUP 4, 0, implicit-def dead $sp, implicit $sp
+    RTL
+...

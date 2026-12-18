@@ -608,3 +608,61 @@ MachineBasicBlock::iterator W65816FrameLowering::eliminateCallFramePseudoInstr(
   }
   return MBB.erase(I);
 }
+
+// Mark the blocks that start inside a call sequence.
+//
+// A SELECT_CC* among a call's arguments is expanded into a diamond between
+// ADJCALLSTACKDOWN and the PUSH16s, so the pushes land in a later block than
+// the one that opened the sequence.  PEI counts pushes (getSPAdjust) only
+// from an ADJCALLSTACKDOWN on, and starts each block outside any sequence:
+// the pushes of the later block were not counted, and a local loaded
+// between two of them came from a slot that many bytes too low.  So reopen
+// the sequence (an ADJCALLSTACKDOWN moves nothing here; PEI erases it) at
+// the start of each block that continues one, and give the block the bytes
+// pushed before it.
+void W65816FrameLowering::processFunctionBeforeFrameFinalized(
+    MachineFunction &MF, RegScavenger *) const {
+  const W65816InstrInfo &TII =
+      *MF.getSubtarget<W65816Subtarget>().getInstrInfo();
+  struct State {
+    bool Inside = false;
+    int Depth = 0;
+  };
+  DenseMap<const MachineBasicBlock *, State> In;
+  SmallVector<MachineBasicBlock *, 16> Work;
+  for (MachineBasicBlock &Root : MF) {
+    // The entry block first; then any block not reached from it.
+    if (!In.try_emplace(&Root).second)
+      continue;
+    Work.push_back(&Root);
+    while (!Work.empty()) {
+      MachineBasicBlock *MBB = Work.pop_back_val();
+      State S = In.lookup(MBB);
+      for (const MachineInstr &MI : *MBB) {
+        if (TII.isFrameInstr(MI))
+          S.Inside = TII.isFrameSetup(MI);
+        else if (!S.Inside)
+          continue;
+        S.Depth += TII.getSPAdjust(MI);
+      }
+      for (MachineBasicBlock *Succ : MBB->successors()) {
+        auto [It, New] = In.try_emplace(Succ, S);
+        if (New)
+          Work.push_back(Succ);
+        else if (It->second.Inside != S.Inside || It->second.Depth != S.Depth)
+          report_fatal_error("W65816: a block is reached with different "
+                             "numbers of argument bytes pushed");
+      }
+    }
+  }
+  for (MachineBasicBlock &MBB : MF) {
+    State S = In.lookup(&MBB);
+    assert(S.Depth >= 0 && "more popped than pushed");
+    MBB.setCallFrameSize(S.Depth);
+    if (S.Inside)
+      BuildMI(MBB, MBB.SkipPHIsAndLabels(MBB.begin()), DebugLoc(),
+              TII.get(W65816::ADJCALLSTACKDOWN))
+          .addImm(S.Depth)
+          .addImm(0);
+  }
+}
