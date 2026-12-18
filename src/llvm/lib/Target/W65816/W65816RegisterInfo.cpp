@@ -61,6 +61,43 @@ static bool aLiveAfter(const MachineInstr &MI) {
                                   std::next(MI.getIterator()));
 }
 
+// Whether a branch (or a PHP) may still read N or Z as they are before MI.
+// A stack-relative store leaves the flags alone and the passes before PEI
+// rely on that, but a far one (below) ends in `ldy $FA`.  Only PEI knows
+// which stores are far, so the question is asked here, at the expansion.
+// An instruction not known to set N and Z is stepped over: that can only
+// cost a PHP / PLP that was not needed.
+static bool nzLiveAfter(const MachineInstr &MI) {
+  const MachineBasicBlock &MBB = *MI.getParent();
+  for (auto It = std::next(MI.getIterator()); It != MBB.end(); ++It) {
+    if (It->isMetaInstruction())
+      continue;
+    switch (It->getOpcode()) {
+    case W65816::BEQ: case W65816::BNE: case W65816::BMI: case W65816::BPL:
+    case W65816::PHP:
+      return true;
+    case W65816::PLP:
+      return false;
+    case W65816::CLC: case W65816::SEC: case W65816::CLV:
+    case W65816::SEP: case W65816::REP:
+    case TargetOpcode::COPY:   // `sta dp` when it goes to an IMG register
+      continue;
+    default:
+      break;
+    }
+    if (It->isCall() || It->isReturn())
+      return false;
+    if (It->mayStore() || It->isBranch())
+      continue;
+    for (const MachineOperand &MO : It->operands())
+      if (MO.isReg() && MO.isDef() &&
+          (MO.getReg() == W65816::A || MO.getReg() == W65816::X ||
+           MO.getReg() == W65816::Y || MO.getReg() == W65816::P))
+        return false;
+  }
+  return false;
+}
+
 // Far FI elim via DP frame-pointer ($F6/$F7).  Called when an FI's
 // effective offset exceeds 0xFF and the function reserved an FP at
 // prologue time (StackSize > 200).  Stack is always bank 0, so
@@ -77,6 +114,27 @@ static bool expandFarFI(MachineInstr &MI, int FPOff,
   MachineBasicBlock::iterator II = MI.getIterator();
   DebugLoc DL = MI.getDebugLoc();
   unsigned Opc = MI.getOpcode();
+
+  // `cmp ; STAfi ; beq`: the store's `ldy $FA` would replace the compare's
+  // N and Z.  The $F6 forms do not see the byte PHP pushes.
+  struct FlagSave {
+    MachineBasicBlock &MBB;
+    MachineBasicBlock::iterator II;
+    const DebugLoc &DL;
+    const W65816InstrInfo &TII;
+    bool On;
+    void begin() {
+      if (On)
+        BuildMI(MBB, II, DL, TII.get(W65816::PHP))
+            .addReg(W65816::P, RegState::Implicit);
+    }
+    void end() {
+      if (On)
+        BuildMI(MBB, II, DL, TII.get(W65816::PLP))
+            .addReg(W65816::P, RegState::ImplicitDefine);
+    }
+  } Flags{MBB, II, DL, TII,
+          (Opc == W65816::STAfi || Opc == W65816::STA8fi) && nzLiveAfter(MI)};
 
   switch (Opc) {
   case W65816::LDAfi: {
@@ -137,6 +195,7 @@ static bool expandFarFI(MachineInstr &MI, int FPOff,
     Register Src = MI.getOperand(0).getReg();
     int srcDP = imgRegToDP(Src);
     bool ViaA = srcDP >= 0 || Src == W65816::X || Src == W65816::Y;
+    Flags.begin();
     if (ViaA)
       BuildMI(MBB, II, DL, TII.get(W65816::PHA));
     if (srcDP >= 0) {
@@ -157,9 +216,11 @@ static bool expandFarFI(MachineInstr &MI, int FPOff,
     BuildMI(MBB, II, DL, TII.get(W65816::LDY_DP)).addImm(0xFA);
     if (ViaA)
       BuildMI(MBB, II, DL, TII.get(W65816::PLA));
+    Flags.end();
     return true;
   }
   case W65816::STA8fi: {
+    Flags.begin();
     BuildMI(MBB, II, DL, TII.get(W65816::SEP)).addImm(0x20)
         .addReg(W65816::P, RegState::ImplicitDefine);
     BuildMI(MBB, II, DL, TII.get(W65816::STY_DP)).addImm(0xFA)
@@ -171,6 +232,7 @@ static bool expandFarFI(MachineInstr &MI, int FPOff,
     BuildMI(MBB, II, DL, TII.get(W65816::LDY_DP)).addImm(0xFA);
     BuildMI(MBB, II, DL, TII.get(W65816::REP)).addImm(0x20)
         .addReg(W65816::P, RegState::ImplicitDefine);
+    Flags.end();
     return true;
   }
   case W65816::ADCfi:
@@ -605,6 +667,10 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     if (FrameOffset < 0) FPOff += 1;
     DebugLoc DL = MI.getDebugLoc();
     MachineBasicBlock &MBB = *MI.getParent();
+    const bool SaveFlags = !IsLoad && nzLiveAfter(MI);
+    if (SaveFlags)
+      BuildMI(MBB, II, DL, TII.get(W65816::PHP))
+          .addReg(W65816::P, RegState::Implicit);
     // STY $FA — save caller's Y.
     BuildMI(MBB, II, DL, TII.get(W65816::STY_DP)).addImm(0xFA)
         .addReg(W65816::Y, RegState::Implicit);
@@ -654,6 +720,9 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
         BuildMI(MBB, II, DL, TII.get(W65816::REP)).addImm(0x20)
             .addReg(W65816::P, RegState::ImplicitDefine);
     }
+    if (SaveFlags)
+      BuildMI(MBB, II, DL, TII.get(W65816::PLP))
+          .addReg(W65816::P, RegState::ImplicitDefine);
     MI.eraseFromParent();
     return true;
   }

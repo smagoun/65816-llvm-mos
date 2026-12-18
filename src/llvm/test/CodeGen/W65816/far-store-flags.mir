@@ -1,0 +1,60 @@
+# RUN: llc -mtriple=w65816 -run-pass=prologepilog %s -o - | FileCheck %s
+#
+# A stack slot more than 255 bytes up is stored through the frame pointer at
+# $F6: `sty $fa ; ldy #off ; sta [$f6],y ; ldy $fa`.  That last LDY sets N
+# and Z, where the stack-relative store it stands for leaves them alone, so
+# a store between a compare and its branch made the branch test Y.  (Found
+# at -O0, where `a == 1 || a == 2` stores its result there.)  The flags are
+# saved around the store when a branch reads them, and only then.
+
+--- |
+  define void @liveflags() { ret void }
+  define void @deadflags() { ret void }
+...
+---
+# CHECK-LABEL: name: liveflags
+# CHECK:      CMP_Imm16 1
+# CHECK-NEXT: PHP
+# CHECK-NEXT: STY_DP 250
+# CHECK-NEXT: LDY_Imm16
+# CHECK-NEXT: STA_DPIndLongY 246
+# CHECK-NEXT: LDY_DP 250
+# CHECK-NEXT: PLP
+# CHECK-NEXT: BEQ
+name: liveflags
+tracksRegLiveness: true
+stack:
+  - { id: 0, size: 300, alignment: 2 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $a
+    CMP_Imm16 1, implicit $a, implicit-def $p
+    STAfi $a, %stack.0, 298, implicit-def $a
+    BEQ %bb.2, implicit $p
+  bb.1:
+    $a = LDAi16imm 0
+  bb.2:
+    RTL
+...
+---
+# CHECK-LABEL: name: deadflags
+# CHECK:     STY_DP 250
+# CHECK-NOT: PHP
+# CHECK:     RTL
+name: deadflags
+tracksRegLiveness: true
+stack:
+  - { id: 0, size: 300, alignment: 2 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $a
+    STAfi $a, %stack.0, 298, implicit-def $a
+    CMP_Imm16 1, implicit $a, implicit-def $p
+    BEQ %bb.2, implicit $p
+  bb.1:
+    $a = LDAi16imm 0
+  bb.2:
+    RTL
+...
