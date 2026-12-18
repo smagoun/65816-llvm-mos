@@ -55,7 +55,8 @@ typedef long fpos_t;
 int    fgetpos(FILE *stream, fpos_t *pos);
 int    fsetpos(FILE *stream, const fpos_t *pos);
 
-// Buffer-control surface — no-ops in our buffer-less I/O model (mfs
+// Buffer-control surface — no-ops: writes have no buffer, and reads of
+// GS/OS files one of the library's own (mfs
 // is direct memory, stdout flushes per putchar).  The functions exist
 // so portable code compiles.
 #define _IOFBF 0

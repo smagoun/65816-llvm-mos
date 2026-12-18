@@ -1335,7 +1335,7 @@ typedef u16 (*__GsosFlushFn)(__GsosRefNumRecGS *p);
 static __GsosFlushFn volatile __gsosFlushFn = (__GsosFlushFn)0;
 
 
-// stdio keeps no buffer of its own -- fputc / fwrite hand every byte to
+// stdio buffers no writes (reads, see fread) -- fputc / fwrite hand every byte to
 // GS/OS at once -- but the FST keeps written blocks and the file's EOF in
 // memory until Flush or Close, so a crash or a power-off loses whatever
 // was written since the open.  fflush issues Flush for a GS/OS stream;
@@ -1388,6 +1388,10 @@ typedef int (*__AutoDeleteFn)(const char *path);
 // full remove/rename/__renameCopyDelete tree into the link.
 static __AutoDeleteFn volatile __autoDeleteFn = (__AutoDeleteFn)0;
 
+// The streams with a read-ahead buffer (see fread).
+#define GSOS_AHEAD_BUFS 4
+static FILE *__gsosAheadOf[GSOS_AHEAD_BUFS];
+
 int fclose(FILE *stream) {
     if (!stream) return -1;
     // Don't close stdin/stdout/stderr — they're long-lived statics.
@@ -1396,6 +1400,10 @@ int fclose(FILE *stream) {
     if (stream->kind == FILE_KIND_GSOS) {
         __GsosRefNumRecGS c = { 1, stream->refNum };
         gsosClose(&c);
+        for (int i = 0; i < GSOS_AHEAD_BUFS; i++) {
+            if (__gsosAheadOf[i] == stream) __gsosAheadOf[i] = (FILE *)0;
+        }
+        stream->buf    = (char *)0;
         stream->kind   = 0;
         stream->refNum = 0;
         stream->path   = (const char *)0;
@@ -1697,6 +1705,52 @@ FILE *fopen(const char *path, const char *mode) {
     return f;
 }
 
+// A GS/OS stream open only for reading reads ahead, this much at a time:
+// a GS/OS call costs thousands of cycles, and fgetc and fgets made one for
+// each byte.  buf/pos/size hold what was read and not yet taken; GS/OS's
+// Mark is past it, which fseek and ftell allow for.  Larger freads go
+// straight to the caller's memory.  (Streams that can be written keep to
+// one GS/OS call for each request, so reads and writes can mix.)
+// The first few such files open at once have a buffer; another reads as if
+// there were none.
+#define GSOS_READ_AHEAD 256
+static char __gsosAhead[GSOS_AHEAD_BUFS][GSOS_READ_AHEAD];
+
+
+// Give the stream a buffer if it has none; 0 if none is free.
+static int gsosAheadBuf(FILE *stream) {
+    if (stream->buf) return 1;
+    for (int i = 0; i < GSOS_AHEAD_BUFS; i++) {
+        if (!__gsosAheadOf[i]) {
+            __gsosAheadOf[i] = stream;
+            stream->buf = __gsosAhead[i];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+
+// Bytes the caller has not had yet that GS/OS's Mark is already past.
+static long gsosUntaken(const FILE *stream) {
+    return (long)(stream->size - stream->pos) + (stream->unget >= 0 ? 1 : 0);
+}
+
+
+// Read ahead; 0 at the end of the file or on an error.
+static int gsosFill(FILE *stream) {
+    stream->pos  = 0;
+    stream->size = 0;
+    __GsosIORecGS r = { 4, stream->refNum, stream->buf, GSOS_READ_AHEAD, 0 };
+    u16 rc = gsosRead(&r);
+    if (rc != 0 && rc != 0x4C) {
+        stream->err = 1;
+        __gsosLatch(3, rc, stream->refNum, GSOS_READ_AHEAD, r.transferCount);
+    }
+    stream->size = r.transferCount;
+    return stream->size != 0;
+}
+
 size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
     if (!stream) return 0;
     if (size == 0 || nmemb == 0) return 0;
@@ -1718,6 +1772,18 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
         // caller reads as the end of the file.
         while (offset < total) {
             unsigned long want = total - offset;
+            unsigned long ahead = stream->size - stream->pos;
+            if (ahead != 0) {
+                if (ahead > want) ahead = want;
+                memcpy(out + offset, stream->buf + stream->pos, ahead);
+                stream->pos += ahead;
+                offset += ahead;
+                continue;
+            }
+            if (!stream->writable && want < GSOS_READ_AHEAD && gsosAheadBuf(stream)) {
+                if (!gsosFill(stream)) { stream->eof = 1; break; }
+                continue;
+            }
             if (want > 0xFFFEul) want = 0xFFFEul;
             __GsosIORecGS r = {
                 4, stream->refNum, out + offset, want, 0
@@ -1828,7 +1894,7 @@ int fseek(FILE *stream, long offset, int whence) {
         } else if (whence == SEEK_CUR) {
             __GsosMarkRecGS m = { 2, stream->refNum, 0 };
             if (gsosGetMark(&m) != 0) return -1;
-            base = (long)m.position;
+            base = (long)m.position - gsosUntaken(stream);
         } else if (whence == SEEK_END) {
             __GsosEOFRecGS e = { 2, stream->refNum, 0 };
             if (gsosGetEOF(&e) != 0) return -1;
@@ -1842,6 +1908,7 @@ int fseek(FILE *stream, long offset, int whence) {
         if (gsosSetMark(&m) != 0) return -1;
         stream->eof = 0;
         stream->unget = -1;
+        stream->pos = stream->size = 0;
         return 0;
     }
     if (stream->kind != FILE_KIND_MEM) return -1;
@@ -1863,7 +1930,7 @@ long ftell(FILE *stream) {
     if (stream->kind == FILE_KIND_GSOS) {
         __GsosMarkRecGS m = { 2, stream->refNum, 0 };
         if (gsosGetMark(&m) != 0) return -1L;
-        return (long)m.position;
+        return (long)m.position - gsosUntaken(stream);
     }
     if (stream->kind != FILE_KIND_MEM) return -1L;
     return (long)stream->pos;
@@ -1882,15 +1949,9 @@ int fgetc(FILE *stream) {
     }
     if (stream->kind == FILE_KIND_STDIN) return getchar();
     if (stream->kind == FILE_KIND_GSOS) {
-        unsigned char b = 0;
-        __GsosIORecGS r = { 4, stream->refNum, &b, 1, 0 };
-        u16 rc = gsosRead(&r);
-        if (rc != 0 || r.transferCount != 1) {
-            stream->eof = 1;
-            if (rc != 0 && rc != 0x4C) stream->err = 1;
-            return -1;
-        }
-        return (int)b;
+        unsigned char b;
+        if (stream->pos < stream->size) return (int)(unsigned char)stream->buf[stream->pos++];
+        return fread(&b, 1, 1, stream) == 1 ? (int)b : -1;
     }
     return -1;
 }

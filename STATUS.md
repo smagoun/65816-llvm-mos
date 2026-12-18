@@ -107,8 +107,9 @@ which runs correctly under MAME (apple2gs).
   - **GS/OS** — `fopen` falls through to `gsosOpen` for any path not
     in the mfs table.  Routes through the GS/OS class-1 dispatcher
     via wrappers in `runtime/src/iigsGsos.s` (Open/Read/Write/Close/
-    Flush/SetMark/GetMark/SetEOF/GetEOF).  stdio keeps no buffer of
-    its own; `fflush` (and `fflush(NULL)`) issues GS/OS Flush, so
+    Flush/SetMark/GetMark/SetEOF/GetEOF).  stdio reads ahead 256 bytes in a
+    file open only for reading, and keeps no buffer of writes;
+    `fflush` (and `fflush(NULL)`) issues GS/OS Flush, so
     written data and the file's EOF reach the volume without fclose
     (smoke: write, fflush, stop MAME, read the file off the image;
     without fflush the file is empty).  The full stdio surface
