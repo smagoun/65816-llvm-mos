@@ -4716,17 +4716,22 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::STAfi))
         .addReg(PtrHi).addFrameIndex(FIHi).addImm(0);
 
+    // Each STA_DP names its use of A, as in the LDAptr32 inserter: its
+    // opcode has none, and the -O0 allocator, taking A to be free after
+    // the LDAfi, put the stored value's reload between the two.
     // ptr_lo -> $E0..$E1 (no offset add)
     BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi),
             W65816::A).addFrameIndex(FILo).addImm(0);
     BuildMI(*BB, MI.getIterator(), DL,
-            TII.get(W65816::STA_DP)).addImm(0xE0);
+            TII.get(W65816::STA_DP)).addImm(0xE0)
+          .addReg(W65816::A, RegState::Implicit);
 
     // ptr_hi -> $E2..$E3 (no carry propagation needed)
     BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::LDAfi),
             W65816::A).addFrameIndex(FIHi).addImm(0);
     BuildMI(*BB, MI.getIterator(), DL,
-            TII.get(W65816::STA_DP)).addImm(0xE2);
+            TII.get(W65816::STA_DP)).addImm(0xE2)
+          .addReg(W65816::A, RegState::Implicit);
 
     if (IsLoad) {
       Register Dst = MI.getOperand(0).getReg();
@@ -4792,15 +4797,20 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     // Compute ptr + off in A.  CLC + ADC for the add.
     BuildMI(*BB, MI.getIterator(), DL, TII.get(W65816::CLC));
     BuildMI(*BB, MI.getIterator(), DL,
-            TII.get(W65816::ADC_Imm16)).addImm(Off);
+            TII.get(W65816::ADC_Imm16)).addImm(Off)
+          .addReg(W65816::A, RegState::Implicit)
+          .addReg(W65816::A, RegState::ImplicitDefine);
     BuildMI(*BB, MI.getIterator(), DL,
-            TII.get(W65816::STA_DP)).addImm(0xE0);
+            TII.get(W65816::STA_DP)).addImm(0xE0)
+          .addReg(W65816::A, RegState::Implicit);
     if (LoaderBankDeref) {
       // Bank byte from $BE (crt0-initialised) — Loader compat path.
       BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(W65816::LDA_DP)).addImm(0xBE);
+              TII.get(W65816::LDA_DP)).addImm(0xBE)
+          .addReg(W65816::A, RegState::ImplicitDefine);
       BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(W65816::STA_DP)).addImm(0xE2);
+              TII.get(W65816::STA_DP)).addImm(0xE2)
+          .addReg(W65816::A, RegState::Implicit);
     } else {
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(W65816::STZ_DP)).addImm(0xE2);
@@ -4969,13 +4979,16 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
             W65816::A).addFrameIndex(FI).addImm(0);
 
     BuildMI(*BB, MI.getIterator(), DL,
-            TII.get(W65816::STA_DP)).addImm(0xE0);
+            TII.get(W65816::STA_DP)).addImm(0xE0)
+          .addReg(W65816::A, RegState::Implicit);
     if (LoaderBankDeref && !ForceBank0) {
       // Bank byte from $BE (crt0-initialised) — Loader compat path.
       BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(W65816::LDA_DP)).addImm(0xBE);
+              TII.get(W65816::LDA_DP)).addImm(0xBE)
+          .addReg(W65816::A, RegState::ImplicitDefine);
       BuildMI(*BB, MI.getIterator(), DL,
-              TII.get(W65816::STA_DP)).addImm(0xE2);
+              TII.get(W65816::STA_DP)).addImm(0xE2)
+          .addReg(W65816::A, RegState::Implicit);
     } else {
       BuildMI(*BB, MI.getIterator(), DL,
               TII.get(W65816::STZ_DP)).addImm(0xE2);
