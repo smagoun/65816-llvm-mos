@@ -1415,6 +1415,11 @@ struct Linker {
                 if (!isLive(fi, idx)) continue;
                 if (requestedSegment(objs[fi]->sections[idx].name) != 0) continue;
                 uint32_t sz = objs[fi]->sections[idx].size;
+                if (sz > 0x10000u)
+                    die(objs[fi]->path + ": section '" +
+                        objs[fi]->sections[idx].name + "' is " +
+                        std::to_string(sz) + " bytes; code cannot cross a "
+                        "64K bank");
                 if (sz > 0) {
                     while (true) {
                         if (curSeg > segSizes.size()) segSizes.push_back(0);
