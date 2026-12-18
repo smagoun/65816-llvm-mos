@@ -102,13 +102,6 @@ static constexpr unsigned IMG_REGS[8] = {
 static constexpr unsigned IMG_DP[8] = {0xC0, 0xC2, 0xC4, 0xC6,
                                        0xC8, 0xCA, 0xCC, 0xCE};
 
-static int classifyImgReg(unsigned Reg) {
-  for (int i = 0; i < 8; ++i)
-    if (Reg == IMG_REGS[i])
-      return i;
-  return -1;
-}
-
 // Classification of a DP-addressed instruction's relation to a DP slot.
 enum class DpAccess {
   None,        // not a DP-imm instruction we care about
@@ -187,18 +180,24 @@ bool W65816ImgCalleeSave::runOnMachineFunction(MachineFunction &MF) {
   //
   // copyPhysReg lowers `COPY $imgN = $a` to `STA_DP imm:0xCx`, so we
   // check both the physreg-DEF form AND the DP-imm-store form.
+  const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();
   bool UsedSlot[8] = {false};
   bool AnyWritten = false;
   for (auto &MBB : MF) {
     for (auto &MI : MBB) {
-      // physreg-DEF form: $imgN appearing as a Def operand.
+      // physreg-DEF form: $imgN appearing as a Def operand, alone or in a
+      // pair: `$img1011 = COPY $img67` writes $C4 to $C7.  A pair defined
+      // only so was not saved, and the caller's values were lost.  (An
+      // IMPLICIT_DEF writes nothing.)
       for (const auto &MO : MI.operands()) {
-        if (!MO.isReg() || MO.getReg() == 0 || !MO.isDef()) continue;
-        int idx = classifyImgReg(MO.getReg());
-        if (idx >= 0) {
-          UsedSlot[idx] = true;
-          AnyWritten = true;
-        }
+        if (!MO.isReg() || MO.getReg() == 0 || !MO.isDef() ||
+            MI.isMetaInstruction())
+          continue;
+        for (int i = 0; i < 8; ++i)
+          if (TRI->regsOverlap(MO.getReg(), IMG_REGS[i])) {
+            UsedSlot[i] = true;
+            AnyWritten = true;
+          }
       }
       // DP-imm form: STA_DP / INC_DP / etc. write the slot at $Cx.
       auto [idx, mode] = classifyDpImmAsImg(MI);

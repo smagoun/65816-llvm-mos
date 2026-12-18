@@ -1,0 +1,24 @@
+# RUN: llc -mtriple=w65816 -run-pass=w65816-img-callee-save -o - %s | FileCheck %s
+#
+# A function that writes $C4 to $C7 only as a pair saves both and puts them
+# back.
+
+# CHECK-LABEL: name: pair
+# CHECK: PHA
+# CHECK: LDA_DP 196
+# CHECK-NEXT: STAfi
+# CHECK-NEXT: LDA_DP 198
+# CHECK-NEXT: STAfi
+# CHECK: $img1011 = COPY
+# CHECK: STA_DP 198
+# CHECK: STA_DP 196
+# CHECK: RTL
+---
+name:            pair
+tracksRegLiveness: true
+body:             |
+  bb.0:
+    liveins: $img67
+    $img1011 = COPY killed $img67
+    RTL
+...
