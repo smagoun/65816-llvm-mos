@@ -73,7 +73,8 @@ which runs correctly under MAME (apple2gs).
   255 bytes / line; a longer line silently truncates).  `scanf`
   reads from stdin which always returns EOF on this target — the
   surface compiles but isn't useful without a stdin source.
-  Format directives: `%d %i %u %x %X %o %s %c %ld %lu %lx %li %lo %%`.
+  Format directives: `%d %i %u %x %X %o %p %s %c %[...] %n %%`, with
+  `*`, a field width and `hh h l z t j`; not `ll` nor the floating ones.
 - qsort + bsearch over arbitrary element size with a user `cmp`
   callback.
 - Standard string/stdlib glue: strcat, strncat, strpbrk, strspn,
