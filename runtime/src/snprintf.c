@@ -44,12 +44,12 @@ typedef __builtin_va_list  va_list;
 #define va_arg(ap, ty)     __builtin_va_arg(ap, ty)
 #define va_end(ap)         __builtin_va_end(ap)
 
-// Unbounded sink sentinel used by sprintf/vsprintf.  Setting gEnd to
-// `buf + 0xFFFE` looks innocuous but clang lowers the +0xFFFE to a
-// `dec a; dec a` peephole (0xFFFE is -2 in 16-bit), giving gEnd =
-// buf - 2 -- the `cur < end` bounds test then always fails.  Use the
-// absolute top-of-bank sentinel instead.
-#define SPRINTF_END_SENTINEL ((char *)0xFFFF)
+// Unbounded sink sentinel used by sprintf/vsprintf: the top of the 24-bit
+// address space.  emit() compares whole pointers, bank included, so a
+// sentinel in bank 0 ($FFFF) is below every buffer of a program loaded
+// anywhere else, and sprintf then wrote nothing at all.  (Nor buf + N: a
+// 64 KB offset lowers to a 16-bit one.)
+#define SPRINTF_END_SENTINEL ((char *)0x00FFFFFFUL)
 
 
 static char   *gCur;
