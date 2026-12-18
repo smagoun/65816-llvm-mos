@@ -806,6 +806,17 @@ static void applyTextReloc(std::vector<uint8_t> &buf, uint32_t off,
             return;
         }
     }
+    // The bank of such a pointer (`#^func` in assembly, beside `#func`) is
+    // the trampoline's, segment 1's: the two halves are one address, the one
+    // C has for the function.  It is the Loader's to patch, as any bank.
+    if (rtype == R_W65816_BANK16 && targetSeg > 1) {
+        uint32_t targetOff = target - segments[targetSeg - 1].base;
+        auto tIt = gTrampMap.find(TrampKey{targetSeg, targetOff});
+        if (tIt != gTrampMap.end()) {
+            target = segments[0].base + gTrampBase + kTrampBytes * tIt->second;
+            targetSeg = 1;
+        }
+    }
     if (!gMultiSegRelocMode) {
         applyReloc(buf, off, patchAddr, target, rtype, symName);
         return;
