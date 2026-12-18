@@ -185,32 +185,17 @@ int __gsosAvailable(void) {
 
 // ---- string.h ----
 //
-// memcpy, memmove and memset are MVN / MVP block moves in libgcc.s.
+// memcpy, memmove and memset are MVN / MVP block moves in libgcc.s, which
+// also has memcmp, memchr, strlen, strcpy, strcat, strcmp and strchr.
 void *memcpy(void *dst, const void *src, size_t n);
 void *memmove(void *dst, const void *src, size_t n);
 void *memset(void *dst, int c, size_t n);
-
-int memcmp(const void *a, const void *b, size_t n) {
-    const u8 *p = (const u8 *)a;
-    const u8 *q = (const u8 *)b;
-    while (n--) {
-        if (*p != *q) return *p - *q;
-        p++; q++;
-    }
-    return 0;
-}
-
-size_t strlen(const char *s) {
-    size_t n = 0;
-    while (*s++) n++;
-    return n;
-}
-
-char *strcpy(char *dst, const char *src) {
-    char *d = dst;
-    while ((*d++ = *src++)) {}
-    return dst;
-}
+int memcmp(const void *a, const void *b, size_t n);
+void *memchr(const void *s, int c, size_t n);
+size_t strlen(const char *s);
+char *strcpy(char *dst, const char *src);
+int strcmp(const char *a, const char *b);
+char *strchr(const char *s, int c);
 
 char *strncpy(char *dst, const char *src, size_t n) {
     char *d = dst;
@@ -219,24 +204,10 @@ char *strncpy(char *dst, const char *src, size_t n) {
     return dst;
 }
 
-int strcmp(const char *a, const char *b) {
-    while (*a && *a == *b) { a++; b++; }
-    return (u8)*a - (u8)*b;
-}
-
 int strncmp(const char *a, const char *b, size_t n) {
     while (n && *a && *a == *b) { a++; b++; n--; }
     if (!n) return 0;
     return (u8)*a - (u8)*b;
-}
-
-char *strchr(const char *s, int c) {
-    while (*s) {
-        if (*s == (char)c) return (char *)s;
-        s++;
-    }
-    if ((char)c == 0) return (char *)s;
-    return 0;
 }
 
 char *strrchr(const char *s, int c) {
@@ -411,15 +382,6 @@ int printf(const char *fmt, ...) {
 }
 
 // ---- additional string.h ----
-
-void *memchr(const void *s, int c, size_t n) {
-    const u8 *p = (const u8 *)s;
-    while (n--) {
-        if (*p == (u8)c) return (void *)p;
-        p++;
-    }
-    return 0;
-}
 
 // strstr: index-based scan rather than pointer-increment.
 char *strstr(const char *haystack, const char *needle) {
@@ -1758,7 +1720,7 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
     if (stream->kind == FILE_KIND_GSOS) {
         // Drain unget byte first if present.
         char *out = (char *)ptr;
-        unsigned long total = (unsigned long)size * (unsigned long)nmemb;
+        unsigned long total = size == 1 ? nmemb : size * nmemb;
         unsigned long offset = 0;
         if (stream->unget >= 0 && total > 0) {
             *out = (char)stream->unget;
@@ -1796,7 +1758,7 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
                 break;
             }
         }
-        return (size_t)(offset / size);
+        return size == 1 ? offset : offset / size;
     }
     // The memory stream addresses its buffer by 16-bit offset: one bank.
     if (nmemb > (size_t)0xFFFE / size) nmemb = (size_t)0xFFFE / size;

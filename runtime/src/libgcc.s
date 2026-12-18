@@ -6,10 +6,11 @@
 ; Provides the helpers that the LLVM backend lowers integer multiply,
 ; shift, divide, and modulo operations to.  Implementations are
 ; correct-but-unoptimised; they exist to unblock end-to-end testing,
-; not to compete with hand-tuned 65816 math libraries.  The exception is
-; memcpy / memmove / memset at the end of this file (MVN / MVP block
+; not to compete with hand-tuned 65816 math libraries.  The exceptions are
+; memcpy / memmove / memset near the end of this file (MVN / MVP block
 ; moves, in their own section): the backend lowers struct copies and
-; clears to them too, so they live here rather than in libc.c.
+; clears to them too, so they live here rather than in libc.c; and after
+; them the string routines programs call most.
 ;
 ; Calling convention (matches W65816ISelLowering::LowerCall):
 ;   - Arg 0 in A (16-bit M).
@@ -2565,3 +2566,389 @@ memset:
 	ldy MEM_REM
 	bne .LmemSetFill
 	bra .LmemSetRet
+
+
+; --------------------------------------------------------------------
+; strlen / strcpy / strcat / strcmp / strchr / memcmp / memchr.
+;
+; C signatures (int is 16 bits, size_t 32):
+;   size_t strlen(const char *s);
+;   char  *strcpy(char *dst, const char *src);
+;   char  *strcat(char *dst, const char *src);
+;   int    strcmp(const char *a, const char *b);
+;   char  *strchr(const char *s, int c);
+;   int    memcmp(const void *a, const void *b, size_t n);
+;   void  *memchr(const void *s, int c, size_t n);
+; The first argument arrives in A (offset) : X (bank, pad byte 0), the
+; others on the stack from 4,s; a pointer or size_t result is in A:X.
+;
+; Each walks its block with [dp],y from Y = 0, two steps a pass, so Y
+; wraps only at the end of a pass; the banks then go up by one.  (The
+; indexed address is a full 24-bit sum, so a block may start anywhere.)
+; The string routines read bytes, never past the terminator: the byte
+; after it may be an I/O location.
+;
+; Weak, so a program can have its own.  Like memcpy's, the scratch is in
+; $E0-$EB; D and DBR are left alone.
+; --------------------------------------------------------------------
+
+STR_A     = 0xe0            ; DP: the first argument's far pointer
+STR_B     = 0xe4            ; DP: the second one's
+STR_T     = 0xe8            ; DP: a byte, or whole banks still to do
+
+	.weak strlen
+	.weak strcpy
+	.weak strcat
+	.weak strcmp
+	.weak strchr
+	.weak memcmp
+	.weak memchr
+
+	.section .text.strlen,"ax",@progbits
+strlen:
+	rep #0x30
+	sta STR_A
+	stx STR_A+2
+	ldy #0
+	ldx #0                      ; the length's high word
+	sep #0x20
+	.a8
+.LslenLoop:
+	lda [STR_A], y
+	beq .LslenEnd
+	iny
+	lda [STR_A], y
+	beq .LslenEnd
+	iny
+	bne .LslenLoop
+	inc STR_A+2
+	inx
+	bra .LslenLoop
+.LslenEnd:
+	rep #0x20
+	.a16
+	tya
+	rtl
+
+	.section .text.strcpy,"ax",@progbits
+strcpy:
+	rep #0x30
+	sta STR_A
+	stx STR_A+2                 ; X keeps the result's bank
+	lda 4, s
+	sta STR_B
+	lda 6, s
+	sta STR_B+2
+	ldy #0
+	sep #0x20
+	.a8
+.LscpyLoop:
+	lda [STR_B], y
+	sta [STR_A], y
+	beq .LscpyEnd
+	iny
+	lda [STR_B], y
+	sta [STR_A], y
+	beq .LscpyEnd
+	iny
+	bne .LscpyLoop
+	inc STR_A+2
+	inc STR_B+2
+	bra .LscpyLoop
+.LscpyEnd:
+	rep #0x20
+	.a16
+	lda STR_A
+	rtl
+
+	.section .text.strcat,"ax",@progbits
+strcat:
+	rep #0x30
+	sta STR_A
+	stx STR_A+2                 ; X keeps the result's bank,
+	sta STR_T                   ; STR_T its offset
+	ldy #0
+	sep #0x20
+	.a8
+.LscatFind:
+	lda [STR_A], y
+	beq .LscatFound
+	iny
+	lda [STR_A], y
+	beq .LscatFound
+	iny
+	bne .LscatFind
+	inc STR_A+2
+	bra .LscatFind
+.LscatFound:
+	rep #0x20
+	.a16
+	tya
+	clc
+	adc STR_A
+	sta STR_A
+	bcc .LscatFrom
+	inc STR_A+2
+.LscatFrom:
+	lda 4, s
+	sta STR_B
+	lda 6, s
+	sta STR_B+2
+	ldy #0
+	sep #0x20
+	.a8
+.LscatLoop:
+	lda [STR_B], y
+	sta [STR_A], y
+	beq .LscatEnd
+	iny
+	lda [STR_B], y
+	sta [STR_A], y
+	beq .LscatEnd
+	iny
+	bne .LscatLoop
+	inc STR_A+2
+	inc STR_B+2
+	bra .LscatLoop
+.LscatEnd:
+	rep #0x20
+	.a16
+	lda STR_T
+	rtl
+
+	.section .text.strcmp,"ax",@progbits
+strcmp:
+	rep #0x30
+	sta STR_A
+	stx STR_A+2
+	lda 4, s
+	sta STR_B
+	lda 6, s
+	sta STR_B+2
+	ldy #0
+	sep #0x20
+	.a8
+.LscmpLoop:
+	lda [STR_A], y
+	beq .LscmpDiff              ; a ends: 0 - b's byte
+	cmp [STR_B], y
+	bne .LscmpDiff
+	iny
+	lda [STR_A], y
+	beq .LscmpDiff
+	cmp [STR_B], y
+	bne .LscmpDiff
+	iny
+	bne .LscmpLoop
+	inc STR_A+2
+	inc STR_B+2
+	bra .LscmpLoop
+.LscmpDiff:
+	sta STR_T
+	stz STR_T+1
+	lda [STR_B], y
+	sta STR_T+2
+	stz STR_T+3
+	rep #0x20
+	.a16
+	lda STR_T
+	sec
+	sbc STR_T+2
+	rtl
+
+	.section .text.strchr,"ax",@progbits
+strchr:
+	rep #0x30
+	sta STR_A
+	stx STR_A+2
+	ldy #0
+	sep #0x20
+	.a8
+	lda 4, s
+	sta STR_T                   ; c as a char
+.LschrLoop:
+	lda [STR_A], y
+	beq .LschrEnd
+	cmp STR_T
+	beq .LschrFound
+	iny
+	lda [STR_A], y
+	beq .LschrEnd
+	cmp STR_T
+	beq .LschrFound
+	iny
+	bne .LschrLoop
+	inc STR_A+2
+	bra .LschrLoop
+.LschrEnd:
+	cmp STR_T                   ; the terminator counts when c is 0
+	beq .LschrFound
+	rep #0x20
+	.a16
+	lda #0
+	tax
+	rtl
+	.a8
+.LschrFound:
+	rep #0x20
+	.a16
+	tya
+	ldx STR_A+2
+	clc
+	adc STR_A
+	bcc .LschrRet
+	inx
+.LschrRet:
+	rtl
+
+	.section .text.memcmp,"ax",@progbits
+memcmp:
+	rep #0x30
+	sta STR_A
+	stx STR_A+2
+	lda 4, s
+	sta STR_B
+	lda 6, s
+	sta STR_B+2
+	ldy #0
+	lda 10, s                   ; n.hi: whole banks first
+	beq .LmcmpRest
+	sta STR_T
+.LmcmpBank:
+	lda [STR_A], y
+	cmp [STR_B], y
+	bne .LmcmpDiff
+	iny
+	iny
+	bne .LmcmpBank
+	inc STR_A+2
+	inc STR_B+2
+	dec STR_T
+	bne .LmcmpBank
+.LmcmpRest:
+	lda 8, s                    ; n.lo
+	lsr a
+	beq .LmcmpOdd
+	tax                         ; whole words
+.LmcmpWord:
+	lda [STR_A], y
+	cmp [STR_B], y
+	bne .LmcmpDiff
+	iny
+	iny
+	dex
+	bne .LmcmpWord
+.LmcmpOdd:
+	lda 8, s
+	lsr a
+	lda #0
+	bcc .LmcmpRet
+	sep #0x20
+	.a8
+	lda [STR_A], y
+	cmp [STR_B], y
+	bne .LmcmpByte
+	lda #0                      ; (the high byte is 0 already)
+	rep #0x20
+	.a16
+.LmcmpRet:
+	rtl
+; The words at Y differ: in the first byte or else in the second.
+.LmcmpDiff:
+	sep #0x20
+	.a8
+	lda [STR_A], y
+	cmp [STR_B], y
+	bne .LmcmpByte
+	iny
+	lda [STR_A], y
+.LmcmpByte:
+	sta STR_T
+	stz STR_T+1
+	lda [STR_B], y
+	sta STR_T+2
+	stz STR_T+3
+	rep #0x20
+	.a16
+	lda STR_T
+	sec
+	sbc STR_T+2
+	rtl
+
+	.section .text.memchr,"ax",@progbits
+memchr:
+	rep #0x30
+	sta STR_A
+	stx STR_A+2
+	ldy #0
+	lda 8, s                    ; n.hi: whole banks first
+	sta STR_T
+	beq .LmchrRest
+	lda 4, s                    ; c: only its low byte is compared
+	sep #0x20
+	.a8
+.LmchrBank:
+	cmp [STR_A], y
+	beq .LmchrFound
+	iny
+	cmp [STR_A], y
+	beq .LmchrFound
+	iny
+	bne .LmchrBank
+	rep #0x20
+	.a16
+	inc STR_A+2
+	dec STR_T
+	sep #0x20
+	.a8
+	bne .LmchrBank
+	rep #0x20
+	.a16
+.LmchrRest:
+	lda 6, s                    ; n.lo
+	lsr a
+	tax                         ; pairs, Z; C = one more
+	lda 4, s
+	php
+	sep #0x20
+	.a8
+	cpx #0
+	beq .LmchrOdd
+.LmchrPair:
+	cmp [STR_A], y
+	beq .LmchrFoundP
+	iny
+	cmp [STR_A], y
+	beq .LmchrFoundP
+	iny
+	dex
+	bne .LmchrPair
+.LmchrOdd:
+	plp                         ; 16-bit again, and C
+	.a16
+	bcc .LmchrNone
+	sep #0x20
+	.a8
+	cmp [STR_A], y
+	beq .LmchrFound
+	rep #0x20
+	.a16
+.LmchrNone:
+	lda #0
+	tax
+	rtl
+	.a8
+.LmchrFoundP:
+	plp
+.LmchrFound:
+	rep #0x20
+	.a16
+	tya
+	ldx STR_A+2
+	clc
+	adc STR_A
+	bcc .LmchrRet
+	inx
+.LmchrRet:
+	rtl
+	.text

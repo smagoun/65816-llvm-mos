@@ -8,23 +8,10 @@
 // strtol.c and snprintf.c).
 //
 // Functions:
-//   string.h:  strcat, strncat
+//   string.h:  strncat (strcat is in libgcc.s)
 //   stdlib.h:  atol, llabs
 
 typedef unsigned long size_t;
-
-
-char *strcat(char *dst, const char *src) {
-    char *d = dst;
-    while (*d) {
-        d++;
-    }
-    while ((*d = *src)) {
-        d++;
-        src++;
-    }
-    return dst;
-}
 
 
 char *strncat(char *dst, const char *src, size_t n) {
