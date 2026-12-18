@@ -1097,7 +1097,17 @@ struct Linker {
                     sym.shndx != SHN_ABS &&
                     sym.shndx != SHN_COMMON &&
                     sym.shndx < obj.sections.size()) {
-                    // Local def (incl. STT_SECTION refs).
+                    // Local def (incl. STT_SECTION refs).  A weak one gives
+                    // way to another object's strong one, as it will when
+                    // the symbols are resolved: keep that live, or it is
+                    // dropped here and the weak one wins after all.
+                    if (sym.bind == STB_WEAK) {
+                        auto wit = symToSection.find(sym.name);
+                        if (wit != symToSection.end()) {
+                            markLive(wit->second);
+                            continue;
+                        }
+                    }
                     markLive({cur.first, sym.shndx});
                     continue;
                 }
