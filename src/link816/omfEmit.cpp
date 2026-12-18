@@ -47,6 +47,15 @@ static constexpr uint8_t  OMF_OP_CINTERSEG            = 0xF6;
 [[maybe_unused]] static constexpr uint8_t  OMF_VERSION_V21     = 0x02;
 [[maybe_unused]] static constexpr uint32_t OMF_HDR_SIZE        = 44;
 [[maybe_unused]] static constexpr uint32_t OMF_LABLEN_FIXED    = 10;
+// The OMF shift count is signed: positive shifts the address LEFT, negative
+// right.  link816's sidecar holds the number of bits to drop (16 for a bank
+// byte), so the record wants -16 = $F0; ORCA's linker writes the same for
+// `#^label`.  $10 left-shifted the address out of the field and the bank
+// loaded as 0.
+static uint8_t omfShift(uint8_t rightShift) {
+    return static_cast<uint8_t>(0u - rightShift);
+}
+
 static constexpr uint16_t OMF_KIND_CODE_PRIV         = 0x1000;
 static constexpr uint16_t OMF_KIND_DPSTACK           = 0x4012;  // DP/Stack | RELOAD; matches real-world GNO/ME ~_STACK format
 static constexpr uint16_t OMF_KIND_DATA_STATIC       = 0x8001;
@@ -216,7 +225,7 @@ static std::vector<uint8_t> emitOneSeg(const std::vector<uint8_t> &image,
     for (const auto &s : relocSites) {
         body.push_back(OMF_OP_CRELOC);
         body.push_back(s.byteCnt);                  // ByteCnt (2 or 3)
-        body.push_back(s.bitShift);                 // BitShift (0 or 16)
+        body.push_back(omfShift(s.bitShift));       // BitShift (0 or -16)
         put16(body, s.patchOff);                    // OffsetPatch
         put16(body, s.offsetRef);                   // OffsetReference
     }
@@ -235,7 +244,7 @@ static std::vector<uint8_t> emitOneSeg(const std::vector<uint8_t> &image,
     for (const auto &s : interSites) {
         body.push_back(OMF_OP_CINTERSEG);
         body.push_back(s.byteCnt);
-        body.push_back(s.bitShift);
+        body.push_back(omfShift(s.bitShift));
         put16(body, s.patchOff);
         body.push_back(s.targetSeg);
         put16(body, s.targetOff);
