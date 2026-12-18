@@ -18,11 +18,20 @@
 namespace llvm {
 class Triple;
 
+class MCSpecifierExpr;
+
+namespace W65816 {
+// The one operand modifier: `#^expr`, the bank byte of an address.
+enum Specifier : uint16_t { S_None = 0, S_Bank };
+} // namespace W65816
+
 class W65816MCAsmInfo : public MCAsmInfoELF {
   void anchor() override;
 
 public:
   explicit W65816MCAsmInfo(const Triple &TT);
+  void printSpecifierExpr(raw_ostream &OS,
+                          const MCSpecifierExpr &Expr) const override;
 };
 
 } // namespace llvm

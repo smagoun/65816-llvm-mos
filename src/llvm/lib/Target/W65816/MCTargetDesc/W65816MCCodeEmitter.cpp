@@ -160,7 +160,16 @@ unsigned W65816MCCodeEmitter::encodeOperand(const MCInst &MI, unsigned OpIdx,
   }
 
   assert(MO.isExpr() && "unexpected operand kind for encoded operand");
-  Fixups.push_back(MCFixup::create(offsetForThisOperand, MO.getExpr(),
+  const MCExpr *Expr = MO.getExpr();
+  // `#^sym`: the bank byte, zero-extended when the immediate is 16-bit.
+  if (const auto *SE = dyn_cast<MCSpecifierExpr>(Expr)) {
+    if (width != 2)
+      Ctx.reportError(Expr->getLoc(),
+                      "the bank byte of a symbol needs a 16-bit immediate");
+    Expr = SE->getSubExpr();
+    fixupKind = W65816::fixup_bank16;
+  }
+  Fixups.push_back(MCFixup::create(offsetForThisOperand, Expr,
                                    MCFixupKind(fixupKind), pcRel));
   return 0;
 }

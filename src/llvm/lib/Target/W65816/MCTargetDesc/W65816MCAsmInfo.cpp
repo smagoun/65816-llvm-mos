@@ -12,9 +12,16 @@
 
 #include "W65816MCAsmInfo.h"
 #include "llvm/MC/MCDwarf.h"
+#include "llvm/MC/MCExpr.h"
 using namespace llvm;
 
 void W65816MCAsmInfo::anchor() {}
+
+void W65816MCAsmInfo::printSpecifierExpr(raw_ostream &OS,
+                                         const MCSpecifierExpr &Expr) const {
+  OS << '^';
+  printExpr(OS, *Expr.getSubExpr());
+}
 
 W65816MCAsmInfo::W65816MCAsmInfo(const Triple &TT) {
   // The 65816 address space is 24 bits but LLVM's ELF writer emits 32-bit

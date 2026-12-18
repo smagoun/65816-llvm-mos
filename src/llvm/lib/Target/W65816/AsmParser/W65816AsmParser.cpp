@@ -37,6 +37,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "MCTargetDesc/W65816MCAsmInfo.h"
 #include "MCTargetDesc/W65816MCTargetDesc.h"
 #include "TargetInfo/W65816TargetInfo.h"
 
@@ -607,9 +608,23 @@ bool W65816AsmParser::parseOperand(OperandVector &Operands) {
     Parser.Lex(); // eat '#'
     Operands.push_back(W65816Operand::createToken("#", HashLoc));
     SMLoc ImmStart = getLexer().getLoc();
+    // `#^expr`: the bank byte of an address ('^' cannot begin an expression).
+    bool Bank = false;
+    if (getLexer().is(AsmToken::Caret)) {
+      Parser.Lex(); // eat '^'
+      Bank = true;
+    }
     const MCExpr *Val;
     if (Parser.parseExpression(Val))
       return Error(HashLoc, "expected immediate expression after '#'");
+    if (Bank) {
+      MCContext &Ctx = getContext();
+      int64_t C;
+      if (Val->evaluateAsAbsolute(C))
+        Val = MCConstantExpr::create((C >> 16) & 0xff, Ctx);
+      else
+        Val = MCSpecifierExpr::create(Val, W65816::S_Bank, Ctx, ImmStart);
+    }
     SMLoc E = getLexer().getLoc();
     Operands.push_back(W65816Operand::createImm(Val, ImmStart, E));
     return false;
