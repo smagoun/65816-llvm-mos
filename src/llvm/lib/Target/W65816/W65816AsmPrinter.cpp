@@ -1166,6 +1166,17 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     emitOp(W65816::PHX);
     return;
   }
+  case W65816::EORVS: {
+    // bvc <skip> ; eor #$8000 ; <skip>:
+    // N is right on both paths: the subtraction's, or the EOR's.
+    MCSymbol *SkipSym = OutContext.createTempSymbol();
+    EmitToStreamer(*OutStreamer,
+        MCInstBuilder(W65816::BVC).addExpr(
+            MCSymbolRefExpr::create(SkipSym, OutContext)));
+    emitOpImm(W65816::EOR_Imm16, 0x8000);
+    OutStreamer->emitLabel(SkipSym);
+    return;
+  }
   case W65816::ASLA16:
   case W65816::ASLA8: {
     emitOp(W65816::ASL_A);

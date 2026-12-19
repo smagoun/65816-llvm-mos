@@ -84,6 +84,14 @@ def W65816pushx : SDNode<"W65816ISD::PUSH_X", SDTNone,
                           SDNPSideEffect, SDNPMayStore]>;
 
 
+// The two halves of a signed compare: the difference with its V flag, then
+// `N = V ^ N` on the difference (see emitSignedDiff in W65816ISelLowering).
+def SDT_W65816SignFix : SDTypeProfile<1, 1, [SDTCisVT<0, i16>,
+                                             SDTCisSameAs<0, 1>]>;
+def W65816subv : SDNode<"W65816ISD::SUBV", SDTIntBinOp, [SDNPOutGlue]>;
+def W65816signfix : SDNode<"W65816ISD::SIGN_FIX", SDT_W65816SignFix,
+                           [SDNPInGlue]>;
+
 // SELECT_CC: takes (TVal, FVal, CC) plus a glue value carrying the
 // flags from a preceding W65816cmp.  Lowered by EmitInstrWithCustomInserter
 // into a CMP (already in the BB) + Bxx + diamond CFG + PHI.
@@ -522,6 +530,28 @@ def : Pat<(subc Acc16:$src,
 def : Pat<(subc Acc16:$src,
               (i16 (load (W65816Wrapper texternalsym:$s)))),
           (SBCabs Acc16:$src, texternalsym:$s)>;
+
+// W65816subv: the same subtraction, for its sign and V flag.
+def : Pat<(W65816subv Acc16:$src, imm:$imm),
+          (SBCi16imm Acc16:$src, imm:$imm)>;
+def : Pat<(W65816subv Acc16:$src,
+              (i16 (load (W65816Wrapper tglobaladdr:$g)))),
+          (SBCabs Acc16:$src, tglobaladdr:$g)>;
+def : Pat<(W65816subv Acc16:$src,
+              (i16 (load (W65816Wrapper texternalsym:$s)))),
+          (SBCabs Acc16:$src, texternalsym:$s)>;
+
+// The sign of a difference, put right where the subtraction overflowed:
+// `bvc +3 ; eor #$8000`.  After it bit 15 of A, and N with it, says whether
+// the subtraction's left side was the lesser (signed).  Named EOR as the
+// passes that go by an instruction's name take it for one.
+let Constraints = "$src = $dst",
+    hasSideEffects = 0, mayLoad = 0, mayStore = 0,
+    Uses = [P], Defs = [P] in {
+def EORVS : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$src),
+                         "# EORVS $dst, $src",
+                         [(set Acc16:$dst, (W65816signfix Acc16:$src))]>;
+}
 
 // adde/sube: the chained ADC/SBC for the hi half of a multi-precision
 // add/sub.  Reads the C flag from the previous addc/adde (Uses = [P]),
@@ -999,6 +1029,8 @@ def : Pat<(addc Acc16:$src, (i16 (load addr_fi:$addr))),
           (ADCfi Acc16:$src, addr_fi:$addr)>;
 def : Pat<(subc Acc16:$src, (i16 (load addr_fi:$addr))),
           (SBCfi Acc16:$src, addr_fi:$addr)>;
+def : Pat<(W65816subv Acc16:$src, (i16 (load addr_fi:$addr))),
+          (SBCfi Acc16:$src, addr_fi:$addr)>;
 def : Pat<(adde Acc16:$src, (i16 (load addr_fi:$addr))),
           (ADCEfi Acc16:$src, addr_fi:$addr)>;
 def : Pat<(sube Acc16:$src, (i16 (load addr_fi:$addr))),
@@ -1108,6 +1140,8 @@ def EOR_RR : W65816Pseudo<(outs Acc16:$dst),
 def : Pat<(addc Acc16:$src1, Acc16:$src2),
           (ADD_RR Acc16:$src1, Acc16:$src2)>;
 def : Pat<(subc Acc16:$src1, Acc16:$src2),
+          (SUB_RR Acc16:$src1, Acc16:$src2)>;
+def : Pat<(W65816subv Acc16:$src1, Acc16:$src2),
           (SUB_RR Acc16:$src1, Acc16:$src2)>;
 
 // Chained-carry two-Acc16 add/sub for the hi half of i32 splits.

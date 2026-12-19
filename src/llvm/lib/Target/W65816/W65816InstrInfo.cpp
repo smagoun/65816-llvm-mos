@@ -958,6 +958,9 @@ unsigned W65816InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   case W65816::ADCabs:
   case W65816::SBCabs:
     return 4;
+  // EORVS: BVC + EOR #imm = 2 + 3 = 5.
+  case W65816::EORVS:
+    return 5;
   // ADDframe: TSC + CLC + ADC #imm = 1 + 1 + 3 = 5.
   case W65816::ADDframe:
     return 5;

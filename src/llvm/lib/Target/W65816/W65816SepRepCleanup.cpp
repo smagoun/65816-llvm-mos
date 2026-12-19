@@ -100,6 +100,7 @@ static bool readsCarryOrV(const MachineInstr &MI) {
   case W65816::BCC:                 // reads C
   case W65816::BVS:                 // reads V
   case W65816::BVC:                 // reads V
+  case W65816::EORVS:               // BVC inside
   case W65816::ADC_StackRel:        // reads C as carry-in
   case W65816::ADC_Imm16:
   case W65816::ADC_Imm8:

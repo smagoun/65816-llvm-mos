@@ -4,8 +4,9 @@
 ; Ordered predicates:  lda lhs.lo ; cmp rhs.lo ; lda lhs.hi ; sbc rhs.hi
 ; then ONE bcc/bcs (or one SELECT_CC diamond for a value).  The CMP leaves
 ; C = no-borrow of the low halves, the SBC folds it into the high halves.
-; Signed predicates first bias both high halves by 0x8000 (a constant's
-; bias folds: 0x1234 -> sbc #0x9234).  x <= K / x > K become x < K+1 /
+; Signed predicates test the sign of the high halves' SBC, turned where it
+; overflowed (bvc over an eor #0x8000); against a constant they first bias
+; both high halves by 0x8000 (the constant's folds: 0x1234 -> sbc #0x9234).  x <= K / x > K become x < K+1 /
 ; x >= K+1; reg/reg <= and > swap operands.  A constant whose low half is
 ; 0 reduces to an i16 compare of the high halves (x < 0x10000 is hi < 1,
 ; signed x < 0 is hi < 0, which is just `lda hi ; bmi`).
@@ -149,16 +150,18 @@ f:
   ret void
 }
 
-; Signed: both high halves biased by 0x8000, then the unsigned chain.
+; Signed: the same chain, then the sign of its last difference.
 define void @br_slt(i32 %a, i32 %b) {
 ; CHECK-LABEL: br_slt:
 ; CHECK-NOT:   php
-; CHECK:       eor
-; CHECK:       eor #0x8000
-; CHECK:       cmp 0xa, s
-; CHECK-NEXT:  lda
-; CHECK-NEXT:  sbc
-; CHECK-NEXT:  bcs
+; CHECK-NOT:   eor
+; CHECK:       cmp
+; CHECK:       lda
+; CHECK:       sbc
+; CHECK-NEXT:  bvc
+; CHECK-NEXT:  eor #0x8000
+; CHECK-NEXT:  .Ltmp
+; CHECK:       {{bmi|bpl|bcs|bcc}}
 ; CHECK:       rtl
 entry:
   %c = icmp slt i32 %a, %b
@@ -174,13 +177,14 @@ f:
 define void @br_sle(i32 %a, i32 %b) {
 ; CHECK-LABEL: br_sle:
 ; CHECK-NOT:   php
-; CHECK:       eor #0x8000
-; CHECK:       eor
-; CHECK:       lda 0xa, s
-; CHECK-NEXT:  cmp
-; CHECK-NEXT:  lda
-; CHECK-NEXT:  sbc
-; CHECK-NEXT:  bcc
+; CHECK-NOT:   eor
+; CHECK:       cmp
+; CHECK:       lda
+; CHECK:       sbc
+; CHECK-NEXT:  bvc
+; CHECK-NEXT:  eor #0x8000
+; CHECK-NEXT:  .Ltmp
+; CHECK:       {{bmi|bpl|bcs|bcc}}
 ; CHECK:       rtl
 entry:
   %c = icmp sle i32 %a, %b
@@ -196,13 +200,14 @@ f:
 define void @br_sgt(i32 %a, i32 %b) {
 ; CHECK-LABEL: br_sgt:
 ; CHECK-NOT:   php
-; CHECK:       eor #0x8000
-; CHECK:       eor
-; CHECK:       lda 0xa, s
-; CHECK-NEXT:  cmp
-; CHECK-NEXT:  lda
-; CHECK-NEXT:  sbc
-; CHECK-NEXT:  bcs
+; CHECK-NOT:   eor
+; CHECK:       cmp
+; CHECK:       lda
+; CHECK:       sbc
+; CHECK-NEXT:  bvc
+; CHECK-NEXT:  eor #0x8000
+; CHECK-NEXT:  .Ltmp
+; CHECK:       {{bmi|bpl|bcs|bcc}}
 ; CHECK:       rtl
 entry:
   %c = icmp sgt i32 %a, %b
@@ -218,12 +223,14 @@ f:
 define void @br_sge(i32 %a, i32 %b) {
 ; CHECK-LABEL: br_sge:
 ; CHECK-NOT:   php
-; CHECK:       eor
-; CHECK:       eor #0x8000
-; CHECK:       cmp 0xa, s
-; CHECK-NEXT:  lda
-; CHECK-NEXT:  sbc
-; CHECK-NEXT:  bcc
+; CHECK-NOT:   eor
+; CHECK:       cmp
+; CHECK:       lda
+; CHECK:       sbc
+; CHECK-NEXT:  bvc
+; CHECK-NEXT:  eor #0x8000
+; CHECK-NEXT:  .Ltmp
+; CHECK:       {{bmi|bpl|bcs|bcc}}
 ; CHECK:       rtl
 entry:
   %c = icmp sge i32 %a, %b
@@ -546,9 +553,14 @@ entry:
 define i16 @set_sge(i32 %a, i32 %b) {
 ; CHECK-LABEL: set_sge:
 ; CHECK-NOT:   php
+; CHECK-NOT:   eor
 ; CHECK:       cmp
+; CHECK:       lda
 ; CHECK:       sbc
-; CHECK-NEXT:  bcs
+; CHECK-NEXT:  bvc
+; CHECK-NEXT:  eor #0x8000
+; CHECK-NEXT:  .Ltmp
+; CHECK:       {{bmi|bpl|bcs|bcc}}
 ; CHECK:       rtl
 entry:
   %c = icmp sge i32 %a, %b
@@ -574,10 +586,14 @@ define i32 @set32_ult(i32 %a, i32 %b) {
 define i16 @sel16_slt(i32 %a, i32 %b, i16 %x, i16 %y) {
 ; CHECK-LABEL: sel16_slt:
 ; CHECK-NOT:   php
-; CHECK:       cmp 0xc, s
-; CHECK-NEXT:  lda
-; CHECK-NEXT:  sbc
-; CHECK-NEXT:  bcc
+; CHECK-NOT:   eor
+; CHECK:       cmp
+; CHECK:       lda
+; CHECK:       sbc
+; CHECK-NEXT:  bvc
+; CHECK-NEXT:  eor #0x8000
+; CHECK-NEXT:  .Ltmp
+; CHECK:       {{bmi|bpl|bcs|bcc}}
 ; CHECK:       rtl
   %c = icmp slt i32 %a, %b
   %r = select i1 %c, i16 %x, i16 %y

@@ -1802,6 +1802,15 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
           aWriterBefore(Cmp->getIterator(), MBB.begin());
       if (!Writer) continue;
       if (FrameMayUseFP && hasFrameIndex(*Writer)) continue;
+      // EORVS leaves N and Z to the subtraction where V is clear: that one
+      // must come right before it, and set them reliably itself.
+      if (Writer->getOpcode() == W65816::EORVS) {
+        const MachineInstr *Sub =
+            aWriterBefore(Writer->getIterator(), MBB.begin());
+        if (!Sub || !Sub->definesRegister(W65816::P, TRI) ||
+            !setsSign16(*Sub) || (FrameMayUseFP && hasFrameIndex(*Sub)))
+          continue;
+      }
       // Only eliminate if there are NO LdaLike instructions between
       // this CMP and the next Bxx (or end of MBB).  Otherwise the
       // CMP is the only flag-setting marker between the test value

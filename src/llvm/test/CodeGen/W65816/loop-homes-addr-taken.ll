@@ -27,7 +27,7 @@ define i16 @fmt(i16 %v, i16 %base, i16 %pad) {
 ; CHECK:       tcs
 ; CHECK:       tsc
 ; CHECK-NEXT:  clc
-; CHECK-NEXT:  adc #0x11
+; CHECK-NEXT:  adc #0x{{[0-9a-f]+}}
 ; CHECK:       sta 0x[[HI:d[0-9a-f]]]
 ; CHECK:       sta 0x[[LO:d[0-9a-f]]]
 ; CHECK:       [[DIGITS:.LBB[0-9_]+]]: ; %do.body

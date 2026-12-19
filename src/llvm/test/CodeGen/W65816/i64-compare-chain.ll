@@ -4,7 +4,8 @@
 ;
 ;   lda a.w0 ; cmp b.w0 ; lda a.w1 ; sbc b.w1 ; ... ; sbc b.w3 ; bcc/bcs
 ;
-; Signed predicates bias both top words by 0x8000.  Constant low words of 0
+; Signed predicates test the sign of the last SBC, turned where it overflowed
+; (a constant: both top words biased by 0x8000).  Constant low words of 0
 ; drop out of the chain (x < 0x100000000 compares words 2 and 3 only).
 ; eq / ne stay the type legalizer's own expansion, which ORs the four XORs
 ; together and tests once.  Its expansion of the ordered predicates was ~50
@@ -46,17 +47,16 @@ f:
 
 define i16 @va_slt(i64 %a, i64 %b) {
 ; CHECK-LABEL: va_slt:
-; CHECK:       lda #0x8000
-; CHECK:       eor 0x12, s
-; CHECK:       eor 0xa, s
-; CHECK:       cmp 0xc, s
-; CHECK-NEXT:  lda 0xd0
+; CHECK-NOT:   eor
+; CHECK:       cmp 0x8, s
+; CHECK:       sbc 0xa, s
+; CHECK-NEXT:  lda 0x4, s
+; CHECK-NEXT:  sbc 0xc, s
+; CHECK-NEXT:  lda 0x6, s
 ; CHECK-NEXT:  sbc 0xe, s
-; CHECK-NEXT:  lda 0x8, s
-; CHECK-NEXT:  sbc 0x10, s
-; CHECK-NEXT:  lda 0xd4
-; CHECK-NEXT:  sbc 0xd6
-; CHECK-NEXT:  bcc
+; CHECK-NEXT:  bvc
+; CHECK-NEXT:  eor #0x8000
+; CHECK:       {{bmi|bpl|bcs|bcc}}
 ; CHECK:       rtl
   %c = icmp slt i64 %a, %b
   %r = zext i1 %c to i16

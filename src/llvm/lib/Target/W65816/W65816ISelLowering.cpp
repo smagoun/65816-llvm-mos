@@ -535,6 +535,21 @@ static void promoteI8Cmp(SDValue &LHS, SDValue &RHS, ISD::CondCode CC,
   RHS = DAG.getNode(Ext, DL, MVT::i16, RHS);
 }
 
+// LHS - RHS with bit 15 set exactly when LHS < RHS, both signed: the
+// subtraction's sign, turned where it overflowed.  Its test is then the
+// plain sign test, `cmp #0 ; bmi / bpl`, whose CMP StackSlotCleanup drops:
+//   lda a ; sec ; sbc b ; bvc L ; eor #$8000 ; L: bmi
+// 5 cycles more than an unsigned compare (4 when it overflows), where
+// turning both operands' sign bits takes 6 and, b being changed, its trip
+// through A into a temporary: 8 to 10 more.
+static SDValue emitSignedDiff(SelectionDAG &DAG, const SDLoc &DL, SDValue LHS,
+                              SDValue RHS) {
+  SDValue Sub = DAG.getNode(W65816ISD::SUBV, DL,
+                            DAG.getVTList(MVT::i16, MVT::Glue), LHS, RHS);
+  // (Not glued to its CMP: measured slower, on a large program.)
+  return DAG.getNode(W65816ISD::SIGN_FIX, DL, MVT::i16, Sub, Sub.getValue(1));
+}
+
 // Normalize a (LHS, RHS, CC) triple so the result is something we can
 // emit with one CMP + Bxx.  Returns the W65816 condition code; updates
 // LHS/RHS/CC in place.  Returns COND_INVALID on failure.
@@ -577,7 +592,8 @@ static W65816CC::CondCode normalizeCC(SDValue &LHS, SDValue &RHS,
 
   promoteI8Cmp(LHS, RHS, CC, DAG, DL);
 
-  // Signed compare via "EOR with sign bit then unsigned compare":
+  // Signed compare with any other constant, via "EOR with sign bit then
+  // unsigned compare":
   //   a < b (signed)  iff  (a ^ 0x8000) < (b ^ 0x8000) (unsigned)
   // The XOR flips the sign bit, which converts signed-int ordering to
   // unsigned-int ordering on the same bits.  This avoids the WDC's
@@ -588,12 +604,52 @@ static W65816CC::CondCode normalizeCC(SDValue &LHS, SDValue &RHS,
   // transform we use BCC/BCS which depend on the carry from CMP and
   // don't suffer overflow corruption.
   //
-  // Cost: 1 EOR per operand (3 bytes each in M=16) — comparable to
-  // the V-aware multi-branch sequence (5+ bytes of branches), but
-  // happens at SDAG time so subsequent SDAG combining can fold
-  // EORs against constants or already-EOR'd values.
+  // Cost: one EOR, as the constant's folds: 2 cycles less than the
+  // difference with its SEC and BVC.
   bool SignedCmp = (CC == ISD::SETLT || CC == ISD::SETLE ||
                     CC == ISD::SETGT || CC == ISD::SETGE);
+  // Two numbers known to have the same sign order alike unsigned.
+  if (SignedCmp && LHS.getValueType() == MVT::i16) {
+    KnownBits L = DAG.computeKnownBits(LHS), R = DAG.computeKnownBits(RHS);
+    if ((L.isNonNegative() && R.isNonNegative()) ||
+        (L.isNegative() && R.isNegative())) {
+      CC = CC == ISD::SETLT   ? ISD::SETULT
+           : CC == ISD::SETLE ? ISD::SETULE
+           : CC == ISD::SETGT ? ISD::SETUGT
+                              : ISD::SETUGE;
+      SignedCmp = false;
+    }
+  }
+  // Against anything but a constant (whose own sign bit turns for nothing):
+  // the difference's sign, x <= y as !(y < x).  Where the difference cannot
+  // overflow, a CMP's N is already right.
+  if (SignedCmp && LHS.getValueType() == MVT::i16 &&
+      !isa<ConstantSDNode>(RHS)) {
+    if (CC == ISD::SETGT || CC == ISD::SETLE) {
+      std::swap(LHS, RHS);
+      CC = ISD::getSetCCSwappedOperands(CC);
+    }
+    if (DAG.computeOverflowForSignedSub(LHS, RHS) != SelectionDAG::OFK_Never) {
+      LHS = emitSignedDiff(DAG, DL, LHS, RHS);
+      RHS = DAG.getConstant(0, DL, MVT::i16);
+    }
+    return CC == ISD::SETLT ? W65816CC::COND_MI : W65816CC::COND_PL;
+  }
+  // Against a constant the difference cannot overflow with: CMP's N, A kept.
+  if (SignedCmp && LHS.getValueType() == MVT::i16)
+    if (auto *KC = dyn_cast<ConstantSDNode>(RHS)) {
+      int64_t K = KC->getSExtValue();
+      bool Next = CC == ISD::SETGT || CC == ISD::SETLE;   // x <= K: x < K + 1
+      SDValue KR = DAG.getConstant((K + Next) & 0xFFFF, DL, MVT::i16);
+      if (!(Next && K == 0x7FFF) &&
+          DAG.computeOverflowForSignedSub(LHS, KR) == SelectionDAG::OFK_Never) {
+        RHS = KR;
+        CC = CC == ISD::SETGT   ? ISD::SETGE
+             : CC == ISD::SETLE ? ISD::SETLT
+                                : CC;
+        return CC == ISD::SETLT ? W65816CC::COND_MI : W65816CC::COND_PL;
+      }
+    }
   if (SignedCmp && LHS.getValueType() == MVT::i16) {
     EVT VT = LHS.getValueType();
     SDValue Mask = DAG.getConstant(0x8000, DL, VT);
@@ -1073,10 +1129,11 @@ static SmallVector<SDValue, 4> cmpWords(SelectionDAG &DAG, const SDLoc &DL,
 // into the next words, so C ends up as the unsigned (lhs >= rhs).  No
 // branch, no temporary, one BCC/BCS.  The SBCs' results are dead; only C
 // matters, and neither LDA nor any other N/Z-only op between them (the
-// reload of the next word) touches C.  Signed predicates bias both top
-// words by 0x8000 first, which turns signed order into unsigned order (the
-// same trick normalizeCC uses for i16); against a constant the bias folds
-// away.
+// reload of the next word) touches C.  Signed predicates test the sign of
+// the top words' SBC, put right where it overflowed (emitSignedDiff).
+// Against a constant they bias both top words by 0x8000 first, which turns
+// signed order into unsigned order (the same trick normalizeCC uses for
+// i16); the constant's bias folds away.
 //
 // EQ/NE reduce to one i16 test: the OR of every (lhs.wN ^ rhs.wN) is zero
 // exactly when the words match, and an XOR with a constant 0 word folds, so
@@ -1159,6 +1216,21 @@ static I32CmpLowering lowerI32Cmp(SelectionDAG &DAG, const SDLoc &DL,
   }
 
   bool Signed = (CC == ISD::SETLT || CC == ISD::SETGE);
+  if (Signed && !isa<ConstantSDNode>(Rw.back())) {
+    // The whole difference's top word: signed as an i16's (emitSignedDiff).
+    SDValue Flags = DAG.getNode(W65816ISD::CMP, DL, MVT::Glue, L[First],
+                                Rw[First]);
+    SDValue Top;
+    for (unsigned K = First + 1; K != L.size(); ++K) {
+      Top = DAG.getNode(ISD::SUBE, DL, DAG.getVTList(MVT::i16, MVT::Glue),
+                        L[K], Rw[K], Flags);
+      Flags = Top.getValue(1);
+    }
+    R.L16 = DAG.getNode(W65816ISD::SIGN_FIX, DL, MVT::i16, Top, Flags);
+    R.R16 = DAG.getConstant(0, DL, MVT::i16);
+    R.CC16 = CC;
+    return R;
+  }
   if (Signed) {
     SDValue Bias = DAG.getConstant(0x8000, DL, MVT::i16);
     L.back() = DAG.getNode(ISD::XOR, DL, MVT::i16, L.back(), Bias);

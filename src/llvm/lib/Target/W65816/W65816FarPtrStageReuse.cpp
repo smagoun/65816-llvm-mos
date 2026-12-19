@@ -410,7 +410,8 @@ Effects W65816FarPtrStageReuse::effects(const MachineInstr &MI,
       startsWithAny(N, {"INC_HI_IF_CARRY", "DEC_HI_IF_BORROW"});
   if (isNZBranch(N) || N == "PHP" || CarryPseudo)
     E.UseNZ = true;
-  if (N.starts_with("SELECT"))
+  // EORVS leaves the flags alone where V is clear.
+  if (N.starts_with("SELECT") || N == "EORVS")
     E.UseNZ = true;
   bool SetsNZ =
       startsWithAny(N, {"LDA", "LDX", "LDY", "PLA", "PLX", "PLY", "PLP", "TAX",
