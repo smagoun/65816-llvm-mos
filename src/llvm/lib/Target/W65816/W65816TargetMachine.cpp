@@ -111,6 +111,23 @@ LLVMInitializeW65816Target() {
   if (auto *Opt = Opts.lookup("inline-threshold")) {
     Opt->addOccurrence(0, "inline-threshold", "50");
   }
+
+  // SimplifyCFG's if-conversion nearly off.  It computes both sides of a
+  // small branch, or the second half of `a || b`, up front, because
+  // elsewhere a mispredicted branch costs more than a few operations.  Here
+  // a branch is 2 or 3 cycles and never mispredicted, while one 32-bit load
+  // from memory and its spill are 20: `p == g[0] || p == g[1] || ...`
+  // loaded every g[i] before the first compare, and the selects came back
+  // as branches anyway.  A large C program ported to the IIGS runs 2.7%
+  // fewer cycles.  One operation is still folded into a select: with none,
+  // greedy runs out of registers in more functions, for 0.08% of the cycles.
+  // `-mllvm -bonus-inst-threshold=N` and the others still override.
+  for (auto [Name, Value] :
+       {std::pair("bonus-inst-threshold", "0"),
+        std::pair("phi-node-folding-threshold", "1"),
+        std::pair("two-entry-phi-node-folding-threshold", "1")})
+    if (auto *Opt = Opts.lookup(Name))
+      Opt->addOccurrence(0, Name, Value);
 }
 
 static Reloc::Model getEffectiveRelocModel(std::optional<Reloc::Model> RM) {
