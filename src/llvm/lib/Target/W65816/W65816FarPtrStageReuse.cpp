@@ -26,9 +26,11 @@
 //   2. delete loads/transfers that re-load a value the register already
 //      holds, when N/Z are not read before being set again,
 //   3. delete loads/transfers whose result is dead (same N/Z condition),
-//   4. delete stack-temporary stores that nothing in the function reads --
-//      only when the stack pointer is tracked everywhere and no stack
-//      address escapes (TSC/TSX used for anything but SP arithmetic).
+//   4. delete frame stores whose value is never read (liveness over the
+//      frame's bytes) -- only when the stack pointer is tracked everywhere,
+//      and only to spill slots when a stack address escapes (TSC/TSX used
+//      for anything but SP arithmetic), and
+//   5. delete IMG direct-page stores ($C0..$DF) the same way.
 // Rounds repeat until nothing changes, since each step exposes the next
 // (a deleted staging leaves the value spill/reload around it adjacent).
 //
@@ -57,12 +59,15 @@
 
 #include "W65816.h"
 #include "W65816InstrInfo.h"
+#include "W65816MachineFunctionInfo.h"
 #include "W65816Subtarget.h"
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/Support/Debug.h"
@@ -85,6 +90,9 @@ enum Width : int8_t { WUnknown = -1, W8 = 0, W16 = 1 };
 constexpr unsigned StageLo = 0xE0;
 constexpr unsigned StageBank = 0xE2;
 
+// The far frames' pointer (W65816RegisterInfo's expandFarFI).
+constexpr unsigned FrameDP = 0xF6;
+
 // The IMG direct-page words ($C0..$CE, then $D0..$DE: one run of memory).
 constexpr unsigned ImgLow = 0xC0;
 constexpr unsigned ImgHigh = 0xDE;
@@ -97,16 +105,18 @@ static bool isPlainReturn(const MachineInstr &MI) {
   return MI.getOpcode() == W65816::RTL || MI.getOpcode() == W65816::RTS;
 }
 
-// Dataflow state carried across blocks: the three registers, DP word facts
-// and the M / X widths.  Stack-slot facts stay inside a block.
+// Dataflow state carried across blocks: the three registers, DP word facts,
+// the M / X widths and, where the stack pointer is tracked through the whole
+// function (trackStack), stack-slot facts.
 struct FlowState {
   bool Top = true;          // not reached yet
   SymId A = 0, X = 0, Y = 0;
   std::map<unsigned, SymId> DP;
+  std::map<int, SymId> SR;
   Width M = WUnknown, XW = WUnknown;
 
   bool operator==(const FlowState &O) const {
-    return Top == O.Top && A == O.A && X == O.X && Y == O.Y && DP == O.DP &&
+    return Top == O.Top && A == O.A && X == O.X && Y == O.Y && DP == O.DP && SR == O.SR &&
            M == O.M && XW == O.XW;
   }
   bool operator!=(const FlowState &O) const { return !(*this == O); }
@@ -200,7 +210,41 @@ private:
   }
   void computeLiveness();
   bool deleteDead();
+  // The stack pointer at every block's entry (bytes pushed since the
+  // function's; branch folding may leave a call's `tsc ; clc ; adc #n` in
+  // several blocks and their common `tcs` in the next), the accesses' normalised offsets and which frame bytes no
+  // pointer reaches.  False: not tracked, and none of it is to be used.
+  bool trackStack();
+  bool StackKnown = false;
+  bool Escapes = false;                   // a stack address is formed
+  int FrameLow = 0;                       // the frame's bytes: FrameLow..0
+  BitVector Private;                      // by offset - FrameLow
+  struct StackIn {
+    int SP = 0;           // where SPKnown
+    bool SPKnown = true;  // false: the paths in differ, until a TCS from A
+    bool ASP = false;     // A holds S as it was ASPDelta bytes down
+    int ASPDelta = 0;
+    bool operator==(const StackIn &O) const {
+      return SPKnown == O.SPKnown && (!SPKnown || SP == O.SP) &&
+             ASP == O.ASP && (!ASP || ASPDelta == O.ASPDelta);
+    }
+  };
+  DenseMap<MachineBasicBlock *, StackIn> EntrySP;
+  bool trackStackOnce(bool &Again);
+  DenseMap<MachineInstr *, int> KeyAt;    // per stack-relative access
+  DenseMap<MachineInstr *, std::pair<int, int>> PullAt;  // first byte, count
+  bool isPrivate(int K) const {
+    if (!StackKnown)
+      return false;
+    if (K > 0)
+      return !Escapes;  // the incoming arguments
+    return K >= FrameLow && Private[K - FrameLow];
+  }
   bool deleteDeadStackStores();
+  bool deleteDeadImgStores();
+  enum DPOperand { DPNone, DPBytes, DPAny };
+  DPOperand dpOperand(const MachineInstr &MI, int64_t &First,
+                      int64_t &Len) const;
   bool redirectToHomes();
   unsigned stageReads(const MachineInstr &MI) const;
   unsigned stageDefs(const MachineInstr &MI) const;
@@ -537,6 +581,8 @@ void W65816FarPtrStageReuse::transfer(MachineInstr &MI, FlowState &S,
     }
     C.Pushes.push_back({Kind, Sym, S.M, S.XW, Bytes});
     C.SP += Bytes;
+    for (int B = 0; B < Bytes; ++B)
+      killSRWord(C, 1 - C.SP + B);
   };
   auto pull = [&](char Kind, int Bytes, SymId &Out) {
     Out = 0;
@@ -556,6 +602,7 @@ void W65816FarPtrStageReuse::transfer(MachineInstr &MI, FlowState &S,
   if (N == "PHP") {
     C.Pushes.push_back({'P', 0, S.M, S.XW, 1});
     C.SP += 1;
+    killSRWord(C, 1 - C.SP);
     return;
   }
   if (N == "PLP") {
@@ -644,6 +691,8 @@ void W65816FarPtrStageReuse::transfer(MachineInstr &MI, FlowState &S,
   if (N == "TCS") {
     if (C.ASP) {
       C.SP = C.ASPDelta;  // same base, so normalised SR keys stay valid
+      if (StackKnown)
+        C.SPKnown = true;
     } else {
       C.SPKnown = false;
       C.SR.clear();
@@ -893,9 +942,14 @@ void W65816FarPtrStageReuse::transfer(MachineInstr &MI, FlowState &S,
       S.DP.clear();
     } else if (isStackRel(N) && HasImm && C.SPKnown) {
       killSRWord(C, (int)Imm - C.SP);
+    } else if (HasImm && Imm == FrameDP && N.contains("_DPInd")) {
+      C.SR.clear();  // a far frame's own slot
     } else if (isThroughPointer(N)) {
-      // Through a pointer or an absolute address: never the DP page.
-      C.SR.clear();
+      // Through a pointer or an absolute address: never the DP page, nor
+      // a slot no pointer reaches.
+      for (auto It = C.SR.begin(); It != C.SR.end();)
+        It = isPrivate(It->first) && isPrivate(It->first + 1) ? std::next(It)
+                                                              : C.SR.erase(It);
     } else {
       S.DP.clear();
       C.SR.clear();
@@ -922,6 +976,11 @@ static FlowState meet(const FlowState &A, const FlowState &B) {
     if (It != B.DP.end() && It->second == KV.second)
       R.DP.insert(KV);
   }
+  for (const auto &KV : A.SR) {
+    auto It = B.SR.find(KV.first);
+    if (It != B.SR.end() && It->second == KV.second)
+      R.SR.insert(KV);
+  }
   return R;
 }
 
@@ -934,6 +993,26 @@ void W65816FarPtrStageReuse::analyse() {
   DenseMap<MachineBasicBlock *, FlowState> In, Out;
   ReversePostOrderTraversal<MachineFunction *> RPOT(MF);
   MachineBasicBlock *Entry = &MF->front();
+
+  // With the stack tracked, a block starts at its own depth and slot facts
+  // come in with the rest of the state.
+  auto enter = [&](MachineBasicBlock &MBB, FlowState &S) {
+    BlockCtx C;
+    if (StackKnown) {
+      auto It = EntrySP.find(&MBB);
+      if (It != EntrySP.end()) {
+        C.SP = It->second.SP;
+        C.SPKnown = It->second.SPKnown;
+        C.ASP = It->second.ASP;
+        C.ASPDelta = It->second.ASPDelta;
+        C.SR = std::move(S.SR);
+      } else {
+        C.SPKnown = false;
+      }
+    }
+    S.SR.clear();
+    return C;
+  };
 
   bool Changed = true;
   unsigned Iter = 0;
@@ -950,9 +1029,11 @@ void W65816FarPtrStageReuse::analyse() {
           continue;  // no predecessor reached yet
       }
       In[MBB] = S;
-      BlockCtx C;
+      BlockCtx C = enter(*MBB, S);
       for (MachineInstr &MI : *MBB)
         transfer(MI, S, C, false);
+      if (StackKnown && C.SPKnown)
+        S.SR = std::move(C.SR);
       if (Out.lookup(MBB) != S) {
         Out[MBB] = S;
         Changed = true;
@@ -970,7 +1051,7 @@ void W65816FarPtrStageReuse::analyse() {
     if (It == In.end())
       continue;  // unreachable
     FlowState S = It->second;
-    BlockCtx C;
+    BlockCtx C = enter(MBB, S);
     for (MachineInstr &MI : MBB)
       transfer(MI, S, C, true);
   }
@@ -1093,23 +1174,50 @@ bool W65816FarPtrStageReuse::deleteDead() {
   return Changed;
 }
 
-// Stack-temporary stores nothing reads.  Needs the stack pointer tracked at
-// every instruction (relative to function entry) and no stack address
-// escaping; otherwise it does nothing.
-bool W65816FarPtrStageReuse::deleteDeadStackStores() {
-  DenseMap<MachineBasicBlock *, int> EntrySP;
-  DenseMap<MachineInstr *, int> KeyAt;  // normalised offset per SR access
-  ReversePostOrderTraversal<MachineFunction *> RPOT(MF);
-  EntrySP[&MF->front()] = 0;
+// Needs the stack pointer tracked at every instruction (relative to
+// function entry).  When the function forms a stack address (a local whose
+// address is taken), only the register allocator's own spill slots are
+// private: no pointer reaches those.
+bool W65816FarPtrStageReuse::trackStack() {
+  EntrySP.clear();
+  Escapes = false;
+  EntrySP[&MF->front()] = StackIn();
+  // A join may forget what an earlier walk of its block relied on: again
+  // until none does (each forgets at most twice).
+  bool Again = true;
+  while (Again) {
+    Again = false;
+    if (!trackStackOnce(Again))
+      return false;
+  }
+  return true;
+}
 
+bool W65816FarPtrStageReuse::trackStackOnce(bool &Again) {
+  const MachineFrameInfo &MFI = MF->getFrameInfo();
+  KeyAt.clear();
+  PullAt.clear();
+  // A longjmp comes back to slots no edge shows the reads of.
+  if (MFI.hasVarSizedObjects() || MF->exposesReturnsTwice())
+    return false;
+  // A frame over 255 bytes: the slots out of `off,s` reach are accessed
+  // through $F6, which the prologue and every call's cleanup set to the
+  // frame's S (an escape, below), as `ldy #off ; lda [$f6],y`.  Each must
+  // show its offset here.
+  bool FarFrame = MF->getInfo<W65816MachineFunctionInfo>()->getUsesDpFP();
+  bool FPSet = false;
+  int FPSP = 0;
+  ReversePostOrderTraversal<MachineFunction *> RPOT(MF);
   for (MachineBasicBlock *MBB : RPOT) {
     auto It = EntrySP.find(MBB);
     if (It == EntrySP.end())
       continue;  // reached only by back edges; checked below
-    int SP = It->second;
-    bool ASP = false;
-    int ASPDelta = 0;
+    int SP = It->second.SP;
+    bool SPKnown = It->second.SPKnown;
+    bool ASP = It->second.ASP;
+    int ASPDelta = It->second.ASPDelta;
     int8_t Carry = -1;
+    int64_t YOff = -1;  // Y's value where a constant set it
     for (MachineInstr &MI : *MBB) {
       if (MI.isMetaInstruction() || MI.isDebugInstr())
         continue;
@@ -1123,10 +1231,30 @@ bool W65816FarPtrStageReuse::deleteDeadStackStores() {
       if (N == "ALLOCAfi")
         return false;  // a stack address is formed
       if (isStackRel(N) || N.ends_with("StackRelIndY")) {
-        if (!HasImm)
+        if (!HasImm || !SPKnown)
           return false;
         KeyAt[&MI] = (int)Imm - SP;
       }
+      if (FarFrame && HasImm && Imm == FrameDP && N.contains("_DP")) {
+        if (N == "STA_DP") {
+          if (!ASP || (FPSet && FPSP != ASPDelta))
+            return false;
+          FPSet = true;
+          FPSP = ASPDelta;
+        } else if (N.ends_with("_DPIndLongY")) {
+          if (!FPSet || YOff < 0)
+            return false;
+          if (!isStoreName(N))
+            KeyAt[&MI] = (int)YOff - FPSP;
+        } else if (N != "LDA_DP" && N != "PEI_DP") {
+          return false;
+        }
+      }
+      if (N == "LDY_Imm16" && HasImm)
+        YOff = Imm;
+      else if (MI.isCall() || changesY(N) || N == "PLY" || N == "TAY" ||
+               N == "TXY" || MI.modifiesRegister(W65816::Y, nullptr))
+        YOff = -1;
       // SP-derived A may only feed SP arithmetic and TCS.
       if (ASP) {
         bool SPUse = N == "CLC" || N == "SEC" || N == "TCS" ||
@@ -1135,18 +1263,28 @@ bool W65816FarPtrStageReuse::deleteDeadStackStores() {
         if (!SPUse) {
           Effects E = effects(MI, M);
           if (E.UseA)
-            return false;  // a stack address escapes
-          if (E.DefA)
+            Escapes = true;
+          if (E.DefA || changesA(N) || N == "PLA" || N == "TXA" ||
+              N == "TYA" || N == "TDC")
             ASP = false;
+        } else if ((N.starts_with("ADC") || N.starts_with("SBC")) &&
+                   (!HasImm || (N == "ADC_Imm16" && Carry != 0) ||
+                    (N == "SBC_Imm16" && Carry != 1))) {
+          Escapes = true;  // moved by we do not know what
+          ASP = false;
         }
       }
       if (N == "TSC") {
+        if (!SPKnown)
+          return false;
         ASP = true;
         ASPDelta = SP;
         continue;
       }
-      if (N == "TSX" || N == "TXS")
+      if (N == "TXS")
         return false;
+      if (N == "TSX")
+        Escapes = true;
       if (N == "CLC") {
         Carry = 0;
         continue;
@@ -1171,7 +1309,8 @@ bool W65816FarPtrStageReuse::deleteDeadStackStores() {
         if (!ASP)
           return false;
         SP = ASPDelta;
-        ASP = false;
+        SPKnown = true;
+        ASP = FarFrame;  // A is S still: `tcs ; sta $f6`
         continue;
       }
       int Bytes = 0;
@@ -1185,65 +1324,166 @@ bool W65816FarPtrStageReuse::deleteDeadStackStores() {
       else if (N == "PHD" || N == "PLD" || N == "PEA" || N == "PEI_DP" ||
                N == "PER" || N == "PUSH16" || N == "PUSH16X")
         Bytes = 2;
-      if (Bytes < 0)
+      if (Bytes < 0 || (Bytes && !SPKnown))
         return false;
       if (N.starts_with("PH") || N.starts_with("PE") || N.starts_with("PUSH"))
         SP += Bytes;
-      else if (N.starts_with("PL"))
+      else if (N.starts_with("PL")) {
+        PullAt[&MI] = {1 - SP, Bytes};
         SP -= Bytes;
+      }
       if (N == "REP" || N == "SEP" || N == "PLP")
         Carry = -1;
       if (!N.starts_with("PH") && !N.starts_with("PL") &&
           effects(MI, M).DefNZ)
         Carry = -1;
     }
+    StackIn Out;
+    Out.SP = SP;
+    Out.SPKnown = SPKnown;
+    Out.ASP = ASP;
+    Out.ASPDelta = ASPDelta;
     for (MachineBasicBlock *S : MBB->successors()) {
-      auto SIt = EntrySP.find(S);
-      if (SIt == EntrySP.end())
-        EntrySP[S] = SP;
-      else if (SIt->second != SP)
-        return false;
+      auto Found = EntrySP.find(S);
+      if (Found == EntrySP.end()) {
+        EntrySP[S] = Out;
+        continue;
+      }
+      StackIn &In = Found->second;
+      if (In == Out)
+        continue;
+      StackIn Met = In;
+      if (!(In.ASP && Out.ASP && In.ASPDelta == Out.ASPDelta)) {
+        // A stack address on one path only: whatever reads A there is not
+        // followed.
+        if (In.ASP || Out.ASP)
+          Escapes = true;
+        Met.ASP = false;
+      }
+      if (!In.SPKnown || !Out.SPKnown || In.SP != Out.SP) {
+        if (!Met.ASP)
+          return false;
+        Met.SPKnown = false;
+      }
+      if (!(Met == In)) {
+        In = Met;
+        Again = true;
+      }
     }
   }
-  // Every reachable block got an entry SP (back edges agree, checked
-  // above); blocks never reached are ignored.
+  // The frame's own bytes: normalised offsets FrameLow..0 (S + 1 .. S +
+  // frame size after the prologue's TCS).  Above them sit the return address
+  // and the incoming arguments, which the caller may read back; below them
+  // what is pushed for a call, which the callee reads.
+  int Size = (int)MFI.getStackSize();
+  FrameLow = 1 - Size;
+  Private.clear();
+  Private.resize(Size, !Escapes);
+  if (Escapes)
+    for (int Pass = 0; Pass < 2; ++Pass)
+      for (int FI = 0, E = MFI.getObjectIndexEnd(); FI != E; ++FI) {
+        bool Spill = MFI.isSpillSlotObjectIndex(FI);
+        if (MFI.isDeadObjectIndex(FI) || Spill != (Pass == 0))
+          continue;
+        int First = (int)MFI.getObjectOffset(FI) + 1;
+        for (int B = 0, N = (int)MFI.getObjectSize(FI); B < N; ++B)
+          if (First + B >= FrameLow && First + B <= 0)
+            Private[First + B - FrameLow] = Spill;
+      }
+  return true;
+}
 
-  // Count reads per normalised byte.
-  DenseMap<int, unsigned> Reads;
-  for (auto &KV : KeyAt) {
-    MachineInstr *MI = KV.first;
-    StringRef N = name(*MI);
-    if (N == "STA_StackRel")
-      continue;
-    // Loads, ALU operands, (sr,S),Y pointers and anything unknown on the
-    // stack: all reads, two bytes to be safe.
-    Reads[KV.second] += 1;
-    Reads[KV.second + 1] += 1;
+// Frame stores nothing reads before the slot is written again or the
+// function returns: a backward liveness over the frame's bytes.  The
+// register allocator and the two-address rewrites leave many (`sta 5,s ;
+// eor 7,s ; sta 5,s`), and one read anywhere else in the function used to
+// keep every store to that slot.
+bool W65816FarPtrStageReuse::deleteDeadStackStores() {
+  StackKnown = trackStack();
+  if (!StackKnown || Private.none())
+    return false;
+  int Size = (int)Private.size();
+  int Low = FrameLow;
+  const BitVector &May = Private;
+  computeLiveness();
+  // Walks MBB backwards from Live; Dead gets the stores to delete.
+  auto walk = [&](MachineBasicBlock &MBB, BitVector &Live,
+                  SmallVectorImpl<MachineInstr *> *Dead) {
+    auto each = [&](int K, int Bytes, function_ref<void(unsigned)> F) {
+      for (int B = 0; B < Bytes; ++B)
+        if (K + B >= Low && K + B <= 0)
+          F((unsigned)(K + B - Low));
+    };
+    auto read = [&](unsigned I) { Live.set(I); };
+    auto RegsOut = LiveOut.find(&MBB);
+    unsigned Regs = RegsOut != LiveOut.end() ? RegsOut->second : LiveAll;
+    for (auto It = MBB.rbegin(); It != MBB.rend(); ++It) {
+      if (It->isMetaInstruction() || It->isDebugInstr())
+        continue;
+      // A pull into a register nothing reads only moves S.
+      StringRef N = name(*It);
+      unsigned To = N == "PLA" ? 1u : N == "PLX" ? 2u : N == "PLY" ? 4u : 0u;
+      bool Releases = To && !(Regs & To);
+      Effects E = effects(*It, modeM(*It));
+      Regs = (Regs & ~defs(E)) | uses(E);
+      auto Pull = PullAt.find(&*It);
+      if (Pull != PullAt.end() && !Releases)
+        each(Pull->second.first, Pull->second.second, read);
+      auto Found = KeyAt.find(&*It);
+      if (Found == KeyAt.end())
+        continue;
+      int K = Found->second;
+      if (N != "STA_StackRel") {
+        // Loads, ALU operands, (sr,S),Y pointers and anything unknown on
+        // the stack: all reads, two bytes to be safe.
+        each(K, 2, read);
+        continue;
+      }
+      Width M = modeM(*It);
+      if (M == WUnknown)
+        continue;
+      int Bytes = M == W16 ? 2 : 1;
+      if (Dead && K >= Low && K + Bytes - 1 <= 0) {
+        bool Keep = false;
+        each(K, Bytes, [&](unsigned I) { Keep |= Live[I] || !May[I]; });
+        if (!Keep)
+          Dead->push_back(&*It);
+      }
+      each(K, Bytes, [&](unsigned I) { Live.reset(I); });
+    }
+  };
+  auto liveOut = [](DenseMap<MachineBasicBlock *, BitVector> &In,
+                    MachineBasicBlock &MBB, int N) {
+    BitVector Live(N);
+    for (MachineBasicBlock *S : MBB.successors()) {
+      auto Found = In.find(S);
+      if (Found != In.end())
+        Live |= Found->second;
+    }
+    return Live;
+  };
+  DenseMap<MachineBasicBlock *, BitVector> LiveInto;
+  bool Iterate = true;
+  while (Iterate) {
+    Iterate = false;
+    for (MachineBasicBlock *MBB : post_order(MF)) {
+      BitVector Live = liveOut(LiveInto, *MBB, Size);
+      walk(*MBB, Live, nullptr);
+      auto Found = LiveInto.find(MBB);
+      if (Found == LiveInto.end() || Found->second != Live) {
+        LiveInto[MBB] = Live;
+        Iterate = true;
+      }
+    }
   }
-  bool Changed = false;
-  for (auto &KV : KeyAt) {
-    MachineInstr *MI = KV.first;
-    if (name(*MI) != "STA_StackRel")
-      continue;
-    Width M = modeM(*MI);
-    if (M == WUnknown)
-      continue;
-    int Bytes = M == W16 ? 2 : 1;
-    bool Read = false;
-    for (int B = 0; B < Bytes; ++B)
-      if (Reads.count(KV.second + B))
-        Read = true;
-    if (Read)
-      continue;
-    // Local frame slots normalise to offsets <= 0 (S + 1 .. S + frame
-    // size after the prologue's TCS); above them sit the return address
-    // and the incoming arguments, which the caller may read back.
-    if (KV.second > 0)
-      continue;
+  SmallVector<MachineInstr *, 16> Dead;
+  for (MachineBasicBlock *MBB : post_order(MF)) {
+    BitVector Live = liveOut(LiveInto, *MBB, Size);
+    walk(*MBB, Live, &Dead);
+  }
+  for (MachineInstr *MI : Dead)
     MI->eraseFromParent();
-    Changed = true;
-  }
-  return Changed;
+  return !Dead.empty();
 }
 
 bool W65816FarPtrStageReuse::runRound() {
@@ -1252,6 +1492,8 @@ bool W65816FarPtrStageReuse::runRound() {
   if (Changed)
     analyse();  // ModeAt must describe the surviving instructions
   if (deleteDeadStackStores())
+    Changed = true;
+  if (deleteDeadImgStores())
     Changed = true;
   if (Changed)
     analyse();  // and the redirects the instructions as they now stand
@@ -1269,10 +1511,34 @@ bool W65816FarPtrStageReuse::runRound() {
 unsigned W65816FarPtrStageReuse::stageReads(const MachineInstr &MI) const {
   if (MI.isCall())
     return 0;
-  if (MI.isInlineAsm())
-    return 3;
-  if (MI.isReturn())
+  if (MI.isReturn() && !MI.isInlineAsm())
     return isPlainReturn(MI) ? 0 : 3;
+  if (stageDefs(MI))
+    return 0;
+  int64_t First = 0, Len = 0;
+  switch (dpOperand(MI, First, Len)) {
+  case DPNone:
+    return 0;
+  case DPAny:
+    return 3;
+  case DPBytes:
+    break;
+  }
+  unsigned R = 0;
+  if (First < StageLo + 2 && First + Len > StageLo)
+    R |= 1;
+  if (First < StageBank + 2 && First + Len > StageBank)
+    R |= 2;
+  return R;
+}
+
+// The direct-page bytes an instruction other than a call or a return may
+// access by its operand.
+W65816FarPtrStageReuse::DPOperand
+W65816FarPtrStageReuse::dpOperand(const MachineInstr &MI, int64_t &First,
+                                  int64_t &Len) const {
+  if (MI.isInlineAsm())
+    return DPAny;
   StringRef N = name(MI);
   // Register-only instructions (mode, stack, transfer and flag ops) are
   // outside isKnownFamily because transfer() handles them first.  TCD and
@@ -1284,23 +1550,116 @@ unsigned W65816FarPtrStageReuse::stageReads(const MachineInstr &MI) const {
       "TSX", "TXS", "PEA", "PER", "PUSH16", "PUSH16X"};
   for (const char *R : RegOnly)
     if (N == R)
-      return 0;
+      return DPNone;
+  if (N == "PEI_DP") {
+    Len = 2;
+    return firstImm(MI, First) ? DPBytes : DPAny;
+  }
   if (!isKnownFamily(N))
-    return 3;
-  if (stageDefs(MI) || !N.contains("_DP"))
-    return 0;
-  if (isDPIndexed(N))
-    return 3;
-  int64_t Imm = 0;
-  if (!firstImm(MI, Imm))
-    return 3;
-  int64_t Len = N.contains("_DPIndLong") ? 3 : 2;
-  unsigned R = 0;
-  if (Imm < StageLo + 2 && Imm + Len > StageLo)
-    R |= 1;
-  if (Imm < StageBank + 2 && Imm + Len > StageBank)
-    R |= 2;
-  return R;
+    return DPAny;
+  if (!N.contains("_DP"))
+    return DPNone;
+  if (isDPIndexed(N) || N.contains("_DPIndX") || !firstImm(MI, First))
+    return DPAny;
+  Len = N.contains("_DPIndLong") ? 3 : 2;
+  return DPBytes;
+}
+
+// Stores to the IMG words ($C0..$DF) nothing reads before they are written
+// again or the function returns.  The caller reads $C0..$CF back (they are
+// callee-saved); a call reads only what its operands name, and is not
+// trusted to overwrite anything.
+bool W65816FarPtrStageReuse::deleteDeadImgStores() {
+  static const MCPhysReg Img[16] = {
+      W65816::IMG8, W65816::IMG9, W65816::IMG10, W65816::IMG11,
+      W65816::IMG12, W65816::IMG13, W65816::IMG14, W65816::IMG15,
+      W65816::IMG0, W65816::IMG1, W65816::IMG2, W65816::IMG3,
+      W65816::IMG4, W65816::IMG5, W65816::IMG6, W65816::IMG7};
+  if (MF->exposesReturnsTwice())
+    return false;
+  auto bytes = [](int64_t First, int64_t Len) {
+    uint32_t B = 0;
+    for (int64_t I = First; I < First + Len; ++I)
+      if (I >= ImgLow && I < ImgLow + 32)
+        B |= 1u << (I - ImgLow);
+    return B;
+  };
+  auto named = [&](const MachineInstr &MI) {
+    uint32_t B = 0;
+    for (unsigned I = 0; I < 16; ++I)
+      if (MI.readsRegister(Img[I], nullptr))
+        B |= 3u << (2 * I);
+    return B;
+  };
+  auto walk = [&](MachineBasicBlock &MBB, uint32_t Live,
+                  SmallVectorImpl<MachineInstr *> *Dead) {
+    for (auto It = MBB.rbegin(); It != MBB.rend(); ++It) {
+      MachineInstr &MI = *It;
+      if (MI.isMetaInstruction() || MI.isDebugInstr())
+        continue;
+      Live |= named(MI);
+      if (MI.isCall())
+        continue;
+      if (MI.isReturn() && !MI.isInlineAsm()) {
+        Live |= isPlainReturn(MI) ? 0xFFFFu : ~0u;
+        continue;
+      }
+      int64_t First = 0, Len = 0;
+      DPOperand Op = dpOperand(MI, First, Len);
+      if (Op == DPNone)
+        continue;
+      if (Op == DPAny) {
+        Live = ~0u;
+        continue;
+      }
+      StringRef N = name(MI);
+      bool ByA = N == "STA_DP" || N == "STZ_DP";
+      if (!ByA && N != "STX_DP" && N != "STY_DP") {
+        Live |= bytes(First, Len);
+        continue;
+      }
+      Width W = ByA ? modeM(MI) : modeX(MI);
+      if (W == WUnknown)
+        continue;
+      Len = W == W16 ? 2 : 1;
+      uint32_t B = bytes(First, Len);
+      if (Dead && B && First >= ImgLow && First + Len <= ImgLow + 32 &&
+          !(Live & B))
+        Dead->push_back(&MI);
+      Live &= ~B;
+    }
+    return Live;
+  };
+  DenseMap<MachineBasicBlock *, uint32_t> LiveInto;
+  auto liveOut = [&](MachineBasicBlock &MBB) {
+    uint32_t Live = 0;
+    if (MBB.succ_empty()) {
+      auto Last = MBB.getLastNonDebugInstr();
+      if (Last == MBB.end() || !isPlainReturn(*Last))
+        Live = ~0u;
+    }
+    for (MachineBasicBlock *S : MBB.successors())
+      Live |= LiveInto.lookup(S);
+    return Live;
+  };
+  bool Iterate = true;
+  while (Iterate) {
+    Iterate = false;
+    for (MachineBasicBlock *MBB : post_order(MF)) {
+      uint32_t Live = walk(*MBB, liveOut(*MBB), nullptr);
+      auto Found = LiveInto.find(MBB);
+      if (Found == LiveInto.end() || Found->second != Live) {
+        LiveInto[MBB] = Live;
+        Iterate = true;
+      }
+    }
+  }
+  SmallVector<MachineInstr *, 16> Dead;
+  for (MachineBasicBlock *MBB : post_order(MF))
+    walk(*MBB, liveOut(*MBB), &Dead);
+  for (MachineInstr *MI : Dead)
+    MI->eraseFromParent();
+  return !Dead.empty();
 }
 
 // Staging words a 16-bit store overwrites whole, or a call clobbers (same
@@ -1390,6 +1749,9 @@ bool W65816FarPtrStageReuse::runOnMachineFunction(MachineFunction &Fn) {
   FreshSyms.clear();
   ConstSyms.clear();
   NextSym = 1;
+  StackKnown = false;
+  analyse();  // the register widths trackStack needs
+  StackKnown = trackStack();
   bool Changed = false;
   for (unsigned Round = 0; Round < 6; ++Round) {
     if (!runRound())

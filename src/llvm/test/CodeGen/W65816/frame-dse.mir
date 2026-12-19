@@ -1,0 +1,408 @@
+# Pin W65816FarPtrStageReuse's dead-store elimination: a backward liveness
+# over the frame's bytes and over the IMG direct-page words, in place of "is
+# the slot read anywhere in the function".
+#
+# overwritten:     read further down, but only after a second store: the first
+#                  store goes.
+# other_path:      one successor reads the slot: kept.
+# loop_carried:    read at the top of the next iteration: kept.
+# escape_spill:    a stack address is formed: the store to the spill slot goes,
+#                  the one to the local (a pointer may read it) is kept.
+# pointer_store:   a store through a pointer reaches no private slot: the
+#                  pointer is not staged again after it.
+# pointer_escape:  the same with the slot a local and an address formed: staged
+#                  again.
+# img_overwritten: an IMG word written twice: the first store goes; the last
+#                  one before a return goes too ($D0..$DE are the function's).
+# img_callee_saved: $C0 is the caller's: its last store is kept.
+# img_call_keeps:  a helper call that does not clobber the word: kept.
+# shared_tcs:      two calls' cleanups meet at a common TCS, each from its own
+#                  depth: the stack is still tracked, the dead store goes.
+# address_out:     a stack address leaves its block in A: the local's store
+#                  is kept.
+# (Frames over 255 bytes, through $F6: tests/regress/frameStores.c.)
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-farptr-reuse -o - %s | FileCheck %s
+--- |
+  target triple = "w65816"
+  declare void @g()
+  define void @overwritten() { ret void }
+  define void @other_path() { ret void }
+  define void @loop_carried() { ret void }
+  define void @escape_spill() { ret void }
+  define void @pointer_store() { ret void }
+  define void @pointer_escape() { ret void }
+  define void @img_overwritten() { ret void }
+  define void @img_callee_saved() { ret void }
+  define void @img_call_keeps() { ret void }
+  define void @shared_tcs() { ret void }
+  define void @address_out() { ret void }
+...
+---
+# CHECK-LABEL: name: overwritten
+# CHECK:       LDA_DP 176
+# CHECK-NEXT:  INA
+# CHECK-NEXT:  STA_StackRel 3
+# CHECK:       LDA_StackRel 3
+name: overwritten
+tracksRegLiveness: false
+frameInfo:
+  stackSize: 4
+body: |
+  bb.0:
+    REP 48
+    TSC
+    SEC
+    SBC_Imm16 4
+    TCS
+    LDA_DP 176
+    STA_StackRel 3
+    $a = INA_PSEUDO $a, implicit-def $p
+    STA_StackRel 3
+    LDA_DP 178
+    STA_Abs 4096
+    LDA_StackRel 3
+    STA_Abs 4096
+    TSC
+    CLC
+    ADC_Imm16 4
+    TCS
+    RTL
+...
+---
+# CHECK-LABEL: name: other_path
+# CHECK:       LDA_DP 176
+# CHECK-NEXT:  STA_StackRel 3
+name: other_path
+tracksRegLiveness: false
+frameInfo:
+  stackSize: 4
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    REP 48
+    TSC
+    SEC
+    SBC_Imm16 4
+    TCS
+    LDA_DP 176
+    STA_StackRel 3
+    LDA_DP 178
+    BEQ %bb.2, implicit $p
+
+  bb.1:
+    successors: %bb.2
+    LDA_StackRel 3
+    STA_Abs 4096
+
+  bb.2:
+    LDA_DP 180
+    STA_StackRel 3
+    LDA_DP 182
+    STA_Abs 4096
+    LDA_StackRel 3
+    STA_Abs 4096
+    TSC
+    CLC
+    ADC_Imm16 4
+    TCS
+    RTL
+...
+---
+# CHECK-LABEL: name: loop_carried
+# CHECK:       bb.1:
+# CHECK:       LDA_StackRel 3
+# CHECK:       LDA_DP 178
+# CHECK-NEXT:  STA_StackRel 3
+name: loop_carried
+tracksRegLiveness: false
+frameInfo:
+  stackSize: 4
+body: |
+  bb.0:
+    successors: %bb.1
+    REP 48
+    TSC
+    SEC
+    SBC_Imm16 4
+    TCS
+    LDA_DP 176
+    STA_StackRel 3
+
+  bb.1:
+    successors: %bb.1, %bb.2
+    LDA_StackRel 3
+    STA_Abs 4096
+    LDA_DP 178
+    STA_StackRel 3
+    LDA_DP 180
+    BNE %bb.1, implicit $p
+
+  bb.2:
+    TSC
+    CLC
+    ADC_Imm16 4
+    TCS
+    RTL
+...
+---
+# CHECK-LABEL: name: escape_spill
+# CHECK:       LDA_DP 176
+# CHECK-NEXT:  STA_StackRel 3
+# CHECK-NOT:   STA_StackRel 1
+# CHECK:       RTL
+name: escape_spill
+tracksRegLiveness: false
+frameInfo:
+  stackSize: 4
+stack:
+  - { id: 0, type: default, offset: -2, size: 2, alignment: 1 }
+  - { id: 1, type: spill-slot, offset: -4, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    REP 48
+    TSC
+    SEC
+    SBC_Imm16 4
+    TCS
+    TSC
+    CLC
+    ADC_Imm16 3
+    STA_DP 184
+    LDA_DP 176
+    STA_StackRel 1
+    STA_StackRel 3
+    TSC
+    CLC
+    ADC_Imm16 4
+    TCS
+    RTL
+...
+---
+# CHECK-LABEL: name: pointer_store
+# CHECK:       STA_DP 224
+# CHECK:       STA_DPIndLongY 224
+# CHECK-NOT:   STA_DP 224
+# CHECK:       STA_DPIndLongY 224
+name: pointer_store
+tracksRegLiveness: false
+frameInfo:
+  stackSize: 4
+body: |
+  bb.0:
+    REP 48
+    TSC
+    SEC
+    SBC_Imm16 4
+    TCS
+    LDA_DP 176
+    STA_StackRel 3
+    LDA_DP 180
+    LDA_StackRel 3
+    STA_DP 224
+    LDA_DP 178
+    STA_DP 226
+    LDA_Imm16 0, implicit-def $a
+    LDY_Imm16 2, implicit-def $y
+    STA_DPIndLongY 224, implicit $a, implicit $y
+    LDA_StackRel 3
+    STA_DP 224
+    LDA_DP 178
+    STA_DP 226
+    LDA_Imm16 0, implicit-def $a
+    LDY_Imm16 4, implicit-def $y
+    STA_DPIndLongY 224, implicit $a, implicit $y
+    TSC
+    CLC
+    ADC_Imm16 4
+    TCS
+    RTL
+...
+---
+# CHECK-LABEL: name: pointer_escape
+# CHECK:       STA_DP 224
+# CHECK:       STA_DPIndLongY 224
+# CHECK:       STA_DP 224
+# CHECK:       STA_DPIndLongY 224
+name: pointer_escape
+tracksRegLiveness: false
+frameInfo:
+  stackSize: 4
+stack:
+  - { id: 0, type: default, offset: -2, size: 2, alignment: 1 }
+  - { id: 1, type: spill-slot, offset: -4, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    REP 48
+    TSC
+    SEC
+    SBC_Imm16 4
+    TCS
+    TSC
+    CLC
+    ADC_Imm16 3
+    STA_DP 184
+    LDA_DP 176
+    STA_StackRel 3
+    LDA_DP 180
+    LDA_StackRel 3
+    STA_DP 224
+    LDA_DP 178
+    STA_DP 226
+    LDA_Imm16 0, implicit-def $a
+    LDY_Imm16 2, implicit-def $y
+    STA_DPIndLongY 224, implicit $a, implicit $y
+    LDA_StackRel 3
+    STA_DP 224
+    LDA_DP 178
+    STA_DP 226
+    LDA_Imm16 0, implicit-def $a
+    LDY_Imm16 4, implicit-def $y
+    STA_DPIndLongY 224, implicit $a, implicit $y
+    TSC
+    CLC
+    ADC_Imm16 4
+    TCS
+    RTL
+...
+---
+# CHECK-LABEL: name: img_overwritten
+# CHECK:       LDA_DP 176
+# CHECK-NEXT:  XBA
+# CHECK-NEXT:  STA_DP 210
+# CHECK-NOT:   STA_DP 212
+# CHECK:       RTL
+name: img_overwritten
+tracksRegLiveness: false
+body: |
+  bb.0:
+    REP 48
+    LDA_DP 176
+    STA_DP 210
+    XBA implicit-def $a, implicit $a
+    STA_DP 210
+    LDA_DP 178
+    ADC_DP 210
+    STA_Abs 4096
+    STA_DP 212
+    RTL
+...
+---
+# CHECK-LABEL: name: img_callee_saved
+# CHECK:       LDA_DP 176
+# CHECK-NEXT:  STA_DP 192
+# CHECK-NEXT:  RTL
+name: img_callee_saved
+tracksRegLiveness: false
+body: |
+  bb.0:
+    REP 48
+    LDA_DP 176
+    STA_DP 192
+    RTL
+...
+---
+# CHECK-LABEL: name: img_call_keeps
+# CHECK:       STA_DP 210
+# CHECK:       JSL
+# CHECK:       LDA_DP 210
+name: img_call_keeps
+tracksRegLiveness: false
+body: |
+  bb.0:
+    REP 48
+    LDA_DP 176
+    STA_DP 210
+    JSLpseudo32 @g, implicit-def $a, implicit-def $x, implicit-def $y
+    LDA_DP 210
+    STA_Abs 4096
+    RTL
+...
+---
+# CHECK-LABEL: name: shared_tcs
+# CHECK:       TCS
+# CHECK-NEXT:  LDA_DP 176
+# CHECK-NEXT:  BEQ
+# CHECK:       PHA
+name: shared_tcs
+tracksRegLiveness: false
+frameInfo:
+  stackSize: 4
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    REP 48
+    TSC
+    SEC
+    SBC_Imm16 4
+    TCS
+    LDA_DP 176
+    STA_StackRel 3
+    BEQ %bb.2, implicit $p
+
+  bb.1:
+    successors: %bb.3
+    PHA implicit-def $sp, implicit $a, implicit $sp
+    JSLpseudo32 @g, implicit-def $a, implicit-def $x, implicit-def $y
+    TSC
+    CLC
+    ADC_Imm16 2
+    BRA %bb.3
+
+  bb.2:
+    successors: %bb.3
+    PEA 1
+    PEA 2
+    JSLpseudo32 @g, implicit-def $a, implicit-def $x, implicit-def $y
+    TSC
+    CLC
+    ADC_Imm16 4
+
+  bb.3:
+    TCS
+    LDA_DP 178
+    STA_StackRel 3
+    LDA_DP 180
+    STA_Abs 4096
+    LDA_StackRel 3
+    STA_Abs 4096
+    TSC
+    CLC
+    ADC_Imm16 4
+    TCS
+    RTL
+...
+---
+# CHECK-LABEL: name: address_out
+# CHECK:       LDA_DP 176
+# CHECK-NEXT:  STA_StackRel 3
+name: address_out
+tracksRegLiveness: false
+frameInfo:
+  stackSize: 4
+stack:
+  - { id: 0, type: default, offset: -2, size: 2, alignment: 1 }
+  - { id: 1, type: spill-slot, offset: -4, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1
+    REP 48
+    TSC
+    SEC
+    SBC_Imm16 4
+    TCS
+    LDA_DP 176
+    STA_StackRel 3
+    TSC
+    CLC
+    ADC_Imm16 3
+
+  bb.1:
+    STA_DP 184
+    JSLpseudo32 @g, implicit-def $a, implicit-def $x, implicit-def $y
+    TSC
+    CLC
+    ADC_Imm16 4
+    TCS
+    RTL
+...

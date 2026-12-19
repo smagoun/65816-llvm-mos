@@ -370,6 +370,8 @@ void W65816PassConfig::addPreEmitPass() {
   // A load whose only use is a commutative op with the word A was just
   // stored to: fold it into the op.
   addPass(createW65816CommuteReload());
+  // The folds leave the word's store unread.
+  addPass(createW65816FarPtrStageReuse());
 }
 
 MachineFunctionInfo *W65816TargetMachine::createMachineFunctionInfo(

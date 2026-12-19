@@ -442,12 +442,12 @@ f:
 
 ; Against 0 and -1, and constants whose low half is 0: no chain at all.
 ; (W65816CommuteReload folds `lda 0xd0 ; ora 0x1, s` after the store of
-; A to 0x1, s into `ora 0xd0`.)
+; A to 0x1, s into `ora 0xd0`, and the store, then unread, goes.)
 define void @brk_eq0(i32 %a) {
 ; CHECK-LABEL: brk_eq0:
 ; CHECK-NOT:   eor
-; CHECK:       sta 0x1, s
-; CHECK-NEXT:  ora 0xd0
+; CHECK-NOT:   sta 0x1, s
+; CHECK:       ora 0xd0
 ; CHECK-NEXT:  beq
 ; CHECK:       rtl
 entry:

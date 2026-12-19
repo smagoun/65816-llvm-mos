@@ -24,7 +24,6 @@ target triple = "w65816"
 define void @br_ult(i64 %a, i64 %b) {
 ; CHECK-LABEL: br_ult:
 ; CHECK:       stx 0xd0
-; CHECK-NEXT:  sta 0xd2
 ; CHECK-NEXT:  cmp 0x8, s
 ; CHECK-NEXT:  lda 0xd0
 ; CHECK-NEXT:  sbc 0xa, s

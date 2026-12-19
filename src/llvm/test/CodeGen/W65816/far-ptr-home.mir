@@ -12,6 +12,8 @@
 #                  access moves and the $E0 store stays; the $E2 store,
 #                  which nothing else reads, goes.
 #
+# (The returns read $D0..$DE: else the results left there are dead stores.)
+#
 # RUN: llc -mtriple=w65816 -run-pass=w65816-farptr-reuse -o - %s | FileCheck %s
 --- |
   target triple = "w65816"
@@ -40,7 +42,7 @@ body: |
     LDY_Imm16 0, implicit-def $y
     LDA_DPIndLongY 224, implicit-def $a, implicit $y
     STA_DP 216, implicit $a
-    RTL
+    RTL implicit $img0, implicit $img1, implicit $img2, implicit $img3, implicit $img4, implicit $img5, implicit $img6, implicit $img7
 ...
 ---
 # CHECK-LABEL: name: home_moved
@@ -61,7 +63,7 @@ body: |
     LDY_Imm16 0, implicit-def $y
     LDA_DPIndLongY 224, implicit-def $a, implicit $y
     STA_DP 216, implicit $a
-    RTL
+    RTL implicit $img0, implicit $img1, implicit $img2, implicit $img3, implicit $img4, implicit $img5, implicit $img6, implicit $img7
 ...
 ---
 # CHECK-LABEL: name: not_adjacent
@@ -80,7 +82,7 @@ body: |
     LDY_Imm16 0, implicit-def $y
     LDA_DPIndLongY 224, implicit-def $a, implicit $y
     STA_DP 216, implicit $a
-    RTL
+    RTL implicit $img0, implicit $img1, implicit $img2, implicit $img3, implicit $img4, implicit $img5, implicit $img6, implicit $img7
 ...
 ---
 # CHECK-LABEL: name: stage_read_later
@@ -102,5 +104,5 @@ body: |
     STA_DP 216, implicit $a
     LDA_DP 224, implicit-def $a
     STA_DP 218, implicit $a
-    RTL
+    RTL implicit $img0, implicit $img1, implicit $img2, implicit $img3, implicit $img4, implicit $img5, implicit $img6, implicit $img7
 ...

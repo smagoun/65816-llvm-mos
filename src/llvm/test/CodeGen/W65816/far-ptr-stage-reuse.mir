@@ -29,6 +29,9 @@
 #                     (LDA ; TAX) before a void return is dead.
 # ret_i32:            RTL implicit $a, implicit $x: X is the high word, kept.
 #
+# The returns name $D0..$DE so that the words the tests leave their results
+# in are read (frame-dse.mir has the stores nothing reads).
+#
 # RUN: llc -mtriple=w65816 -run-pass=w65816-farptr-reuse -o - %s | FileCheck %s
 --- |
   target triple = "w65816"
@@ -68,6 +71,8 @@
 # CHECK-NEXT:  LDA_DPIndLongY 224
 name: reuse_diamond
 tracksRegLiveness: false
+frameInfo:
+  stackSize: 16
 body: |
   bb.0:
     successors: %bb.2, %bb.1
@@ -141,7 +146,7 @@ body: |
     ADC_Imm16 16
     TCS
     TYA implicit-def $a, implicit $y
-    RTL
+    RTL implicit $img0, implicit $img1, implicit $img2, implicit $img3, implicit $img4, implicit $img5, implicit $img6, implicit $img7
 ...
 ---
 # CHECK-LABEL: name: kept_after_call
@@ -171,7 +176,7 @@ body: |
     STA_DP 226
     LDY_Imm16 2, implicit-def $y
     LDA_DPIndLongY 224, implicit-def $a, implicit $y
-    RTL
+    RTL implicit $img0, implicit $img1, implicit $img2, implicit $img3, implicit $img4, implicit $img5, implicit $img6, implicit $img7
 ...
 ---
 # The low word changes and is re-staged; the bank word does not.
@@ -198,7 +203,7 @@ body: |
     STA_DP 226
     LDY_Imm16 2, implicit-def $y
     LDA_DPIndLongY 224, implicit-def $a, implicit $y
-    RTL
+    RTL implicit $img0, implicit $img1, implicit $img2, implicit $img3, implicit $img4, implicit $img5, implicit $img6, implicit $img7
 ...
 ---
 # A already holds what was just stored to 210, so the reload goes too.
@@ -224,7 +229,7 @@ body: |
     STA_DP 226
     LDY_Imm16 2, implicit-def $y
     LDA_DPIndLongY 224, implicit-def $a, implicit $y
-    RTL
+    RTL implicit $img0, implicit $img1, implicit $img2, implicit $img3, implicit $img4, implicit $img5, implicit $img6, implicit $img7
 ...
 ---
 # CHECK-LABEL: name: kept_dpx_store
@@ -252,7 +257,7 @@ body: |
     STA_DP 226
     LDY_Imm16 2, implicit-def $y
     LDA_DPIndLongY 224, implicit-def $a, implicit $y
-    RTL
+    RTL implicit $img0, implicit $img1, implicit $img2, implicit $img3, implicit $img4, implicit $img5, implicit $img6, implicit $img7
 ...
 ---
 # CHECK-LABEL: name: loop_invariant
@@ -285,7 +290,7 @@ body: |
     BNE %bb.1, implicit $p
 
   bb.2:
-    RTL
+    RTL implicit $img0, implicit $img1, implicit $img2, implicit $img3, implicit $img4, implicit $img5, implicit $img6, implicit $img7
 ...
 ---
 # The low word is bumped with CLC ; ADC #2 (ADC_Imm16 carries TableGen's
@@ -325,7 +330,7 @@ body: |
     BNE %bb.1, implicit $p
 
   bb.2:
-    RTL
+    RTL implicit $img0, implicit $img1, implicit $img2, implicit $img3, implicit $img4, implicit $img5, implicit $img6, implicit $img7
 ...
 ---
 # CHECK-LABEL: name: nz_live
@@ -350,7 +355,7 @@ body: |
 
   bb.2:
     LDA_Imm16 0, implicit-def $a
-    RTL
+    RTL implicit $img0, implicit $img1, implicit $img2, implicit $img3, implicit $img4, implicit $img5, implicit $img6, implicit $img7
 ...
 ---
 # CHECK-LABEL: name: stale_liveness
@@ -372,7 +377,7 @@ body: |
     LDA_DP 210
     STA_DP 212
     LDA_DP 216
-    RTL
+    RTL implicit $img0, implicit $img1, implicit $img2, implicit $img3, implicit $img4, implicit $img5, implicit $img6, implicit $img7
 ...
 ---
 # CHECK-LABEL: name: dse_dead_slot
@@ -383,6 +388,8 @@ body: |
 # CHECK-NEXT:  LDA_StackRel 3
 name: dse_dead_slot
 tracksRegLiveness: false
+frameInfo:
+  stackSize: 4
 body: |
   bb.0:
     REP 48
@@ -401,7 +408,7 @@ body: |
     CLC
     ADC_Imm16 4
     TCS
-    RTL
+    RTL implicit $img0, implicit $img1, implicit $img2, implicit $img3, implicit $img4, implicit $img5, implicit $img6, implicit $img7
 ...
 ---
 # CHECK-LABEL: name: dse_escape
@@ -410,6 +417,8 @@ body: |
 # CHECK-NEXT:  STA_StackRel 3
 name: dse_escape
 tracksRegLiveness: false
+frameInfo:
+  stackSize: 4
 body: |
   bb.0:
     REP 48
@@ -430,7 +439,7 @@ body: |
     CLC
     ADC_Imm16 4
     TCS
-    RTL
+    RTL implicit $img0, implicit $img1, implicit $img2, implicit $img3, implicit $img4, implicit $img5, implicit $img6, implicit $img7
 ...
 ---
 # CHECK-LABEL: name: ret_void
@@ -445,7 +454,7 @@ body: |
     STA_DP 212
     LDA_DP 210
     TAX implicit-def $x, implicit $a
-    RTL
+    RTL implicit $img0, implicit $img1, implicit $img2, implicit $img3, implicit $img4, implicit $img5, implicit $img6, implicit $img7
 ...
 ---
 # CHECK-LABEL: name: ret_i32
@@ -461,5 +470,5 @@ body: |
     LDA_DP 210
     TAX implicit-def $x, implicit $a
     LDA_DP 208
-    RTL implicit $a, implicit $x
+    RTL implicit $a, implicit $x, implicit $img0, implicit $img1, implicit $img2, implicit $img3, implicit $img4, implicit $img5, implicit $img6, implicit $img7
 ...
