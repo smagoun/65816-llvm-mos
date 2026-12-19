@@ -187,6 +187,10 @@ FunctionPass *createW65816LowerWide32();
 // copy of a bumped pointer).  See W65816SinkLoopInc.cpp.
 FunctionPass *createW65816SinkLoopInc();
 
+// Pre-RA pass: deletes values that only feed each other around a loop, such
+// as the high half of an i32 counter.  See W65816DeadCycles.cpp.
+FunctionPass *createW65816DeadCycles();
+
 // Pre-emit peephole: detect the post-PEI 6-instruction `i32 += 1`
 // pattern (LDA-ADCi16imm-STA-LDA-ADCEi16imm-STA on consecutive i16
 // stack-rel halves) and rewrite to LDA-INA-STA + INC_HI_IF_CARRY.
@@ -248,6 +252,7 @@ void initializeW65816CmpPreparePass(PassRegistry &);
 void initializeW65816SplitLoopExitsPass(PassRegistry &);
 void initializeW65816CmpSinkPass(PassRegistry &);
 void initializeW65816SinkLoopIncPass(PassRegistry &);
+void initializeW65816DeadCyclesPass(PassRegistry &);
 void initializeW65816PromoteFiToImgPass(PassRegistry &);
 void initializeW65816StackSlotMergePass(PassRegistry &);
 void initializeW65816StackRelToImgPass(PassRegistry &);

@@ -43,6 +43,7 @@ add_llvm_target(W65816CodeGen
   W65816CmpPrepare.cpp
   W65816SplitLoopExits.cpp
   W65816CmpSink.cpp
+  W65816DeadCycles.cpp
   W65816SinkLoopInc.cpp
   W65816PromoteFiToImg.cpp
   W65816StackRelToImg.cpp

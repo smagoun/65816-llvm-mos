@@ -62,6 +62,7 @@ LLVMInitializeW65816Target() {
   initializeW65816LowerWide32Pass(PR);
   initializeW65816CmpSinkPass(PR);
   initializeW65816SinkLoopIncPass(PR);
+  initializeW65816DeadCyclesPass(PR);
   initializeW65816I32IncFoldPass(PR);
   initializeW65816ImgCalleeSavePass(PR);
   initializeW65816NarrowI32MulPass(PR);
@@ -261,6 +262,9 @@ void W65816PassConfig::addPreRegAlloc() {
   // pass walks Acc16/Idx16/Img16 vregs; running this first means they
   // see the decomposed halves uniformly.
   addPass(createW65816LowerWide32());
+  // Halves of counters that only they themselves read.
+  if (getOptLevel() != CodeGenOptLevel::None)
+    addPass(createW65816DeadCycles());
   // Loop-carried increments below the old value's last use, before PHI
   // elimination and the coalescer see them (see W65816SinkLoopInc.cpp).
   if (getOptLevel() != CodeGenOptLevel::None)
