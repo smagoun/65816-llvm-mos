@@ -1,7 +1,7 @@
 ; Pin: LowerMUL_I32's strength reductions.  A product known to fit 16
 ; bits -- a u8 index times a 6-byte record's size, the address math of
 ; `sim->spr[idx]` -- is a 16-bit multiply, here shifts and adds
-; ((i << 3) - (i << 1)), not a __umulhisi3 call per access.  A 32-bit
+; ((i << 2) + (i << 1)), not a __umulhisi3 call per access.  A 32-bit
 ; multiply by a constant of two signed digits (2^N +- 2^M: 6, 10, 12, 24,
 ; ...) is two inlined shifts and an add or subtract instead of __mulsi3;
 ; a constant of more digits keeps the call.
@@ -16,11 +16,10 @@ define zeroext i8 @recordField(ptr %s, i8 zeroext %idx) {
 ; CHECK-NOT:   jsl
 ; CHECK:       and #0xff
 ; CHECK-NEXT:  asl a
-; CHECK-NEXT:  sta 0x1, s
+; CHECK-NEXT:  sta 0x3, s
 ; CHECK-NEXT:  asl a
-; CHECK-NEXT:  asl a
-; CHECK-NEXT:  sec
-; CHECK-NEXT:  sbc 0x1, s
+; CHECK-NEXT:  clc
+; CHECK-NEXT:  adc 0x3, s
 ; CHECK:       lda [0xe0], y
 ; CHECK:       rtl
 ; OFF-LABEL:   recordField:
@@ -35,7 +34,7 @@ define zeroext i8 @recordField(ptr %s, i8 zeroext %idx) {
 define i32 @longTimes6(i32 %x) {
 ; CHECK-LABEL: longTimes6:
 ; CHECK-NOT:   jsl
-; CHECK:       sbc
+; CHECK:       adc
 ; CHECK:       rtl
 ; OFF-LABEL:   longTimes6:
 ; OFF:         jsl __mulsi3

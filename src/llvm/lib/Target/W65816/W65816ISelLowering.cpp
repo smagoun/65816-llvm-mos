@@ -286,7 +286,8 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::MULHS,  MVT::i16, Expand);
   setOperationAction(ISD::SMUL_LOHI, MVT::i16, Expand);
   setOperationAction(ISD::UMUL_LOHI, MVT::i16, Expand);
-  setOperationAction(ISD::MUL,    MVT::i16, LibCall);
+  // (a constant of three signed digits is shifts and adds: LowerOperation)
+  setOperationAction(ISD::MUL,    MVT::i16, Custom);
 
   // i8 multiply / mulh / div / rem: SDAG narrows e.g. `x / 10` to
   // `mulhu i8 x, -51` + shift when it proves operands fit in i8.
@@ -1581,12 +1582,18 @@ static SDValue mulConstShiftAdd(SelectionDAG &DAG, const SDLoc &DL, EVT VT,
   K &= Bits == 16 ? 0xFFFFull : 0xFFFFFFFFull;
   if (K == 0)
     return DAG.getConstant(0, DL, VT);
+  // K's plain binary digits when they are as few: adds only, which take
+  // their operands in either order, and the top shift a bit shorter
+  // (x * 50 = 32x + 16x + 2x, not 64x - 16x + 2x).
+  unsigned Signed = llvm::popcount((K ^ (K * 3)) & (Bits == 16 ? 0x1FFFEull
+                                                              : 0x1FFFFFFFEull));
+  bool Plain = llvm::popcount(K) <= Signed;
   SmallVector<std::pair<unsigned, int>, 8> Digits;
   uint64_t R = K;
   for (unsigned B = 0; R != 0 && B < Bits; ++B, R >>= 1) {
     if ((R & 1) == 0)
       continue;
-    int D = (R & 3) == 3 ? -1 : 1;
+    int D = !Plain && (R & 3) == 3 ? -1 : 1;
     Digits.push_back({B, D});
     R = D > 0 ? R - 1 : R + 1;
   }
@@ -2551,7 +2558,24 @@ SDValue W65816TargetLowering::LowerOperation(SDValue Op,
   case ISD::AND:
   case ISD::OR:
   case ISD::XOR:            return LowerI32Bin(Op, DAG);
-  case ISD::MUL:            return LowerMUL_I32(Op, DAG);
+  case ISD::MUL:
+    if (Op.getValueType() == MVT::i32)
+      return LowerMUL_I32(Op, DAG);
+    // i16: X * K as shifts and adds -- `a[x][y]` of a [..][50] array, or a
+    // 22-byte record's offset, ~35 cycles against ~95 for the call.  The
+    // combiner does the same for 2^N +- 2^M (decomposeMulByConstant).
+    // Anything else falls through to the __mulhi3 call.
+    {
+      static const bool Reduce = !getenv("W65816_DISABLE_MUL_SHIFT_ADD");
+      if (Reduce)
+        for (unsigned I = 0; I < 2; ++I)
+          if (auto *C = dyn_cast<ConstantSDNode>(Op.getOperand(I)))
+            if (SDValue R = mulConstShiftAdd(DAG, SDLoc(Op), MVT::i16,
+                                             Op.getOperand(1 - I),
+                                             C->getZExtValue(), 3))
+              return R;
+    }
+    return SDValue();
   case ISD::LOAD:           return LowerLoad(Op, DAG);
   case ISD::STORE:          return LowerStore(Op, DAG);
   case ISD::Constant:       return LowerI32Constant(Op, DAG);
