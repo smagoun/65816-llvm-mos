@@ -55,6 +55,7 @@ LLVMInitializeW65816Target() {
   initializeW65816TiedDefSpillPass(PR);
   initializeW65816ABridgeViaXPass(PR);
   initializeW65816UnLSRPass(PR);
+  initializeW65816CounterFoldPass(PR);
   initializeW65816IndexSignPass(PR);
   initializeW65816WidenAcc16Pass(PR);
   initializeW65816SpillToXPass(PR);
@@ -213,6 +214,9 @@ void W65816PassConfig::addIRPasses() {
   // affect pointer-arg loops (where LSR's transform is genuinely
   // faster) — the pass only matches `phi ptr [GlobalAddress, ...]`.
   addPass(createW65816UnLSR());
+  // The counters are final now: drop those kept only to end their loop.
+  if (getOptLevel() != CodeGenOptLevel::None)
+    addPass(createW65816CounterFold());
 }
 
 void W65816PassConfig::addISelPrepare() {

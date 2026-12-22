@@ -150,6 +150,10 @@ extern char &W65816CmpSinkID;
 // W65816UnLSR.cpp.
 FunctionPass *createW65816UnLSR();
 
+// End a loop on a counter it keeps anyway, and drop the one it had only for
+// that.  See W65816CounterFold.cpp.
+FunctionPass *createW65816CounterFold();
+
 // Show selection which global-array indexes are 16 bits, unsigned, so that
 // they can go in X (`lda global,x`).  See W65816IndexSign.cpp.
 FunctionPass *createW65816IndexSign();
@@ -245,6 +249,7 @@ void initializeW65816BranchCleanupPass(PassRegistry &);
 void initializeW65816TiedDefSpillPass(PassRegistry &);
 void initializeW65816ABridgeViaXPass(PassRegistry &);
 void initializeW65816UnLSRPass(PassRegistry &);
+void initializeW65816CounterFoldPass(PassRegistry &);
 void initializeW65816IndexSignPass(PassRegistry &);
 void initializeW65816WidenAcc16Pass(PassRegistry &);
 void initializeW65816SpillToXPass(PassRegistry &);
