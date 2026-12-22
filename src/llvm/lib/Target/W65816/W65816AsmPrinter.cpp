@@ -212,6 +212,32 @@ public:
   static char ID;
 };
 
+// Whether something reads A before anything defines it again, as far as this
+// block shows.  Most real opcodes name A only in their mnemonic, not in their
+// operands.
+static bool readsAccumulatorNext(MachineBasicBlock::const_iterator It,
+                                 MachineBasicBlock::const_iterator End) {
+  for (; It != End; ++It) {
+    if (It->isDebugInstr())
+      continue;
+    const TargetSubtargetInfo &STI = It->getMF()->getSubtarget();
+    if (It->readsRegister(W65816::A, STI.getRegisterInfo()))
+      return true;
+    StringRef N = STI.getInstrInfo()->getName(It->getOpcode());
+    for (StringRef P : {"STA_", "ADC_", "SBC_", "AND_", "ORA_", "EOR_", "CMP_",
+                        "BIT_", "TSB_", "TRB_", "PHA", "TAX", "TAY", "TCD",
+                        "TCS", "XBA", "INA", "DEA"})
+      if (N.starts_with(P))
+        return true;
+    if (N.ends_with("_A"))
+      return true;
+    if (It->modifiesRegister(W65816::A, STI.getRegisterInfo()) ||
+        N.starts_with("LDA_"))
+      return false;
+  }
+  return false;
+}
+
 // Emit one fixed-size frame record into .debug_frame_w65816.  See the
 // kFrameRecordSize comment near the top of the file for the layout
 // rationale.  Skip pseudo-functions whose stack size hasn't been
@@ -617,10 +643,12 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     // CSE'd `g16 = 0; g32 = 0;` shares one LDAi16imm 0 across multiple
     // STAabs; only the LAST one kills A, so the peephole would have
     // miscompiled the earlier two by deleting the LDA but not the
-    // remaining STAs.
+    // remaining STAs.  A pass that deletes a later reload of A must
+    // clear the flag; readsAccumulatorNext double-checks, in this block.
     if (IsZero && It != MI->getParent()->end() &&
         It->getOpcode() == W65816::STAabs &&
-        It->getOperand(0).isReg() && It->getOperand(0).isKill()) {
+        It->getOperand(0).isReg() && It->getOperand(0).isKill() &&
+        !readsAccumulatorNext(std::next(It), MI->getParent()->end())) {
       // Only collapse to STZ when the address fits in 16 bits.  STZ
       // has no long-form (24-bit) variant — STZ_Abs is DBR-relative
       // 3-byte and would drop a non-zero bank byte.  When the user

@@ -209,6 +209,7 @@ private:
            (E.DefNZ ? 8u : 0u);
   }
   void computeLiveness();
+  void keepAlive(MachineInstr &Load, Register Reg);
   bool deleteDead();
   // The stack pointer at every block's entry (bytes pushed since the
   // function's; branch folding may leave a call's `tsc ; clc ; adc #n` in
@@ -1106,6 +1107,45 @@ static int pureDest(StringRef N) {
   return -1;
 }
 
+// Load re-loads the value Reg already holds and is about to go: Reg now lives
+// on from its earlier definition.  Take back the kill and dead flags on every
+// way there, which said that nothing reads it before Load.  Later code relies
+// on them (AsmPrinter's STZ for `lda #0 ; sta g` drops the LDA).
+void W65816FarPtrStageReuse::keepAlive(MachineInstr &Load, Register Reg) {
+  const TargetRegisterInfo *TRI = MF->getSubtarget().getRegisterInfo();
+  SmallPtrSet<MachineBasicBlock *, 8> Seen;
+  SmallVector<MachineBasicBlock *, 8> Work;
+  auto walkBack = [&](MachineBasicBlock &MBB,
+                      MachineBasicBlock::reverse_iterator It) {
+    for (; It != MBB.rend(); ++It) {
+      if (It->isDebugInstr())
+        continue;
+      Effects E = effects(*It, modeM(*It));
+      bool Defines = It->modifiesRegister(Reg, TRI) ||
+                     (Reg == W65816::A ? E.DefA
+                      : Reg == W65816::X ? E.DefX : E.DefY);
+      for (MachineOperand &MO : It->operands()) {
+        if (!MO.isReg() || MO.getReg() != Reg)
+          continue;
+        if (MO.isDef())
+          MO.setIsDead(false);
+        else if (!Defines)
+          MO.setIsKill(false);
+      }
+      if (Defines)
+        return;
+    }
+    for (MachineBasicBlock *Pred : MBB.predecessors())
+      if (Seen.insert(Pred).second)
+        Work.push_back(Pred);
+  };
+  walkBack(*Load.getParent(), std::next(Load.getReverseIterator()));
+  while (!Work.empty()) {
+    MachineBasicBlock *MBB = Work.pop_back_val();
+    walkBack(*MBB, MBB->rbegin());
+  }
+}
+
 // Delete in three phases, each against liveness that is exact for the code
 // as it then stands:
 //   1. stores that write what is already there (removes uses only);
@@ -1125,7 +1165,8 @@ bool W65816FarPtrStageReuse::deleteDead() {
   }
   RedundantStores.clear();
 
-  auto walk = [&](function_ref<bool(MachineInstr &, const bool *)> Kill) {
+  auto walk = [&](function_ref<bool(MachineInstr &, const bool *)> Kill,
+                  bool ValueStays) {
     computeLiveness();
     SmallVector<MachineInstr *, 16> Doomed;
     for (MachineBasicBlock &MBB : *MF) {
@@ -1150,6 +1191,11 @@ bool W65816FarPtrStageReuse::deleteDead() {
           Live[W] = (L >> W) & 1u;
       }
     }
+    if (ValueStays)
+      for (MachineInstr *MI : Doomed) {
+        const MCPhysReg Regs[] = {W65816::A, W65816::X, W65816::Y};
+        keepAlive(*MI, Regs[pureDest(name(*MI))]);
+      }
     for (MachineInstr *MI : Doomed)
       MI->eraseFromParent();
     return !Doomed.empty();
@@ -1161,7 +1207,7 @@ bool W65816FarPtrStageReuse::deleteDead() {
   if (walk([&](MachineInstr &MI, const bool *Live) {
         return pureDest(name(MI)) >= 0 && !Live[3] &&
                RedundantLoads.count(&MI);
-      }))
+      }, /*ValueStays=*/true))
     Changed = true;
   RedundantLoads.clear();
 
@@ -1169,7 +1215,7 @@ bool W65816FarPtrStageReuse::deleteDead() {
   if (walk([&](MachineInstr &MI, const bool *Live) {
         int Dst = pureDest(name(MI));
         return Dst >= 0 && !Live[3] && !Live[Dst];
-      }))
+      }, /*ValueStays=*/false))
     Changed = true;
   return Changed;
 }

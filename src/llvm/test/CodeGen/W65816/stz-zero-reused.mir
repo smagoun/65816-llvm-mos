@@ -1,0 +1,69 @@
+# W65816FarPtrStageReuse deletes a load of what the register already holds.
+# The register then lives on, so the instruction that was its last use must
+# lose its kill flag, in this block or an earlier one: AsmPrinter turns
+# `lda #0 ; sta g` into `stz g` on the strength of that flag.
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-farptr-reuse -o - %s | FileCheck %s
+--- |
+  target triple = "w65816"
+  @g = global i16 0
+  declare i16 @f(i16)
+  define void @same_block() { ret void }
+  define void @other_block() { ret void }
+  define void @really_dead() { ret void }
+...
+---
+# CHECK-LABEL: name: same_block
+# CHECK: $a = LDAi16imm 0
+# CHECK-NEXT: STAabs $a, @g
+# CHECK-NEXT: JSLpseudo32 @f
+name: same_block
+tracksRegLiveness: false
+body: |
+  bb.0:
+    REP 48, implicit-def $p
+    $a = LDAi16imm 0
+    STAabs killed $a, @g
+    $a = LDAi16imm 0
+    JSLpseudo32 @f, implicit-def $a, implicit-def $x, implicit-def $y, implicit $a
+    RTL
+...
+---
+# CHECK-LABEL: name: other_block
+# CHECK: $a = LDAi16imm 0
+# CHECK-NEXT: STAabs $a, @g
+# CHECK: bb.1:
+# CHECK-NOT: LDAi16imm
+# CHECK: JSLpseudo32 @f
+name: other_block
+tracksRegLiveness: false
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    REP 48, implicit-def $p
+    $a = LDAi16imm 0
+    STAabs killed $a, @g
+    BCC %bb.2, implicit $p
+  bb.1:
+    successors: %bb.2
+    $a = LDAi16imm 0
+    JSLpseudo32 @f, implicit-def $a, implicit-def $x, implicit-def $y, implicit $a
+  bb.2:
+    RTL
+...
+---
+# A new value comes next: the flag stays, and with it the stz.
+# CHECK-LABEL: name: really_dead
+# CHECK: STAabs killed $a, @g
+# CHECK-NEXT: $a = LDAi16imm 3
+name: really_dead
+tracksRegLiveness: false
+body: |
+  bb.0:
+    REP 48, implicit-def $p
+    $a = LDAi16imm 0
+    STAabs killed $a, @g
+    $a = LDAi16imm 3
+    JSLpseudo32 @f, implicit-def $a, implicit-def $x, implicit-def $y, implicit $a
+    RTL
+...
