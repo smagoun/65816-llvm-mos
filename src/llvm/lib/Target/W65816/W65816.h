@@ -150,6 +150,10 @@ extern char &W65816CmpSinkID;
 // W65816UnLSR.cpp.
 FunctionPass *createW65816UnLSR();
 
+// Show selection which global-array indexes are 16 bits, unsigned, so that
+// they can go in X (`lda global,x`).  See W65816IndexSign.cpp.
+FunctionPass *createW65816IndexSign();
+
 // Post-RA, pre-PEI pass: rewrite high-traffic i16 FrameIndex accesses
 // to use IMG8..15 DP slots ($C0..$CE) instead of stack-rel spills.
 // Picks K = (number of free IMG8..15) hottest FIs and rewrites their
@@ -241,6 +245,7 @@ void initializeW65816BranchCleanupPass(PassRegistry &);
 void initializeW65816TiedDefSpillPass(PassRegistry &);
 void initializeW65816ABridgeViaXPass(PassRegistry &);
 void initializeW65816UnLSRPass(PassRegistry &);
+void initializeW65816IndexSignPass(PassRegistry &);
 void initializeW65816WidenAcc16Pass(PassRegistry &);
 void initializeW65816SpillToXPass(PassRegistry &);
 void initializeW65816NegYIndYPass(PassRegistry &);

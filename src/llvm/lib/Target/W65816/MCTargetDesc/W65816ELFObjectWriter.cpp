@@ -38,6 +38,7 @@ enum : unsigned {
   R_BANK16   = 6,
   R_DATA32   = 7,
   R_PCREL32  = 8,
+  R_BANK8    = 9,
 };
 }  // namespace R_W65816
 
@@ -81,6 +82,7 @@ protected:
     case W65816::fixup_bank16:    return R_W65816::R_BANK16;
     case W65816::fixup_32:        return R_W65816::R_DATA32;
     case W65816::fixup_32_pcrel:  return R_W65816::R_PCREL32;
+    case W65816::fixup_bank8:     return R_W65816::R_BANK8;
     case FK_Data_1:               return IsPCRel ? R_W65816::R_PCREL8  : R_W65816::R_IMM8;
     case FK_Data_2:               return IsPCRel ? R_W65816::R_PCREL16 : R_W65816::R_IMM16;
     // FK_Data_4 is emitted by DWARF (.debug_info / .debug_line /

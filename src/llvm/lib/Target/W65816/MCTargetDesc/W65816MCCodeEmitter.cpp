@@ -25,6 +25,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "MCTargetDesc/W65816FixupKinds.h"
+#include "MCTargetDesc/W65816MCAsmInfo.h"
 #include "MCTargetDesc/W65816MCTargetDesc.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/MC/MCCodeEmitter.h"
@@ -34,6 +35,7 @@
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCInstrInfo.h"
 #include "llvm/MC/MCRegisterInfo.h"
+#include "llvm/MC/MCValue.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/Support/EndianStream.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -163,6 +165,21 @@ unsigned W65816MCCodeEmitter::encodeOperand(const MCInst &MI, unsigned OpIdx,
   const MCExpr *Expr = MO.getExpr();
   // `#^sym`: the bank byte, zero-extended when the immediate is 16-bit.
   if (const auto *SE = dyn_cast<MCSpecifierExpr>(Expr)) {
+    // `>^sym+k`: k in the low 16 bits, the bank of sym above them.
+    if (SE->getSpecifier() == W65816::S_BankBase) {
+      MCValue V;
+      if (width != 3 || !SE->getSubExpr()->evaluateAsRelocatable(V, nullptr) ||
+          !V.getAddSym() || V.getSubSym() || V.getConstant() < 0 ||
+          V.getConstant() > 0xFFFF) {
+        Ctx.reportError(Expr->getLoc(), "'>^' needs a symbol plus a constant "
+                                        "from 0 to 65535");
+        return 0;
+      }
+      Fixups.push_back(MCFixup::create(
+          offsetForThisOperand + 2, MCSymbolRefExpr::create(V.getAddSym(), Ctx),
+          MCFixupKind(W65816::fixup_bank8), false));
+      return static_cast<unsigned>(V.getConstant());
+    }
     if (width != 2)
       Ctx.reportError(Expr->getLoc(),
                       "the bank byte of a symbol needs a 16-bit immediate");

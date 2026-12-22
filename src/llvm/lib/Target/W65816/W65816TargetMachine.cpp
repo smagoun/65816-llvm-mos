@@ -55,6 +55,7 @@ LLVMInitializeW65816Target() {
   initializeW65816TiedDefSpillPass(PR);
   initializeW65816ABridgeViaXPass(PR);
   initializeW65816UnLSRPass(PR);
+  initializeW65816IndexSignPass(PR);
   initializeW65816WidenAcc16Pass(PR);
   initializeW65816SpillToXPass(PR);
   initializeW65816NegYIndYPass(PR);
@@ -234,6 +235,10 @@ void W65816PassConfig::addISelPrepare() {
   // Loop-exit edges get their own blocks, for the PHI copies on them.
   if (getOptLevel() != CodeGenOptLevel::None)
     addPass(createW65816SplitLoopExits());
+  // Global-array indexes of 16 bits, for `lda global,x`: last, as it puts
+  // what selection must see in the block that uses it.
+  if (getOptLevel() != CodeGenOptLevel::None)
+    addPass(createW65816IndexSign());
   TargetPassConfig::addISelPrepare();
 }
 

@@ -75,6 +75,11 @@ inline bool isFarGlobalOperand(const MachineOperand &MO) {
   return MO.isGlobal() && isFarGlobal(MO.getGlobal());
 }
 
+// Target flag of a global-address operand: not the global's address but the
+// one its offset gives in the bank that holds it (`lda >^sym+k, x`, with the
+// rest of the address in X).  See matchGlobalIndex.
+enum TOF : unsigned { MO_NO_FLAG = 0, MO_BANK_BASE = 1 };
+
 // The absolute-long form (_Long / _LongX) of an _Abs / _AbsX opcode, or 0
 // when the 65816 has none.
 unsigned getLongOpcodeForAbs(unsigned Opc);

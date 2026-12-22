@@ -46,6 +46,10 @@ enum Fixups {
   // PC-relative.  DWARF section-relative diffs convert to PC-relative
   // when the assembler can't resolve them in-section.
   fixup_32_pcrel,
+  // The bank byte of a 24-bit target address, one byte: the top byte of a
+  // long operand whose low 16 bits are a constant (`lda >^sym, x`, X the
+  // address within the bank).
+  fixup_bank8,
 
   // Marker
   LastTargetFixupKind,

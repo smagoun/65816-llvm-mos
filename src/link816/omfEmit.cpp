@@ -1046,8 +1046,8 @@ int main(int argc, char **argv) {
             uint8_t  bitShift = raw[off+9];
             if (patchOff > 0xFFFF || offRef > 0xFFFF)
                 die("reloc site out of 16-bit range — segment too large?");
-            if (byteCnt != 2 && byteCnt != 3)
-                die("reloc site byteCnt=" + std::to_string(byteCnt) + " (must be 2 or 3)");
+            if (byteCnt < 1 || byteCnt > 3)
+                die("reloc site byteCnt=" + std::to_string(byteCnt) + " (must be 1, 2 or 3)");
             if (bitShift != 0 && bitShift != 16)
                 die("reloc site bitShift=" + std::to_string(bitShift) + " (must be 0 or 16)");
             RelocSite s;

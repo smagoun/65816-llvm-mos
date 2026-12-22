@@ -492,6 +492,10 @@ def SBCi16imm : W65816Pseudo<(outs Acc16:$dst),
 // because the instruction has Defs = [P].
 def : Pat<(addc Acc16:$src, imm:$imm),
           (ADCi16imm Acc16:$src, imm:$imm)>;
+// Plus the 16-bit address of a global: an index made an address within the
+// data bank (matchGlobalIndex).
+def : Pat<(add Acc16:$src, (W65816Wrapper tglobaladdr:$g)),
+          (ADCi16imm Acc16:$src, tglobaladdr:$g)>;
 def : Pat<(subc Acc16:$src, imm:$imm),
           (SBCi16imm Acc16:$src, imm:$imm)>;
 

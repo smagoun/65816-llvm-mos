@@ -131,6 +131,9 @@ public:
       Data[0] = static_cast<uint8_t>((Value >> 16) & 0xff);
       Data[1] = 0;
       return;
+    case W65816::fixup_bank8:
+      Data[0] = static_cast<uint8_t>((Value >> 16) & 0xff);
+      return;
     default:
       // Unknown fixup kind — leave bytes alone.  Any reloc still
       // needed has already been recorded via maybeAddReloc above.
@@ -183,6 +186,7 @@ public:
       {"fixup_bank16",        0, 16, 0},
       {"fixup_32",            0, 32, 0},
       {"fixup_32_pcrel",      0, 32, 0},
+      {"fixup_bank8",         0,  8, 0},
     };
     // clang-format on
     static_assert(std::size(Infos) == W65816::NumTargetFixupKinds,

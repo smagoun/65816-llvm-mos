@@ -636,10 +636,16 @@ bool W65816AsmParser::parseOperand(OperandVector &Operands) {
   // 65816 encodes width in the opcode, so without the prefix the matcher
   // always narrows by value fit.  ('>' lexes as AsmToken::Greater; it cannot
   // begin an address expression, so consuming it here is unambiguous.)
+  // `>^sym+k` is the address k within the bank that holds sym.
   bool ForceLong = false;
+  bool BankBase = false;
   if (getLexer().is(AsmToken::Greater)) {
     Parser.Lex(); // eat '>'
     ForceLong = true;
+    if (getLexer().is(AsmToken::Caret)) {
+      Parser.Lex(); // eat '^'
+      BankBase = true;
+    }
   }
 
   // Force-absolute prefix: `|expr` selects the 16-bit absolute form even
@@ -660,6 +666,8 @@ bool W65816AsmParser::parseOperand(OperandVector &Operands) {
   const MCExpr *Val;
   if (Parser.parseExpression(Val))
     return Error(S, "expected expression");
+  if (BankBase)
+    Val = MCSpecifierExpr::create(Val, W65816::S_BankBase, getContext(), S);
   SMLoc E = getLexer().getLoc();
   if (ForceAbs && isa<MCConstantExpr>(Val) &&
       !W65816Operand::constFitsUnsigned(Val, 16))

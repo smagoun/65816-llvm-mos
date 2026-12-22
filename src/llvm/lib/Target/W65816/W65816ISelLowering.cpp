@@ -1676,22 +1676,78 @@ static SDValue lowWord(SelectionDAG &DAG, const SDLoc &DL, SDValue X,
   return DAG.getNode(ISD::TRUNCATE, DL, MVT::i16, X);
 }
 
+// An extract of one half of a pair built since is that half.
+static SDValue lookThroughExtract(SDValue V) {
+  if (V.isMachineOpcode() &&
+      V.getMachineOpcode() == TargetOpcode::EXTRACT_SUBREG)
+    if (SDValue Half =
+            lookThroughRegSeq(V.getOperand(0), V.getConstantOperandVal(1)))
+      return Half;
+  return V;
+}
+
+// The operand Sym and index Idx of an access to GV + K + X, X an i16.
+//
+// The CPU adds the index register, unsigned, to a 24-bit address:
+//
+//  - X known not negative: `lda G+K,x`.
+//  - Otherwise X = -1 would reach G + 0xFFFF, in the next bank, not the
+//    byte before G.  So the 16-bit sum G + K + X, the address within G's
+//    bank, goes into the index register, and the operand names the bank
+//    alone: `clc ; adc #G+K ; tax ; lda |0,x`, or `lda >^G,x` for a far
+//    global.  It is right for an index of either sign as long as the access
+//    is in G's bank, and costs 5 cycles more (none when K had to be added).
+//    K is any constant (loop strength reduction makes G - 200000 + X), but
+//    `#G+K` must stay in what the linker relocates with G: a K outside G is
+//    added to X instead, except a small step back from a global in the data
+//    bank, where the program's code comes first.
+static void globalIndexOperands(SelectionDAG &DAG, const SDLoc &DL,
+                                const GlobalValue *GV, int64_t K, SDValue X,
+                                bool NonNeg, SDValue &Sym, SDValue &Idx) {
+  uint64_t Size =
+      GV->getValueType()->isSized()
+          ? DAG.getDataLayout().getTypeAllocSize(GV->getValueType())
+          : 0;
+  bool Inside = K >= 0 && (K == 0 || uint64_t(K) < Size);
+  bool Far = W65816Helpers::isFarGlobal(GV);
+  if (NonNeg && Inside) {
+    Sym = DAG.getTargetGlobalAddress(GV, DL, MVT::i16, K);
+    Idx = X;
+    return;
+  }
+  if (!Inside && (Far || K > 0 || K < -256)) {
+    X = DAG.getNode(ISD::ADD, DL, MVT::i16, X,
+                    DAG.getConstant(K & 0xFFFF, DL, MVT::i16));
+    K = 0;
+  }
+  SDValue G = DAG.getNode(W65816ISD::Wrapper, DL, MVT::i16,
+                          DAG.getTargetGlobalAddress(GV, DL, MVT::i16, K));
+  Idx = DAG.getNode(ISD::ADD, DL, MVT::i16, X, G);
+  Sym = Far ? DAG.getTargetGlobalAddress(GV, DL, MVT::i16, 0,
+                                         W65816Helpers::MO_BANK_BASE)
+            : DAG.getTargetConstant(0, DL, MVT::i16);
+}
+
+// Sym, from globalIndexOperands, moved on by Off bytes.
+static SDValue offsetGlobalIndexSym(SelectionDAG &DAG, const SDLoc &DL,
+                                    SDValue Sym, int64_t Off) {
+  if (auto *GA = dyn_cast<GlobalAddressSDNode>(Sym))
+    return DAG.getTargetGlobalAddress(GA->getGlobal(), DL, MVT::i16,
+                                      GA->getOffset() + Off,
+                                      GA->getTargetFlags());
+  return DAG.getTargetConstant(cast<ConstantSDNode>(Sym)->getZExtValue() + Off,
+                               DL, MVT::i16);
+}
+
 // `Ptr = G + K + X` for a global variable G: one the DBR-relative abs-16
 // forms reach (it lives in the bank crt0 pins to DBR, the bank `lda $BE`
 // supplies for &G), or a far one, for which the AsmPrinter prints the
-// long,x form of the same access.  The access becomes
-// `lda G+K,x` with X = the low word of X: the CPU adds X to the 24-bit
-// DBR:(G+K), the same sum the i32 pointer add makes, provided that X is
-// exactly G's offset less K -- i.e. below 0x10000 and not negative.
-//
-// The IR supplies the bound: the access is based on G (its underlying
-// object), so a valid program stays inside G's S bytes, S <= 0x10000.
-// X then equals (address - G) - K: in [0, S) when K is 0, and in
-// [0, S - K) when X is also known not negative.  Otherwise K moves into
-// the index (`lda G,x` with X + K, which is address - G).  Sym is the
-// i16 TargetGlobalAddress, Idx the i16 index.  Replaces the far-pointer
-// build (`lda #G ; ... lda $BE ; ... sta $E0/$E2 ; lda [$E0],y`, ~30
-// cycles) every `table[i]` used to pay.
+// long,x form of the same access.  Either is all in one bank, so the low
+// word of X is enough, with globalIndexOperands' care for its sign: a
+// signed index may be negative when K is not 0, and programs also read just
+// before an array on purpose.  Sym and Idx are the operand and the i16
+// index.  Replaces the far-pointer build (`lda #G ; ... lda $BE ; ... sta
+// $E0/$E2 ; lda [$E0],y`, ~30 cycles) every `table[i]` used to pay.
 //
 // P = Base + X comes as an ISD::ADD, or once LowerI32Bin has run as
 // REG_SEQUENCE(ADDC(BaseLo, XLo), ADDE(BaseHi, XHi, carry)).
@@ -1727,11 +1783,14 @@ static bool matchGlobalIndex(SelectionDAG &DAG, const SDLoc &DL, SDValue Ptr,
     if (!Lo || !Hi || Lo.getOpcode() != ISD::ADDC ||
         Hi.getOpcode() != ISD::ADDE || Hi.getOperand(2) != Lo.getValue(1))
       return false;
+    // The combiner orders the operands of each half on its own, so the base's
+    // halves need not be on the same side; globalBaseOf takes the right pair.
     for (unsigned I = 0; I < 2; ++I)
-      Splits.push_back({buildWide32(DAG, DL, Lo.getOperand(I),
-                                    Hi.getOperand(I)),
-                        SDValue(), Lo.getOperand(1 - I),
-                        Hi.getOperand(1 - I)});
+      for (unsigned J = 0; J < 2; ++J)
+        Splits.push_back({buildWide32(DAG, DL, Lo.getOperand(I),
+                                      Hi.getOperand(J)),
+                          SDValue(), Lo.getOperand(1 - I),
+                          Hi.getOperand(1 - J)});
   }
   for (const Split &Sp : Splits) {
     SDValue BaseSide = Sp.Base;
@@ -1749,26 +1808,49 @@ static bool matchGlobalIndex(SelectionDAG &DAG, const SDLoc &DL, SDValue Ptr,
       return false;
     uint64_t Size = DAG.getDataLayout().getTypeAllocSize(GV->getValueType());
     int64_t K0 = KB + GA->getOffset();
-    if (Size == 0 || Size > 0x10000u || K0 < 0 || uint64_t(K0) >= Size)
+    if (Size == 0 || Size > 0x10000u)
       return false;
     if (getUnderlyingObject(IRPtr) != GV)
       return false;
     SDValue XLo = Sp.X ? lowWord(DAG, DL, Sp.X) : Sp.XLo;
-    // An extract of a pair built since is that pair's low half.
-    if (XLo.isMachineOpcode() &&
-        XLo.getMachineOpcode() == TargetOpcode::EXTRACT_SUBREG &&
-        XLo.getConstantOperandVal(1) == llvm::sub_lo)
-      if (SDValue Half = lookThroughRegSeq(XLo.getOperand(0), llvm::sub_lo))
-        XLo = Half;
-    bool NonNeg = Sp.X ? DAG.computeKnownBits(Sp.X).isNonNegative()
-                       : DAG.computeKnownBits(Sp.XHi).isNonNegative();
-    if (K0 != 0 && !NonNeg) {
-      XLo = DAG.getNode(ISD::ADD, DL, MVT::i16, XLo,
-                        DAG.getConstant(K0, DL, MVT::i16));
-      K0 = 0;
-    }
-    Sym = DAG.getTargetGlobalAddress(GV, DL, MVT::i16, K0);
-    Idx = XLo;
+    XLo = lookThroughExtract(XLo);
+    SDValue Sign = Sp.X ? Sp.X : lookThroughExtract(Sp.XHi);
+    bool NonNeg = DAG.computeKnownBits(Sign).isNonNegative();
+    globalIndexOperands(DAG, DL, GV, K0, XLo, NonNeg, Sym, Idx);
+    return true;
+  }
+  return false;
+}
+
+// The same for a pointer already lowered to REG_SEQUENCE(ADDC(Wrapper(sym),
+// XLo), ADDE(bank, XHi, carry)) of which the IR gives no bound.
+static bool matchWrapperIndex(SelectionDAG &DAG, const SDLoc &DL, SDValue Ptr,
+                              SDValue &Sym, SDValue &Idx) {
+  SDValue Lo = lookThroughRegSeq(Ptr, llvm::sub_lo);
+  SDValue Hi = lookThroughRegSeq(Ptr, llvm::sub_hi);
+  if (!Lo || !Hi || Lo.getOpcode() != ISD::ADDC ||
+      Hi.getOpcode() != ISD::ADDE || Hi.getOperand(2) != Lo.getValue(1))
+    return false;
+  for (unsigned I = 0; I < 2; ++I) {
+    SDValue Base = lookThroughExtract(Lo.getOperand(I));
+    if (Base.getOpcode() != W65816ISD::Wrapper)
+      continue;
+    auto *GA = dyn_cast<GlobalAddressSDNode>(Base.getOperand(0));
+    if (!GA)
+      continue;
+    SDValue X = lookThroughExtract(Lo.getOperand(1 - I));
+    if (X.getValueType() != MVT::i16)
+      return false;
+    // The combiner orders the operands of each half on its own: the index's
+    // high word is the one that is not G's bank.
+    bool NonNeg = false;
+    for (unsigned J = 0; J < 2; ++J)
+      if (lookThroughExtract(Hi.getOperand(J)).getOpcode() ==
+          W65816ISD::WrapperBank)
+        NonNeg = DAG.computeKnownBits(lookThroughExtract(Hi.getOperand(1 - J)))
+                     .isNonNegative();
+    globalIndexOperands(DAG, DL, GA->getGlobal(), GA->getOffset(), X, NonNeg,
+                        Sym, Idx);
     return true;
   }
   return false;
@@ -1860,10 +1942,7 @@ SDValue W65816TargetLowering::LowerLoad(SDValue Op,
     SDValue GSym, GIdx;
     if (MemVT == MVT::i32 &&
         matchGlobalIndex(DAG, DL, Ptr, Ld->getMemOperand(), GSym, GIdx)) {
-      auto *GA = cast<GlobalAddressSDNode>(GSym);
-      SDValue GSymHi = DAG.getTargetGlobalAddress(GA->getGlobal(), DL,
-                                                  MVT::i16,
-                                                  GA->getOffset() + 2);
+      SDValue GSymHi = offsetGlobalIndexSym(DAG, DL, GSym, 2);
       SDValue Lo = emitGlobalIndexLoad(DAG, DL, Chain, GSym, GIdx,
                                        W65816::LDA_AbsX);
       SDValue Hi = emitGlobalIndexLoad(DAG, DL, Lo.getValue(1), GSymHi, GIdx,
@@ -2279,10 +2358,7 @@ SDValue W65816TargetLowering::LowerStore(SDValue Op,
     // The four bytes lie inside G (matchGlobalIndex), so G+K+2 does too.
     SDValue GSym, GIdx;
     if (matchGlobalIndex(DAG, DL, Ptr, St->getMemOperand(), GSym, GIdx)) {
-      auto *GA = cast<GlobalAddressSDNode>(GSym);
-      SDValue GSymHi = DAG.getTargetGlobalAddress(GA->getGlobal(), DL,
-                                                  MVT::i16,
-                                                  GA->getOffset() + 2);
+      SDValue GSymHi = offsetGlobalIndexSym(DAG, DL, GSym, 2);
       SDValue StLo = emitGlobalIndexStore(DAG, DL, Chain, Lo, GSym, GIdx,
                                           W65816::STA_AbsX);
       return emitGlobalIndexStore(DAG, DL, StLo, Hi, GSymHi, GIdx,
@@ -3798,59 +3874,20 @@ W65816TargetLowering::PerformDAGCombine(SDNode *N,
         return DAG.getTruncStore(St->getChain(), DL, St->getValue(), I16Ptr,
                                  MemVT, St->getMemOperand());
       }
-      // Global+i16-idx fast path for STORES (companion to the LOAD
-      // branch below).  Ptr = REG_SEQUENCE(ADDC(Wrapper, idx), ADDE(...)).
-      // Rewrite to CopyToReg($a, val) + CopyToReg($x, idx) + STA_AbsX.
+      // A global plus an i16 index whose IR pointer LowerStore could not
+      // use (the LOAD side below is the same).
+      SDValue Sym, Idx;
       if ((MemVT == MVT::i16 || MemVT == MVT::i8) &&
-          Ptr.getNode() && Ptr.isMachineOpcode() &&
-          Ptr.getMachineOpcode() == TargetOpcode::REG_SEQUENCE) {
-        SDValue Lo = lookThroughRegSeq(Ptr, llvm::sub_lo);
-        if (Lo && Lo.getOpcode() == ISD::ADDC) {
-          auto lookThroughExtractSubLo = [](SDValue V) -> SDValue {
-            if (V.getNode() && V.isMachineOpcode() &&
-                V.getMachineOpcode() == TargetOpcode::EXTRACT_SUBREG) {
-              SDValue Src = V.getOperand(0);
-              if (Src.isMachineOpcode() &&
-                  Src.getMachineOpcode() == TargetOpcode::REG_SEQUENCE) {
-                if (SDValue X = lookThroughRegSeq(Src, llvm::sub_lo))
-                  return X;
-              }
-            }
-            return V;
-          };
-          SDValue A = lookThroughExtractSubLo(Lo.getOperand(0));
-          SDValue B = lookThroughExtractSubLo(Lo.getOperand(1));
-          auto isWrapperGlobal = [](SDValue V) {
-            if (V.getOpcode() != W65816ISD::Wrapper) return false;
-            unsigned Op = V.getOperand(0).getOpcode();
-            return Op == ISD::TargetGlobalAddress ||
-                   Op == ISD::TargetExternalSymbol;
-          };
-          SDValue Sym, Idx;
-          if (isWrapperGlobal(A))      { Sym = A.getOperand(0); Idx = B; }
-          else if (isWrapperGlobal(B)) { Sym = B.getOperand(0); Idx = A; }
-          if (Sym && Idx.getValueType() == MVT::i16) {
-            SelectionDAG &DAG = DCI.DAG;
-            SDLoc DL(N);
-            SDValue Chain = St->getChain();
-            SDValue Val = St->getValue();
-            // STA8absX copies $a register at i16 width (M=0); the SEP
-            // wraps narrow it.  Promote i8 stored value to i16.
-            if (Val.getValueType() == MVT::i8)
-              Val = DAG.getNode(ISD::ANY_EXTEND, DL, MVT::i16, Val);
-            SDValue Glue;
-            SDValue C1 = DAG.getCopyToReg(Chain, DL, W65816::X, Idx, Glue);
-            Glue = C1.getValue(1);
-            SDValue C2 = DAG.getCopyToReg(C1, DL, W65816::A, Val, Glue);
-            Glue = C2.getValue(1);
-            SDVTList StaVTs = DAG.getVTList(MVT::Other, MVT::Glue);
-            unsigned Opc = (MemVT == MVT::i8) ? W65816::STA8absX
-                                              : W65816::STA_AbsX;
-            SDNode *Sta = DAG.getMachineNode(Opc, DL, StaVTs,
-                                             {Sym, C2, Glue});
-            return SDValue(Sta, 0);
-          }
-        }
+          matchWrapperIndex(DCI.DAG, SDLoc(N), Ptr, Sym, Idx)) {
+        SelectionDAG &DAG = DCI.DAG;
+        SDLoc DL(N);
+        // STA8absX copies $a at i16 width (M=0); the SEP wraps narrow it.
+        SDValue Val = St->getValue();
+        if (Val.getValueType() == MVT::i8)
+          Val = DAG.getNode(ISD::ANY_EXTEND, DL, MVT::i16, Val);
+        return emitGlobalIndexStore(DAG, DL, St->getChain(), Val, Sym, Idx,
+                                    MemVT == MVT::i8 ? W65816::STA8absX
+                                                     : W65816::STA_AbsX);
       }
     }
     // i8 const-addr → STA8long (timm pattern); i16 const-addr →
@@ -3885,83 +3922,45 @@ W65816TargetLowering::PerformDAGCombine(SDNode *N,
                               Ld->getChain(), I16Ptr, MemVT,
                               Ld->getMemOperand());
       }
-      // Global+i16-idx fast path: Ptr is REG_SEQUENCE produced by
-      // LowerI32Bin from `(add (Wrapper sym) (zext i16 idx))`.
-      //   sub_lo = ADDC(Wrapper, idx) — operands are TargetExtractSubreg
-      //                                 wrapping each side's Wide32
-      //   sub_hi = ADDE(0, 0, carry) — ignored (idx fits in 16 bits,
-      //                                 so any carry stays in bank)
-      // Rewrite the LOAD to a CopyToReg($x, idx) + LDA_AbsX(sym)
-      // sequence.  Saves ~45 bytes / ~70 cyc vs the 24-bit [dp],Y deref.
-      // Correct under the data-bank invariant (DBR = global's bank).
+      // Global+i16-idx fast path: Ptr is the REG_SEQUENCE LowerI32Bin made
+      // of (add (Wrapper sym), idx).  `lda sym,x` saves ~45 bytes / ~70 cyc
+      // against the 24-bit [dp],Y deref, under the data-bank invariant (DBR
+      // = global's bank).
+      SDValue Sym, Idx;
       if ((MemVT == MVT::i16 || MemVT == MVT::i8) &&
-          Ptr.getNode() && Ptr.isMachineOpcode() &&
-          Ptr.getMachineOpcode() == TargetOpcode::REG_SEQUENCE) {
-        SDValue Lo = lookThroughRegSeq(Ptr, llvm::sub_lo);
-        if (Lo && Lo.getOpcode() == ISD::ADDC) {
-          auto lookThroughExtractSubLo = [](SDValue V) -> SDValue {
-            if (V.getNode() && V.isMachineOpcode() &&
-                V.getMachineOpcode() == TargetOpcode::EXTRACT_SUBREG) {
-              SDValue Src = V.getOperand(0);
-              if (Src.isMachineOpcode() &&
-                  Src.getMachineOpcode() == TargetOpcode::REG_SEQUENCE) {
-                if (SDValue X = lookThroughRegSeq(Src, llvm::sub_lo))
-                  return X;
-              }
-            }
-            return V;
-          };
-          SDValue A = lookThroughExtractSubLo(Lo.getOperand(0));
-          SDValue B = lookThroughExtractSubLo(Lo.getOperand(1));
-          auto isWrapperGlobal = [](SDValue V) {
-            if (V.getOpcode() != W65816ISD::Wrapper) return false;
-            unsigned Op = V.getOperand(0).getOpcode();
-            return Op == ISD::TargetGlobalAddress ||
-                   Op == ISD::TargetExternalSymbol;
-          };
-          SDValue Sym, Idx;
-          if (isWrapperGlobal(A))      { Sym = A.getOperand(0); Idx = B; }
-          else if (isWrapperGlobal(B)) { Sym = B.getOperand(0); Idx = A; }
-          if (Sym && Idx.getValueType() == MVT::i16) {
-            SelectionDAG &DAG = DCI.DAG;
-            SDLoc DL(N);
-            SDValue Chain = Ld->getChain();
-            SDValue Glue;
-            SDValue NewChain = DAG.getCopyToReg(Chain, DL, W65816::X, Idx,
-                                                Glue);
-            Glue = NewChain.getValue(1);
-            SDVTList LdaVTs = DAG.getVTList(MVT::Other, MVT::Glue);
-            unsigned Opc = (MemVT == MVT::i8) ? W65816::LDA8absX
-                                              : W65816::LDA_AbsX;
-            SDNode *Lda = DAG.getMachineNode(Opc, DL, LdaVTs,
-                                             {Sym, NewChain, Glue});
-            SDValue LdaChain = SDValue(Lda, 0);
-            SDValue LdaGlue  = SDValue(Lda, 1);
-            // Read A as the original LOAD's result VT directly.  For
-            // i8 LOAD with i8 VT: read i8.  For i8 LOAD with i16 VT
-            // (zext/sext): read i16 (high byte is whatever was in $a
-            // before — wrong for zext, fine for sext, depends on the
-            // M=8 LDA behavior).  M=8 LDA only writes the low byte of
-            // $a, leaving the high byte intact.  Safe wrt liveness
-            // because we're reading $a immediately after SEP/REP
-            // around the load, but the high byte is now whatever
-            // pre-LDA value $a held — for zext we must mask it.
-            SDValue Val = DAG.getCopyFromReg(LdaChain, DL, W65816::A,
-                                             VT, LdaGlue);
-            SDValue Chain2 = Val.getValue(1);
-            if (MemVT == MVT::i8 && VT == MVT::i16) {
-              if (Ld->getExtensionType() == ISD::ZEXTLOAD) {
-                Val = DAG.getNode(ISD::AND, DL, MVT::i16, Val,
-                                  DAG.getConstant(0xFF, DL, MVT::i16));
-              } else if (Ld->getExtensionType() == ISD::SEXTLOAD) {
-                Val = DAG.getNode(ISD::SIGN_EXTEND_INREG, DL, MVT::i16,
-                                  Val, DAG.getValueType(MVT::i8));
-              }
-              // EXTLOAD: high byte don't-care, leave alone.
-            }
-            return DAG.getMergeValues({Val, Chain2}, DL);
+          matchWrapperIndex(DCI.DAG, SDLoc(N), Ptr, Sym, Idx)) {
+        SelectionDAG &DAG = DCI.DAG;
+        SDLoc DL(N);
+        SDValue ToX = DAG.getCopyToReg(Ld->getChain(), DL, W65816::X, Idx,
+                                       SDValue());
+        SDNode *Lda = DAG.getMachineNode(
+            MemVT == MVT::i8 ? W65816::LDA8absX : W65816::LDA_AbsX, DL,
+            DAG.getVTList(MVT::Other, MVT::Glue), {Sym, ToX, ToX.getValue(1)});
+        SDValue LdaChain = SDValue(Lda, 0);
+        SDValue LdaGlue  = SDValue(Lda, 1);
+        // Read A as the original LOAD's result VT directly.  For
+        // i8 LOAD with i8 VT: read i8.  For i8 LOAD with i16 VT
+        // (zext/sext): read i16 (high byte is whatever was in $a
+        // before — wrong for zext, fine for sext, depends on the
+        // M=8 LDA behavior).  M=8 LDA only writes the low byte of
+        // $a, leaving the high byte intact.  Safe wrt liveness
+        // because we're reading $a immediately after SEP/REP
+        // around the load, but the high byte is now whatever
+        // pre-LDA value $a held — for zext we must mask it.
+        SDValue Val = DAG.getCopyFromReg(LdaChain, DL, W65816::A,
+                                         VT, LdaGlue);
+        SDValue Chain2 = Val.getValue(1);
+        if (MemVT == MVT::i8 && VT == MVT::i16) {
+          if (Ld->getExtensionType() == ISD::ZEXTLOAD) {
+            Val = DAG.getNode(ISD::AND, DL, MVT::i16, Val,
+                              DAG.getConstant(0xFF, DL, MVT::i16));
+          } else if (Ld->getExtensionType() == ISD::SEXTLOAD) {
+            Val = DAG.getNode(ISD::SIGN_EXTEND_INREG, DL, MVT::i16,
+                              Val, DAG.getValueType(MVT::i8));
           }
+          // EXTLOAD: high byte don't-care, leave alone.
         }
+        return DAG.getMergeValues({Val, Chain2}, DL);
       }
     }
     // Only the i8 const-addr path has dedicated tablegen patterns
@@ -4309,6 +4308,7 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
         if (LoDef && HiDef &&
             LoDef->getOpcode() == W65816::ADCi16imm &&
             HiDef->getOpcode() == W65816::ADCEi16imm &&
+            LoDef->getOperand(2).isImm() && HiDef->getOperand(2).isImm() &&
             // ADCi16imm and ADCEi16imm must be in the same MBB so we
             // can verify nothing clobbers $p between them.
             LoDef->getParent() == HiDef->getParent()) {
@@ -4412,6 +4412,8 @@ W65816TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
             if (!InnerLo || !InnerHi ||
                 InnerLo->getOpcode() != W65816::ADCi16imm ||
                 InnerHi->getOpcode() != W65816::ADCEi16imm ||
+                !InnerLo->getOperand(2).isImm() ||
+                !InnerHi->getOperand(2).isImm() ||
                 InnerLo->getParent() != InnerHi->getParent()) {
               ChainOK = false; break;
             }

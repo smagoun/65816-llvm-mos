@@ -23,6 +23,7 @@
 //   6  R_W65816_BANK16     — 2-byte, high byte = bank of target, low = 0
 //   7  R_W65816_DATA32     — 4-byte LE absolute  (DWARF, .long)
 //   8  R_W65816_PCREL32    — 4-byte signed PC-relative (DWARF diffs)
+//   9  R_W65816_BANK8      — 1-byte, bank of target
 //
 // CLI mirrors the Python tool exactly:
 //   link816 -o out.bin --text-base 0x8000 --bss-base 0x2000 a.o b.o ...
@@ -150,6 +151,9 @@ static constexpr uint8_t R_W65816_DATA32   = 7;
 // in-section come through as PC-relative per
 // ELFObjectWriter::recordRelocation.
 static constexpr uint8_t R_W65816_PCREL32  = 8;
+// The bank byte of the target, one byte: the top byte of a long operand
+// whose low 16 bits are a constant (`lda >^sym,x`).
+static constexpr uint8_t R_W65816_BANK8    = 9;
 
 // ---------------------------------------------------------------- IIgs memory map
 // Bank-0 hazard zones the placement logic must route around.  Kept as
@@ -441,8 +445,8 @@ struct Layout {
 struct Imm24Site {
     uint32_t patchOff;   // offset within text image (== patchAddr - textBase)
     uint32_t offsetRef;  // offset within text image of target symbol
-    uint8_t  byteCnt;    // 2 = IMM16 or BANK16, 3 = IMM24
-    uint8_t  bitShift;   // 0 for IMM16/IMM24, 16 for BANK16
+    uint8_t  byteCnt;    // 1 = BANK8, 2 = IMM16 or BANK16, 3 = IMM24
+    uint8_t  bitShift;   // 0 for IMM16/IMM24, 16 for BANK8/BANK16
 };
 static std::vector<Imm24Site> gImm24Sites;
 static uint32_t gTextBaseForSites = 0;
@@ -549,6 +553,7 @@ static uint32_t relocWidth(uint8_t rtype) {
     switch (rtype) {
     case R_W65816_IMM8:
     case R_W65816_PCREL8:
+    case R_W65816_BANK8:
         return 1;
     case R_W65816_IMM16:
     case R_W65816_PCREL16:
@@ -564,6 +569,16 @@ static uint32_t relocWidth(uint8_t rtype) {
     }
 }
 
+
+// The Loader's record for a relocation: the bytes it patches (a DATA32's
+// fourth stays 0) and the right shift of the address it writes.
+static uint8_t relocSiteBytes(uint8_t rtype) {
+    return rtype == R_W65816_DATA32 ? 3
+                                    : static_cast<uint8_t>(relocWidth(rtype));
+}
+static uint8_t relocSiteShift(uint8_t rtype) {
+    return rtype == R_W65816_BANK16 || rtype == R_W65816_BANK8 ? 16 : 0;
+}
 
 unsigned long gDbgBareCalls = 0;
 unsigned long gDbgTextCalls = 0;
@@ -630,6 +645,10 @@ static void applyReloc(std::vector<uint8_t> &buf, uint32_t off,
         // bitShift=16: cRELOC Loader patches the bank byte from
         // (segPlacedBase + offsetRef) >> 16 at load time.
         recordCRelocSite(patchAddr, target, /*byteCnt=*/2, /*bitShift=*/16);
+        break;
+    case R_W65816_BANK8:
+        buf[off] = static_cast<uint8_t>((target >> 16) & 0xFF);
+        recordCRelocSite(patchAddr, target, /*byteCnt=*/1, /*bitShift=*/16);
         break;
     case R_W65816_IMM24:
         if (target > 0xFFFFFF)
@@ -769,6 +788,7 @@ static void applyTextReloc(std::vector<uint8_t> &buf, uint32_t off,
         case R_W65816_IMM8:
         case R_W65816_IMM16:
         case R_W65816_BANK16:
+        case R_W65816_BANK8:
         case R_W65816_IMM24:
         case R_W65816_DATA32: {
             uint32_t w = relocWidth(rtype);
@@ -843,9 +863,10 @@ static void applyTextReloc(std::vector<uint8_t> &buf, uint32_t off,
         // one bank), 2+shift16 for BANK16.
         if (gRecordSites && patchSeg >= 1 && !segments.empty() &&
             (rtype == R_W65816_IMM24 || rtype == R_W65816_DATA32 ||
-             rtype == R_W65816_IMM16 || rtype == R_W65816_BANK16) &&
+             rtype == R_W65816_IMM16 || rtype == R_W65816_BANK16 ||
+             rtype == R_W65816_BANK8) &&
             (target & 0xFF0000u) == 0u && target != 0u) {
-            uint8_t cnt = (rtype == R_W65816_IMM24 || rtype == R_W65816_DATA32) ? 3 : 2;
+            uint8_t cnt = relocSiteBytes(rtype);
             for (uint8_t i = 0; i < cnt; ++i)
                 buf[off + i] = 0;
             // The Loader adds seg 1's load address to an OFFSET within seg 1,
@@ -859,7 +880,7 @@ static void applyTextReloc(std::vector<uint8_t> &buf, uint32_t off,
             s.targetSeg = 1;
             s.targetOff = static_cast<uint16_t>(target - segments[0].base);
             s.byteCnt   = cnt;
-            s.bitShift  = (rtype == R_W65816_BANK16) ? 16 : 0;
+            s.bitShift  = relocSiteShift(rtype);
             gInterImm24Sites.push_back(s);
             gBank0DataSites++;
             return;
@@ -871,16 +892,16 @@ static void applyTextReloc(std::vector<uint8_t> &buf, uint32_t off,
         // (undefined-weak) would underflow offsetRef.
         if (gRecordSites &&
             (rtype == R_W65816_IMM24 || rtype == R_W65816_DATA32 ||
-             rtype == R_W65816_IMM16 || rtype == R_W65816_BANK16)) {
+             rtype == R_W65816_IMM16 || rtype == R_W65816_BANK16 ||
+             rtype == R_W65816_BANK8)) {
             uint32_t targetBank = target & 0xFF0000;
             uint32_t baseBank   = gTextBaseForSites & 0xFF0000;
             if (targetBank == baseBank && target >= gTextBaseForSites) {
                 Imm24Site s;
                 s.patchOff  = patchAddr - pseg.base;
                 s.offsetRef = target - gTextBaseForSites;
-                s.byteCnt   = (rtype == R_W65816_IMM24 ||
-                               rtype == R_W65816_DATA32) ? 3 : 2;
-                s.bitShift  = (rtype == R_W65816_BANK16) ? 16 : 0;
+                s.byteCnt   = relocSiteBytes(rtype);
+                s.bitShift  = relocSiteShift(rtype);
                 gIntraImm24SitesPerSeg[patchSeg].push_back(s);
             }
         }
@@ -894,7 +915,8 @@ static void applyTextReloc(std::vector<uint8_t> &buf, uint32_t off,
     // immediates (`lda #sym`, `lda #^sym`), and the Loader patches each.
     if (targetSeg != patchSeg) {
         const bool toFarData = segments[targetSeg - 1].farData;
-        const bool isHalf = rtype == R_W65816_IMM16 || rtype == R_W65816_BANK16;
+        const bool isHalf = rtype == R_W65816_IMM16 ||
+                            rtype == R_W65816_BANK16 || rtype == R_W65816_BANK8;
         // So is the address of a segment 1 function taken in another
         // segment: `lda #func` with the bank from $BE, segment 1's.  A near
         // jump or call there would use its own bank and stays refused.
@@ -918,7 +940,7 @@ static void applyTextReloc(std::vector<uint8_t> &buf, uint32_t off,
         }
         // Zero the bytes so the Loader's cINTERSEG ADD doesn't
         // double-count.  DATA32's high byte (the pad) stays untouched.
-        const uint8_t cnt = isHalf ? 2 : 3;
+        const uint8_t cnt = relocSiteBytes(rtype);
         for (uint8_t i = 0; i < cnt; ++i)
             buf[off + i] = 0;
         if (gRecordSites) {
@@ -929,7 +951,7 @@ static void applyTextReloc(std::vector<uint8_t> &buf, uint32_t off,
             s.targetSeg = static_cast<uint8_t>(targetSeg);
             s.targetOff = static_cast<uint16_t>(target - tseg.base);
             s.byteCnt   = cnt;
-            s.bitShift  = (rtype == R_W65816_BANK16) ? 16 : 0;
+            s.bitShift  = relocSiteShift(rtype);
             gInterImm24Sites.push_back(s);
         }
         return;
@@ -939,12 +961,13 @@ static void applyTextReloc(std::vector<uint8_t> &buf, uint32_t off,
     // type-specific layout) then push into the per-seg list.
     applyReloc(buf, off, patchAddr, target, rtype, symName);
     if (gRecordSites && (rtype == R_W65816_IMM24 || rtype == R_W65816_DATA32 ||
-                          rtype == R_W65816_IMM16 || rtype == R_W65816_BANK16)) {
+                          rtype == R_W65816_IMM16 || rtype == R_W65816_BANK16 ||
+                          rtype == R_W65816_BANK8)) {
         Imm24Site s;
         s.patchOff  = patchAddr - pseg.base;
         s.offsetRef = target    - pseg.base;
-        s.byteCnt   = (rtype == R_W65816_IMM24 || rtype == R_W65816_DATA32) ? 3 : 2;
-        s.bitShift  = (rtype == R_W65816_BANK16) ? 16 : 0;
+        s.byteCnt   = relocSiteBytes(rtype);
+        s.bitShift  = relocSiteShift(rtype);
         gIntraImm24SitesPerSeg[patchSeg].push_back(s);
     }
 }
@@ -1335,7 +1358,8 @@ struct Linker {
         for (int pass = 0; pass < 2; ++pass) {
             for (const Reloc &r : relocs) {
                 if (r.type != (pass ? R_W65816_BANK16 : R_W65816_IMM16) &&
-                    !(pass && r.type == R_W65816_IMM8))
+                    !(pass && (r.type == R_W65816_IMM8 ||
+                               r.type == R_W65816_BANK8)))
                     continue;
                 uint32_t target;
                 std::string name;

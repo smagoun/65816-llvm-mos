@@ -376,8 +376,10 @@ bool W65816UnLSR::processLoop(Loop *L) {
     // Replace each load/store with a GEP-then-load/store.
     for (Instruction *Acc : Accesses) {
       IRBuilder<> BA(Acc);
-      Value *Idx = Counter;
-      // GEP type is i16 elem, idx is i16.
+      // The counter is the element's number, never negative: zero-extended,
+      // so that a GEP does not take its top bit for a sign and selection
+      // keeps `lda global,x`.
+      Value *Idx = BA.CreateZExt(Counter, Type::getInt32Ty(Ctx), "unlsr.idx");
       Value *Addr = BA.CreateGEP(ElemTy, InitGV, Idx, "unlsr.addr");
       if (auto *LD = dyn_cast<LoadInst>(Acc)) {
         LD->setOperand(LoadInst::getPointerOperandIndex(), Addr);

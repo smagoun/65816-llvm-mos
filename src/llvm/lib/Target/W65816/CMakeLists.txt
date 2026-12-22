@@ -51,6 +51,7 @@ add_llvm_target(W65816CodeGen
   W65816Layer2Gate.cpp
   W65816TargetMachine.cpp
   W65816UnLSR.cpp
+  W65816IndexSign.cpp
   W65816AsmPrinter.cpp
   W65816MCInstLower.cpp
 

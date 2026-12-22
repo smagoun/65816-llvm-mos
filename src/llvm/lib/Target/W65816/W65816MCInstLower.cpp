@@ -14,6 +14,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "W65816MCInstLower.h"
+#include "MCTargetDesc/W65816MCAsmInfo.h"
+#include "W65816InstrInfo.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/CodeGen/AsmPrinter.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
@@ -30,7 +32,9 @@ using namespace llvm;
 
 MCSymbol *
 W65816MCInstLower::GetGlobalAddressSymbol(const MachineOperand &MO) const {
-  assert(MO.getTargetFlags() == 0 && "unknown target flag on GV operand");
+  assert((MO.getTargetFlags() == W65816Helpers::MO_NO_FLAG ||
+          MO.getTargetFlags() == W65816Helpers::MO_BANK_BASE) &&
+         "unknown target flag on GV operand");
   return Printer.getSymbol(MO.getGlobal());
 }
 
@@ -73,6 +77,8 @@ MCOperand W65816MCInstLower::LowerSymbolOperand(const MachineOperand &MO,
   if (!MO.isJTI() && MO.getOffset())
     Expr = MCBinaryExpr::createAdd(
         Expr, MCConstantExpr::create(MO.getOffset(), Ctx), Ctx);
+  if (MO.isGlobal() && MO.getTargetFlags() == W65816Helpers::MO_BANK_BASE)
+    Expr = MCSpecifierExpr::create(Expr, W65816::S_BankBase, Ctx);
   return MCOperand::createExpr(Expr);
 }
 

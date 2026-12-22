@@ -86,6 +86,8 @@ static void printAddrImm(const MCOperand &Op, unsigned width, raw_ostream &O,
     return;
   }
   assert(Op.isExpr() && "unknown address operand kind");
+  if (isa<MCSpecifierExpr>(Op.getExpr())) // `>^sym`, S_BankBase
+    O << ">";
   MAI.printExpr(O, *Op.getExpr());
 }
 

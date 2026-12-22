@@ -44,6 +44,19 @@ define i16 @index(i32 %i) {
   ret i16 %v
 }
 
+; An index that may be negative: X is the whole address within the bank, and
+; the operand only names the bank.
+; CHECK-LABEL: <signedindex>:
+; CHECK: 69 00 00
+; CHECK-NEXT: aa
+; CHECK-NEXT: bf 00 00 00
+define i16 @signedindex(i16 %i) {
+  %s = sext i16 %i to i32
+  %p = getelementptr i16, ptr @tab, i32 %s
+  %v = load i16, ptr %p
+  ret i16 %v
+}
+
 ; CHECK-LABEL: <address>:
 ; CHECK-NOT: a5 be
 ; CHECK: rtl
