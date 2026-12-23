@@ -36,6 +36,8 @@ typedef unsigned long u32;
 typedef long          s32;
 typedef unsigned int  u16;
 typedef int           s16;
+typedef unsigned long long u64;
+typedef long long          s64;
 
 // IEEE 754 single bit fields.
 #define SIGN_BIT   0x80000000UL
@@ -384,4 +386,40 @@ u32 __fixunssfsi(u32 a) {
     if (ea >= 32) return 0xFFFFFFFFUL;
     if (ea >= 23) return ma << (ea - 23);
     return ma >> (23 - ea);
+}
+
+
+// ---- long long conversions ------------------------------------------
+
+u32 __floatundisf(u64 v) {
+    if ((v >> 32) == 0) return __floatunsisf((u32)v);
+    s16 lead = 63;
+    while ((v & 0x8000000000000000ULL) == 0) { v <<= 1; lead--; }
+    // Only whether anything is set below the top 32 bits matters.
+    u32 top = (u32)(v >> 32);
+    if ((u32)v) top |= 1;
+    return fpPack(0, lead, shiftSticky(top, 5));
+}
+
+u32 __floatdisf(s64 i) {
+    if (i < 0) return __floatundisf(0ULL - (u64)i) | SIGN_BIT;
+    return __floatundisf((u64)i);
+}
+
+u64 __fixunssfdi(u32 a) {
+    u32 sa, ma;
+    s16 ea;
+    u16 ca = fpClass(a, &sa, &ea, &ma);
+    if (ca != FPC_NORMAL) {
+        return (ca == FPC_INF && sa == 0) ? 0xFFFFFFFFFFFFFFFFULL : 0;
+    }
+    if (sa || ea < 0) return 0;
+    if (ea >= 64) return 0xFFFFFFFFFFFFFFFFULL;
+    return ea >= 23 ? (u64)ma << (ea - 23) : (u64)(ma >> (23 - ea));
+}
+
+s64 __fixsfdi(u32 a) {
+    u64 m = __fixunssfdi(a & ~SIGN_BIT);
+    if (a & SIGN_BIT) return m >> 63 ? (s64)0x8000000000000000ULL : -(s64)m;
+    return m >> 63 ? 0x7FFFFFFFFFFFFFFFLL : (s64)m;
 }

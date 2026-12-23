@@ -484,25 +484,39 @@ u32 __truncdfsf2(u64 x) {
 }
 
 // double <-> integer conversions.
-u64 __floatsidf(s32 x) {
-    if (x == 0) return 0;
-    u64 sign = (x < 0) ? DSIGN_BIT : 0;
-    u64 m = (u64)((x < 0) ? -x : x);
-    s16 e = 0;
-    while ((m & DMANT_LEAD) == 0) { m <<= 1; e--; }
-    e += 31 + 21;  // shift to put bit-31 at bit-52
-    return dpack(sign, e, m);
-}
-
-
 u64 __floatunsidf(u32 x) {
     if (x == 0) return 0;
-    u64 m = (u64)x;
-    s16 e = 0;
-    while ((m & DMANT_LEAD) == 0) { m <<= 1; e--; }
-    e += 31 + 21;
-    return dpack(0, e, m);
+    s16 e = 31;
+    while ((x & 0x80000000UL) == 0) { x <<= 1; e--; }
+    return dpack(0, e, (u64)x << 21);   // bit 31 to bit 52
 }
+
+
+u64 __floatsidf(s32 x) {
+    // Negate as unsigned: -LONG_MIN does not fit a signed long.
+    if (x < 0) return __floatunsidf(0UL - (u32)x) | DSIGN_BIT;
+    return __floatunsidf((u32)x);
+}
+
+
+u64 __floatundidf(u64 x) {
+    if ((x >> 32) == 0) return __floatunsidf((u32)x);
+    s16 e = 63;
+    while ((x & DSIGN_BIT) == 0) { x <<= 1; e--; }
+    // The leading 1 is at bit 63 and belongs at bit 52: round to nearest,
+    // ties to even.  Added rather than ORed, it carries into the exponent.
+    u16 rest = (u16)x & 0x7FF;
+    x >>= 11;
+    if (rest > 0x400 || (rest == 0x400 && ((u16)x & 1))) x++;
+    return ((u64)(u16)(e + DEXP_BIAS - 1) << DEXP_SHIFT) + x;
+}
+
+
+u64 __floatdidf(s64 x) {
+    if (x < 0) return __floatundidf(0ULL - (u64)x) | DSIGN_BIT;
+    return __floatundidf((u64)x);
+}
+
 
 s32 __fixdfsi(u64 x) {
     u64 sign = x & DSIGN_BIT;
@@ -541,4 +555,25 @@ u32 __fixunsdfsi(u64 x) {
         m >>= (52 - unbiased);
     }
     return (u32)m;
+}
+
+
+// double to unsigned long long, saturating like __fixunsdfsi.
+u64 __fixunsdfdi(u64 x) {
+    if (x & DSIGN_BIT) return 0;
+    s16 e = (s16)((x >> DEXP_SHIFT) & 0x7FF);
+    if (e == 0x7FF && (x & DMANT_MASK)) return 0;    // NaN
+    e -= DEXP_BIAS;
+    if (e < 0) return 0;
+    if (e > 63) return 0xFFFFFFFFFFFFFFFFULL;
+    u64 m = (x & DMANT_MASK) | DMANT_LEAD;
+    return e >= DEXP_SHIFT ? m << (e - DEXP_SHIFT) : m >> (DEXP_SHIFT - e);
+}
+
+
+// double to long long, saturating like __fixdfsi.
+s64 __fixdfdi(u64 x) {
+    u64 m = __fixunsdfdi(x & ~DSIGN_BIT);
+    if (x & DSIGN_BIT) return m >> 63 ? (s64)DSIGN_BIT : -(s64)m;
+    return m >> 63 ? 0x7FFFFFFFFFFFFFFFLL : (s64)m;
 }
