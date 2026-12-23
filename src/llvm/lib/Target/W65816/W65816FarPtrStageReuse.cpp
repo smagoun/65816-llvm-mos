@@ -1135,6 +1135,10 @@ void W65816FarPtrStageReuse::keepAlive(MachineInstr &Load, Register Reg) {
       if (Defines)
         return;
     }
+    // It now comes in from the predecessors: foldEmptyFlagSaves asks the
+    // live-in lists whether X is free.
+    if (!MBB.isLiveIn(Reg))
+      MBB.addLiveIn(Reg);
     for (MachineBasicBlock *Pred : MBB.predecessors())
       if (Seen.insert(Pred).second)
         Work.push_back(Pred);

@@ -57,16 +57,17 @@
 # CHECK:       STA_DP 226
 # CHECK:       bb.1:
 # CHECK-NEXT:  successors
-# CHECK-NEXT:  {{^ *$}}
-# CHECK-NEXT:  LDY_Imm16 2
+# CHECK-NEXT:  liveins: $x
+# CHECK:       LDY_Imm16 2
 # CHECK-NEXT:  LDA_DPIndLongY 224
 # CHECK:       bb.2:
 # CHECK-NEXT:  successors
-# CHECK-NEXT:  {{^ *$}}
-# CHECK-NEXT:  LDY_Imm16 4
+# CHECK-NEXT:  liveins: $x
+# CHECK:       LDY_Imm16 4
 # CHECK-NEXT:  LDA_DPIndLongY 224
 # CHECK:       bb.3:
-# CHECK-NEXT:  STA_DP 214
+# CHECK-NEXT:  liveins: $x
+# CHECK:       STA_DP 214
 # CHECK-NEXT:  LDY_Imm16 6
 # CHECK-NEXT:  LDA_DPIndLongY 224
 name: reuse_diamond
@@ -363,7 +364,8 @@ body: |
 # CHECK:       LDA_DP 210
 # CHECK-NEXT:  BRA %bb.1
 # CHECK:       bb.1:
-# CHECK-NEXT:  STA_DP 212
+# CHECK-NEXT:  liveins: $a
+# CHECK:       STA_DP 212
 name: stale_liveness
 tracksRegLiveness: false
 body: |
