@@ -5,12 +5,10 @@
 # allocation").
 #
 # Why this exists: the 65816 has exactly one accumulator (the Acc16
-# register class has a single physreg, A).  greedy's region-splitting
-# heuristic can manufacture two A-pinned live ranges it cannot then
-# unspill, and aborts.  This is a genuine hardware constraint, not a bug
-# we can cheaply fix in the backend (the deadlocking vregs are greedy's
-# own split products, so no pre-RA pass prevents them; verified
-# 2026-06-29).  `basic` regalloc serializes the two values correctly.
+# register class has a single physreg, A).  Most of these failures came
+# from LLVM taking a chain of two-address instructions for a live range
+# too short to spill; patches/0010-regalloc-spill-two-address-chains.patch
+# cured that.  A few functions still fail, and `basic` places most of them.
 #
 # greedy stays the default because its codegen is smaller/faster
 # everywhere it succeeds; basic is used ONLY for the rare function greedy

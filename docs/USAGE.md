@@ -1187,9 +1187,9 @@ is a follow-up under the `cxxsmoke` GNO MAME harness.
   trigger FP-relative addressing.  Most programs fit under that limit.
   See the `frame-rel` discussion in
   [LLVM_65816_DESIGN.md](../LLVM_65816_DESIGN.md).
-- **Register-heavy functions** (e.g. Lua's `luaV_execute`, `symbexec`,
-  `auxsort`) can exceed what the `greedy` allocator places with the
-  65816's single accumulator and abort with `ran out of registers`.
+- **Register-heavy functions** can, rarely, exceed what the `greedy`
+  allocator places with the 65816's single accumulator and abort with
+  `ran out of registers`.
   This is handled automatically by `scripts/ccRegallocFallback.sh`
   (retries the TU with `-mllvm -regalloc=basic`); the project build
   scripts route through it.  For a direct `clang` invocation, use the

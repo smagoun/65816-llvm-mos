@@ -22,19 +22,13 @@ bash tests/lua/runLuaTest.sh   # build + link the test wrapper
 
 ## Caveats
 
-A few functions (`symbexec` in ldebug.c, `auxsort` in ltablib.c,
-`luaV_execute` in lvm.c, plus `lstrlib.c` under `--layer2`) exceed what
-LLVM's `greedy` allocator can place with the 65816's single accumulator
-and abort with `ran out of registers during register allocation`.  This
-is a hardware constraint, not a miscompile.  `build.sh` handles it
-automatically: it compiles through `scripts/ccRegallocFallback.sh`, which
-retries an affected TU with `-mllvm -regalloc=basic` (the simpler,
-always-terminating allocator) only when greedy fails.  No per-file list
-is maintained; a newly register-heavy TU is handled transparently.
-
-These functions are the largest in Lua and exhibit unusual register
-pressure (luaV_execute is a 30+ case VM dispatch).  See the regalloc
-discussion in [`../../LLVM_65816_DESIGN.md`](../../LLVM_65816_DESIGN.md).
+`auxsort` in ltablib.c and `luaV_execute` in lvm.c used to abort with
+`ran out of registers during register allocation`.  Since
+`patches/0010-regalloc-spill-two-address-chains.patch` every file compiles
+with the default allocator at `-O2` and `-Os`.  `build.sh` still compiles
+through `scripts/ccRegallocFallback.sh`, which retries a file with
+`-mllvm -regalloc=basic` if that error comes back (`--layer2` has not been
+tried without it).
 
 ## Runtime execution status
 

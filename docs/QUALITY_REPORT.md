@@ -1,8 +1,9 @@
 # C compiler quality and speed report
 
 First measured 2026-12-22 on branch `civ1-fixes` at `e7ce90a`, then again on
-2026-12-23 after fixing every bug in section A, plus B2 and B3. The fixes are in the
-compiler backend and the runtime. Repros, harness and benchmarks are in
+2026-12-23 after fixing every bug in section A, plus B2, B3
+and most of B1. The fixes are in the
+compiler backend, the runtime and, for B1, LLVM itself. Repros, harness and benchmarks are in
 [`tests/quality/`](../tests/quality/).
 
 ## Summary
@@ -11,14 +12,15 @@ compiler backend and the runtime. Repros, harness and benchmarks are in
   causes in all. One is left, in inline asm (two `"r"` operands, B5). Sections B
   and C below are otherwise still open, and some library functions there still
   give wrong answers.
-- **Speed: good, and unchanged by the fixes** except for `float`, which costs
-  about 3.5% more in the Mandelbrot benchmark because it now rounds correctly.
-  On 17 integer benchmarks `-O2` code is 1.95× as fast as ORCA/C (geometric
+- **Speed: good, and unchanged by the fixes** with two exceptions: `float` costs
+  about 3.5% more in the Mandelbrot benchmark because it now rounds correctly,
+  and the bitwise CRC-16 benchmark is 11% slower at `-O2` (B1).
+  On 17 integer benchmarks `-O2` code is 1.94× as fast as ORCA/C (geometric
   mean), and CoreMark is 3.6× as fast. ORCA/C is faster on the sieve and
   quicksort, which walk arrays through pointers, and level on a `switch`-based
   VM. Software floating point and `sprintf` are slow.
-- **Reliability: 1–3% of small random functions do not compile** at `-O1` and
-  above ("ran out of registers").
+- **Reliability: fewer than 1% of random programs do not compile** at `-O1` and
+  above ("ran out of registers"); it was about 2.5% before the fix for B1.
 
 ## Bugs, in suggested order of fixing
 
@@ -55,7 +57,7 @@ random programs run at `-O0`, which the first round of random testing left out.
 
 | # | Repro | Levels | Problem |
 |---|---|---|---|
-| B1 | 18 | O1+ | "ran out of registers during register allocation". `scripts/ccRegallocFallback.sh` retries with `-mllvm -regalloc=basic`, which fixes most cases, not all, and costs no speed; plain `clang` does not retry. The fix for A11 adds one case: GCC's `pr72824-2` no longer compiles at O1, O2 or Os without the fallback. A small fix in LLVM itself is proposed below |
+| B1 | 18 | O1+ | **Mostly fixed** by `patches/0010-regalloc-spill-two-address-chains.patch`: "ran out of registers during register allocation". See below. For what is left, `scripts/ccRegallocFallback.sh` retries with `-mllvm -regalloc=basic`. Test: `regalloc-two-address-chain.ll` |
 | B2 | 09 | O1+ | **Fixed.** Compiler crash on `((u64)hi << 32) \| lo`, 64-bit `x << 32`, `x << 48` and `* 2^32`: `copyPhysReg` could copy the high word of an `i64` return value only from and to A. It now takes any register. Tests: `i64-return-high-word.ll`, `copy-dpf0.mir` |
 | B3 | 08 | all | **Fixed.** `(float)LONG_MIN` never returned: `__floatsisf` negated it as a signed long |
 | B4 | 13 | all | `long long` ↔ `float`/`double` does not link (`__floatdidf`, `__fixdfdi` and relatives). Also missing: complex `*` and `/`, `__powi*`, `__mulodi4`, `__atomic_*` |
@@ -63,17 +65,19 @@ random programs run at `-O0`, which the first round of random testing left out.
 | B6 | – | all | The compiler runs for more than 40 s on large inline `memcpy`/`memset` tests (GCC `memclr`, `memcpy-a1`, `-a2`, `-a4`, `-a8`) |
 | B7 | – | – | Single-segment programs must fit bank 0. CoreMark at `-O2` misses by 292 bytes; moving its data to another bank links, but the program then fails to load. Separately, `demos/buildGno.sh:90` fixes `--bss-base 0xA000`, which stops a program with an 8 KB static array from linking; without that option it links |
 
-**A proposed fix for B1.** LLVM marks a live range as impossible to spill when
-each of its segments is tiny (`CalcSpillWeights.cpp`). Every two-address
-instruction starts a new segment, so on this one-accumulator machine a chain
-like `copy ; asl ; sta` looks tiny piece by piece, although spilling inside it
-would free A. Counting adjoining segments as one, about 20 lines, fixed 36 of 38
-collected failures, `pr72824-2` and the masked-blit benchmark at `-Os`. In 450
-builds of random programs, 1 failed instead of about 1 in 40, with no wrong
-answers, and the GCC torture tests at O2 lost nothing. The bitwise CRC-16
-benchmark is 11% slower at O2; the other 38 benchmark builds are unchanged. Two
-collected failures remain under every allocator, cause unknown. This changes
-generic LLVM code, so it is not applied.
+**B1 in detail.** LLVM marks a live range as impossible to spill when each of
+its segments is tiny (`CalcSpillWeights.cpp`). Every two-address instruction
+starts a new segment, so on this one-accumulator machine a chain like
+`copy ; asl ; sta` looked tiny piece by piece, although spilling inside it would
+free A. Adjoining segments now count as one. The basic allocator then has to be
+told not to spill its own spill code again, or it never ends.
+
+This fixed 36 of 38 collected failures, `pr72824-2`, the masked-blit benchmark
+at `-Os`, and Lua's `lvm.c` and `ltablib.c`. In 480 builds of new random
+programs 3 did not compile (about 1 in 40 before) and none gave a wrong answer.
+The bitwise CRC-16 benchmark is 11% slower at O2; the other 38 benchmark builds
+and CoreMark did not change. Two of the 38 fail under every allocator, cause
+unknown. The patch changes generic LLVM code.
 
 ### C. Library
 
@@ -102,10 +106,10 @@ Every program printed the same answer from both compilers.
 | 32-bit xorshift | 58,486 | 58,559 | 376,187 | 6.43 |
 | 32-bit multiply/divide | 210,914 | 210,987 | 716,149 | 3.40 |
 | 32-bit popcount | 52,167 | 52,240 | 163,684 | 3.14 |
-| CRC-16, bitwise | 67,069 | 136,536 | 208,807 | 3.11 |
+| CRC-16, bitwise | 74,723 | 136,536 | 208,807 | 2.79 |
 | CRC-32, table | 220,049 | 228,884 | 684,780 | 3.11 |
 | linked list | 80,519 | 96,557 | 245,712 | 3.05 |
-| masked blit | 132,635 | does not compile | 269,884 | 2.03 |
+| masked blit | 132,635 | 132,771 | 269,884 | 2.03 |
 | particles (structs) | 121,412 | 123,634 | 224,829 | 1.85 |
 | matrix multiply | 800,456 | 1,154,777 | 1,479,812 | 1.85 |
 | string loops | 21,039 | 21,113 | 38,720 | 1.84 |
@@ -154,17 +158,17 @@ strings and `main`).
 
 | Suite | Before | After the fixes |
 |---|---|---|
-| GCC C torture, 1,684 tests: O0 / O1 / O2 | 1,477 / 1,487 / 1,491 pass | 1,499 / 1,498 / 1,505 |
-| Same: O3 / Os / O2 with the basic allocator | 1,492 / 1,486 / 1,495 | 1,505 / 1,500 / 1,506 |
-| GCC IEEE, 69 tests: O0 / O1 / O2 / Os | 62 / 65 / 64 / 65 | 64 / 65 / 65 / 65 |
-| ORCA/C conformance, 272 tests: O0 / O1 / O2 / Os | 165 / 170 / 171 / 170 | 169 / 173 / 175 / 173 |
+| GCC C torture, 1,684 tests: O0 / O1 / O2 | 1,477 / 1,487 / 1,491 pass | 1,499 / 1,505 / 1,507 |
+| Same: O3 / Os / O2 with the basic allocator | 1,492 / 1,486 / 1,495 | 1,507 / 1,507 / 1,507 |
+| GCC IEEE, 69 tests: O0 / O1 / O2 / Os | 62 / 65 / 64 / 65 | 64 / 66 / 66 / 66 |
+| ORCA/C conformance, 272 tests: O0 / O1 / O2 / Os | 165 / 170 / 171 / 170 | 169 / 175 / 175 / 175 |
 | Every operator × every pair of integer types at O2, 20,155 functions | Wrong for A1 | All correct, no crashes |
-| Random UB-free programs checked against a host model | 0 wrong of about 850 at O1–O3, Os, Oz, once A1 was patched | 0 wrong of 540 builds at O0–O3 and Os on the final compiler (13 hit B1, 11 were too big to link at O0) |
+| Random UB-free programs checked against a host model | 0 wrong of about 850 at O1–O3, Os, Oz, once A1 was patched | 0 wrong of 540 builds at O0–O3 and Os before the B1 fix (13 hit B1, 11 were too big to link at O0), and 0 of 480 at O1–O3 and Os after it (3 hit B1) |
 | 300 random `double` operations each for `+ - * /` and compare | – | All correct except subnormals (C4) |
 | The 22 repros | – | All of section A pass at O0, O1, O2, Os and O2 with the basic allocator |
-| The repo's FileCheck tests | 86 of 86 pass | 98 of 98 pass (12 are new) |
+| The repo's FileCheck tests | 86 of 86 pass | 99 of 99 pass (13 are new) |
 
-No test that passed before now fails, apart from `pr72824-2` (B1).
+No test that passed before now fails.
 
 Most torture failures are not bugs. They use GCC-only features or assume a
 32-bit `int`. Each O2 failure that ran and gave a wrong result or timed out was

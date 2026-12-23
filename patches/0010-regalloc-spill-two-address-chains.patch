@@ -1,0 +1,59 @@
+diff --git a/llvm/lib/CodeGen/CalcSpillWeights.cpp b/llvm/lib/CodeGen/CalcSpillWeights.cpp
+index 51cce4eb7..20ad7f95c 100644
+--- a/llvm/lib/CodeGen/CalcSpillWeights.cpp
++++ b/llvm/lib/CodeGen/CalcSpillWeights.cpp
+@@ -229,6 +229,21 @@ static bool canMemFoldInlineAsm(LiveInterval &LI,
+   return false;
+ }
+ 
++// Like LI.isZeroLength(), but adjoining segments count as one: a chain of
++// two-address instructions has a segment for each, and spilling between them
++// does free the register. With a single accumulator that is often needed.
++static bool isTiny(const LiveInterval &LI, SlotIndexes &Indexes) {
++  for (auto S = LI.begin(), E = LI.end(); S != E; ++S) {
++    SlotIndex Start = S->start;
++    while (std::next(S) != E && std::next(S)->start == S->end)
++      ++S;
++    if (Indexes.getNextNonNullIndex(Start).getBaseIndex() <
++        S->end.getBaseIndex())
++      return false;
++  }
++  return true;
++}
++
+ float VirtRegAuxInfo::weightCalcHelper(LiveInterval &LI) {
+   MachineRegisterInfo &MRI = MF.getRegInfo();
+   const TargetRegisterInfo &TRI = *MF.getSubtarget().getRegisterInfo();
+@@ -370,7 +385,7 @@ float VirtRegAuxInfo::weightCalcHelper(LiveInterval &LI) {
+   // At the same time STATEPOINT instruction is perfectly fine to have this
+   // operand on stack, so spilling such interval and folding its load from stack
+   // into instruction itself makes perfect sense.
+-  if (LI.isZeroLength(LIS.getSlotIndexes()) &&
++  if (isTiny(LI, *LIS.getSlotIndexes()) &&
+       !LI.isLiveAtIndexes(LIS.getRegMaskSlots()) &&
+       !isLiveAtStatepointVarArg(LI) && !canMemFoldInlineAsm(LI, MRI)) {
+     LI.markNotSpillable();
+diff --git a/llvm/lib/CodeGen/RegAllocBasic.cpp b/llvm/lib/CodeGen/RegAllocBasic.cpp
+index 0b2a73b3c..cbdfeecb1 100644
+--- a/llvm/lib/CodeGen/RegAllocBasic.cpp
++++ b/llvm/lib/CodeGen/RegAllocBasic.cpp
+@@ -155,6 +155,9 @@ bool RABasic::spillInterferences(const LiveInterval &VirtReg,
+     LiveRangeEdit LRE(Spill, SplitVRegs, *MF, *LIS, VRM, this, &DeadRemats);
+     spiller().spill(LRE);
+   }
++  // Spilling these again would not help, only go on forever.
++  for (Register VReg : SplitVRegs)
++    LIS->getInterval(VReg).markNotSpillable();
+   return true;
+ }
+ 
+@@ -214,6 +217,9 @@ MCRegister RABasic::selectOrSplit(const LiveInterval &VirtReg,
+     return ~0u;
+   LiveRangeEdit LRE(&VirtReg, SplitVRegs, *MF, *LIS, VRM, this, &DeadRemats);
+   spiller().spill(LRE);
++  // Spilling these again would not help, only go on forever.
++  for (Register VReg : SplitVRegs)
++    LIS->getInterval(VReg).markNotSpillable();
+ 
+   // The live virtual register requesting allocation was spilled, so tell
+   // the caller not to allocate anything during this round.

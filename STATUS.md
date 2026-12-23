@@ -940,11 +940,9 @@ input +7..14%); corpus .text 935424 -> 764879 bytes (-18%).
 - **Lua 5.1.5 compiles cleanly** (2026-05-20).  Reference C
   implementation (17K lines, 24 source files) builds + links into a
   multi-segment binary.  Loads in MAME.  Lives under `tests/lua/`.
-  A few large functions (luaV_execute, symbexec, auxsort, and
-  lstrlib under --layer2) exceed what greedy regalloc can place
-  with the single accumulator; `build.sh` auto-falls-back to
-  `-mllvm -regalloc=basic` for just those TUs via
-  `scripts/ccRegallocFallback.sh` (still -O2).  Largest "real-world C" test
+  Every file compiles with greedy regalloc since patch 0010; `build.sh`
+  keeps the automatic retry with `-mllvm -regalloc=basic` in
+  `scripts/ccRegallocFallback.sh`.  Largest "real-world C" test
   in the project.
 
 **Open limitations:**
