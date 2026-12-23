@@ -209,10 +209,20 @@ static bool expandFarFI(MachineInstr &MI, int FPOff,
     BuildMI(MBB, II, DL, TII.get(W65816::STY_DP)).addImm(0xFA)
         .addReg(W65816::Y, RegState::Implicit | RegState::Undef);
     BuildMI(MBB, II, DL, TII.get(W65816::LDY_Imm16)).addImm(FPOff);
+    // A 1-byte slot takes a 1-byte store, as in the stack-relative path
+    // (see BYTE-SLOT STORE HAZARD in eliminateFrameIndex).
+    const MachineFrameInfo &MFI = MBB.getParent()->getFrameInfo();
+    bool ByteSlot = MFI.getObjectSize(MI.getOperand(1).getIndex()) == 1;
+    if (ByteSlot)
+      BuildMI(MBB, II, DL, TII.get(W65816::SEP)).addImm(0x20)
+          .addReg(W65816::P, RegState::ImplicitDefine);
     BuildMI(MBB, II, DL, TII.get(W65816::STA_DPIndLongY))
         .addImm(0xF6)
         .addReg(W65816::A, RegState::Implicit)
         .addReg(W65816::Y, RegState::Implicit);
+    if (ByteSlot)
+      BuildMI(MBB, II, DL, TII.get(W65816::REP)).addImm(0x20)
+          .addReg(W65816::P, RegState::ImplicitDefine);
     BuildMI(MBB, II, DL, TII.get(W65816::LDY_DP)).addImm(0xFA);
     if (ViaA)
       BuildMI(MBB, II, DL, TII.get(W65816::PLA));

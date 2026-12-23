@@ -1,0 +1,29 @@
+# A store to a 1-byte slot out of `off,s` reach goes through the $F6 frame
+# pointer, and has to be one byte wide: `sta [$f6],y` with a 16-bit A also
+# overwrote the first byte of the slot above (a spilled pointer, in the
+# GCC testsuite's scal-to-vec2.c at -O0).
+#
+# RUN: env W65816_DISABLE_FRAME_ORDER=1 llc -mtriple=w65816 -run-pass=prologepilog -o - %s | FileCheck %s
+---
+name: byte_slot
+tracksRegLiveness: true
+stack:
+  - { id: 0, size: 1, alignment: 1 }
+  - { id: 1, size: 2, alignment: 1 }
+  - { id: 2, size: 400, alignment: 1 }
+body: |
+  bb.0:
+    liveins: $a
+    STAfi $a, %stack.0, 0, implicit-def $a
+    STAfi killed $a, %stack.1, 0, implicit-def dead $a
+    RTL
+...
+# CHECK-LABEL: name: byte_slot
+# CHECK:       LDY_Imm16 [[OFF:[0-9]+]]
+# CHECK:       SEP 32
+# CHECK-NEXT:  STA_DPIndLongY 246
+# CHECK-NEXT:  REP 32
+# CHECK:       LDY_Imm16
+# CHECK-NOT:   SEP
+# CHECK:       STA_DPIndLongY 246
+# CHECK:       RTL
