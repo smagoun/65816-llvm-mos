@@ -94,7 +94,8 @@ class G:
         if r.random()<.35:
             o=r.choice('+-^&|'); e=s.expr(sc,d); u='u'+str(max(16,TY[l[2]][1])); i=s.nid(); t=common(l[2],e[2])
             if o in '+-' and t[0]=='i': e=(f'({TY["u"+t[1:]][0]})({e[0]})',f'({HT["u"+t[1:]]})({e[1]})','u'+t[1:]); t=common(l[2],e[2])
-            s.out(f'{l[0]}{o}={e[0]};',f'{{{HT[l[2]]}*p_=&{l[1]};{HT[t]} v_=({HT[t]})({e[1]});*p_=({HT[l[2]]})((uint64_t)({HT[t]})*p_{o}(uint64_t)v_);}}' if '.' not in l[1].split(']')[-1] or 1 else '')
+            # the right side first, as clang does: a call in it can change the index on the left
+            s.out(f'{l[0]}{o}={e[0]};',f'{{{HT[t]} v_=({HT[t]})({e[1]});{HT[l[2]]}*p_=&{l[1]};*p_=({HT[l[2]]})((uint64_t)({HT[t]})*p_{o}(uint64_t)v_);}}' if '.' not in l[1].split(']')[-1] or 1 else '')
             return
         e=s.expr(sc,d); s.out(f'{l[0]}={e[0]};',f'{l[1]}=({HT[l[2]]})({e[1]});')
     def block(s,sc,d,n):
