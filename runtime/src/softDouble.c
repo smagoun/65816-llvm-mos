@@ -475,7 +475,12 @@ u32 __truncdfsf2(u64 x) {
     s16 fexp = unbiased + 127;
     if (fexp >= 255) return (u32)sign | 0x7F800000UL;
     if (fexp <= 0) return (u32)sign;
-    return (u32)sign | ((u32)fexp << 23) | (u32)((m >> 29) & 0x7FFFFFUL);
+    // Round to nearest, ties to even, on the 29 bits that do not fit.  A
+    // carry out of the mantissa steps the exponent, up to infinity.
+    u32 r = ((u32)fexp << 23) | (u32)(m >> 29);
+    u32 rest = (u32)m & 0x1FFFFFFFUL;
+    if (rest > 0x10000000UL || (rest == 0x10000000UL && (r & 1))) r++;
+    return (u32)sign | r;
 }
 
 // double <-> integer conversions.

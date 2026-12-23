@@ -20,8 +20,7 @@
 //
 // Limitations (V1):
 //   - No subnormal / denormal handling — values flush to zero.
-//   - Round-to-zero (truncation) only; no banker's rounding.
-//   - Add/sub use a 24-bit mantissa; underflow rounding is crude.
+//   - Round-to-nearest, ties-to-even is the only rounding mode.
 //
 // NaN and infinity follow IEEE 754 (and compiler-rt, whose libcall
 // contract LLVM lowers to): a NaN operand comes back quieted with its
@@ -121,21 +120,37 @@ static COLD u32 fpSpecial(u16 op, u32 a, u32 b) {
     return sign;  // 0 / x
 }
 
+// Mantissas on their way to fpPack carry 3 extra low bits: two guard bits
+// and a sticky bit (set when anything below it was lost), enough to round
+// every operation here correctly.
+#define GRS_BITS   3
+#define GRS_LEAD   (MANT_LEAD << GRS_BITS)   // leading 1 of a normal value
+
+// Round mant * 2^(exp - 26) to nearest, ties to even, and assemble it.
 static u32 fpPack(u32 sign, s16 exp, u32 mant) {
     if (mant == 0) return sign;  // zero
-    // Normalize: shift mantissa until bit 23 is the leading 1.
-    while ((mant & MANT_LEAD) == 0 && (mant & 0xFF800000UL) == 0) {
+    while (mant < GRS_LEAD) {
         mant <<= 1;
         exp--;
     }
-    while (mant & 0xFF000000UL) {
-        mant >>= 1;
+    if (mant >= GRS_LEAD << 1) {
+        mant = (mant >> 1) | (mant & 1);  // the lost bit stays sticky
         exp++;
     }
     s16 biased = exp + EXP_BIAS;
     if (biased <= 0) return sign;          // underflow -> 0
     if (biased >= 0xFF) return sign | EXP_MASK;  // overflow -> +/-inf
-    return sign | ((u32)biased << EXP_SHIFT) | (mant & MANT_MASK);
+    u16 grs = (u16)mant & 7;
+    u32 r = ((u32)biased << EXP_SHIFT) | ((mant >> GRS_BITS) & MANT_MASK);
+    // A carry out of the mantissa steps the exponent, up to infinity.
+    if (grs > 4 || (grs == 4 && ((u16)r & 1))) r++;
+    return sign | r;
+}
+
+// v >> d, with a 1 in bit 0 if any set bit was shifted out.
+static u32 shiftSticky(u32 v, s16 d) {
+    u32 r = v >> d;
+    return ((r << d) != v) ? (r | 1) : r;
 }
 
 u32 __addsf3(u32 a, u32 b) {
@@ -149,16 +164,20 @@ u32 __addsf3(u32 a, u32 b) {
     if (cb == FPC_ZERO) return (ca == FPC_NORMAL) ? a : fpSpecial(SP_ADD, a, b);
     if (__builtin_expect((ca | cb) & FPC_SPECIAL, 0)) return fpSpecial(SP_ADD, a, b);
 
-    // Align: shift smaller-exp mantissa right.
+    // Align: shift the smaller-exponent mantissa right.  More than 25
+    // places apart, the smaller operand is under a quarter of the larger
+    // one's last place and cannot change the rounded result.
+    ma <<= GRS_BITS;
+    mb <<= GRS_BITS;
     if (ea > eb) {
         s16 d = ea - eb;
-        if (d > 25) return a;  // b becomes negligible
-        mb >>= d;
+        if (d > 25) return a;
+        mb = shiftSticky(mb, d);
         eb = ea;
     } else if (eb > ea) {
         s16 d = eb - ea;
         if (d > 25) return b;
-        ma >>= d;
+        ma = shiftSticky(ma, d);
         ea = eb;
     }
 
@@ -201,41 +220,22 @@ u32 __mulsf3(u32 a, u32 b) {
     }
     if (__builtin_expect((ca | cb) & FPC_SPECIAL, 0)) return fpSpecial(SP_MUL, a, b);
 
-    // 24-bit x 24-bit -> 48-bit product.  Take top 24 bits.
-    // We approximate by multiplying the 16-bit halves and combining.
+    // 24-bit x 24-bit -> 48-bit product, from 16-bit halves:
+    //   a_lo*b_lo + ((a_lo*b_hi + a_hi*b_lo) << 16) + (a_hi*b_hi << 32)
     u32 a_lo = ma & 0xFFFFUL;
-    u32 a_hi = ma >> 16;        // 0..0xFF (8 bits significant)
+    u32 a_hi = ma >> 16;        // 8 significant bits
     u32 b_lo = mb & 0xFFFFUL;
     u32 b_hi = mb >> 16;
-    // p = a_lo*b_lo + (a_lo*b_hi + a_hi*b_lo)<<16 + a_hi*b_hi<<32
-    u32 p_ll = a_lo * b_lo;     // 0..0xFFFE0001 (32 bits)
-    u32 p_lh = a_lo * b_hi;     // 0..0xFE0001FF (24 bits ~)
+    u32 p_ll = a_lo * b_lo;
+    u32 p_lh = a_lo * b_hi;     // 24 bits, so the sums below cannot carry out
     u32 p_hl = a_hi * b_lo;
-    u32 p_hh = a_hi * b_hi;     // small
-    // Top 32 bits of 48-bit product:
-    //   (p_hh << 16) + p_lh + p_hl + (p_ll >> 16) + carries
-    u32 mid = p_lh + p_hl;      // may overflow — track
-    u32 carry_mid = (mid < p_lh) ? 0x10000UL : 0;
-    u32 top = (p_hh << 16) + carry_mid + (mid >> 16) + (p_ll >> 16);
-    // top is the upper 32 bits of the 48-bit product.  Bit 23 of the
-    // INPUT mantissa is the leading 1, so the product's leading 1 is
-    // at bit 47 (or 46 if both inputs have leading 1).  For two
-    // normalised inputs, product is in [2^46, 2^48).  The top 32-bit
-    // word (bits 16..47) holds the mantissa we want; we just need the
-    // upper 24 bits as our output mantissa.
-    s16 new_exp = ea + eb;
-    if (top & 0x80000000UL) {
-        // bit 47 set -> shift right to put bit 46 at 23
-        top >>= 8;  // bring bit 47 to bit 39, then bit 39 to 31, then ...
-        // Want the mantissa at bits 23..0 (24 bits with leading 1 at 23).
-        // We have top 32 bits of 48-bit product; bit 47 = bit 31 of `top`.
-        // After (top >> 8), bit 47 is at bit 23 — exactly where we want it.
-        new_exp += 1;
-    } else {
-        // bit 46 set -> shift right by 7 to get bit 46 at 23
-        top >>= 7;
-    }
-    return fpPack(sign, new_exp, top & 0xFFFFFFUL);
+    u32 p_hh = a_hi * b_hi;
+    // The product's top 32 bits.  Its leading 1 is bit 46 or 47, so bit 30
+    // or 31 here; everything below goes into the sticky bit.
+    u32 top = (p_hh << 16) + p_lh + p_hl + (p_ll >> 16);
+    u32 m = top >> 4;
+    if (((u16)top & 15) | (u16)p_ll) m |= 1;
+    return fpPack(sign, ea + eb, m);
 }
 
 u32 __divsf3(u32 a, u32 b) {
@@ -249,12 +249,11 @@ u32 __divsf3(u32 a, u32 b) {
     if (ca == FPC_ZERO && cb == FPC_NORMAL) return sign;
     if (__builtin_expect(ca != FPC_NORMAL || cb != FPC_NORMAL, 0)) return fpSpecial(SP_DIV, a, b);
 
-    // Long division: quotient = ma/mb, in 24+1 bits.  We shift ma left
-    // until larger than mb, accumulating quotient bits.  Use a 32-bit
-    // numerator (ma starts at bit 23, gets up to bit 30 after shifts).
+    // Long division: 24 quotient bits and 2 guard bits, plus one more in
+    // case the first is 0 (ma < mb).  Any remainder makes the result sticky.
     u32 q = 0;
     u32 num = ma;
-    for (s16 i = 0; i < 24; i++) {
+    for (s16 i = 0; i < 24 + GRS_BITS; i++) {
         q <<= 1;
         if (num >= mb) {
             num -= mb;
@@ -262,9 +261,8 @@ u32 __divsf3(u32 a, u32 b) {
         }
         num <<= 1;
     }
-    // q has 24 bits.  Result exponent: ea - eb.  Then normalize.
-    s16 new_exp = ea - eb;
-    return fpPack(sign, new_exp, q);
+    if (num != 0) q |= 1;
+    return fpPack(sign, ea - eb, q);
 }
 
 // Order of a against b: -1, 0 or 1.  Neither may be a NaN.  Kept free of
@@ -339,35 +337,18 @@ s16 __unordsf2(u32 a, u32 b) {
     return (ax > 0x7F800000UL) || (bx > 0x7F800000UL) ? 1 : 0;
 }
 
-u32 __floatsisf(s32 i) {
-    if (i == 0) return 0;
-    u32 sign = 0;
-    u32 v;
-    if (i < 0) {
-        sign = SIGN_BIT;
-        v = (u32)(-i);
-    } else {
-        v = (u32)i;
-    }
-    // Find leading 1 position (1..31).
-    s16 lead = 31;
-    while ((v & 0x80000000UL) == 0) { v <<= 1; lead--; }
-    // After this loop, leading 1 is at bit 31.  We want it at bit 23
-    // for IEEE mantissa (with implicit lead bit chopped at pack time).
-    // Mantissa = top 24 bits of v.
-    u32 mant = v >> 8;
-    s16 exp = lead;
-    return fpPack(sign, exp, mant);
-}
-
 u32 __floatunsisf(u32 v) {
     if (v == 0) return 0;
     s16 lead = 31;
-    u32 t = v;
-    while ((t & 0x80000000UL) == 0) { t <<= 1; lead--; }
-    u32 mant = t >> 8;
-    s16 exp = lead;
-    return fpPack(0, exp, mant);
+    while ((v & 0x80000000UL) == 0) { v <<= 1; lead--; }
+    // The leading 1 is at bit 31; fpPack wants it at bit 26.
+    return fpPack(0, lead, shiftSticky(v, 5));
+}
+
+u32 __floatsisf(s32 i) {
+    // Negate as unsigned: -LONG_MIN does not fit a signed long.
+    if (i < 0) return __floatunsisf(0UL - (u32)i) | SIGN_BIT;
+    return __floatunsisf((u32)i);
 }
 
 s32 __fixsfsi(u32 a) {
