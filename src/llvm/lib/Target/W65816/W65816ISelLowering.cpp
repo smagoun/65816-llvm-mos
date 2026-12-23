@@ -3037,6 +3037,33 @@ SDValue W65816TargetLowering::LowerGlobalAddress(SDValue Op,
   return DAG.getNode(W65816ISD::Wrapper, DL, PtrVT, Tgt);
 }
 
+// The operands of an inline asm are copied to their registers in the order
+// they were written: `"a"(x), "y"(y)` gives `$a = COPY %x ; $y = COPY %y`.
+// But a value reaches X or Y through A, which by then is taken: the fast
+// register allocator reloaded %y over it, greedy ran out of registers.
+// Load A last.
+void W65816TargetLowering::finalizeLowering(MachineFunction &MF) const {
+  for (MachineBasicBlock &MBB : MF) {
+    for (MachineInstr &MI : MBB) {
+      if (!MI.isInlineAsm())
+        continue;
+      for (auto It = MI.getIterator(); It != MBB.begin();) {
+        --It;
+        if (It->isDebugInstr())
+          continue;
+        if (!It->isCopy() || !It->getOperand(0).getReg().isPhysical() ||
+            !It->getOperand(1).getReg().isVirtual())
+          break;
+        if (It->getOperand(0).getReg() == W65816::A) {
+          MBB.splice(MI.getIterator(), &MBB, It);
+          break;
+        }
+      }
+    }
+  }
+  TargetLowering::finalizeLowering(MF);
+}
+
 SDValue W65816TargetLowering::LowerBlockAddress(SDValue Op,
                                                 SelectionDAG &DAG) const {
   auto *BA = cast<BlockAddressSDNode>(Op);

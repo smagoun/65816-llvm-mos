@@ -1,0 +1,20 @@
+# X to Y and back have instructions of their own.  `txa ; tay` destroyed A,
+# which nothing told the register allocator.
+#
+# RUN: llc -mtriple=w65816 -run-pass=postrapseudos -o - %s | FileCheck %s
+---
+name: xy
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $a, $x
+    $y = COPY killed $x
+    STA_DP 224, implicit $a
+    $x = COPY killed $y
+    RTL implicit $a, implicit $x
+...
+# CHECK-LABEL: name: xy
+# CHECK:       TXY
+# CHECK-NEXT:  STA_DP 224
+# CHECK-NEXT:  TYX
+# CHECK-NEXT:  RTL

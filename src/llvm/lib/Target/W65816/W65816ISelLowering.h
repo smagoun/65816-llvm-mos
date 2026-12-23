@@ -54,6 +54,7 @@ public:
                       const SmallVectorImpl<SDValue> &OutVals, const SDLoc &DL,
                       SelectionDAG &DAG) const override;
 
+  void finalizeLowering(MachineFunction &MF) const override;
   SDValue LowerOperation(SDValue Op, SelectionDAG &DAG) const override;
 
   void AdjustInstrPostInstrSelection(MachineInstr &MI,

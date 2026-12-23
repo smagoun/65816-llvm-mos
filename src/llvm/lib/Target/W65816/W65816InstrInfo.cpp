@@ -449,18 +449,14 @@ void W65816InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
     BuildMI(MBB, I, DL, get(W65816::TCS));
     return;
   }
-  // X <-> Y via A: 65816 has no direct X<->Y transfer; bridge through
-  // A.  Caller is responsible for ensuring A is dead at this program
-  // point (regalloc arranges this).  Used by greedy when an i16 vreg
-  // forced into one Idx16 reg gets coalesced with a use in the other.
+  // X <-> Y directly.  Not through A: nothing tells the register allocator
+  // that a copy between the two would clobber it.
   if (DestReg == W65816::Y && SrcReg == W65816::X) {
-    BuildMI(MBB, I, DL, get(W65816::TXA));
-    BuildMI(MBB, I, DL, get(W65816::TAY));
+    BuildMI(MBB, I, DL, get(W65816::TXY));
     return;
   }
   if (DestReg == W65816::X && SrcReg == W65816::Y) {
-    BuildMI(MBB, I, DL, get(W65816::TYA));
-    BuildMI(MBB, I, DL, get(W65816::TAX));
+    BuildMI(MBB, I, DL, get(W65816::TYX));
     return;
   }
   // X → IMGn / IMGn → X: STX dp / LDX dp.  Used by the i64-first-arg
