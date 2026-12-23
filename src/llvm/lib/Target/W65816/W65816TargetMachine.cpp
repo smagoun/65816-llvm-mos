@@ -68,6 +68,7 @@ LLVMInitializeW65816Target() {
   initializeW65816I32IncFoldPass(PR);
   initializeW65816ImgCalleeSavePass(PR);
   initializeW65816NarrowI32MulPass(PR);
+  initializeW65816AlignAllocasPass(PR);
   initializeW65816CmpPreparePass(PR);
   initializeW65816SplitLoopExitsPass(PR);
   initializeW65816PromoteFiToImgPass(PR);
@@ -226,6 +227,8 @@ void W65816PassConfig::addISelPrepare() {
   // intrinsics our backend doesn't natively lower.  Must run BEFORE
   // the base ISelPrepare passes so isel sees the cleaned IR.
   addPass(createW65816SjLjFinalize());
+  // Locals with more than natural alignment (`_Alignas(16)`).
+  addPass(createW65816AlignAllocas());
   // IR-level peephole: narrow `mul i32 X, Y` to a __umulhisi3 call
   // when IR-level computeKnownBits proves the top 16 bits of both
   // operands are zero.  Catches the sumSquares-style `(u32)i * i`

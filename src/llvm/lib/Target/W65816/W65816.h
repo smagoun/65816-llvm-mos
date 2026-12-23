@@ -115,6 +115,11 @@ FunctionPass *createW65816NegYIndY();
 // W65816SjLjFinalize.cpp.
 FunctionPass *createW65816SjLjFinalize();
 
+// IR pass: over-allocates and rounds up the locals whose alignment is above
+// the 2 bytes any type has by itself; frame lowering never aligns S.  See
+// W65816AlignAllocas.cpp.
+FunctionPass *createW65816AlignAllocas();
+
 // IR pass: detect `mul i32 X, Y` where the top 16 bits of both X and Y
 // are provably zero (via IR-level computeKnownBits, which traces
 // through PHIs) and rewrite to a call to `__umulhisi3` (16x16 -> 32).
@@ -258,6 +263,7 @@ void initializeW65816SjLjFinalizePass(PassRegistry &);
 void initializeW65816LowerWide32Pass(PassRegistry &);
 void initializeW65816ImgCalleeSavePass(PassRegistry &);
 void initializeW65816NarrowI32MulPass(PassRegistry &);
+void initializeW65816AlignAllocasPass(PassRegistry &);
 void initializeW65816CmpPreparePass(PassRegistry &);
 void initializeW65816SplitLoopExitsPass(PassRegistry &);
 void initializeW65816CmpSinkPass(PassRegistry &);

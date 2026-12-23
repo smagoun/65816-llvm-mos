@@ -40,6 +40,7 @@ add_llvm_target(W65816CodeGen
   W65816CommuteReload.cpp
   W65816ImgCalleeSave.cpp
   W65816NarrowI32Mul.cpp
+  W65816AlignAllocas.cpp
   W65816CmpPrepare.cpp
   W65816SplitLoopExits.cpp
   W65816CmpSink.cpp
