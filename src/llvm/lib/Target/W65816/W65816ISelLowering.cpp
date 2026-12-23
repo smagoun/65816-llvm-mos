@@ -117,6 +117,8 @@ W65816TargetLowering::W65816TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::ExternalSymbol, MVT::i16, Custom);
   setOperationAction(ISD::GlobalAddress,  MVT::i32, Custom);
   setOperationAction(ISD::ExternalSymbol, MVT::i32, Custom);
+  setOperationAction(ISD::BlockAddress,   MVT::i16, Custom);
+  setOperationAction(ISD::BlockAddress,   MVT::i32, Custom);
   // FrameIndex i32 has its own DAG-to-DAG path in W65816ISelDAGToDAG.cpp.
 
   // BR_CC is custom-lowered to a CMP + W65816ISD::BR_CC chain so we can
@@ -1305,12 +1307,10 @@ SDValue W65816TargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
 // Lowering strategy (mirrors __jsl_indir's mechanism):
 //   1. If target is i32 (Wide32), extract sub_lo — only the 16-bit
 //      offset within PBR matters because JMP (abs) keeps current PBR.
-//   2. Store that i16 to constant address $00B8 — the shared
-//      __indirTarget DP slot.  Pinned at $00B8 so JMP (abs)'s bank-0
-//      vector fetch reads it regardless of DBR / segment placement
-//      (see libgcc.s for the full rationale).
-//   3. Emit W65816ISD::BRIND with the chained store — the BRINDpseudo
-//      tablegen pattern selects to JMP_AbsInd $00B8.
+//   2. Store that i16, less 1, to direct page $B8 — the shared
+//      __indirTarget slot (see libgcc.s for the full rationale).
+//   3. Emit W65816ISD::BR_IND with the chained store — the BRINDpseudo
+//      expands to `pei ($B8) ; rts`, and RTS adds the 1 back.
 SDValue W65816TargetLowering::LowerBRIND(SDValue Op,
                                          SelectionDAG &DAG) const {
   SDValue Chain  = Op.getOperand(0);
@@ -1330,11 +1330,11 @@ SDValue W65816TargetLowering::LowerBRIND(SDValue Op,
     return SDValue();
   }
 
-  // Store the 16-bit target to $00B8.  The (store Acc16, (iPTR timm))
-  // tablegen pattern lowers this to STAabs ($00B8) — the AsmPrinter
-  // routes bank-0 const-int stores to STA_Abs (3 bytes, DBR-relative).
-  // Since DP=0 at runtime, `sta $00B8` lands at $00:00B8 == DP slot
-  // $B8, which is exactly where __jsl_indir reads via `jmp ($00B8)`.
+  // Store the 16-bit target - 1 to DP $B8.  The (store Acc16, (iPTR timm))
+  // tablegen pattern lowers this to STAabs ($00B8), which the AsmPrinter
+  // emits as `sta $B8`, relative to D, where the jump reads it.
+  Off16 = DAG.getNode(ISD::ADD, DL, MVT::i16, Off16,
+                      DAG.getAllOnesConstant(DL, MVT::i16));
   //
   // CRITICAL: use TargetConstant (not Constant) so the i32 Constant is
   // NOT Custom-lowered through LowerI32Constant — which would split
@@ -1352,9 +1352,9 @@ SDValue W65816TargetLowering::LowerBRIND(SDValue Op,
   SDValue Store = DAG.getStore(Chain, DL, Off16, Addr,
                                MachinePointerInfo());
 
-  // Emit the indirect JMP.  W65816ISD::BR_IND has chain-only semantics
-  // (no operand beyond chain) — the target is implicit ($00B8).  The
-  // store above sequences before the JMP via the chain dependency.
+  // Emit the indirect jump.  W65816ISD::BR_IND has chain-only semantics
+  // (no operand beyond chain) — the target is implicit ($B8).  The
+  // store above sequences before the jump via the chain dependency.
   return DAG.getNode(W65816ISD::BR_IND, DL, MVT::Other, Store);
 }
 
@@ -2593,6 +2593,7 @@ SDValue W65816TargetLowering::LowerOperation(SDValue Op,
                                              SelectionDAG &DAG) const {
   switch (Op.getOpcode()) {
   case ISD::GlobalAddress:  return LowerGlobalAddress(Op, DAG);
+  case ISD::BlockAddress:   return LowerBlockAddress(Op, DAG);
   case ISD::ExternalSymbol: return LowerExternalSymbol(Op, DAG);
   case ISD::BR_CC:          return LowerBR_CC(Op, DAG);
   case ISD::BRIND:          return LowerBRIND(Op, DAG);
@@ -3034,6 +3035,20 @@ SDValue W65816TargetLowering::LowerGlobalAddress(SDValue Op,
   SDValue Tgt = DAG.getTargetGlobalAddress(GA->getGlobal(), DL, PtrVT,
                                            GA->getOffset());
   return DAG.getNode(W65816ISD::Wrapper, DL, PtrVT, Tgt);
+}
+
+SDValue W65816TargetLowering::LowerBlockAddress(SDValue Op,
+                                                SelectionDAG &DAG) const {
+  auto *BA = cast<BlockAddressSDNode>(Op);
+  SDLoc DL(Op);
+  EVT PtrVT = Op.getValueType();
+  SDValue Tgt = DAG.getTargetBlockAddress(BA->getBlockAddress(), MVT::i16,
+                                          BA->getOffset());
+  SDValue Lo = DAG.getNode(W65816ISD::Wrapper, DL, MVT::i16, Tgt);
+  if (PtrVT != MVT::i32)
+    return Lo;
+  SDValue Hi = DAG.getNode(W65816ISD::WrapperBank, DL, MVT::i16, Tgt);
+  return buildWide32(DAG, DL, Lo, Hi);
 }
 
 SDValue W65816TargetLowering::LowerExternalSymbol(SDValue Op,

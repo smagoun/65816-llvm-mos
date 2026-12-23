@@ -4,13 +4,11 @@
 ; default legalizer has no pattern for `brind` of an i32 (Wide32)
 ; pointer under p:32:16.
 ;
-; LowerBRIND extracts sub_lo of the i32 target, stores it to $00B8
-; (the shared __indirTarget slot — see libgcc.s), and emits a
-; BRINDpseudo that AsmPrinter expands to `jmp ($00B8)`.  The store
-; lands at $00:00B8 regardless of DBR because the pattern routes to
-; either `sta $b8` (DBR-relative, bank-0-pinned at runtime via DP=0)
-; or the [E0],Y indirect-long form (bank-explicit) — both reach the
-; same byte.
+; LowerBRIND extracts sub_lo of the i32 target and stores it, less 1, to
+; direct page $B8 (the shared __indirTarget slot — see libgcc.s); the
+; BRINDpseudo expands to `pei ($B8) ; rts`, and RTS adds the 1.  It used to
+; be `jmp ($00B8)`, whose vector is always at $00:00B8: with D != 0, as the
+; GS/OS Loader and GNO have it, the store went elsewhere.
 ;
 ; RUN: llc -mtriple=w65816 -O2 < %s | FileCheck %s
 
@@ -20,7 +18,10 @@ target datalayout = "e-m:e-p:32:16-i16:16-i32:16-i64:16-f32:16-f64:16-a:8-n8:16-
 ; addresses.  Prior to LowerBRIND this crashed during isel.
 define i16 @test_cgoto(i16 %sel) {
 ; CHECK-LABEL: test_cgoto:
-; CHECK:       jmp	(0xb8)
+; CHECK:       dec	a
+; CHECK-NEXT:  sta	0xb8
+; CHECK-NEXT:  pei	0xb8
+; CHECK-NEXT:  rts
 entry:
   %cmp = icmp ult i16 %sel, 3
   br i1 %cmp, label %dispatch, label %fail

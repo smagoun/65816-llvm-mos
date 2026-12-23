@@ -54,8 +54,8 @@ static constexpr unsigned kPStatusM = 0x20;
 //   kRuntimePbrStashDP -- crt0 stashes the runtime PBR here so
 //                         LDAi16imm_bank can emit `lda $BE` (PBR-byte
 //                         load) for &symbol values in non-bank-0 placements.
-//   kRuntimeIndirTargetDP -- __indirTarget vector used by the
-//                            JMP (abs) indirect-call thunk.
+//   kRuntimeIndirTargetDP -- __indirTarget, where an indirect call or a
+//                            computed goto leaves its target.
 static constexpr unsigned kRuntimePbrStashDP    = 0xBE;
 static constexpr unsigned kRuntimeIndirTargetDP = 0x00B8;
 
@@ -1130,13 +1130,15 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
   }
   case W65816::BRINDpseudo: {
     // BRIND (computed-goto / indirect-branch terminator).  The target's
-    // 16-bit offset was pre-stored to $00B8 (the shared __indirTarget
-    // slot, see libgcc.s) by LowerBRIND's chained store.  Emit a single
-    // `jmp ($00B8)` (opcode 0x6C, JMP_AbsInd) — bank-0 vector fetch is
-    // unconditional on the 65816, so this dispatches correctly even
-    // when the program's segment is placed in a non-zero bank by the
-    // GS/OS Loader.
-    emitOpImm(W65816::JMP_AbsInd, kRuntimeIndirTargetDP);
+    // 16-bit offset, less 1, was pre-stored to direct page $B8 (the
+    // shared __indirTarget slot, see libgcc.s) by LowerBRIND's chained
+    // store.  `pei ($B8) ; rts` jumps there within the current bank: RTS
+    // adds the 1.  Not `jmp ($00B8)`, whose vector is at $00:00B8 whatever
+    // D is, while the store is direct-page relative -- and D is not 0
+    // under the GS/OS Loader or GNO.  No register is touched: the target
+    // block's live-ins may be in any of them.
+    emitOpImm(W65816::PEI_DP, kRuntimeIndirTargetDP);
+    emitOp(W65816::RTS);
     return;
   }
   case W65816::BRK_pseudo: {

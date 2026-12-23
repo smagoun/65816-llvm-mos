@@ -18,7 +18,7 @@
 ;
 ; CHECK that:
 ;   - Compilation succeeds at -O2 (no "ran out of registers"),
-;   - The dispatch site is the clean one-byte form (sta $b8, jmp ($b8)),
+;   - The dispatch site is the clean one-byte form (sta $b8, pei $b8, rts),
 ;   - Exactly six BRINDpseudo dispatches are emitted (one per opcode +
 ;     the entry dispatch).
 
@@ -36,7 +36,7 @@ target datalayout = "e-m:e-p:32:16-i16:16-i32:16-i64:16-f32:16-f64:16-a:8-n8:16-
 ]
 
 ; CHECK-LABEL: vmRun:
-; Each BRIND dispatches via the clean `sta $b8 ; jmp ($b8)` pair (1 byte
+; Each BRIND dispatches via the clean `sta $b8 ; pei $b8 ; rts` (1 byte
 ; STA, no Wide32 / DPF0/DPF1 staging).  Six dispatches total (one per
 ; opcode handler + the entry-block dispatch).  Pre-fix the constant
 ; address 0x00B8 was Custom-lowered into a Wide32 REG_SEQUENCE, the
@@ -45,17 +45,23 @@ target datalayout = "e-m:e-p:32:16-i16:16-i32:16-i64:16-f32:16-f64:16-a:8-n8:16-
 ; function over-pressured the regalloc at -O2.
 ;
 ; CHECK:       sta	0xb8
-; CHECK-NEXT:  jmp	(0xb8)
+; CHECK-NEXT:  pei	0xb8
+; CHECK-NEXT:  rts
 ; CHECK:       sta	0xb8
-; CHECK-NEXT:  jmp	(0xb8)
+; CHECK-NEXT:  pei	0xb8
+; CHECK-NEXT:  rts
 ; CHECK:       sta	0xb8
-; CHECK-NEXT:  jmp	(0xb8)
+; CHECK-NEXT:  pei	0xb8
+; CHECK-NEXT:  rts
 ; CHECK:       sta	0xb8
-; CHECK-NEXT:  jmp	(0xb8)
+; CHECK-NEXT:  pei	0xb8
+; CHECK-NEXT:  rts
 ; CHECK:       sta	0xb8
-; CHECK-NEXT:  jmp	(0xb8)
+; CHECK-NEXT:  pei	0xb8
+; CHECK-NEXT:  rts
 ; CHECK:       sta	0xb8
-; CHECK-NEXT:  jmp	(0xb8)
+; CHECK-NEXT:  pei	0xb8
+; CHECK-NEXT:  rts
 ;
 ; And the slow path is gone: no [dp],Y STORES anywhere (loads of `labels[i]`
 ; still go via [E0],Y indirect-long for ptr-deref, but BRIND's i16 store

@@ -188,9 +188,9 @@ def W65816trap : SDNode<"W65816ISD::TRAP", SDTNone,
 
 // BR_IND — chain-in / chain-out indirect-branch terminator.  Lowered
 // from ISD::BRIND (`indirectbr` / computed-goto) in W65816TargetLowering::
-// LowerBRIND.  The dynamic target's 16-bit offset is pre-stored to
-// $00B8 (DP slot, the same __indirTarget slot __jsl_indir uses); this
-// node only emits the JMP itself.  Marked isBarrier+isTerminator so
+// LowerBRIND.  The dynamic target's 16-bit offset, less 1, is pre-stored
+// to DP $B8 (the same __indirTarget slot __jsl_indir uses); this node only
+// emits the jump itself.  Marked isBarrier+isTerminator so
 // block-placement / branch-folding treat it as a final terminator.
 def W65816brind : SDNode<"W65816ISD::BR_IND", SDTNone,
                          [SDNPHasChain, SDNPSideEffect, SDNPMayLoad]>;
@@ -339,6 +339,11 @@ let hasSideEffects = 0, mayLoad = 0, mayStore = 0, isReMaterializable = 1 in
 def LDAi16imm_bank : W65816Pseudo<(outs Acc16:$dst), (ins i16imm:$imm),
                                   "# LDAi16imm_bank $dst, $imm", []>;
 
+// A code label (`&&label`) used as a value.
+def : Pat<(i16 (W65816Wrapper tblockaddress:$b)),
+          (LDAi16imm tblockaddress:$b)>;
+def : Pat<(i16 (W65816WrapperBank tblockaddress:$b)),
+          (LDAi16imm_bank tblockaddress:$b)>;
 def : Pat<(i16 (W65816WrapperBank tglobaladdr:$g)),
           (LDAi16imm_bank tglobaladdr:$g)>;
 def : Pat<(i16 (W65816WrapperBank texternalsym:$s)),
@@ -1561,10 +1566,10 @@ let hasSideEffects = 1, mayStore = 1, mayLoad = 0,
 def BRK_pseudo : W65816Pseudo<(outs), (ins), "# BRK_pseudo",
                               [(W65816trap)]>;
 
-// BRINDpseudo — `JMP ($00B8)` indirect branch.  Selected from
+// BRINDpseudo — indirect branch within the bank.  Selected from
 // W65816brind (W65816ISD::BR_IND, emitted by LowerBRIND).  AsmPrinter
-// expands to a single `jmp ($00B8)` (opcode 0x6C) — the target's
-// in-bank offset was pre-stored to $B8 by the chained store in
+// expands to `pei ($B8) ; rts` — the target's in-bank offset, less the 1
+// RTS adds, was pre-stored to DP $B8 by the chained store in
 // LowerBRIND.  isBranch/isTerminator/isBarrier so the verifier accepts
 // it as a block terminator (mirrors any other unconditional branch).
 let isBranch = 1, isTerminator = 1, isBarrier = 1,

@@ -967,6 +967,9 @@ unsigned W65816InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   // ALLOCAfi: STA dp + TSC + SEC + SBC dp + TCS + INC A = 2+1+1+2+1+1 = 8.
   case W65816::ALLOCAfi:
     return 8;
+  // BRINDpseudo: PEI dp + RTS = 2 + 1.
+  case W65816::BRINDpseudo:
+    return 3;
   // PUSH16 / PUSH16X: PHA / PHX = 1 byte.
   case W65816::PUSH16:
   case W65816::PUSH16X:
