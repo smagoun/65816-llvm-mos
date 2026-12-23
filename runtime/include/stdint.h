@@ -98,8 +98,8 @@ typedef uint64_t uintmax_t;
 #define INTPTR_MAX   INT32_MAX
 #define UINTPTR_MAX  UINT32_MAX
 
-#define PTRDIFF_MIN  INT16_MIN
-#define PTRDIFF_MAX  INT16_MAX
+#define PTRDIFF_MIN  INT32_MIN
+#define PTRDIFF_MAX  INT32_MAX
 
 #define SIZE_MAX     UINT32_MAX
 

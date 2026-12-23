@@ -9,7 +9,7 @@
 #define _STDDEF_H
 
 typedef unsigned long size_t;
-typedef int          ptrdiff_t;
+typedef long         ptrdiff_t;        // what the compiler gives p - q
 // wchar_t is a built-in keyword in C++; only typedef in C.
 #ifndef __cplusplus
 #ifndef _WCHAR_T_DEFINED

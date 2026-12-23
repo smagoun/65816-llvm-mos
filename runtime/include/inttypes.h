@@ -76,10 +76,10 @@ static inline imaxdiv_t imaxdiv(intmax_t n, intmax_t d) {
 #define PRIuMAX  PRIu64
 #define PRIxMAX  PRIx64
 
-#define PRIdPTR  PRId16
-#define PRIiPTR  PRIi16
-#define PRIuPTR  PRIu16
-#define PRIxPTR  PRIx16
+#define PRIdPTR  PRId32
+#define PRIiPTR  PRIi32
+#define PRIuPTR  PRIu32
+#define PRIxPTR  PRIx32
 
 #ifdef __cplusplus
 }
