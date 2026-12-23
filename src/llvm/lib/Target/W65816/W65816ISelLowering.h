@@ -129,7 +129,8 @@ public:
   //   "a" / "{a}"  — accumulator (A) — Acc16 (or Acc8 for i8 type)
   //   "x" / "{x}"  — index X — Idx16 (or Idx8)
   //   "y" / "{y}"  — index Y — Idx16 (or Idx8)
-  //   "r"          — any allocatable register — Acc16 by default
+  //   "r"          — a direct-page register (Img16), or a pair of them
+  //                  (Wide32) for a 32-bit value; %N prints its address
   // Letting users name A/X/Y opens up direct toolbox-call sequences,
   // hand-written math kernels, and any other place where the back-end
   // doesn't already know to use a particular reg.

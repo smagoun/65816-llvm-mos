@@ -84,7 +84,7 @@ public:
                              TargetInfo::ConstraintInfo &info) const override {
     // Single-char constraints for the W65816's three real registers.
     // 'a' / 'x' / 'y' are direct register-class constraints; 'r'
-    // means any allocatable register (we route to A by default).
+    // means a direct-page register, which %N prints as its address.
     // The backend's getRegForInlineAsmConstraint resolves these to
     // physical registers.  Without listing them here, clang's frontend
     // rejects `=a` etc. before the backend ever sees them.

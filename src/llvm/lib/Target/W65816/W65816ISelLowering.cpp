@@ -2741,16 +2741,24 @@ W65816TargetLowering::getRegForInlineAsmConstraint(
   if (C.size() >= 2 && C.front() == '{' && C.back() == '}')
     C = C.substr(1, C.size() - 2);
 
+  // Any register: a direct-page one, or a pair of them for 32 bits.  Several
+  // operands can have one each, and an instruction can name it: the operand
+  // prints as its address, as in `lda %1` or `lda [%1]`.  (Not A: there is
+  // only one, and no instruction takes it as an operand.)
+  if (C == "r") {
+    if (VT == MVT::i32 || VT == MVT::i64 || VT == MVT::f32 || VT == MVT::f64)
+      return {0, &W65816::Wide32RegClass};
+    return {0, &W65816::Img16RegClass};
+  }
+
   if (VT == MVT::i8) {
     if (C == "a") return {W65816::A, &W65816::Acc8RegClass};
     if (C == "x") return {W65816::X, &W65816::Idx8RegClass};
     if (C == "y") return {W65816::Y, &W65816::Idx8RegClass};
-    if (C == "r") return {W65816::A, &W65816::Acc8RegClass};
   } else {  // i16 default; pointer types fold here too
     if (C == "a") return {W65816::A, &W65816::Acc16RegClass};
     if (C == "x") return {W65816::X, &W65816::Idx16RegClass};
     if (C == "y") return {W65816::Y, &W65816::Idx16RegClass};
-    if (C == "r") return {W65816::A, &W65816::Acc16RegClass};
   }
   return TargetLowering::getRegForInlineAsmConstraint(TRI, Constraint, VT);
 }
@@ -3039,26 +3047,43 @@ SDValue W65816TargetLowering::LowerGlobalAddress(SDValue Op,
 
 // The operands of an inline asm are copied to their registers in the order
 // they were written: `"a"(x), "y"(y)` gives `$a = COPY %x ; $y = COPY %y`.
-// But a value reaches X or Y through A, which by then is taken: the fast
+// But a value reaches X, Y or the direct page through A, which by then is taken: the fast
 // register allocator reloaded %y over it, greedy ran out of registers.
 // Load A last.
+//
+// Two operands may also name the same register: `"a"(x), "a"(y)`.  Nothing
+// before this looks at that, and the asm would see only one of the values.
 void W65816TargetLowering::finalizeLowering(MachineFunction &MF) const {
   for (MachineBasicBlock &MBB : MF) {
     for (MachineInstr &MI : MBB) {
       if (!MI.isInlineAsm())
         continue;
+      SmallDenseMap<Register, Register, 4> Loaded;
+      MachineBasicBlock::iterator LoadA;
+      bool FoundA = false;
       for (auto It = MI.getIterator(); It != MBB.begin();) {
         --It;
         if (It->isDebugInstr())
           continue;
-        if (!It->isCopy() || !It->getOperand(0).getReg().isPhysical() ||
-            !It->getOperand(1).getReg().isVirtual())
+        if (!It->isCopy() || !It->getOperand(1).getReg().isVirtual())
           break;
-        if (It->getOperand(0).getReg() == W65816::A) {
-          MBB.splice(MI.getIterator(), &MBB, It);
+        Register Dst = It->getOperand(0).getReg();
+        Register Src = It->getOperand(1).getReg();
+        // The copy of an "r" operand to its class; it goes through A too.
+        if (Dst.isVirtual())
+          continue;
+        auto [Prev, New] = Loaded.try_emplace(Dst, Src);
+        if (!New && Prev->second != Src) {
+          MI.emitInlineAsmError("two different operands in the same register");
           break;
         }
+        if (Dst == W65816::A && !FoundA) {
+          LoadA = It;
+          FoundA = true;
+        }
       }
+      if (FoundA)
+        MBB.splice(MI.getIterator(), &MBB, LoadA);
     }
   }
   TargetLowering::finalizeLowering(MF);

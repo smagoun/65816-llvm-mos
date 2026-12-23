@@ -132,6 +132,35 @@ public:
 
   void emitInstruction(const MachineInstr *MI) override;
 
+  // An operand of an inline asm.  An "r" operand is in the direct page and
+  // prints as its address there, the low word's for a pair.
+  bool PrintAsmOperand(const MachineInstr *MI, unsigned OpNo,
+                       const char *ExtraCode, raw_ostream &O) override {
+    if (ExtraCode && ExtraCode[0])
+      return AsmPrinter::PrintAsmOperand(MI, OpNo, ExtraCode, O);
+    const MachineOperand &MO = MI->getOperand(OpNo);
+    if (MO.isImm()) {
+      O << MO.getImm();
+      return false;
+    }
+    if (MO.isGlobal()) {
+      PrintSymbolOperand(MO, O);
+      return false;
+    }
+    if (!MO.isReg())
+      return true;
+    const TargetRegisterInfo *TRI = MF->getSubtarget().getRegisterInfo();
+    Register Reg = MO.getReg();
+    if (Register Lo = TRI->getSubReg(Reg, llvm::sub_lo))
+      Reg = Lo;
+    int Addr = W65816Helpers::imgDPAddr(Reg);
+    if (Addr >= 0)
+      O << format("0x%02x", Addr);
+    else
+      O << TRI->getRegAsmName(Reg);
+    return false;
+  }
+
   // Emit `SEP #kPStatusM` — open an i8 wrap.  Shared by every i8-pseudo
   // expansion (LDAi8imm, STA8abs/long, LDA8abs/long/AbsX, CMPi8imm,
   // ADCi8imm/SBCi8imm, ANDi8imm/ORAi8imm/EORi8imm).
