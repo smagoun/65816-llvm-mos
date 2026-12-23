@@ -135,6 +135,28 @@ static bool advancePastDebug(MachineBasicBlock &MBB, IterT &It) {
   return It != MBB.end();
 }
 
+// True unless A is known to be dead after MI.
+static bool isALiveAfter(const MachineInstr &MI) {
+  const MachineBasicBlock &MBB = *MI.getParent();
+  const TargetRegisterInfo *TRI =
+      MBB.getParent()->getSubtarget().getRegisterInfo();
+  for (auto It = std::next(MI.getIterator()); It != MBB.end(); ++It) {
+    if (It->isDebugInstr())
+      continue;
+    if (It->isInlineAsm() || It->readsRegister(W65816::A, TRI))
+      return true;
+    // The slot stores name A as clobbered (a store of X or Y goes through
+    // it) but one of A leaves it alone, and the passes here rely on that.
+    if (It->getOpcode() != W65816::STAfi && It->getOpcode() != W65816::STA8fi &&
+        It->modifiesRegister(W65816::A, TRI))
+      return false;
+  }
+  for (const MachineBasicBlock *Succ : MBB.successors())
+    if (Succ->isLiveIn(W65816::A))
+      return true;
+  return false;
+}
+
 // Match `STAfi reg1, FI, 0; ... ; STAfi reg2, FI, 0` (kill via overwrite)
 // or `STAfi reg, FI, 0; ... ; <return> (no read in between)` (dead store
 // at function exit).  Both mean the first STAfi is dead.  Conservative:
@@ -487,9 +509,12 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
       }
       // Mark Lda2 as erased so the outer worklist iteration skips
       // it (it's an LDAfi and was added to Ldas).  Sta2 isn't in
-      // any worklist so erasing it directly is safe.
-      Erased.insert(Lda2);
-      Lda2->eraseFromParent();
+      // any worklist so erasing it directly is safe.  The load has to
+      // stay if A itself is still read.
+      if (!isALiveAfter(Sta2)) {
+        Erased.insert(Lda2);
+        Lda2->eraseFromParent();
+      }
       Sta2.eraseFromParent();
       Changed = true;
     }
@@ -694,8 +719,12 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
           }
         }
       }
-      Erased.insert(Lda);
-      Lda->eraseFromParent();
+      // The load has to stay if A itself is still read (-O0 spills a value
+      // and goes on computing with it).
+      if (!isALiveAfter(Sta)) {
+        Erased.insert(Lda);
+        Lda->eraseFromParent();
+      }
       Sta.eraseFromParent();
       Changed = true;
     }
@@ -1361,8 +1390,12 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
         continue;
       // Apply rewrite.
       OpfiTarget->getOperand(RewriteIdx).setIndex(SlotA);
-      Erased.insert(Lda);
-      Lda->eraseFromParent();
+      // The load has to stay if A itself is still read (-O0 spills a value
+      // and goes on computing with it).
+      if (!isALiveAfter(Sta)) {
+        Erased.insert(Lda);
+        Lda->eraseFromParent();
+      }
       Sta.eraseFromParent();
       Changed = true;
     }
@@ -1553,6 +1586,10 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
       Register DstReg = Next.getOperand(0).getReg();
       Register SrcReg = Next.getOperand(1).getReg();
       if (DstReg != W65816::X || SrcReg != W65816::A)
+        continue;
+      // Only when nothing reads A afterwards: `return 0L` at -O0 is
+      // `$a = LDAi16imm 0; $x = COPY $a; RTL implicit $a, implicit $x`.
+      if (isALiveAfter(Next))
         continue;
       const MachineOperand &ImmMO = Lda->getOperand(1);
       const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();

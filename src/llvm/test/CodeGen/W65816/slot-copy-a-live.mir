@@ -1,0 +1,49 @@
+# `lda A ; sta B ; ... ; lda B` reads A's slot directly and drops the copy.
+# The first load goes too, but only when nothing else reads A: here the shift
+# does, and used to work on whatever A held before.
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-cleanup -o - %s | FileCheck %s
+---
+name: a_live
+tracksRegLiveness: true
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+  - { id: 1, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    liveins: $x
+    $a = LDAfi %stack.0, 0
+    STAfi $a, %stack.1, 0, implicit-def $a
+    $a = SRA15A killed $a(tied-def 0), implicit-def dead $p
+    STA_DP 208, implicit killed $a
+    $a = LDAfi %stack.1, 0
+    RTL implicit $a, implicit $x
+...
+# CHECK-LABEL: name: a_live
+# CHECK:       $a = LDAfi %stack.0, 0
+# CHECK-NOT:   STAfi
+# CHECK:       SRA15A
+# CHECK-NEXT:  STA_DP 208
+# CHECK-NEXT:  $a = LDAfi %stack.0, 0
+---
+name: a_dead
+tracksRegLiveness: true
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+  - { id: 1, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    liveins: $x
+    $a = LDAfi %stack.0, 0
+    STAfi $a, %stack.1, 0, implicit-def dead $a
+    $a = LDAi16imm 7
+    STA_DP 208, implicit killed $a
+    $a = LDAfi %stack.1, 0
+    RTL implicit $a, implicit $x
+...
+# CHECK-LABEL: name: a_dead
+# CHECK:       liveins: $x
+# CHECK-NOT:   LDAfi
+# CHECK:       $a = LDAi16imm 7
+# CHECK-NEXT:  STA_DP 208
+# CHECK-NEXT:  $a = LDAfi %stack.0, 0

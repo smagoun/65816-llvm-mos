@@ -1,0 +1,44 @@
+# `lda #imm ; tax` becomes `ldx #imm` only when nothing reads A afterwards.
+# Without that check `return 0L` at -O0 left A, the low half, as it was.
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-cleanup -o - %s | FileCheck %s
+---
+name: a_live
+tracksRegLiveness: true
+body: |
+  bb.0:
+    $a = LDAi16imm 0
+    $x = COPY $a
+    RTL implicit $a, implicit $x
+...
+# CHECK-LABEL: name: a_live
+# CHECK:       $a = LDAi16imm 0
+# CHECK-NEXT:  $x = COPY $a
+---
+name: a_live_out
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1
+    $a = LDAi16imm 0
+    $x = COPY $a
+  bb.1:
+    liveins: $a, $x
+    RTL implicit $a, implicit $x
+...
+# CHECK-LABEL: name: a_live_out
+# CHECK:       $a = LDAi16imm 0
+# CHECK-NEXT:  $x = COPY $a
+---
+name: a_dead
+tracksRegLiveness: true
+body: |
+  bb.0:
+    $a = LDAi16imm 0
+    $x = COPY killed $a
+    $a = LDAi16imm 5
+    RTL implicit $a, implicit $x
+...
+# CHECK-LABEL: name: a_dead
+# CHECK:       $x = LDXi16imm 0
+# CHECK-NEXT:  $a = LDAi16imm 5
