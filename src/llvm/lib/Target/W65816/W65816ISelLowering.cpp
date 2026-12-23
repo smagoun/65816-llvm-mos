@@ -3346,6 +3346,38 @@ W65816TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   unsigned FirstStackArg = I32WholeFirstArg ? 1
                           : I32SplitFirstArg ? 2 : 1;
 
+  // A struct passed by value travels as the address of a copy (`byval`),
+  // and the copy is ours to make: clang hands over the original.  Before
+  // CALLSEQ_START, since the copy may itself be a call to memcpy.
+  for (unsigned i = 0, e = Outs.size(); i != e; ++i) {
+    const ISD::ArgFlagsTy &Flags = Outs[i].Flags;
+    if (!Flags.isByVal())
+      continue;
+    MachineFrameInfo &MFI = DAG.getMachineFunction().getFrameInfo();
+    EVT PtrVT = OutVals[i].getValueType();
+    uint64_t Size = Flags.getByValSize();
+    // S has no alignment to rely on: round up inside a larger slot for a
+    // struct that asks for more than its types do.
+    uint64_t Al = Flags.getNonZeroByValAlign().value();
+    uint64_t Extra = Al > 2 ? Al - 1 : 0;
+    int FI = MFI.CreateStackObject(std::max<uint64_t>(Size + Extra, 1),
+                                   Align(1), /*isSpillSlot=*/false);
+    SDValue Copy = DAG.getFrameIndex(FI, PtrVT);
+    if (Extra) {
+      Copy = DAG.getNode(ISD::ADD, DL, PtrVT, Copy,
+                         DAG.getConstant(Extra, DL, PtrVT));
+      Copy = DAG.getNode(ISD::AND, DL, PtrVT, Copy,
+                         DAG.getSignedConstant(-(int64_t)Al, DL, PtrVT));
+    }
+    if (Size)
+      Chain = DAG.getMemcpy(Chain, DL, Copy, OutVals[i],
+                            DAG.getConstant(Size, DL, PtrVT), Align(1),
+                            /*isVolatile=*/false, /*AlwaysInline=*/false,
+                            /*CI=*/nullptr, /*OverrideTailCall=*/false,
+                            MachinePointerInfo(), MachinePointerInfo());
+    OutVals[i] = Copy;
+  }
+
   // i8 stack args are promoted to i16 (2-byte slots) so the callee can
   // read them with a 16-bit M load — matches LowerFormalArguments and
   // CC_W65816's CCPromoteToType<i16>.  i32 stack args occupy 4 bytes
