@@ -1,0 +1,196 @@
+# C compiler quality and speed report
+
+First measured 2026-12-22 on branch `civ1-fixes` at `e7ce90a`, then again on
+2026-12-23 after fixing every bug in section A, plus B3. The fixes are in the
+compiler backend and the runtime. Repros, harness and benchmarks are in
+[`tests/quality/`](../tests/quality/).
+
+## Summary
+
+- **Accuracy: the known silent wrong results in compiled C are fixed**, fifteen
+  causes in all. One is left, in inline asm (two `"r"` operands, B5). Sections B
+  and C below are otherwise still open, and some library functions there still
+  give wrong answers.
+- **Speed: good, and unchanged by the fixes** except for `float`, which costs
+  about 3.5% more in the Mandelbrot benchmark because it now rounds correctly.
+  On 17 integer benchmarks `-O2` code is 1.95× as fast as ORCA/C (geometric
+  mean), and CoreMark is 3.6× as fast. ORCA/C is faster on the sieve and
+  quicksort, which walk arrays through pointers, and level on a `switch`-based
+  VM. Software floating point and `sprintf` are slow.
+- **Reliability: 1–3% of small random functions do not compile** at `-O1` and
+  above ("ran out of registers").
+
+## Bugs, in suggested order of fixing
+
+"Repro" numbers are files in `tests/quality/repro/`. Run them all with
+`python3 tests/quality/runRepros.py`.
+
+### A. Silent wrong results (all fixed)
+
+Backend files are in `src/llvm/lib/Target/W65816/`, tests in
+`src/llvm/test/CodeGen/W65816/`.
+
+| # | Repro | Levels | Problem | Cause and fix | Test |
+|---|---|---|---|---|---|
+| A1 | 02 | all | Signed `long long` `/` and `%` were wrong (`100/7` gave `-14`) | `__divdi3`/`__moddi3` kept the sign in `$FA`, which the division overwrites. It is now on the stack (`runtime/src/libgcc.s`) | repro |
+| A2 | 01 | all | A struct passed by value was not copied, so the callee's writes changed the caller's object | The caller now makes the copy (`LowerCall`). Such calls cost more than before, because the copy was missing | `byval-copy.ll` |
+| A3 | 06 | all | `float` `*` was wrong for about 1% of operands, far beyond rounding | Carry terms reworked (`runtime/src/softFloat.c`) | repro |
+| A4 | 03, 04 | O1+ | A branch tested stale flags | `ORAfi`, `ANDfi`, `EORfi` were missing from the pass that saves flags around such instructions, and dropping a `cmp #0` did not mark the load before it as the test (`W65816StackSlotCleanup.cpp`) | `orafi-flag-wrap.mir` |
+| A5 | 05 | O1, O2, Os | A `switch` in a loop compared a stale X | A reused register was not added to the live-in lists of the blocks it crossed (`W65816FarPtrStageReuse.cpp`) | `far-ptr-stage-reuse.mir` |
+| A6 | 10 | all | Functions with a variable-length array or `alloca` used the wrong locals | Addresses of fixed locals now come from the frame pointer. Leaving a VLA's scope also never gave its stack back; it does now | `vla-frame-address.ll` |
+| A7 | 11 | all | Computed `goto` jumped to the wrong place unless the direct page was 0 | The jump is now `pei`/`rts`, which works for any direct page. `&&label` as a value no longer crashes the compiler | `brind-*.ll` |
+| A8 | 12 | O0 | Inline asm with `"a"` and `"y"` inputs got a wrong `"a"`; it did not compile at O1+ | X↔Y copies use `txy`/`tyx`, and A is loaded last | `copy-xy.mir`, `inline-asm-a-last.ll` |
+| A9 | 19 | O0 | Wrong values after a call in functions with large frames | A reload was placed between the call and the code that restores the frame pointer | `far-frame-reload-after-call.ll` |
+| A10 | 07 | all | `float` `+ - /`, integer→`float` and `double`→`float` truncated | They now round to nearest, ties to even | repro |
+| A11 | 17 | all | `_Alignas` above 2 on a local was ignored | New pass `W65816AlignAllocas.cpp` | `overaligned-alloca.ll` |
+| A12 | – | O0 | Storing a `char` in a large frame overwrote the byte after it | The far store was always 16 bits wide (`W65816RegisterInfo.cpp`) | `far-byte-slot-store.mir` |
+| A13 | 20 | O0 | `return 0` from a `long` function could leave garbage in the low half | `lda #0; tax` became `ldx #0` although A was still needed | `lda-tax-a-live.mir` |
+| A14 | 21 | O0 | A value was read from a stale A, for example the sign when widening `int` to `long long` | Three rewrites that forward a copied stack slot dropped the load without checking that A was unused | `slot-copy-a-live.mir` |
+| A15 | 22 | O2, Os | A `switch` in a loop took the wrong case | As A4, for 8-bit add and subtract. The pass now treats any arithmetic pseudo that does not declare flags this way, instead of relying on its list | `orafi-flag-wrap.mir` |
+
+A12–A15 were not in the first report. They turned up in the GCC tests and in
+random programs run at `-O0`, which the first round of random testing left out.
+
+### B. Hangs, crashes and code that does not build
+
+| # | Repro | Levels | Problem |
+|---|---|---|---|
+| B1 | 18 | O1+ | "ran out of registers during register allocation". `-mllvm -regalloc=basic` fixes most cases, not all, and costs no speed (see below). The fix for A11 adds one case: GCC's `pr72824-2`, which has 16-byte-aligned vectors, no longer compiles at O1, O2 or Os |
+| B2 | 09 | O1+ | Compiler crash on `((u64)hi << 32) \| lo`, 64-bit `x << 32`, `x << 48` and `* 2^32`: "copyPhysReg unhandled: src=IMG0 dst=DPF0" |
+| B3 | 08 | all | **Fixed.** `(float)LONG_MIN` never returned: `__floatsisf` negated it as a signed long |
+| B4 | 13 | all | `long long` ↔ `float`/`double` does not link (`__floatdidf`, `__fixdfdi` and relatives). Also missing: complex `*` and `/`, `__powi*`, `__mulodi4`, `__atomic_*` |
+| B5 | – | all | Inline asm `"m"` operands crash the compiler. Two `"r"` operands silently share A, and `%0` is rejected for registers |
+| B6 | – | all | The compiler runs for more than 40 s on large inline `memcpy`/`memset` tests (GCC `memclr`, `memcpy-a1`, `-a2`, `-a4`, `-a8`) |
+| B7 | – | – | Single-segment programs must fit bank 0. CoreMark at `-O2` misses by 292 bytes; moving its data to another bank links, but the program then fails to load. Separately, `demos/buildGno.sh:90` fixes `--bss-base 0xA000`, which stops a program with an 8 KB static array from linking; without that option it links |
+
+### C. Library
+
+| # | Repro | Problem |
+|---|---|---|
+| C1 | 14 | `printf` formats `%e` and `%g` as `%f`, prints any value ≥ 2³¹ as `2147483648`, and stops at 9 decimals. `docs/USAGE.md:327` claims full C99 |
+| C2 | 15 | `strtol` wraps on overflow instead of returning `LONG_MAX` |
+| C3 | 16 | `ptrdiff_t` is 16-bit `int` in `stddef.h:12`; the compiler's own type is 32-bit `long` |
+| C4 | – | `double` flushes subnormals to zero; `1/subnormal` gives a NaN pattern |
+| C7 | – | `alloca` results are 2-byte aligned, but `__attribute__((aligned))` with no number means 16, so GCC's `alloca-1` fails |
+| C5 | – | Missing: `difftime`, `freopen`, `ilogb`. `rand()` without `srand()` is seeded from the clock (C requires a fixed sequence) |
+| C6 | – | `malloc` is capped at 48 KB in total |
+
+## Speed
+
+Cycles come from `iix --cycles` and exclude printing. MAME agrees: in slow mode
+all 20 benchmarks take the time `iix`'s count predicts, to within 0.6%, with the
+same answers. In fast mode (2.8 MHz) MAME runs most at 2.6–2.9 cycles per µs;
+block copies drop to 2.0 (cause not investigated).
+Lower is better. "ORCA" is ORCA/C 2.3.0 B1 with `optimize -1`.
+Every program printed the same answer from both compilers.
+
+| Benchmark | `-O2` | `-Os` | ORCA | ORCA ÷ `-O2` |
+|---|---:|---:|---:|---:|
+| CoreMark, one iteration | does not link | 6,784,588 | 24,694,457 | 3.64 (`-Os`) |
+| 32-bit xorshift | 58,486 | 58,559 | 376,187 | 6.43 |
+| 32-bit multiply/divide | 210,914 | 210,987 | 716,149 | 3.40 |
+| 32-bit popcount | 52,167 | 52,240 | 163,684 | 3.14 |
+| CRC-16, bitwise | 67,069 | 136,536 | 208,807 | 3.11 |
+| CRC-32, table | 220,049 | 228,884 | 684,780 | 3.11 |
+| linked list | 80,519 | 96,557 | 245,712 | 3.05 |
+| masked blit | 132,635 | does not compile | 269,884 | 2.03 |
+| particles (structs) | 121,412 | 123,634 | 224,829 | 1.85 |
+| matrix multiply | 800,456 | 1,154,777 | 1,479,812 | 1.85 |
+| string loops | 21,039 | 21,113 | 38,720 | 1.84 |
+| bubble sort | 203,967 | 203,049 | 353,986 | 1.74 |
+| 16-bit multiply/divide | 223,215 | 223,290 | 379,038 | 1.70 |
+| memcpy/memset/memcmp | 24,232 | 24,305 | 38,762 | 1.60 |
+| recursive Fibonacci | 153,972 | 154,045 | 229,483 | 1.49 |
+| switch-based VM | 124,766 | 124,531 | 123,466 | **0.99** |
+| quicksort | 619,387 | 615,121 | 481,259 | **0.78** |
+| sieve | 1,193,580 | 1,208,438 | 729,267 | **0.61** |
+
+Floating point cannot be compared this way: iix runs ORCA's SANE calls natively
+(`+`, `*` and `/` all cost exactly 336 cycles). ORCA's `sprintf` may benefit in
+the same way.
+
+**Options.** `-O3` equals `-O2`. `-Os` is 9% slower on average and compiles to
+about 15% less code. `-regalloc=basic` is as fast as the default. The opt-in
+`-w65816-dbr-safe-ptrs` made 6 of 16 benchmarks slower and 1 faster, so it is
+not a general win. Counting code only, `-Os` output is roughly 10% larger than
+ORCA's and `-O2` roughly 35% larger (approximate: ORCA's object sizes include
+strings and `main`).
+
+### What to improve
+
+1. **Loop strength reduction hurts array loops.** It turns `flags[k]` into a
+   32-bit far pointer kept on the stack. With `-mllvm -disable-lsr` the sieve is
+   2.3× faster (512,578, ahead of ORCA) and the blit 24% faster, but bubble sort
+   is 35% slower and popcount 59% slower. The cost model should prefer
+   `abs,x`/`long,x` indexing for global arrays.
+2. **Far-pointer updates.** Advancing a pointer costs two 16-bit adds plus
+   copies between two pairs of direct-page slots. This is quicksort's main cost,
+   along with recomputing the sign extension of `int` indices.
+3. **`sprintf("%d")` costs 45,824 cycles** (about 16 ms at 2.8 MHz), against
+   5,237 for `%x`. `u64ToDec` (`runtime/src/snprintf.c:82`) does a 64-bit
+   division per digit. Use 16- or 32-bit division when the value fits.
+4. **`double` is slow**: `+` 2,600 cycles, `*` 15,500, `/` 54,700, `sqrt`
+   350,000. `float`: `+` 1,500, `*` 2,400, `/` 5,100 (before the rounding fix
+   1,100, 2,700 and 4,200).
+5. **Locals whose address is taken** are reached through `[dp]` with
+   `tsc; clc; adc; sta` before each access. A stack-relative access would do.
+6. **Small waste**: `rep #0x30` on entry to every function, adjacent
+   `rep`/`sep` pairs, `pha; lda dp; pha; pla; sta` in prologues,
+   `lda #0; sta` instead of `stz` in 8-bit code, and `>> 28` as a shift loop.
+
+## How it was tested
+
+| Suite | Before | After the fixes |
+|---|---|---|
+| GCC C torture, 1,684 tests: O0 / O1 / O2 | 1,477 / 1,487 / 1,491 pass | 1,499 / 1,498 / 1,504 |
+| Same: O3 / Os / O2 with the basic allocator | 1,492 / 1,486 / 1,495 | 1,505 / 1,500 / 1,506 |
+| GCC IEEE, 69 tests: O0 / O1 / O2 / Os | 62 / 65 / 64 / 65 | 64 / 65 / 65 / 65 |
+| ORCA/C conformance, 272 tests: O0 / O1 / O2 / Os | 165 / 170 / 171 / 170 | 169 / 173 / 175 / 173 |
+| Every operator × every pair of integer types at O2, 20,155 functions | Wrong for A1 | All correct; 5 compiler crashes (B2) |
+| Random UB-free programs checked against a host model | 0 wrong of about 850 at O1–O3, Os, Oz, once A1 was patched | 0 wrong of 540 builds at O0–O3 and Os on the final compiler (13 hit B1, 11 were too big to link at O0) |
+| 300 random `double` operations each for `+ - * /` and compare | – | All correct except subnormals (C4) |
+| The 22 repros | – | All of section A pass at O0, O1, O2, Os and O2 with the basic allocator |
+| The repo's FileCheck tests | 86 of 86 pass | 96 of 96 pass (10 are new) |
+
+No test that passed before now fails, apart from `pr72824-2` (B1).
+
+Most torture failures are not bugs. They use GCC-only features or assume a
+32-bit `int`. Each O2 failure that ran and gave a wrong result or timed out was
+reviewed; the genuine ones are listed above. ORCA failures were only sampled:
+most use ORCA extensions or need files.
+
+**Undefined behaviour** was consistent between O0 and O2 in every probe, with no
+hangs. Oversized shifts give 0 (or the sign), `INT_MIN / -1` gives `INT_MIN`,
+integer division by zero returns a value, unaligned access works, and `-fwrapv`
+is honoured.
+
+## Limits of this report
+
+- The large suites ran only under GoldenGate's `iix`. The repros and 20
+  benchmarks also ran in MAME 0.285 as bare-metal programs on ROM 03, before and
+  after the fixes, with the same results as `iix` except for A7, which needs the
+  Loader to show. A smaller check passed on
+  ROM 01. Nothing was tried on a real IIgs.
+- `scripts/smokeTest.sh` was not run. The repo's MAME scripts need GNU tools that
+  macOS lacks (`timeout`, `mapfile`, `mktemp --suffix`).
+- C++ was not tested, nor were GS/OS desktop programs or multi-segment builds.
+- The README's comparison with Calypsi was not reproduced.
+- The random programs contain no floating point, variable-length arrays or
+  inline asm. Those are the areas where hand-written tests found most bugs, so
+  expect more there. The A14 and A15 bugs were found late, so more of that kind
+  at a lower rate would not be surprising.
+
+## Reproducing
+
+```bash
+python3 tests/quality/runRepros.py
+```
+
+Other tools in the same folder: `suite.py torture|ieee|orca CONFIG WORKERS`,
+`ops.py`, `fuzz.py SEED COUNT CONFIGS WORKERS SIZE`, `reduce.py`,
+`bench/bench.py CONFIGS WORKERS`, `bench/ops.py`, and
+`mame/compare.py rep|bench`, which repeats the repros or benchmarks in MAME.
+CoreMark was built from `tests/coremark/coremark-src` with floating point off,
+one file at a time; that script is not included. They need `iix` on the
+path, and write to `/private/tmp/w65quality`. `suite.py` looks for the GCC and
+ORCA tests in `~/src`; set `GCC_TORTURE` or `ORCA_TESTS` to override.
