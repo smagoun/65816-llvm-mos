@@ -1,0 +1,78 @@
+# ANDfi / ORAfi / EORfi set N and Z without saying so (no Defs = [P]), like
+# their immediate forms.  The coalescer left a dead one between a compare and
+# its branch, and the wrap pass took it for the test itself, so the BNE read
+# the ORA's Z.
+#
+# RUN: llc -mtriple=w65816 -run-pass=w65816-stack-slot-cleanup -o - %s | FileCheck %s
+---
+name: ora_between
+tracksRegLiveness: true
+stack:
+  - { id: 0, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $a, $x
+    CMPi16imm $a, 17767, implicit-def $p
+    dead $a = ORAfi killed $a(tied-def 0), %stack.0, 0
+    BNE %bb.2, implicit $p
+    BRA %bb.1
+  bb.1:
+    liveins: $x
+    RTL implicit $x
+  bb.2:
+    liveins: $x
+    RTL implicit $x
+...
+# CHECK-LABEL: name: ora_between
+# CHECK:       CMPi16imm $a, 17767
+# CHECK-NEXT:  PHP
+# CHECK-NEXT:  ORAfi
+# CHECK-NEXT:  PLP
+# CHECK-NEXT:  BNE
+---
+# Without its `cmp #0` the LDA is what the branch tests, and has to say so:
+# machine-latecleanup dropped an `lda #0` that A already held.
+name: lda_is_the_test
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    $a = LDAi16imm 0
+    CMPi16imm $a, 0, implicit-def $p
+    BEQ %bb.2, implicit $p
+    BRA %bb.1
+  bb.1:
+    RTL
+  bb.2:
+    RTL
+...
+# CHECK-LABEL: name: lda_is_the_test
+# CHECK:       $a = LDAi16imm 0, implicit-def $p
+# CHECK-NEXT:  BEQ
+---
+# The 8-bit add does not say that it sets the flags either, C included, and
+# was taken for the test in the same way.
+name: adc8_between
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $a, $x
+    CMPi16imm $a, 5, implicit-def $p
+    $a = ADCi8imm killed $a(tied-def 0), -3
+    BCC %bb.2, implicit $p
+    BRA %bb.1
+  bb.1:
+    liveins: $a, $x
+    RTL implicit $a, implicit $x
+  bb.2:
+    liveins: $a, $x
+    RTL implicit $a, implicit $x
+...
+# CHECK-LABEL: name: adc8_between
+# CHECK:       CMPi16imm $a, 5
+# CHECK-NEXT:  PHP
+# CHECK-NEXT:  ADCi8imm
+# CHECK-NEXT:  PLP
+# CHECK-NEXT:  BCC

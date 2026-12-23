@@ -953,11 +953,19 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
              // should-be-skipped loop, and spins ~65536 iterations reading
              // out-of-bounds data (the reported course_support_piece hang).
              // Treating them as corruption walks the wrap past them to the
-             // real CMP.  NOTE: the *fi variants (ANDfi/ORAfi/EORfi) and
-             // ADC/SBC DO model Defs=[P] and can legitimately be the branch's
-             // flag source, so they are handled by $p liveness and are NOT
-             // listed here.  (The one-bit shift pseudos are listed below:
-             // they model no Defs=[P] either.)
+             // real CMP.  The *fi variants (ANDfi/ORAfi/EORfi) and what
+             // PromoteFiToImg makes of them are the same: no Defs=[P] (the
+             // coalescer left a dead ORAfi between a CMP and its BNE).
+             // ADC/SBC DO model Defs=[P] and can legitimately be the
+             // branch's flag source, so they are NOT listed here.  (The
+             // one-bit shift pseudos are listed below: they model no
+             // Defs=[P] either.)
+             Opc == W65816::ANDfi || Opc == W65816::ORAfi ||
+             Opc == W65816::EORfi ||
+             Opc == W65816::AND_DP || Opc == W65816::ORA_DP ||
+             Opc == W65816::EOR_DP ||
+             Opc == W65816::AND_StackRel || Opc == W65816::ORA_StackRel ||
+             Opc == W65816::EOR_StackRel ||
              Opc == W65816::EORi16imm || Opc == W65816::EORabs ||
              // INC/DEC in every form. None of them models Defs=[P] either,
              // so at this pass's point no branch can take its flags from
@@ -1066,6 +1074,19 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
              Opc == W65816::EOR_StackRel ||
              Opc == W65816::CMP_StackRel;
     };
+    // An arithmetic pseudo that is on neither list and does not say that it
+    // sets P: no branch can take its flags from it, so it is a corrupter
+    // too, of C as well as N/Z.  ADCi8imm / SBCi8imm (`sep ; clc ; adc ;
+    // rep`) are the live case: Machine CSE's PRE hoisted one between a
+    // `cmp #0` and its BNE, and a switch in a loop took the wrong case.
+    // Pseudos with side effects (S changes, inline asm) must not end up
+    // inside a wrap and are left alone.
+    auto isUndeclaredCorrupter = [&](const MachineInstr &MI) {
+      return MI.isPseudo() && !MI.isInlineAsm() && !MI.isMetaInstruction() &&
+             !MI.hasUnmodeledSideEffects() && !isFlagPreserving(MI.getOpcode()) &&
+             !isLdaLike(MI.getOpcode()) && isFlagDefining(MI) &&
+             !MI.modifiesRegister(W65816::P, TRI);
+    };
     // The subset of corrupters that also rewrite C/V, and so must be
     // wrapped even for a BCC/BCS/BVC/BVS: ADDframe (TSC ; CLC ; ADC) and
     // the shift pseudos (see isLdaLike). Every other entry in isLdaLike
@@ -1125,6 +1146,7 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
           } else if (isFlagPreserving(MI.getOpcode())) {
             // skip
           } else if (isCarryCorrupting(MI.getOpcode()) ||
+                     isUndeclaredCorrupter(MI) ||
                      (TestsNZ && isLdaLike(MI.getOpcode()))) {
             if (!LastCorrupt) LastCorrupt = &MI;
             FirstCorrupt = &MI;
@@ -1151,7 +1173,8 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
         bool CarryClobbered = false;
         for (auto It = FirstCorrupt->getIterator();
              It != std::next(LastCorrupt->getIterator()); ++It)
-          if (!It->isDebugInstr() && isCarryCorrupting(It->getOpcode()))
+          if (!It->isDebugInstr() && (isCarryCorrupting(It->getOpcode()) ||
+                                      isUndeclaredCorrupter(*It)))
             CarryClobbered = true;
         if (!CarryClobbered) {
           const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
@@ -1715,7 +1738,7 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
   // A-transparent stores; stops at the first real op.  Templated to
   // accept either iterator or const_iterator (Cmps came from a non-
   // const iteration; predecessors are walked via const_iterator).
-  auto aWriterBefore = [&](auto Start, auto Begin) -> const MachineInstr * {
+  auto aWriterBefore = [&](auto Start, auto Begin) -> MachineInstr * {
     auto It = Start;
     while (It != Begin) {
       --It;
@@ -1798,7 +1821,7 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
           !Cmp->getOperand(1).isImm() ||
           Cmp->getOperand(1).getImm() != 0)
         continue;
-      const MachineInstr *Writer =
+      MachineInstr *Writer =
           aWriterBefore(Cmp->getIterator(), MBB.begin());
       if (!Writer) continue;
       if (FrameMayUseFP && hasFrameIndex(*Writer)) continue;
@@ -1879,6 +1902,14 @@ bool W65816StackSlotCleanup::runOnMachineFunction(MachineFunction &MF) {
         break;
       }
       if (SafeToErase) {
+        // The branch now reads Writer's flags.  Say so: later passes
+        // (MachineLateInstrsCleanup dropped an `lda #0` whose value A
+        // already had) take an instruction without it for a plain load.
+        if (!Writer->definesRegister(W65816::P, TRI))
+          Writer->addOperand(MF, MachineOperand::CreateReg(
+                                     W65816::P, /*isDef=*/true, /*isImp=*/true));
+        else
+          Writer->clearRegisterDeads(W65816::P);
         Cmp->eraseFromParent();
         Changed = true;
       }
