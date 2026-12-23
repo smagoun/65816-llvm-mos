@@ -127,7 +127,7 @@ def PtrRegs : RegisterClass<"W65816", [i16], 16, (add SP)>;
 
 // Single-register class for DPF0, the i64-return high-half carrier.
 // Not allocatable — only used as a CopyFromReg source in LowerCall;
-// copyPhysReg lowers DPF0 → A by emitting `LDA $F0`.
+// copyPhysReg treats DPF0 as the DP slot $F0.
 def DPF0Reg : RegisterClass<"W65816", [i16], 16, (add DPF0)> {
   let isAllocatable = 0;
 }

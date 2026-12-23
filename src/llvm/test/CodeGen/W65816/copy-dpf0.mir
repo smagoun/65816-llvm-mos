@@ -1,0 +1,41 @@
+# DPF0 copies like the other direct-page slots, from and to every register.
+#
+# RUN: llc -mtriple=w65816 -run-pass=postrapseudos -o - %s | FileCheck %s
+---
+name: to_dpf0
+body: |
+  bb.0:
+    liveins: $a, $x, $y, $img0
+    $dpf0 = COPY $a
+    $dpf0 = COPY $x
+    $dpf0 = COPY $y
+    $dpf0 = COPY $img0
+    RTL implicit $a, implicit $dpf0
+...
+# CHECK-LABEL: name: to_dpf0
+# CHECK:       STA_DP 240
+# CHECK-NEXT:  STX_DP 240
+# CHECK-NEXT:  STY_DP 240
+# CHECK-NEXT:  PHA
+# CHECK-NEXT:  LDA_DP 208
+# CHECK-NEXT:  STA_DP 240
+# CHECK-NEXT:  PLA
+---
+name: from_dpf0
+body: |
+  bb.0:
+    liveins: $dpf0
+    $x = COPY $dpf0
+    $y = COPY $dpf0
+    $img0 = COPY $dpf0
+    $a = COPY $dpf0
+    RTL implicit $a, implicit $x, implicit $y, implicit $img0
+...
+# CHECK-LABEL: name: from_dpf0
+# CHECK:       LDX_DP 240
+# CHECK-NEXT:  LDY_DP 240
+# CHECK-NEXT:  PHA
+# CHECK-NEXT:  LDA_DP 240
+# CHECK-NEXT:  STA_DP 208
+# CHECK-NEXT:  PLA
+# CHECK-NEXT:  LDA_DP 240

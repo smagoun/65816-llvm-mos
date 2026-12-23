@@ -409,6 +409,16 @@ void W65816InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   // addresses $D0..$DE — see W65816Helpers::imgDPAddr above.
   int srcImg = W65816Helpers::imgDPAddr(SrcReg);
   int dstImg = W65816Helpers::imgDPAddr(DestReg);
+  // DPF0, the high 16 bits of an i64 return value, is one more such slot, at
+  // $F0: LowerCall reads it and LowerReturn writes it by a CopyFromReg /
+  // CopyToReg glued to the call or the return, so that nothing is merged or
+  // reordered across them.  The coalescer may put any register at the other
+  // end.  A direct-page access matters: a plain ISD::STORE to 0xF0 became
+  // `(d,s),y` through DBR, which broke with DBR != 0.
+  if (SrcReg == W65816::DPF0)
+    srcImg = 0xF0;
+  if (DestReg == W65816::DPF0)
+    dstImg = 0xF0;
   if (DestReg == W65816::A && srcImg >= 0) {
     BuildMI(MBB, I, DL, get(W65816::LDA_DP)).addImm(srcImg);
     return;
@@ -481,23 +491,6 @@ void W65816InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   }
   if (DestReg == W65816::Y && srcImg >= 0) {
     BuildMI(MBB, I, DL, get(W65816::LDY_DP)).addImm(srcImg);
-    return;
-  }
-  // DPF0 → A: emit `LDA $F0`.  DPF0 is the pseudo-physreg carrier
-  // for an i64-returning call's high 16 bits; LowerCall builds a
-  // CopyFromReg(DPF0) glued to the call so the SDAG combiner /
-  // scheduler can't merge or reorder reads across calls.
-  if (DestReg == W65816::A && SrcReg == W65816::DPF0) {
-    BuildMI(MBB, I, DL, get(W65816::LDA_DP)).addImm(0xF0);
-    return;
-  }
-  // A → DPF0: emit `STA $F0`.  Used by LowerReturn for the i64 high
-  // half; using a true direct-page store is critical because plain
-  // ISD::STORE with addr=0xF0 was lowering to `(d,s),y` indirect via
-  // DBR — which silently broke under DBR != 0 (e.g. after a bank
-  // switch).  STA dp uses D + dp directly, ignoring DBR.
-  if (DestReg == W65816::DPF0 && SrcReg == W65816::A) {
-    BuildMI(MBB, I, DL, get(W65816::STA_DP)).addImm(0xF0);
     return;
   }
   // Wide32 (AX32 or IMG-pair) <-> Wide32 copy: split on sub_lo / sub_hi

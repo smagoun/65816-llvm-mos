@@ -1,7 +1,7 @@
 # C compiler quality and speed report
 
 First measured 2026-12-22 on branch `civ1-fixes` at `e7ce90a`, then again on
-2026-12-23 after fixing every bug in section A, plus B3. The fixes are in the
+2026-12-23 after fixing every bug in section A, plus B2 and B3. The fixes are in the
 compiler backend and the runtime. Repros, harness and benchmarks are in
 [`tests/quality/`](../tests/quality/).
 
@@ -55,13 +55,25 @@ random programs run at `-O0`, which the first round of random testing left out.
 
 | # | Repro | Levels | Problem |
 |---|---|---|---|
-| B1 | 18 | O1+ | "ran out of registers during register allocation". `-mllvm -regalloc=basic` fixes most cases, not all, and costs no speed (see below). The fix for A11 adds one case: GCC's `pr72824-2`, which has 16-byte-aligned vectors, no longer compiles at O1, O2 or Os |
-| B2 | 09 | O1+ | Compiler crash on `((u64)hi << 32) \| lo`, 64-bit `x << 32`, `x << 48` and `* 2^32`: "copyPhysReg unhandled: src=IMG0 dst=DPF0" |
+| B1 | 18 | O1+ | "ran out of registers during register allocation". `scripts/ccRegallocFallback.sh` retries with `-mllvm -regalloc=basic`, which fixes most cases, not all, and costs no speed; plain `clang` does not retry. The fix for A11 adds one case: GCC's `pr72824-2` no longer compiles at O1, O2 or Os without the fallback. A small fix in LLVM itself is proposed below |
+| B2 | 09 | O1+ | **Fixed.** Compiler crash on `((u64)hi << 32) \| lo`, 64-bit `x << 32`, `x << 48` and `* 2^32`: `copyPhysReg` could copy the high word of an `i64` return value only from and to A. It now takes any register. Tests: `i64-return-high-word.ll`, `copy-dpf0.mir` |
 | B3 | 08 | all | **Fixed.** `(float)LONG_MIN` never returned: `__floatsisf` negated it as a signed long |
 | B4 | 13 | all | `long long` ↔ `float`/`double` does not link (`__floatdidf`, `__fixdfdi` and relatives). Also missing: complex `*` and `/`, `__powi*`, `__mulodi4`, `__atomic_*` |
 | B5 | – | all | Inline asm `"m"` operands crash the compiler. Two `"r"` operands silently share A, and `%0` is rejected for registers |
 | B6 | – | all | The compiler runs for more than 40 s on large inline `memcpy`/`memset` tests (GCC `memclr`, `memcpy-a1`, `-a2`, `-a4`, `-a8`) |
 | B7 | – | – | Single-segment programs must fit bank 0. CoreMark at `-O2` misses by 292 bytes; moving its data to another bank links, but the program then fails to load. Separately, `demos/buildGno.sh:90` fixes `--bss-base 0xA000`, which stops a program with an 8 KB static array from linking; without that option it links |
+
+**A proposed fix for B1.** LLVM marks a live range as impossible to spill when
+each of its segments is tiny (`CalcSpillWeights.cpp`). Every two-address
+instruction starts a new segment, so on this one-accumulator machine a chain
+like `copy ; asl ; sta` looks tiny piece by piece, although spilling inside it
+would free A. Counting adjoining segments as one, about 20 lines, fixed 36 of 38
+collected failures, `pr72824-2` and the masked-blit benchmark at `-Os`. In 450
+builds of random programs, 1 failed instead of about 1 in 40, with no wrong
+answers, and the GCC torture tests at O2 lost nothing. The bitwise CRC-16
+benchmark is 11% slower at O2; the other 38 benchmark builds are unchanged. Two
+collected failures remain under every allocator, cause unknown. This changes
+generic LLVM code, so it is not applied.
 
 ### C. Library
 
@@ -142,15 +154,15 @@ strings and `main`).
 
 | Suite | Before | After the fixes |
 |---|---|---|
-| GCC C torture, 1,684 tests: O0 / O1 / O2 | 1,477 / 1,487 / 1,491 pass | 1,499 / 1,498 / 1,504 |
+| GCC C torture, 1,684 tests: O0 / O1 / O2 | 1,477 / 1,487 / 1,491 pass | 1,499 / 1,498 / 1,505 |
 | Same: O3 / Os / O2 with the basic allocator | 1,492 / 1,486 / 1,495 | 1,505 / 1,500 / 1,506 |
 | GCC IEEE, 69 tests: O0 / O1 / O2 / Os | 62 / 65 / 64 / 65 | 64 / 65 / 65 / 65 |
 | ORCA/C conformance, 272 tests: O0 / O1 / O2 / Os | 165 / 170 / 171 / 170 | 169 / 173 / 175 / 173 |
-| Every operator × every pair of integer types at O2, 20,155 functions | Wrong for A1 | All correct; 5 compiler crashes (B2) |
+| Every operator × every pair of integer types at O2, 20,155 functions | Wrong for A1 | All correct, no crashes |
 | Random UB-free programs checked against a host model | 0 wrong of about 850 at O1–O3, Os, Oz, once A1 was patched | 0 wrong of 540 builds at O0–O3 and Os on the final compiler (13 hit B1, 11 were too big to link at O0) |
 | 300 random `double` operations each for `+ - * /` and compare | – | All correct except subnormals (C4) |
 | The 22 repros | – | All of section A pass at O0, O1, O2, Os and O2 with the basic allocator |
-| The repo's FileCheck tests | 86 of 86 pass | 96 of 96 pass (10 are new) |
+| The repo's FileCheck tests | 86 of 86 pass | 98 of 98 pass (12 are new) |
 
 No test that passed before now fails, apart from `pr72824-2` (B1).
 
