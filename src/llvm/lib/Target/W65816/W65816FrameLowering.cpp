@@ -624,6 +624,24 @@ void W65816FrameLowering::processFunctionBeforeFrameFinalized(
     MachineFunction &MF, RegScavenger *) const {
   const W65816InstrInfo &TII =
       *MF.getSubtarget<W65816Subtarget>().getInstrInfo();
+  // Close each call sequence right after its call.  In a function with a
+  // far frame the ADJCALLSTACKUP is what sets $F6 up again, and the fast
+  // register allocator puts reloads between the two: they read their slots
+  // through the callee's frame pointer.
+  for (MachineBasicBlock &MBB : MF) {
+    MachineInstr *Call = nullptr;
+    for (MachineInstr &MI : make_early_inc_range(MBB)) {
+      if (MI.isCall()) {
+        Call = &MI;
+      } else if (MI.getOpcode() == W65816::ADJCALLSTACKUP) {
+        if (Call && std::next(Call->getIterator()) != MI.getIterator())
+          MBB.splice(std::next(Call->getIterator()), &MBB, MI.getIterator());
+        Call = nullptr;
+      } else if (MI.getOpcode() == W65816::ADJCALLSTACKDOWN) {
+        Call = nullptr;
+      }
+    }
+  }
   struct State {
     bool Inside = false;
     int Depth = 0;
