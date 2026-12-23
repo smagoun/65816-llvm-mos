@@ -1812,18 +1812,19 @@ __udivmoddi_core:
 	.globl __divdi3
 __divdi3:
 	jsr	__divmoddi4_stash
-	; Track signs: bit 15 of $E6 (a) and $EE (b).  Save XOR in a temp.
+	; Quotient sign: bit 15 of $E6 (a) XOR bit 15 of $EE (b).  Kept on
+	; the stack, as the core uses $F2..$FE.
 	lda	0xe6
 	eor	0xee
 	and	#0x8000
-	sta	0xfa			; sign of quotient at $FA
+	pha
 	; Abs(a)
 	jsr	__absdi_a
 	; Abs(b)
 	jsr	__absdi_b
 	jsr	__udivmoddi_core
-	; Fix quotient sign: if $FA != 0, negate $E0..$E6.
-	lda	0xfa
+	; Negate $E0..$E6 if the quotient is negative.
+	pla
 	beq	.Ldivdi_pos
 	jsr	__negdi_a
 .Ldivdi_pos:
@@ -1835,7 +1836,7 @@ __moddi3:
 	; Mod sign = sign of a.
 	lda	0xe6
 	and	#0x8000
-	sta	0xfa
+	pha
 	jsr	__absdi_a
 	jsr	__absdi_b
 	jsr	__udivmoddi_core
@@ -1849,7 +1850,7 @@ __moddi3:
 	lda	0xf8
 	sta	0xe6
 	; Apply sign.
-	lda	0xfa
+	pla
 	beq	.Lmoddi_pos
 	jsr	__negdi_a
 .Lmoddi_pos:
