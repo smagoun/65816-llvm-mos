@@ -53,7 +53,7 @@ which runs correctly under MAME (apple2gs).
   3-iter Newton sqrt converges.  Compiles at -O2 throughout.  Long-
   running iterations may hit MAME's 1-second sim-time budget (test
   config issue, not a compiler bug).
-- Inline assembly with `"a"`, `"x"`, `"y"` register constraints and
+- Inline assembly with `"a"`, `"x"`, `"y"` and `"r"` constraints and
   arbitrary opcode bytes (used for the `pha;plb` bank-switch idiom).
 - C++ minimal: clang++ compiles a class with virtual + non-trivial
   ctor (vtable + RTTI omitted; no exceptions).
@@ -61,9 +61,9 @@ which runs correctly under MAME (apple2gs).
 - sprintf / snprintf / vsprintf / vsnprintf with the same format
   coverage as printf (`%d %u %x %o %ld %lu %s %c %f %F %e %E %g %G
   %a %A %p %n %%` + flags `- + (space) # 0` + width + precision +
-  length modifiers `hh h l ll j z t`).  C99 truncation semantics
-  for snprintf.  `%.Nf` produces the correct fractional digits with
-  round-half-up.  Hex-float `%a` / `%A` decodes IEEE-754 bits via
+  length modifiers `hh h l ll j z t L`).  C99 truncation semantics
+  for snprintf.  `%f %e %g` are exact at any precision, rounded half to
+  even.  Hex-float `%a` / `%A` decodes IEEE-754 bits via
   4 u16 words (no i64 shifts), emits `0x1.{hex}p{signed-dec}` with
   glibc-style trailing-zero stripping when precision is unspecified;
   subnormals canonicalize as `0x0.{hex}p-1022`.  Inf/NaN parity

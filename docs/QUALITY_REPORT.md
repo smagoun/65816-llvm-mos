@@ -9,16 +9,16 @@ compiler backend, the runtime and, for B1, LLVM itself. Repros, harness and benc
 ## Summary
 
 - **Accuracy: the known silent wrong results in compiled C are fixed**, fifteen
-  causes in all. One is left, in inline asm (two `"r"` operands, B5). Sections B
-  and C below are otherwise still open, and some library functions there still
-  give wrong answers.
+  causes in all, and so is the one in inline asm (B5). `printf`, `strtol` and
+  the `long long` ↔ floating conversions are fixed too. What is left open is in
+  sections B and C below.
 - **Speed: good, and unchanged by the fixes** with two exceptions: `float` costs
   about 3.5% more in the Mandelbrot benchmark because it now rounds correctly,
   and the bitwise CRC-16 benchmark is 11% slower at `-O2` (B1).
   On 17 integer benchmarks `-O2` code is 1.94× as fast as ORCA/C (geometric
-  mean), and CoreMark is 3.6× as fast. ORCA/C is faster on the sieve and
+  mean), and CoreMark is 3.8× as fast. ORCA/C is faster on the sieve and
   quicksort, which walk arrays through pointers, and level on a `switch`-based
-  VM. Software floating point and `sprintf` are slow.
+  VM. Software floating point is slow.
 - **Reliability: fewer than 1% of random programs do not compile** at `-O1` and
   above ("ran out of registers"); it was about 2.5% before the fix for B1.
 
@@ -60,10 +60,10 @@ random programs run at `-O0`, which the first round of random testing left out.
 | B1 | 18 | O1+ | **Mostly fixed** by `patches/0010-regalloc-spill-two-address-chains.patch`: "ran out of registers during register allocation". See below. For what is left, `scripts/ccRegallocFallback.sh` retries with `-mllvm -regalloc=basic`. Test: `regalloc-two-address-chain.ll` |
 | B2 | 09 | O1+ | **Fixed.** Compiler crash on `((u64)hi << 32) \| lo`, 64-bit `x << 32`, `x << 48` and `* 2^32`: `copyPhysReg` could copy the high word of an `i64` return value only from and to A. It now takes any register. Tests: `i64-return-high-word.ll`, `copy-dpf0.mir` |
 | B3 | 08 | all | **Fixed.** `(float)LONG_MIN` never returned: `__floatsisf` negated it as a signed long |
-| B4 | 13 | all | `long long` ↔ `float`/`double` does not link (`__floatdidf`, `__fixdfdi` and relatives). Also missing: complex `*` and `/`, `__powi*`, `__mulodi4`, `__atomic_*` |
-| B5 | – | all | Inline asm `"m"` operands crash the compiler. Two `"r"` operands silently share A, and `%0` is rejected for registers |
+| B4 | 13 | all | **Mostly fixed.** `long long` ↔ `float`/`double` did not link (`__floatdidf`, `__fixdfdi` and relatives); all eight are there now. Still missing: complex `*` and `/`, `__powi*`, `__mulodi4`, `__atomic_*` |
+| B5 | 23 | all | **Mostly fixed.** Two `"r"` operands of an inline asm silently shared A, and `%0` was rejected. Each is now in the direct page and prints as its address; two values for one `"a"`, `"x"` or `"y"` are an error. Tests: `inline-asm-r.ll`, `inline-asm-same-reg.ll`. Still open: `"m"` operands crash the compiler |
 | B6 | – | all | The compiler runs for more than 40 s on large inline `memcpy`/`memset` tests (GCC `memclr`, `memcpy-a1`, `-a2`, `-a4`, `-a8`) |
-| B7 | – | – | Single-segment programs must fit bank 0. CoreMark at `-O2` misses by 292 bytes; moving its data to another bank links, but the program then fails to load. Separately, `demos/buildGno.sh:90` fixes `--bss-base 0xA000`, which stops a program with an 8 KB static array from linking; without that option it links |
+| B7 | – | – | Single-segment programs must fit bank 0. CoreMark at `-O2` missed by 292 bytes until `printf` shrank by 7 KB; moving data to another bank links, but the program then fails to load. Separately, `demos/buildGno.sh:90` fixes `--bss-base 0xA000`, which stops a program with an 8 KB static array from linking; without that option it links |
 
 **B1 in detail.** LLVM marks a live range as impossible to spill when each of
 its segments is tiny (`CalcSpillWeights.cpp`). Every two-address instruction
@@ -83,9 +83,9 @@ unknown. The patch changes generic LLVM code.
 
 | # | Repro | Problem |
 |---|---|---|
-| C1 | 14 | `printf` formats `%e` and `%g` as `%f`, prints any value ≥ 2³¹ as `2147483648`, and stops at 9 decimals. `docs/USAGE.md:327` claims full C99 |
-| C2 | 15 | `strtol` wraps on overflow instead of returning `LONG_MAX` |
-| C3 | 16 | `ptrdiff_t` is 16-bit `int` in `stddef.h:12`; the compiler's own type is 32-bit `long` |
+| C1 | 14, 24 | **Fixed.** `printf` formatted `%e` and `%g` as `%f`, ignored the width for all three, printed any value ≥ 2³¹ as `2147483648` and stopped at 9 decimals. The digits are now exact. `%llo` of a large value also wrote past the digit buffer. `printf` and `fprintf` still cut one call off at 255 characters |
+| C2 | 15 | **Fixed.** `strtol` and its relatives wrapped on overflow; they now return the limit and set `errno`. They also accepted `+-5`, and gave the wrong end for `"0"` in base 0. `strtod` is not exact |
+| C3 | 16 | **Fixed.** `ptrdiff_t` was 16-bit `int` in `stddef.h`; it is `long` now, like the compiler's own type, and so are `PTRDIFF_MAX`, `PRIdPTR` and `%td` |
 | C4 | – | `double` flushes subnormals to zero; `1/subnormal` gives a NaN pattern |
 | C7 | – | `alloca` results are 2-byte aligned, but `__attribute__((aligned))` with no number means 16, so GCC's `alloca-1` fails |
 | C5 | – | Missing: `difftime`, `freopen`, `ilogb`. `rand()` without `srand()` is seeded from the clock (C requires a fixed sequence) |
@@ -102,7 +102,7 @@ Every program printed the same answer from both compilers.
 
 | Benchmark | `-O2` | `-Os` | ORCA | ORCA ÷ `-O2` |
 |---|---:|---:|---:|---:|
-| CoreMark, one iteration | does not link | 6,784,588 | 24,694,457 | 3.64 (`-Os`) |
+| CoreMark, one iteration | 6,489,826 | 6,784,252 | 24,694,457 | 3.81 |
 | 32-bit xorshift | 58,486 | 58,559 | 376,187 | 6.43 |
 | 32-bit multiply/divide | 210,914 | 210,987 | 716,149 | 3.40 |
 | 32-bit popcount | 52,167 | 52,240 | 163,684 | 3.14 |
@@ -142,9 +142,11 @@ strings and `main`).
 2. **Far-pointer updates.** Advancing a pointer costs two 16-bit adds plus
    copies between two pairs of direct-page slots. This is quicksort's main cost,
    along with recomputing the sign extension of `int` indices.
-3. **`sprintf("%d")` costs 45,824 cycles** (about 16 ms at 2.8 MHz), against
-   5,237 for `%x`. `u64ToDec` (`runtime/src/snprintf.c:82`) does a 64-bit
-   division per digit. Use 16- or 32-bit division when the value fits.
+3. **Done: `sprintf("%d")`** took 56,600 cycles for 12345 and takes 9,200, and
+   `%f` of 3.14159 went from 111,600 to 20,700. Digits come four at a time from
+   a multiplication instead of a 64-bit division each. A `double` near `1e300`
+   takes about 2 million cycles, because all its digits are exact. A program that
+   uses `printf` is 7 KB smaller, or 2.7 KB if it computes with `double` too.
 4. **`double` is slow**: `+` 2,600 cycles, `*` 15,500, `/` 54,700, `sqrt`
    350,000. `float`: `+` 1,500, `*` 2,400, `/` 5,100 (before the rounding fix
    1,100, 2,700 and 4,200).
@@ -158,15 +160,16 @@ strings and `main`).
 
 | Suite | Before | After the fixes |
 |---|---|---|
-| GCC C torture, 1,684 tests: O0 / O1 / O2 | 1,477 / 1,487 / 1,491 pass | 1,499 / 1,505 / 1,507 |
-| Same: O3 / Os / O2 with the basic allocator | 1,492 / 1,486 / 1,495 | 1,507 / 1,507 / 1,507 |
-| GCC IEEE, 69 tests: O0 / O1 / O2 / Os | 62 / 65 / 64 / 65 | 64 / 66 / 66 / 66 |
-| ORCA/C conformance, 272 tests: O0 / O1 / O2 / Os | 165 / 170 / 171 / 170 | 169 / 175 / 175 / 175 |
+| GCC C torture, 1,684 tests: O0 / O1 / O2 | 1,477 / 1,487 / 1,491 pass | 1,507 / 1,508 / 1,510 |
+| Same: O3 / Os / O2 with the basic allocator | 1,492 / 1,486 / 1,495 | 1,510 / 1,510 / 1,510 |
+| GCC IEEE, 69 tests: O0 / O1 / O2 / Os | 62 / 65 / 64 / 65 | 65 / 66 / 66 / 66 |
+| ORCA/C conformance, 272 tests: O0 / O1 / O2 / Os | 165 / 170 / 171 / 170 | 173 / 175 / 175 / 175 |
 | Every operator × every pair of integer types at O2, 20,155 functions | Wrong for A1 | All correct, no crashes |
 | Random UB-free programs checked against a host model | 0 wrong of about 850 at O1–O3, Os, Oz, once A1 was patched | 0 wrong of 540 builds at O0–O3 and Os before the B1 fix (13 hit B1, 11 were too big to link at O0), and 0 of 480 at O1–O3 and Os after it (3 hit B1) |
 | 300 random `double` operations each for `+ - * /` and compare | – | All correct except subnormals (C4) |
-| The 22 repros | – | All of section A pass at O0, O1, O2, Os and O2 with the basic allocator |
-| The repo's FileCheck tests | 86 of 86 pass | 99 of 99 pass (13 are new) |
+| `printf`, `strto*` and `long long` ↔ floating conversions against the host, 6,480 random checks a seed (`lib.py`) | – | All correct |
+| The 24 repros | – | All pass at O0, O1, O2, Os and O2 with the basic allocator |
+| The repo's FileCheck tests | 86 of 86 pass | 101 of 101 pass (15 are new) |
 
 No test that passed before now fails.
 
@@ -203,7 +206,7 @@ python3 tests/quality/runRepros.py
 ```
 
 Other tools in the same folder: `suite.py torture|ieee|orca CONFIG WORKERS`,
-`ops.py`, `fuzz.py SEED COUNT CONFIGS WORKERS SIZE`, `reduce.py`,
+`ops.py`, `lib.py SEED WORKERS`, `fuzz.py SEED COUNT CONFIGS WORKERS SIZE`, `reduce.py`,
 `bench/bench.py CONFIGS WORKERS`, `bench/ops.py`, and
 `mame/compare.py rep|bench`, which repeats the repros or benchmarks in MAME.
 CoreMark was built from `tests/coremark/coremark-src` with floating point off,

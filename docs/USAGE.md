@@ -315,7 +315,8 @@ The compiler is invoked just like a normal clang, with one extra flag:
 - All control flow: `if`, `for`, `while`, `goto`, `switch`, recursion
 - `<stdarg.h>` varargs
 - `<setjmp.h>` setjmp/longjmp (SJLJ, no DWARF unwinder)
-- Inline `__asm__` with `"a"`, `"x"`, `"y"` register constraints
+- Inline `__asm__` with `"a"`, `"x"`, `"y"` and `"r"` constraints (see
+  [Operands](#operands-of-inline-asm))
 - C++ subset: classes, single + multiple inheritance, virtual base
   diamonds, RTTI, `dynamic_cast`, `new` / `delete` / `new[]` / `delete[]`,
   global ctors via `.init_array` (walked by the crt0), Meyers singletons
@@ -327,8 +328,11 @@ The compiler is invoked just like a normal clang, with one extra flag:
 - `printf` / `snprintf` family: full C99 conversion + flag + width +
   precision + length surface — `%d %i %u %x %X %o %c %s %p %f %F %e
   %E %g %G %n %%`, flags `- + space # 0`, width and precision via
-  decimal or `*`, length modifiers `hh h l ll j z t`.  Hex-float
-  `%a` / `%A` is the only intentional gap (niche).
+  decimal or `*`, length modifiers `hh h l ll j z t L`, hex-float
+  `%a` / `%A`.  `%f`, `%e` and `%g` print the exact value, rounded half to
+  even, to any precision; numbers near `1e300` or `1e-300` take most of a
+  second at 2.8 MHz.  `printf` and `fprintf` cut one call's output off
+  after 255 characters.
 - IIgs desktop helpers: `<iigs/desktop.h>` (startdesk/enddesk),
   `<iigs/sound.h>` (SysBeep + FFStartSound wrappers),
   `<iigs/eventLoop.h>` (callback-based TaskMaster dispatch — close,
@@ -934,6 +938,32 @@ __asm__ volatile (
 The `.byte` form is needed when llvm-mc can't yet parse an opcode
 literally (some 65816 addressing modes still have gaps in the
 assembler).  Hand-encoding is a stopgap; report opcodes that need it.
+
+### Operands of inline asm
+
+| Constraint | Where the value is | `%N` prints |
+|---|---|---|
+| `"a"`, `"x"`, `"y"` | that register | `a`, `x`, `y` |
+| `"r"` | a direct-page word of its own, or two in a row for a 32-bit value or a pointer | the address, for example `0xd0` |
+| `"i"` | a constant | the constant |
+
+```c
+int add(int x, int y) {
+    int r;
+    __asm__("clc\n lda %1\n adc %2\n sta %0" : "=r"(r) : "r"(x), "r"(y) : "a");
+    return r;
+}
+int first(int *p) {
+    int r;
+    __asm__("lda [%1]" : "=a"(r) : "r"(p));
+    return r;
+}
+```
+
+The high word of a 32-bit operand is `%1+2`.  Write `"=&r"` for an output
+that is stored before every input has been read, and list `"a"`, `"x"` or
+`"y"` as clobbered if the asm changes it.  Two different values for the same
+register (`"a"(x), "a"(y)`) are an error.  `"m"` is not supported.
 
 ### Operand widths (inline asm and `.s` files)
 
