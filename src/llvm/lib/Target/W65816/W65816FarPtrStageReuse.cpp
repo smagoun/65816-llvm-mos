@@ -390,7 +390,7 @@ Effects W65816FarPtrStageReuse::effects(const MachineInstr &MI,
   if (N == "ADJCALLSTACKDOWN" || N == "ADJCALLSTACKUP")
     return E;  // left in place only when there is nothing to pop: a no-op
   // Full definitions (these do not read the register).
-  if (N == "ALLOCAfi") {
+  if (N == "ALLOCAfi" || N == "GETSP" || N == "SETSP") {
     Known = false;
   } else if (startsWithAny(N, {"LDA_", "LDAi16imm", "LDAi8imm", "LDAabs", "LDA8",
                         "LDAptr", "PLA", "TXA", "TYA", "TDC", "TSC"})) {
@@ -880,7 +880,7 @@ void W65816FarPtrStageReuse::transfer(MachineInstr &MI, FlowState &S,
 
   if (N == "ADJCALLSTACKDOWN" || N == "ADJCALLSTACKUP")
     return;  // no-ops once PEI has left them in place
-  if (N == "ALLOCAfi") {
+  if (N == "ALLOCAfi" || N == "GETSP" || N == "SETSP") {
     // A TSC-based frame address that also moves S: forget the stack.
     setA(0);
     C.SR.clear();
@@ -1278,7 +1278,7 @@ bool W65816FarPtrStageReuse::trackStackOnce(bool &Again) {
       Width XW = modeX(MI);
       int64_t Imm = 0;
       bool HasImm = firstImm(MI, Imm);
-      if (N == "ALLOCAfi")
+      if (N == "ALLOCAfi" || N == "GETSP" || N == "SETSP")
         return false;  // a stack address is formed
       if (isStackRel(N) || N.ends_with("StackRelIndY")) {
         if (!HasImm || !SPKnown)

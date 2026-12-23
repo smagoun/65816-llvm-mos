@@ -970,6 +970,8 @@ unsigned W65816InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   // PUSH16 / PUSH16X: PHA / PHX = 1 byte.
   case W65816::PUSH16:
   case W65816::PUSH16X:
+  case W65816::GETSP:
+  case W65816::SETSP:
     return 1;
   // JSLpseudo: jsl is 4 bytes.
   case W65816::JSLpseudo:

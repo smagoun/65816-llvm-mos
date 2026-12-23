@@ -1190,6 +1190,14 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     emitOp(W65816::INA);
     return;
   }
+  case W65816::GETSP: {
+    emitOp(W65816::TSC);
+    return;
+  }
+  case W65816::SETSP: {
+    emitOp(W65816::TCS);
+    return;
+  }
   case W65816::PUSH16X: {
     emitOp(W65816::PHX);
     return;

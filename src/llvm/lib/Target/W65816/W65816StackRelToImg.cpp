@@ -1334,7 +1334,8 @@ static bool promoteLoopLocal(MachineFunction &MF, MachineLoopInfo &MLI,
             isStackRelIndYOp(Op) ||
             Op == W65816::TCS || Op == W65816::TSC || Op == W65816::TSX ||
             Op == W65816::TXS || Op == W65816::TCD || Op == W65816::PLD ||
-            Op == W65816::ALLOCAfi) {
+            Op == W65816::ALLOCAfi || Op == W65816::GETSP ||
+            Op == W65816::SETSP) {
           Ok = false;
           break;
         }
@@ -1643,7 +1644,8 @@ static bool promoteCalleeSavedPairs(MachineFunction &MF,
     for (auto It = MBB.begin(); It != MBB.end(); ++It) {
       MachineInstr &MI = *It;
       unsigned Op = MI.getOpcode();
-      if (Op == W65816::ALLOCAfi || MI.isInlineAsm())
+      if (Op == W65816::ALLOCAfi || Op == W65816::GETSP ||
+          Op == W65816::SETSP || MI.isInlineAsm())
         return false;
       bool HasImm = MI.getNumOperands() >= 1 && MI.getOperand(0).isImm();
       if (HasImm && TII->getName(Op).contains("_DPInd") &&

@@ -2674,11 +2674,21 @@ SDValue W65816TargetLowering::LowerOperation(SDValue Op,
   }
   case ISD::DYNAMIC_STACKALLOC: return LowerDynamicStackalloc(Op, DAG);
   case ISD::STACKSAVE: {
-    // Return Constant 0 — SJLJ stores this into the function context
-    // but our setjmp/longjmp manage SP directly, so the value is dead.
     SDLoc DL(Op);
     EVT VT = Op.getValueType();
     SDValue Chain = Op.getOperand(0);
+    // Around a VLA's scope: S, so that leaving the scope (each iteration of
+    // a loop, say) gives the array back.
+    if (DAG.getMachineFunction().getFrameInfo().hasVarSizedObjects()) {
+      SDValue SP = DAG.getNode(W65816ISD::GETSP, DL,
+                               DAG.getVTList(MVT::i16, MVT::Other), Chain);
+      SDValue V = SP;
+      if (VT != MVT::i16)
+        V = buildWide32(DAG, DL, SP, DAG.getConstant(0, DL, MVT::i16));
+      return DAG.getMergeValues({V, SP.getValue(1)}, DL);
+    }
+    // Otherwise 0 — SJLJ stores this into the function context but our
+    // setjmp/longjmp manage SP directly, so the value is dead.
     SDValue Result;
     if (VT == MVT::i16)
       Result = DAG.getConstant(0, DL, MVT::i16);
@@ -2688,9 +2698,16 @@ SDValue W65816TargetLowering::LowerOperation(SDValue Op,
                            DAG.getConstant(0, DL, MVT::i16));
     return DAG.getMergeValues({Result, Chain}, DL);
   }
-  case ISD::STACKRESTORE:
-    // No-op — pass the chain through.
-    return Op.getOperand(0);
+  case ISD::STACKRESTORE: {
+    // S moves only for a VLA; without one there is nothing to restore.
+    if (!DAG.getMachineFunction().getFrameInfo().hasVarSizedObjects())
+      return Op.getOperand(0);
+    SDLoc DL(Op);
+    SDValue V = Op.getOperand(1);
+    if (V.getValueType() == MVT::i32)
+      V = extractWide32Lo(DAG, DL, V);
+    return DAG.getNode(W65816ISD::SETSP, DL, MVT::Other, Op.getOperand(0), V);
+  }
   case ISD::FRAMEADDR: {
     // FRAMEADDR(N): SJLJ uses N=0 (current frame).  We don't reserve a
     // frame pointer and SP isn't trivially CopyFromReg-able (no
@@ -2744,13 +2761,10 @@ SDValue W65816TargetLowering::LowerDynamicStackalloc(SDValue Op,
   // MFI.hasVarSizedObjects), then `tsc; sec; sbc size; tcs; inc a`.
   // The epilogue restores SP from $F4.
   //
-  // Limitation: any FrameIndex (local, spill slot, parameter) accessed
-  // *after* the alloca reads from a wrong stack-relative offset because
-  // PEI bakes FI offsets relative to the static-frame SP, not the
-  // post-alloca SP.  A real frame pointer would lift this; for now we
-  // accept the limitation and document it.  The simplest safe pattern
-  // is "VLA at end of function, used immediately, no further FI access";
-  // anything else is at-your-own-risk until FP support lands.
+  // S no longer tells where the static frame is, so in such a function
+  // eliminateFrameIndex reaches every local, argument and frame address
+  // through the $F6 frame pointer.  STACKSAVE / STACKRESTORE around the
+  // object's scope give the space back.
   SDLoc DL(Op);
   SDValue Chain = Op.getOperand(0);
   SDValue Size = Op.getOperand(1);

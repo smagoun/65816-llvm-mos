@@ -108,6 +108,10 @@ def SDT_W65816Alloca : SDTypeProfile<1, 1, [SDTCisVT<0, i16>,
                                             SDTCisVT<1, i16>]>;
 def W65816alloca : SDNode<"W65816ISD::ALLOCA", SDT_W65816Alloca,
                           [SDNPHasChain, SDNPSideEffect]>;
+def W65816getsp : SDNode<"W65816ISD::GETSP", SDTypeProfile<1, 0, [SDTCisVT<0, i16>]>,
+                         [SDNPHasChain, SDNPSideEffect]>;
+def W65816setsp : SDNode<"W65816ISD::SETSP", SDTypeProfile<0, 1, [SDTCisVT<0, i16>]>,
+                         [SDNPHasChain, SDNPSideEffect]>;
 
 // ptr32 load / store: target-specific load/store nodes that take a 32-bit
 // pointer (Wide32 = i32) and lower to [dp],Y indirect-long with the bank
@@ -229,6 +233,15 @@ let Defs = [SP], Uses = [SP], hasSideEffects = 1,
 def ALLOCAfi : W65816Pseudo<(outs Acc16:$dst), (ins Acc16:$size),
                             "# ALLOCAfi $dst, $size",
                             [(set Acc16:$dst, (W65816alloca Acc16:$size))]>;
+
+// llvm.stacksave / llvm.stackrestore, around the scope of a VLA: S as it is
+// (TSC), and S set back (TCS).
+let Uses = [SP], hasSideEffects = 1, mayLoad = 0, mayStore = 0 in
+def GETSP : W65816Pseudo<(outs Acc16:$dst), (ins), "# GETSP $dst",
+                         [(set Acc16:$dst, (W65816getsp))]>;
+let Defs = [SP], hasSideEffects = 1, mayLoad = 0, mayStore = 0 in
+def SETSP : W65816Pseudo<(outs), (ins Acc16:$src), "# SETSP $src",
+                         [(W65816setsp Acc16:$src)]>;
 
 // The retglue node lowers directly to RTL (see Returns section below).
 // No separate RET pseudo — the real MC instruction handles the pattern.

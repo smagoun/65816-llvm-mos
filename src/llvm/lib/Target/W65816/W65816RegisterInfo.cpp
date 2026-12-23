@@ -771,9 +771,15 @@ bool W65816RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     int ImmOffset = MI.getOperand(FIOperandNum + 1).getImm();
     int Disp = FrameOffset + ImmOffset + (int)MFI.getStackSize() + SPAdj;
     if (FrameOffset < 0) Disp += 1;  // empty-descending SP skew (see STAfi)
-    // ADDframe (LEA) routes through TSC + ADC.  Always works for any
-    // 16-bit Disp via TSC's full-width 16-bit transfer, so we don't
-    // need a far-FI variant here even when usesDpFP is true.
+    // After an alloca S is no longer the frame's base: from $F6 then.
+    if (MFI.hasVarSizedObjects()) {
+      if (expandFarFI(MI, Disp - SPAdj, TII)) {
+        MI.eraseFromParent();
+        return true;
+      }
+    }
+    // Otherwise TSC + ADC, which works for any 16-bit Disp, so a far frame
+    // needs no variant of its own here.
     if (Disp < 0 || Disp > 0xFFFF)
       report_fatal_error("W65816: frame offset out of i16 LEA range");
     // TSC: A = SP (implicit def of A, use of SP).
