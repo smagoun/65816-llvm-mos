@@ -19,10 +19,11 @@
 //   flags         - + (space) # 0
 //   width         decimal or `*` (from va_arg int)
 //   precision     .N or .*
-//   length        hh, h, l, ll, j, z, t
+//   length        hh, h, l, ll, j, z, t, L
 //
-// Floats are soft-double (double + float promote-to-double via va_arg);
-// precision capped at 9 fractional digits.  Hex-float (%a / %A) is
+// Floats are soft-double (double + float promote-to-double via va_arg).
+// %f %e %g print the exact value of the double, rounded half to even, to
+// any precision; see "Decimal floating point" below.  Hex-float (%a / %A) is
 // fully supported: IEEE-754 double bits decoded into 4 u16 words (no
 // i64 shift libcalls), emitted as `0x1.{13-hex}p{signed-decimal}` with
 // glibc-style trailing-zero stripping when precision is unspecified.
@@ -57,7 +58,11 @@ static char   *gEnd;
 static size_t  gTotal;
 
 
-static void emit(char c) {
+// This file is about size, not speed: inlining everything into format made
+// one 15 KB function.
+#define NOINLINE __attribute__((noinline))
+
+static NOINLINE void emit(char c) {
     if (gCur < gEnd) {
         *gCur++ = c;
     }
@@ -77,18 +82,64 @@ static void emitStr(const char *p) {
 
 // ---- Number-to-buffer helpers (reverse order, returns digit count) -----
 
+// Divide the n-word number w (least significant word first) by 10000 and
+// return the remainder.  A 32-by-16-bit division per word, done with a
+// multiplication: the runtime's 32- and 64-bit divisions go bit by bit.
+static unsigned int divBy10000(unsigned int *w, int n) {
+    unsigned int rem = 0;
+    while (n-- > 0) {
+        unsigned int lo = w[n];
+        // (rem * 65536 + lo) / 10000 is rem * 6.5536 + lo / 10000.  53687
+        // is 6.5536 * 2^13 rounded down, so q never comes out too big, and
+        // it is at most 5 too small.
+        unsigned int q =
+            (unsigned int)(((unsigned long)rem * 53687u) >> 13) + (lo >> 14);
+        rem = lo - q * 10000u;      // exact modulo 2^16, and below 2^16
+        while (rem >= 10000u) {
+            rem -= 10000u;
+            q++;
+        }
+        w[n] = q;
+    }
+    return rem;
+}
+
+
+// The four decimal digits of v < 10000, most significant first.
+static void fourDigits(unsigned int v, char *out) {
+    char d = '0';
+    while (v >= 1000u) { v -= 1000u; d++; }
+    out[0] = d;
+    d = '0';
+    while (v >= 100u) { v -= 100u; d++; }
+    out[1] = d;
+    d = '0';
+    while (v >= 10u) { v -= 10u; d++; }
+    out[2] = d;
+    out[3] = (char)('0' + v);
+}
+
+
 // uint64 -> decimal digits in reverse order.  buf must be >= 20 bytes
 // (UINT64_MAX = 18446744073709551615 = 20 digits).
-static int u64ToDec(unsigned long long n, char *buf) {
+static int u64ToDec(unsigned long long v, char *buf) {
+    unsigned int w[4];
+    char four[4];
     int i = 0;
-    if (n == 0) {
-        buf[i++] = '0';
-        return i;
+    int n = 4;
+    __builtin_memcpy(w, &v, 8);
+    for (;;) {
+        while (n > 0 && w[n - 1] == 0) n--;
+        if (n == 0) break;
+        fourDigits(divBy10000(w, n), four);
+        buf[i]     = four[3];
+        buf[i + 1] = four[2];
+        buf[i + 2] = four[1];
+        buf[i + 3] = four[0];
+        i += 4;
     }
-    while (n > 0) {
-        buf[i++] = (char)('0' + (n % 10ull));
-        n /= 10ull;
-    }
+    while (i > 0 && buf[i - 1] == '0') i--;
+    if (i == 0) buf[i++] = '0';
     return i;
 }
 
@@ -126,13 +177,13 @@ static int u64ToOct(unsigned long long n, char *buf) {
 
 
 // Emit n copies of c (used for width / precision padding).
-static void emitPad(int n, char c) {
+static NOINLINE void emitPad(int n, char c) {
     while (n-- > 0) emit(c);
 }
 
 
 // Emit a reversed buffer in forward order.
-static void emitRev(const char *buf, int n) {
+static NOINLINE void emitRev(const char *buf, int n) {
     while (n-- > 0) emit(buf[n]);
 }
 
@@ -157,7 +208,7 @@ static void emitNumber(unsigned long long value,
                        int isSigned, int isNeg,
                        int base, int upper,
                        const Spec *s) {
-    char buf[20];
+    char buf[24];           // 64 bits are 22 octal digits, 23 with "#"
     int len;
     if (base == 16) {
         len = u64ToHex(value, upper, buf);
@@ -214,7 +265,7 @@ static void emitNumber(unsigned long long value,
 
 
 // Emit a string with width + precision honored (precision = max chars).
-static void emitStrField(const char *p, const Spec *s) {
+static NOINLINE void emitStrField(const char *p, const Spec *s) {
     if (!p) p = "(null)";
     int len = 0;
     while (p[len] && (s->prec < 0 || len < s->prec)) len++;
@@ -238,7 +289,7 @@ typedef struct {
 } DblBits;
 
 
-static void decodeDouble(double v, DblBits *d) {
+static NOINLINE void decodeDouble(double v, DblBits *d) {
     unsigned short w[4];
     __builtin_memcpy(w, &v, 8);
     // Little-endian byte order: w[0] = bytes 0-1 (mantissa LSB),
@@ -297,7 +348,7 @@ static int emitInfNan(const DblBits *d, int upper, const Spec *s) {
 // (52 mantissa bits / 4), SE is signed decimal exponent.  Subnormals
 // canonicalize as 0x0.{F}p-1022 (matching glibc).  Trailing-zero
 // stripping for the fractional part fires when precision is unspecified.
-static void emitHexFloat(double v, char spec, const Spec *s) {
+static NOINLINE void emitHexFloat(double v, char spec, const Spec *s) {
     DblBits d;
     decodeDouble(v, &d);
     int upper = (spec == 'A');
@@ -474,93 +525,213 @@ static void emitHexFloat(double v, char spec, const Spec *s) {
 }
 
 
-static void emitDouble(double v, int prec, char spec, const Spec *s) {
-    // For %g / %G, "precision" is total significant digits.  Real glibc
-    // would compute exponent and choose between %e and %f styles, but
-    // we keep things simple and just emit `X.YYY` with trailing zeros
-    // stripped at the end.  For %f / %e, prec is decimal places.
-    int isG = (spec == 'g' || spec == 'G');
-    // Inf/NaN parity with %a (must precede prec clamp and sign strip
-    // since those don't make sense on non-finite values).  `upper` for
-    // %F/%E/%G follows the same caps convention as %A.
-    {
-        DblBits d;
-        decodeDouble(v, &d);
-        int upper = (spec == 'F' || spec == 'E' || spec == 'G');
-        if (emitInfNan(&d, upper, s)) {
-            return;
-        }
+// ---- Decimal floating point: %f %e %g --------------------------------
+//
+// The digits are exact.  A double is an integer times a power of two, so
+// its integer part is a binary integer of up to 64 words and its fraction
+// a binary fraction of up to 68.  Dividing the first by 10000 again and
+// again gives its digits from the right, four at a time; multiplying the
+// second by 10000 gives its digits from the left.  An ordinary number
+// takes a few words.  Only very large or very small ones are slow.
+
+#define DEC_WORDS  68
+#define DEC_DIGITS 344      // 64 words * 5 digits for an integer, and some
+
+typedef struct {
+    char *d;                // the digits, as characters
+    int   n;                // how many; those that follow are 0
+    int   point;            // the decimal point goes before d[point]
+} Decimal;
+
+
+// Multiply the fraction w[0..n-1] (most significant word last) by 10000 and
+// return the integer that comes out at the top.
+static unsigned int mulBy10000(unsigned int *w, int n) {
+    unsigned int carry = 0;
+    for (int i = 0; i < n; i++) {
+        unsigned long t = (unsigned long)w[i] * 10000u + carry;
+        w[i] = (unsigned int)t;
+        carry = (unsigned int)(t >> 16);
     }
-    if (prec < 0) {
-        prec = 6;
-    }
-    if (prec > 9) {
-        prec = 9;
-    }
-    // Read and clear the IEEE-754 sign bit inline rather than `v < 0`:
-    // cheaper than the __ltdf2 libcall, and it also handles -0.0.
-    unsigned long long bits;
-    __builtin_memcpy(&bits, &v, 8);
-    if (bits & ((unsigned long long)1 << 63)) {
-        emit('-');
-        bits &= ~((unsigned long long)1 << 63);
-        __builtin_memcpy(&v, &bits, 8);
-    }
-    // Split int part first, then scale only the fractional part.  The
-    // earlier "multiply v by 10^prec then split via integer divide"
-    // approach silently overflowed long for v*10^prec > 2^31 (e.g. any
-    // value ≥ 2.15 with prec=9 in `%.12g`).  We've since reworked the
-    // libcall ABI, so the previously-buggy `v - (double)ipart` chain
-    // works now — smoke catches a regression of either bug.
-    unsigned long intPart = (unsigned long)(long)v;
-    double frac = v - (double)intPart;
-    unsigned long mul = 1;
-    for (int i = 0; i < prec; i++) {
-        frac = frac * 10.0;
-        mul *= 10;
-    }
-    // Round-half-up before truncation: 0.314 * 100 = 31.3999... in
-    // soft-double, but `%.2f` of 3.14 should print "3.14".  Adding 0.5
-    // then truncating is round-half-up for the non-negative frac here.
-    frac = frac + 0.5;
-    unsigned long frcPart = (unsigned long)(long)frac;
-    // Carry-up if rounding pushed frac to a full integer (e.g. 0.9995
-    // → 0.9995*1000+0.5 = 1000 = mul; the "0.9995" wanted to become
-    // "1.000", not "0.1000").
-    if (frcPart >= mul) {
-        intPart += 1;
-        frcPart = 0;
-    }
-    {
-        char ibuf[20];
-        int  ilen = u64ToDec(intPart, ibuf);
-        emitRev(ibuf, ilen);
-    }
-    if (prec == 0) {
+    return carry;
+}
+
+
+// Round x to `keep` digits, half to even.  `more` says that the value goes
+// on after the digits that are there.
+static void roundDecimal(Decimal *x, int keep, int more) {
+    if (keep < 0) {
+        x->n = 0;
         return;
     }
-    // Build fractional digits into a local buffer (reverse order to
-    // forward) so we can trim trailing zeros for %g before emitting.
-    char buf[10];
-    for (int i = prec - 1; i >= 0; i--) {
-        buf[i] = (char)('0' + (frcPart % 10));
-        frcPart /= 10;
+    if (keep >= x->n) return;
+    char *d = x->d;
+    int up = d[keep] > '5';
+    if (d[keep] == '5') {
+        for (int i = keep + 1; i < x->n && !more; i++) {
+            if (d[i] != '0') more = 1;
+        }
+        up = more || (keep > 0 && (d[keep - 1] & 1));
     }
-    int emitCount = prec;
-    if (isG) {
-        // Strip trailing zeros.  If the whole fractional part is
-        // zeros, skip the '.' too.
-        while (emitCount > 0 && buf[emitCount - 1] == '0') {
-            emitCount -= 1;
+    x->n = keep;
+    if (!up) return;
+    while (keep > 0) {
+        if (d[--keep] != '9') {
+            d[keep]++;
+            return;
+        }
+        d[keep] = '0';
+    }
+    // 9.99 became 10.0: a 1 and the zeros that follow.
+    d[0] = '1';
+    x->n = 1;
+    x->point++;
+}
+
+
+// The digits of the finite, positive value in *b, rounded: to `prec`
+// places after the point, or with `sig` set to `prec` digits in all.
+// buf has DEC_DIGITS bytes and w has DEC_WORDS words.
+static NOINLINE void toDecimal(const DblBits *b, int sig,
+                                                int prec, char *buf,
+                                                unsigned int *w, Decimal *x) {
+    unsigned int m[4];
+    int e = b->exp ? (int)b->exp - 1075 : -1074;    // of the lowest bit
+    for (int i = 0; i < 4; i++) m[i] = b->m[i];
+    if (b->exp) m[3] |= 0x10;
+
+    x->d = buf;
+    x->n = 0;
+    x->point = 1;
+    if ((m[0] | m[1] | m[2] | m[3]) == 0) return;   // 0
+
+    // Move m up by e mod 16 bits, into five words; the rest of the shift
+    // is whole words.
+    int up = e & 15;
+    int words = (e - up) / 16;
+    unsigned int v[5];
+    unsigned int carry = 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned long t = ((unsigned long)m[i] << up) | carry;
+        v[i] = (unsigned int)t;
+        carry = (unsigned int)(t >> 16);
+    }
+    v[4] = carry;
+    // v[i] is now word words + i of the number; word 0 and up is the
+    // integer part.
+
+    // Integer part.
+    int n = words + 5 > 0 ? words + 5 : 0;
+    for (int i = 0; i < n; i++) w[i] = i < words ? 0 : v[i - words];
+    while (n > 0 && w[n - 1] == 0) n--;
+    // A word gives at most 5 digits.  Written from the right.
+    int end = n * 5 + 3;
+    int at = end;
+    while (n > 0) {
+        at -= 4;
+        fourDigits(divBy10000(w, n), buf + at);
+        while (n > 0 && w[n - 1] == 0) n--;
+    }
+    while (at < end && buf[at] == '0') at++;
+    x->d = buf + at;
+    x->n = end - at;
+    x->point = end - at;
+
+    // Fraction.
+    n = words < 0 ? -words : 0;
+    for (int i = 0; i < n; i++) w[i] = i < 5 ? v[i] : 0;
+    int from = 0;                       // the words below are zero by now
+    char *put = buf + end;
+    for (;;) {
+        while (from < n && w[from] == 0) from++;
+        if (from == n) break;
+        // One digit more than wanted, for the rounding.
+        int have = sig ? x->n : x->n - x->point;
+        if (have > prec || put + 4 > buf + DEC_DIGITS) break;
+        fourDigits(mulBy10000(w + from, n - from), put);
+        put += 4;
+        x->n += 4;
+        // No leading zeros.
+        while (x->n > 0 && x->point <= 0 && x->d[0] == '0') {
+            x->d++;
+            x->n--;
+            x->point--;
+        }
+        if (x->n == 0) {
+            x->d = put = buf + end;
+            // Nothing within reach of the precision: stop here.
+            if (!sig && -x->point > prec) break;
         }
     }
-    if (emitCount == 0) {
-        return;  // No fractional digits to emit → no '.' either.
+    // A cut-off that is all there is counts as less than half.
+    roundDecimal(x, sig ? prec : x->point + prec, from < n);
+    if (x->n == 0) x->point = 1;
+}
+
+
+static NOINLINE void emitDouble(double v, int prec, char spec, const Spec *s) {
+    DblBits b;
+    decodeDouble(v, &b);
+    int upper = spec < 'a';
+    char style = (char)(spec | 0x20);       // 'e', 'f' or 'g'
+    if (emitInfNan(&b, upper, s)) {
+        return;
     }
-    emit('.');
-    for (int i = 0; i < emitCount; i++) {
-        emit(buf[i]);
+    if (prec < 0) prec = 6;
+
+    unsigned int w[DEC_WORDS];
+    char buf[DEC_DIGITS];
+    Decimal x;
+    if (style == 'g') {
+        // prec counts all digits here.  %e if the exponent is below -4 or
+        // not less than the precision, else %f; without trailing zeros.
+        if (prec == 0) prec = 1;
+        toDecimal(&b, 1, prec, buf, w, &x);
+        int exp10 = x.point - 1;
+        if (exp10 < -4 || exp10 >= prec) {
+            style = 'e';
+            prec--;
+        } else {
+            prec -= x.point;
+        }
+        if (!s->altForm) {
+            while (x.n > 0 && x.d[x.n - 1] == '0') x.n--;
+            int left = style == 'e' ? x.n - 1 : x.n - x.point;
+            if (left < 0) left = 0;
+            if (prec > left) prec = left;
+        }
+    } else {
+        toDecimal(&b, style == 'e', style == 'e' ? prec + 1 : prec, buf, w, &x);
     }
+
+    // The exponent, in reverse.
+    char ebuf[24];
+    int elen = 0;
+    int exp10 = 0;
+    if (style == 'e') {
+        exp10 = x.point - 1;
+        x.point = 1;
+        elen = u64ToDec((unsigned long long)(exp10 < 0 ? -exp10 : exp10), ebuf);
+        if (elen < 2) ebuf[elen++] = '0';
+        ebuf[elen++] = exp10 < 0 ? '-' : '+';
+        ebuf[elen++] = upper ? 'E' : 'e';
+    }
+
+    char sign = b.sign ? '-' : s->signPlus ? '+' : s->signSpace ? ' ' : 0;
+    int dot = prec > 0 || s->altForm;
+    int len = (sign ? 1 : 0) + (x.point > 0 ? x.point : 1) + dot + prec + elen;
+    int fieldPad = s->width > len ? s->width - len : 0;
+    if (!s->leftAlign && !s->zeroPad) emitPad(fieldPad, ' ');
+    if (sign) emit(sign);
+    if (!s->leftAlign && s->zeroPad) emitPad(fieldPad, '0');
+    if (x.point <= 0) emit('0');
+    for (int i = 0; i < x.point; i++) emit(i < x.n ? x.d[i] : '0');
+    if (dot) emit('.');
+    for (int i = x.point; prec > 0; i++, prec--) {
+        emit(i >= 0 && i < x.n ? x.d[i] : '0');
+    }
+    emitRev(ebuf, elen);
+    if (s->leftAlign) emitPad(fieldPad, ' ');
 }
 #endif // LLVM816_NO_FLOAT_PRINTF
 
@@ -574,7 +745,7 @@ enum {
     LEN_LL,         // ll: long long
     LEN_J,          // j:  intmax_t (= long long)
     LEN_Z,          // z:  size_t (= unsigned long)
-    LEN_T           // t:  ptrdiff_t (= int)
+    LEN_T           // t:  ptrdiff_t (= long)
 };
 
 
@@ -622,6 +793,7 @@ static int format(const char *fmt, va_list ap) {
             fmt++;
             if (*fmt == '*') {
                 s.prec = va_arg(ap, int);
+                if (s.prec < 0) s.prec = -1;    // as if there were none
                 fmt++;
             } else {
                 s.prec = 0;
@@ -644,6 +816,7 @@ static int format(const char *fmt, va_list ap) {
         } else if (*fmt == 'j') { fmt++; len = LEN_J; }
         else if (*fmt == 'z')   { fmt++; len = LEN_Z; }
         else if (*fmt == 't')   { fmt++; len = LEN_T; }
+        else if (*fmt == 'L')   { fmt++; }      // long double is double
         char spec = *fmt++;
         // Signed integers.
         if (spec == 'd' || spec == 'i') {
@@ -655,7 +828,7 @@ static int format(const char *fmt, va_list ap) {
                 case LEN_LL:
                 case LEN_J:  v = va_arg(ap, long long);             break;
                 case LEN_Z:  v = (long)va_arg(ap, unsigned long);   break;
-                case LEN_T:  v = va_arg(ap, int);                   break;
+                case LEN_T:  v = va_arg(ap, long);                  break;
                 default:     v = va_arg(ap, int);                   break;
             }
             int isNeg = v < 0;
@@ -673,7 +846,7 @@ static int format(const char *fmt, va_list ap) {
                 case LEN_LL:
                 case LEN_J:  v = va_arg(ap, unsigned long long);           break;
                 case LEN_Z:  v = va_arg(ap, unsigned long);                break;
-                case LEN_T:  v = (unsigned int)va_arg(ap, int);            break;
+                case LEN_T:  v = va_arg(ap, unsigned long);                break;
                 default:     v = va_arg(ap, unsigned int);                 break;
             }
             int base  = (spec == 'u') ? 10 : (spec == 'o') ? 8 : 16;
@@ -721,7 +894,7 @@ static int format(const char *fmt, va_list ap) {
                 case LEN_LL:
                 case LEN_J:  *va_arg(ap, long long *)   = (long long)count;   break;
                 case LEN_Z:  *va_arg(ap, unsigned long *) = (unsigned long)count; break;
-                case LEN_T:  *va_arg(ap, int *)         = count;              break;
+                case LEN_T:  *va_arg(ap, long *)        = (long)count;        break;
                 default:     *va_arg(ap, int *)         = count;              break;
             }
         }

@@ -53,14 +53,15 @@ cc  "$SRC/libcGno.c"
 asm "$SRC/libgcc.s"
 cc  "$SRC/libc.c"
 cc  "$SRC/strtol.c"
-cc  "$SRC/snprintf.c"
+# printf is big and not hot: -Oz saves 1.6 KB of bank 0 over -O2.
+cc  "$SRC/snprintf.c" -Oz
 # Float-less snprintf for smoke checks that overshoot the single-bank
 # IIgs IO window at $C000-$CFFF.  Same source file, gated by
 # LLVM816_NO_FLOAT_PRINTF — skips emitDouble / emitHexFloat / decodeDouble
 # / emitInfNan AND the float dispatch arms in format(), so the linker
 # drops the softFloat / softDouble pull-in entirely.
 echo "  CC  snprintf.c (no-float)"
-"$CLANG" -target w65816 -O2 -ffunction-sections -DLLVM816_NO_FLOAT_PRINTF \
+"$CLANG" -target w65816 -Oz -ffunction-sections -DLLVM816_NO_FLOAT_PRINTF \
     -I"$PROJECT_ROOT/runtime/include" \
     -c "$SRC/snprintf.c" -o "$OUT/snprintfNoFloat.o"
 cc  "$SRC/sscanf.c"
