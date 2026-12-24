@@ -55,6 +55,7 @@ LLVMInitializeW65816Target() {
   initializeW65816TiedDefSpillPass(PR);
   initializeW65816ABridgeViaXPass(PR);
   initializeW65816UnLSRPass(PR);
+  initializeW65816ShortIndexPass(PR);
   initializeW65816CounterFoldPass(PR);
   initializeW65816IndexSignPass(PR);
   initializeW65816WidenAcc16Pass(PR);
@@ -208,7 +209,13 @@ void W65816PassConfig::addIRPasses() {
   // default.  See W65816Layer2Gate.cpp for the per-TU stamp + the
   // post-link consistency gate.  Phase 1.12 of GAP_CLOSURE_PLAN.md.
   addPass(createW65816Layer2Stamp());
+  // Around LSR, which TargetPassConfig::addIRPasses() starts with: 16-bit
+  // offsets for global arrays, instead of far pointers.
+  if (getOptLevel() != CodeGenOptLevel::None)
+    addPass(createW65816ShortIndex(/*Reveal=*/false));
   TargetPassConfig::addIRPasses();
+  if (getOptLevel() != CodeGenOptLevel::None)
+    addPass(createW65816ShortIndex(/*Reveal=*/true));
   // After LSR: undo LSR's pointer-walking transform for global-array
   // loops, where the W65816's `lda <global>, X` indexed addressing is
   // cheaper than the 24-bit `[dp],Y` deref LSR produces.  Doesn't

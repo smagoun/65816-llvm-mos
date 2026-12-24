@@ -37,14 +37,19 @@
 //  * The loop must have an existing trip-count counter so we don't
 //    introduce extra register pressure.
 //
+// Three more things LSR leaves behind are put right here; see orderTests,
+// reuseValues and shareIndex below.
+//
 //===---------------------------------------------------------------------===//
 
 #include "W65816.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
+#include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/IR/Constants.h"
@@ -52,6 +57,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/Debug.h"
@@ -74,6 +80,7 @@ public:
   void getAnalysisUsage(AnalysisUsage &AU) const override {
     AU.addRequired<LoopInfoWrapperPass>();
     AU.addRequired<DominatorTreeWrapperPass>();
+    AU.addRequired<ScalarEvolutionWrapperPass>();
     AU.setPreservesCFG();
   }
 
@@ -82,6 +89,8 @@ public:
 private:
   bool processLoop(Loop *L);
   bool processCounterToPtrPHIs(Loop *L, DominatorTree &DT);
+  bool reuseValues(Loop *L, DominatorTree &DT, ScalarEvolution &SE);
+  bool shareIndex(Loop *L, ScalarEvolution &SE);
 };
 
 } // namespace
@@ -92,10 +101,13 @@ INITIALIZE_PASS_BEGIN(W65816UnLSR, DEBUG_TYPE,
                       "W65816 undo LSR for global-array", false, false)
 INITIALIZE_PASS_DEPENDENCY(LoopInfoWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(DominatorTreeWrapperPass)
+INITIALIZE_PASS_DEPENDENCY(ScalarEvolutionWrapperPass)
 INITIALIZE_PASS_END(W65816UnLSR, DEBUG_TYPE,
                     "W65816 undo LSR for global-array", false, false)
 
 FunctionPass *llvm::createW65816UnLSR() { return new W65816UnLSR(); }
+
+static bool orderTests(Loop *L);
 
 bool W65816UnLSR::runOnFunction(Function &F) {
   if (F.hasOptNone())
@@ -113,6 +125,207 @@ bool W65816UnLSR::runOnFunction(Function &F) {
       Changed |= processCounterToPtrPHIs(Sub, DT);
       Worklist.append(Sub->begin(), Sub->end());
     }
+  }
+  // The rewrites above did not tell scalar evolution what they did.
+  auto &SE = getAnalysis<ScalarEvolutionWrapperPass>().getSE();
+  if (Changed)
+    SE.forgetAllLoops();
+  static const bool NoReuse = getenv("W65816_DISABLE_REUSE_VALUES");
+  static const bool NoShare = getenv("W65816_DISABLE_SHARE_INDEX");
+  for (Loop *L : LI.getLoopsInPreorder()) {
+    Changed |= orderTests(L);
+    if (!NoReuse)
+      Changed |= reuseValues(L, DT, SE);
+    if (!NoShare)
+      Changed |= shareIndex(L, SE);
+  }
+  return Changed;
+}
+
+
+// LSR writes some of the tests that end a loop as `n == i`.  CounterFold looks
+// for the counter on the left, and selection compares what is on the left, in
+// A, with the right: there the counter has just been stepped.
+static bool orderTests(Loop *L) {
+  bool Changed = false;
+  SmallVector<BasicBlock *, 4> Exiting;
+  L->getExitingBlocks(Exiting);
+  for (BasicBlock *BB : Exiting) {
+    auto *Br = dyn_cast<CondBrInst>(BB->getTerminator());
+    auto *Cmp = Br ? dyn_cast<ICmpInst>(Br->getCondition()) : nullptr;
+    if (!Cmp || isa<Constant>(Cmp->getOperand(1)) ||
+        !L->isLoopInvariant(Cmp->getOperand(0)) ||
+        L->isLoopInvariant(Cmp->getOperand(1)))
+      continue;
+    Cmp->swapOperands();
+    Changed = true;
+  }
+  return Changed;
+}
+
+
+// The one instruction that steps PN, a counter of L that nothing but PN reads,
+// or null.
+static Instruction *onlyStep(PHINode &PN, Loop *L) {
+  if (PN.getNumIncomingValues() != 2 || !L->getLoopLatch() ||
+      !L->getLoopPreheader())
+    return nullptr;
+  auto *Next =
+      dyn_cast<Instruction>(PN.getIncomingValueForBlock(L->getLoopLatch()));
+  if (!Next || !L->contains(Next) || !Next->hasOneUse() ||
+      !(Next->getOpcode() == Instruction::Add ||
+        isa<GetElementPtrInst>(Next)) ||
+      Next->getOperand(0) != &PN)
+    return nullptr;
+  return Next;
+}
+
+
+static void eraseCounter(PHINode *PN, Instruction *Next, ScalarEvolution &SE) {
+  SE.forgetValue(PN);
+  PN->replaceAllUsesWith(PoisonValue::get(PN->getType()));
+  PN->eraseFromParent();
+  Next->eraseFromParent();
+}
+
+
+// LSR gives an inner loop's start and step counters of their own in the outer
+// loop, also when the outer loop's body works out the very same values:
+//
+//   for (i = 0; i < n; i++) { p = i+i+3; for (k = i+p; k < n; k += p) ... }
+//
+// got one counter stepping by 3 for i+p and one stepping by 2 for p.  Such a
+// counter goes, where the value it duplicates is there at every use.
+bool W65816UnLSR::reuseValues(Loop *L, DominatorTree &DT,
+                              ScalarEvolution &SE) {
+  bool Changed = false;
+  for (PHINode &PN : make_early_inc_range(L->getHeader()->phis())) {
+    if (!SE.isSCEVable(PN.getType()))
+      continue;
+    Instruction *Next = onlyStep(PN, L);
+    if (!Next || PN.hasOneUse())
+      continue;
+    const SCEV *S = SE.getSCEV(&PN);
+    auto *AR = dyn_cast<SCEVAddRecExpr>(S);
+    if (!AR || AR->getLoop() != L)
+      continue;
+    auto servesAll = [&](Instruction *I) {
+      return all_of(PN.uses(), [&](Use &U) {
+        auto *UI = cast<Instruction>(U.getUser());
+        return UI == Next || (L->contains(UI) && DT.dominates(I, U));
+      });
+    };
+    Instruction *Same = nullptr;
+    SmallVector<Instruction *, 4> Flagged;
+    for (BasicBlock *BB : L->blocks()) {
+      for (Instruction &I : *BB) {
+        if (isa<PHINode>(I) || &I == Next || I.getType() != PN.getType())
+          continue;
+        Flagged.clear();
+        if (SE.getSCEV(&I) == S && servesAll(&I) &&
+            SE.canReuseInstruction(S, &I, Flagged)) {
+          Same = &I;
+          break;
+        }
+      }
+      if (Same)
+        break;
+    }
+    if (!Same)
+      continue;
+    for (Instruction *I : Flagged) {
+      I->dropPoisonGeneratingAnnotations();
+      SE.forgetValue(I);
+    }
+    PN.replaceUsesWithIf(Same, [&](Use &U) { return U.getUser() != Next; });
+    eraseCounter(&PN, Next, SE);
+    Changed = true;
+  }
+  return Changed;
+}
+
+
+// Far pointers that step together, `d[x] = (d[x] & m[x]) | s[x]`, each cost
+// `inc lo ; bne ; inc hi` a turn.  With one 16-bit index in Y they stand still:
+// `lda [d],y`.  Y counts unsigned from the pointer's start, across banks, so it
+// only takes the walk to be shorter than 64 KB.
+//
+// It pays when the starts have direct-page homes for the loop, as an outer
+// loop's variables get.  One that is an argument would be copied from its
+// stack slot to a pointer for every access, which costs more than the steps do
+// -- unless the loop makes calls, when a walking pointer needs that copy too.
+bool W65816UnLSR::shareIndex(Loop *L, ScalarEvolution &SE) {
+  BasicBlock *Header = L->getHeader();
+  if (!L->isInnermost() || !L->getLoopPreheader() || !L->getLoopLatch())
+    return false;
+
+  // Pointers that are only read and written through, by their step.
+  SmallMapVector<int64_t, SmallVector<PHINode *, 4>, 2> ByStep;
+  for (PHINode &PN : Header->phis()) {
+    if (!PN.getType()->isPointerTy())
+      continue;
+    Instruction *Next = onlyStep(PN, L);
+    auto *AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(&PN));
+    if (!Next || !AR || AR->getLoop() != L || !AR->isAffine())
+      continue;
+    auto *Step = dyn_cast<SCEVConstant>(AR->getStepRecurrence(SE));
+    if (!Step || !Step->getAPInt().isStrictlyPositive())
+      continue;
+    if (all_of(PN.users(), [&](User *U) {
+          Type *T = isa<LoadInst>(U) || isa<StoreInst>(U)
+                        ? getLoadStoreType(U)
+                        : nullptr;
+          return U == Next ||
+                 (T && getLoadStorePointerOperand(U) == &PN &&
+                  (T->isIntegerTy(8) || T->isIntegerTy(16)) &&
+                  !(isa<StoreInst>(U) && U->getOperand(0) == &PN));
+        }))
+      ByStep[Step->getAPInt().getZExtValue()].push_back(&PN);
+  }
+  bool Calls = any_of(L->blocks(), [](BasicBlock *BB) {
+    return any_of(*BB, [](Instruction &I) {
+      return isa<CallBase>(I) && !isa<IntrinsicInst>(I);
+    });
+  });
+
+  bool Changed = false;
+  Type *I8 = Type::getInt8Ty(Header->getContext());
+  Type *I16 = Type::getInt16Ty(Header->getContext());
+  Type *I32 = Type::getInt32Ty(Header->getContext());
+  for (auto &[Step, Walks] : ByStep) {
+    if (Walks.size() < 2 ||
+        (!Calls && !all_of(Walks, [&](PHINode *PN) {
+          return isa<Instruction>(
+              PN->getIncomingValueForBlock(L->getLoopPreheader()));
+        })))
+      continue;
+    const SCEV *Back = SE.getSymbolicMaxBackedgeTakenCount(L);
+    if (isa<SCEVCouldNotCompute>(Back))
+      return Changed;
+    uint64_t Turns = SE.getUnsignedRangeMax(SE.applyLoopGuards(Back, L))
+                         .getLimitedValue(0x10000);
+    if (Turns * Step > 0xFFFF)
+      continue;
+    IRBuilder<> B(Header, Header->begin());
+    PHINode *Index = B.CreatePHI(I16, 2, "unlsr.y");
+    Index->addIncoming(ConstantInt::get(I16, 0), L->getLoopPreheader());
+    B.SetInsertPoint(L->getLoopLatch()->getTerminator());
+    Index->addIncoming(B.CreateAdd(Index, ConstantInt::get(I16, Step)),
+                       L->getLoopLatch());
+    for (PHINode *PN : Walks) {
+      Value *Start = PN->getIncomingValueForBlock(L->getLoopPreheader());
+      auto *Next = cast<Instruction>(
+          PN->getIncomingValueForBlock(L->getLoopLatch()));
+      for (Use &U : make_early_inc_range(PN->uses())) {
+        auto *I = cast<Instruction>(U.getUser());
+        if (I == Next)
+          continue;
+        B.SetInsertPoint(I);
+        U.set(B.CreateGEP(I8, Start, B.CreateZExt(Index, I32)));
+      }
+      eraseCounter(PN, Next, SE);
+    }
+    Changed = true;
   }
   return Changed;
 }

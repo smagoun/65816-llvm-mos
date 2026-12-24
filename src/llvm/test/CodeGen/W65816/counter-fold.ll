@@ -63,7 +63,7 @@ none:
 ; CHECK-LABEL: define {{.*}}@tooFar(
 ; CHECK-NOT: ptrtoint
 ; CHECK: loop:
-; CHECK: icmp eq i16 %n, %i.next
+; CHECK: icmp eq i16 %i.next, %n
 define i16 @tooFar(ptr noundef %p, i16 noundef zeroext %n) {
 entry:
   %any = icmp ne i16 %n, 0
@@ -128,4 +128,68 @@ loop:
   br i1 %done, label %exit, label %loop
 exit:
   ret i16 %s.next
+}
+
+; `for (long i = 0; i < n; i++) s += table[i];`: the 300 bytes of the table
+; bound the turns, so the index's 16 bits end the loop, and the i32 goes.
+; CHECK-LABEL: define {{.*}}@boundedByArray(
+; CHECK: loop:
+; CHECK-NOT: phi i32
+; CHECK: icmp ne i16
+; CHECK-NOT: icmp {{.*}} i32
+; CHECK: ret
+@table = global [300 x i8] zeroinitializer
+define i16 @boundedByArray(i32 noundef %n) {
+entry:
+  %any = icmp sgt i32 %n, 0
+  br i1 %any, label %ahead, label %none
+ahead:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %ahead ], [ %i.next, %loop ]
+  %s = phi i16 [ 0, %ahead ], [ %s.next, %loop ]
+  %q = getelementptr inbounds i8, ptr @table, i32 %i
+  %v = load i8, ptr %q
+  %w = zext i8 %v to i16
+  %s.next = add i16 %s, %w
+  %i.next = add nuw nsw i32 %i, 1
+  %more = icmp slt i32 %i.next, %n
+  br i1 %more, label %loop, label %exit
+exit:
+  ret i16 %s.next
+none:
+  ret i16 0
+}
+
+; An access that some turns skip says nothing about their number.
+; CHECK-LABEL: define {{.*}}@skippedAccess(
+; CHECK: loop:
+; CHECK: phi i32
+; CHECK: ret
+define i16 @skippedAccess(i32 noundef %n, i32 noundef %m) {
+entry:
+  %any = icmp sgt i32 %n, 0
+  br i1 %any, label %ahead, label %none
+ahead:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %ahead ], [ %i.next, %latch ]
+  %s = phi i16 [ 0, %ahead ], [ %s.next, %latch ]
+  %in = icmp ult i32 %i, %m
+  br i1 %in, label %read, label %latch
+read:
+  %q = getelementptr inbounds i8, ptr @table, i32 %i
+  %v = load i8, ptr %q
+  %w = zext i8 %v to i16
+  br label %latch
+latch:
+  %x = phi i16 [ %w, %read ], [ 1, %loop ]
+  %s.next = add i16 %s, %x
+  %i.next = add nuw nsw i32 %i, 1
+  %more = icmp slt i32 %i.next, %n
+  br i1 %more, label %loop, label %exit
+exit:
+  ret i16 %s.next
+none:
+  ret i16 0
 }

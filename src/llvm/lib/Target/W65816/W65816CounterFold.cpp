@@ -19,8 +19,9 @@
 // Only the low 16 bits are compared, also of a pointer or an i32 counter.
 // They tell the turns apart as long as |step| * turns < 2^16: until the last
 // turn the counter is a nonzero distance below 2^16 away from its end.  The
-// most turns there can be come from the types and the conditions the loop is
-// entered under.
+// most turns there can be come from the types, the conditions the loop is
+// entered under, and the size of a global array the loop walks along: with
+// `long a[300]`, `a[i]` in every turn, there are at most 300.
 //
 // The generic -lsr-term-fold compares the whole counter: two compares for
 // i32 and pointers, more than the counter it removes costs.
@@ -36,7 +37,9 @@
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
 #include "llvm/Transforms/Utils/ScalarEvolutionExpander.h"
@@ -85,6 +88,7 @@ private:
   AssumptionCache *AC = nullptr;
   DominatorTree *DT = nullptr;
 
+  uint64_t turnsByAccess(Loop *L);
   PHINode *findKept(Loop *L, PHINode *Counter, uint64_t Turns, int64_t &Step);
   Value *pinStart(PHINode *Kept, BasicBlock *Pre);
   bool fold(Loop *L);
@@ -105,6 +109,48 @@ INITIALIZE_PASS_DEPENDENCY(ScalarEvolutionWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(TargetTransformInfoWrapperPass)
 INITIALIZE_PASS_END(W65816CounterFold, DEBUG_TYPE,
                     "W65816 end loops on a kept counter", false, false)
+
+
+// How often L can go around before an access it makes in every turn has left
+// the global it is to: MaxSpan + 1 if no access tells.  The accesses are those
+// with the 16-bit offsets that W65816ShortIndex gives them.
+uint64_t W65816CounterFold::turnsByAccess(Loop *L) {
+  uint64_t Turns = MaxSpan + 1;
+  for (BasicBlock *BB : L->blocks()) {
+    if (!DT->dominates(BB, L->getLoopLatch()))
+      continue;
+    for (Instruction &I : *BB) {
+      const Value *Ptr = getLoadStorePointerOperand(&I);
+      if (!Ptr)
+        continue;
+      auto *GEP = dyn_cast<GEPOperator>(Ptr);
+      if (GEP && GEP->hasAllConstantIndices())
+        GEP = dyn_cast<GEPOperator>(GEP->getPointerOperand());
+      if (!GEP || GEP->getNumIndices() != 1 ||
+          !GEP->getSourceElementType()->isIntegerTy(8))
+        continue;
+      auto *GV = dyn_cast<GlobalVariable>(GEP->getPointerOperand());
+      auto *Ext = dyn_cast<CastInst>(GEP->getOperand(1));
+      if (!GV || !GV->getValueType()->isSized() || !Ext ||
+          !(isa<ZExtInst>(Ext) || isa<SExtInst>(Ext)) ||
+          !Ext->getOperand(0)->getType()->isIntegerTy(16))
+        continue;
+      uint64_t Size = I.getDataLayout().getTypeAllocSize(GV->getValueType());
+      auto *AR = dyn_cast<SCEVAddRecExpr>(SE->getSCEV(Ext->getOperand(0)));
+      if (!AR || AR->getLoop() != L || !AR->isAffine())
+        continue;
+      auto *C = dyn_cast<SCEVConstant>(AR->getStepRecurrence(*SE));
+      if (!C || C->isZero())
+        continue;
+      // The first offset past either end is outside the global in 16 bits too.
+      uint64_t Step = C->getAPInt().abs().getZExtValue();
+      if (Size == 0 || Size + Step > MaxSpan)
+        continue;
+      Turns = std::min(Turns, divideCeil(Size, Step));
+    }
+  }
+  return Turns;
+}
 
 
 // Another counter of L, used by more than its own step, whose low 16 bits
@@ -207,6 +253,7 @@ bool W65816CounterFold::fold(Loop *L) {
     return false;
   uint64_t Turns = SE->getUnsignedRangeMax(SE->applyLoopGuards(Back, L))
                        .getLimitedValue(MaxSpan + 1) + 1;
+  Turns = std::min(Turns, turnsByAccess(L));
   if (Turns > MaxSpan)
     return false;
   int64_t Step = 0;

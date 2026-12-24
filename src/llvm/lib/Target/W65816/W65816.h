@@ -155,6 +155,11 @@ extern char &W65816CmpSinkID;
 // W65816UnLSR.cpp.
 FunctionPass *createW65816UnLSR();
 
+// IR-level, before LSR: offsets into global arrays become 16-bit values that
+// LSR reduces as such; the Reveal instance, after LSR, cleans up.  See
+// W65816ShortIndex.cpp.
+FunctionPass *createW65816ShortIndex(bool Reveal);
+
 // End a loop on a counter it keeps anyway, and drop the one it had only for
 // that.  See W65816CounterFold.cpp.
 FunctionPass *createW65816CounterFold();
@@ -254,6 +259,7 @@ void initializeW65816BranchCleanupPass(PassRegistry &);
 void initializeW65816TiedDefSpillPass(PassRegistry &);
 void initializeW65816ABridgeViaXPass(PassRegistry &);
 void initializeW65816UnLSRPass(PassRegistry &);
+void initializeW65816ShortIndexPass(PassRegistry &);
 void initializeW65816CounterFoldPass(PassRegistry &);
 void initializeW65816IndexSignPass(PassRegistry &);
 void initializeW65816WidenAcc16Pass(PassRegistry &);
