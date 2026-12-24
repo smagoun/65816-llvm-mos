@@ -482,6 +482,28 @@ Work is now optimization-focused; the toolchain is feature-complete
 for the common-case C / minimal-C++ workload.  Priority is speed
 (cycle counts), not size.
 
+**Recently landed (2026-12-23, quicksort):**
+
+Quicksort 619386 -> 474394 cycles at -O2 (ORCA/C 481259), sieve and bubble
+sort -7%, CoreMark 6486866 -> 6369562, none of the 20 benchmarks slower.
+Fuzzer for the shape: tests/quality/scanfuzz.py.
+
+- **Carried pointers** (W65816CarryPointer, before LSR; kill switch
+  W65816_DISABLE_CARRY_POINTER).  LSR walks a pointer in `while (v[i] < p)
+  i++;` but starts it afresh from i each time round the outer loop.  When i
+  goes round both loops through PHIs and non-wrapping constant steps only,
+  &v[i] gets PHIs of its own beside i's.  Test carry-pointer.ll.
+- **Homes for loop nests** (promoteLoopLocal; W65816_DISABLE_NEST_HOMES).  A
+  call-free loop around other loops takes IMG0..7 homes too, before the loops
+  in it, by block frequency.  Test loop-nest-homes.ll.
+- **Late I32IncFold**: `lda hi ; adc #0 / #-1 ; sta hi` after any 16-bit step
+  of the low word is a bcc / bcs over an inc / dec.  Test
+  pointer-step-carry.ll.
+- **FarPtrStageReuse** drops `cmp #0` after EORVS and the bounce through X of
+  a value that is compared and also kept.
+- The high half of `sext(i16) << n` is the sign fill shifted, with nothing
+  ORed in from the low half.  Test sext-shift-high.ll.
+
 **Recently landed (2026-12-23, array loops):**
 
 Sieve 1193580 -> 512578 cycles, masked blit 132635 -> 102729, 24 array-loop

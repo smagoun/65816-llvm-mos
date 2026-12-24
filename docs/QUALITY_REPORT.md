@@ -13,10 +13,10 @@ compiler backend, the runtime and, for B1, LLVM itself. Repros, harness and benc
   linker (B9). `printf`, `strtol` and
   the `long long` ↔ floating conversions are fixed too. What is left open is in
   sections B and C below.
-- **Speed: good.** On 17 integer benchmarks `-O2` code is 2.09× as fast as
-  ORCA/C (geometric mean), and CoreMark is 3.8× as fast. Loops over arrays got
-  faster after the first measurement, the sieve by 2.3×. ORCA/C is still faster
-  on quicksort, and level on a `switch`-based VM. Software floating point is
+- **Speed: good.** On 17 integer benchmarks `-O2` code is 2.15× as fast as
+  ORCA/C (geometric mean), and CoreMark is 3.9× as fast. Loops over arrays got
+  faster after the first measurement, the sieve by 2.5×. ORCA/C is about level
+  on quicksort and on a `switch`-based VM, and slower on the rest. Software floating point is
   slow. The bug fixes cost speed in two places: about 3.5% in the `float`
   Mandelbrot benchmark, which now rounds correctly, and 11% in the bitwise
   CRC-16 at `-O2` (B1).
@@ -108,30 +108,30 @@ Every program printed the same answer from both compilers.
 
 | Benchmark | `-O2` | `-Os` | ORCA | ORCA ÷ `-O2` |
 |---|---:|---:|---:|---:|
-| CoreMark, one iteration | 6,486,798 | 6,781,100 | 24,694,457 | 3.81 |
+| CoreMark, one iteration | 6,369,562 | 6,665,000 | 24,694,457 | 3.88 |
 | 32-bit xorshift | 58,486 | 58,558 | 376,187 | 6.43 |
-| 32-bit multiply/divide | 210,914 | 210,986 | 716,149 | 3.40 |
-| CRC-32, table | 205,138 | 228,884 | 684,780 | 3.34 |
-| linked list | 76,526 | 96,556 | 245,712 | 3.21 |
+| 32-bit multiply/divide | 209,110 | 209,182 | 716,149 | 3.42 |
+| linked list | 73,332 | 94,556 | 245,712 | 3.35 |
+| CRC-32, table | 205,138 | 215,058 | 684,780 | 3.34 |
 | 32-bit popcount | 52,167 | 52,240 | 163,684 | 3.14 |
 | CRC-16, bitwise | 74,722 | 136,536 | 208,807 | 2.79 |
-| masked blit | 102,729 | 102,734 | 269,884 | 2.63 |
-| particles (structs) | 115,737 | 117,954 | 224,829 | 1.94 |
-| matrix multiply | 792,313 | 1,073,144 | 1,479,812 | 1.87 |
+| masked blit | 102,217 | 102,182 | 269,884 | 2.64 |
+| particles (structs) | 111,641 | 113,858 | 224,829 | 2.01 |
+| bubble sort | 189,308 | 188,388 | 353,986 | 1.87 |
+| matrix multiply | 792,313 | 1,072,144 | 1,479,812 | 1.87 |
 | string loops | 21,039 | 21,112 | 38,720 | 1.84 |
-| bubble sort | 203,466 | 202,544 | 353,986 | 1.74 |
 | 16-bit multiply/divide | 223,211 | 223,286 | 379,038 | 1.70 |
 | memcpy/memset/memcmp | 24,232 | 24,304 | 38,762 | 1.60 |
+| sieve | 474,798 | 477,770 | 729,267 | 1.54 |
 | recursive Fibonacci | 153,972 | 154,044 | 229,483 | 1.49 |
-| sieve | 512,578 | 515,550 | 729,267 | 1.42 |
+| quicksort | 474,394 | 470,128 | 481,259 | 1.01 |
 | switch-based VM | 124,766 | 124,530 | 123,466 | **0.99** |
-| quicksort | 619,386 | 615,120 | 481,259 | **0.78** |
 
 Floating point cannot be compared this way: iix runs ORCA's SANE calls natively
 (`+`, `*` and `/` all cost exactly 336 cycles). ORCA's `sprintf` may benefit in
 the same way.
 
-**Options.** `-O3` equals `-O2`. `-Os` is 9% slower on average and compiles to
+**Options.** `-O3` equals `-O2`. `-Os` is 7% slower on average and compiles to
 about 15% less code. `-regalloc=basic` is as fast as the default. The opt-in
 `-w65816-dbr-safe-ptrs` made 6 of 16 benchmarks slower and 1 faster, so it is
 not a general win. Counting code only, `-Os` output is roughly 10% larger than
@@ -148,12 +148,19 @@ strings and `main`).
    together in an inner loop share one index, and an array's size now bounds a
    loop's turns, so `for (long i...)` ends on a 16-bit test. The sieve takes 43%
    of the time it did, the blit 77%, and no benchmark got slower. Over 24 further
-   loop shapes (`bench/loops.c`) time falls by 11% on average: from 45% less for
-   a `long` index to 2% more for summing a `long` array. Loops over arrays passed
-   as pointers mostly stay as they were, and so do arrays of 64 KB or more.
-2. **Far-pointer updates.** Advancing a pointer costs two 16-bit adds plus
-   copies between two pairs of direct-page slots. This is quicksort's main cost,
-   along with recomputing the sign extension of `int` indices.
+   loop shapes (`bench/loops.c`) time falls by 14% on average, item 2 included:
+   from 45% less for a `long` index to 2% more for summing a `long` array. Loops
+   over arrays passed as pointers mostly stay as they were, and so do arrays of
+   64 KB or more.
+2. **Done: far-pointer updates.** Quicksort took 619,386 cycles at `-O2` and
+   takes 474,394. Advancing a pointer now touches its bank word only when the low
+   word carries. An `int` index that goes round nested loops takes the address of
+   its element along (`W65816CarryPointer.cpp`) instead of extending and scaling
+   the index each time the inner loop starts. A loop around other loops can keep
+   its variables in the direct page, as inner loops already could, if it makes no
+   calls. The sieve gained 7%, the bubble sort 7% and CoreMark 2%, and no
+   benchmark got slower. What is left in quicksort: `&v[(l + r) / 2]`, saving
+   registers around the recursion, and copies between pointer slots.
 3. **Done: `sprintf("%d")`** took 56,600 cycles for 12345 and takes 9,200, and
    `%f` of 3.14159 went from 111,600 to 20,700. Digits come four at a time from
    a multiplication instead of a 64-bit division each. A `double` near `1e300`
@@ -165,7 +172,7 @@ strings and `main`).
 5. **Locals whose address is taken** are reached through `[dp]` with
    `tsc; clc; adc; sta` before each access. A stack-relative access would do.
 6. **Small waste**: `rep #0x30` on entry to every function, adjacent
-   `rep`/`sep` pairs, `pha; lda dp; pha; pla; sta` in prologues,
+   `rep`/`sep` pairs, `pha` … `pla` around register saves in prologues,
    `lda #0; sta` instead of `stz` in 8-bit code, and `>> 28` as a shift loop.
 
 ## How it was tested
@@ -181,10 +188,11 @@ strings and `main`).
 | 300 random `double` operations each for `+ - * /` and compare | – | All correct except subnormals (C4) |
 | `printf`, `strto*` and `long long` ↔ floating conversions against the host, 6,480 random checks a seed (`lib.py`) | – | All correct |
 | Random array loops, optimized builds against `-O0` (`loopfuzz.py`) | – | 0 wrong of 600 builds at O1, O2 and Os, once A16 was patched |
+| Random quicksort-like nests of scan loops, optimized builds against `-O0` (`scanfuzz.py`) | – | 0 wrong of 507 builds at O1, O2 and Os |
 | Random operations on GCC vectors against the host compiler (`vecfuzz.py`) | – | 0 wrong in 300 programs of 12 operations, half at O0 and O1, half at O2 and Os. About 3% of the operations hit B1 at O1 and above and are left out |
 | Random links, every symbol's alignment, address and bytes (`linkfuzz.py`) | 0 of 60 right | 300 of 300 right |
 | The 28 repros | – | All pass at O0, O1, O2, Os and O2 with the basic allocator |
-| The repo's FileCheck tests | 86 of 86 pass | 104 of 104 pass (18 are new) |
+| The repo's FileCheck tests | 86 of 86 pass | 108 of 108 pass (22 are new) |
 
 No test that passed before now fails.
 
@@ -222,7 +230,8 @@ python3 tests/quality/runRepros.py
 
 Other tools in the same folder: `suite.py torture|ieee|orca CONFIG WORKERS`,
 `ops.py`, `lib.py SEED WORKERS`, `fuzz.py SEED COUNT CONFIGS WORKERS SIZE`,
-`loopfuzz.py SEED COUNT CONFIGS WORKERS`, `reduce.py`,
+`loopfuzz.py SEED COUNT CONFIGS WORKERS`, `scanfuzz.py` (same arguments),
+`reduce.py`,
 `bench/bench.py CONFIGS WORKERS` (with `W65_BENCH=loops.c` and `W65_BSS=` for the
 array loops), `bench/ops.py`, and
 `mame/compare.py rep|bench`, which repeats the repros or benchmarks in MAME.
