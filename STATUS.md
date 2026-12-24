@@ -764,9 +764,9 @@ input +7..14%); corpus .text 935424 -> 764879 bytes (-18%).
   independent regression `tests/regress/flagWrapLoopGuard.mir` (a
   `-run-pass=w65816-stack-slot-cleanup` unit test) in the smoke suite;
   full suite green.  A separate `-Oz`-only greedy register-allocator
-  crash on the same function (1-register `Acc16` recoloring deadlock) is
-  a known limitation — use `-Os` or `-mllvm -regalloc=basic`; real code
-  compiles fine at `-Oz`.  See `feedback_stackslotcleanup_flagwrap.md`.
+  crash on the same function (1-register `Acc16` recoloring deadlock) was
+  a known limitation; patches 0010 and 0011 cured the known causes of that
+  error.  See `feedback_stackslotcleanup_flagwrap.md`.
 
 - **`-O0` i8-store-through-pointer wrap made atomic** — an `unsigned
   char` value carried across a call and packed via `<< 16` returned

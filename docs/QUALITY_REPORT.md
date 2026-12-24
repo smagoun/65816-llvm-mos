@@ -2,7 +2,7 @@
 
 First measured 2026-12-22 on branch `civ1-fixes` at `e7ce90a`, then again on
 2026-12-23 after fixing every bug in section A, plus B2, B3
-and most of B1. The fixes are in the
+and B1. The fixes are in the
 compiler backend, the runtime and, for B1, LLVM itself. Repros, harness and benchmarks are in
 [`tests/quality/`](../tests/quality/).
 
@@ -22,9 +22,8 @@ compiler backend, the runtime and, for B1, LLVM itself. Repros, harness and benc
   Mandelbrot benchmark, which now rounds correctly, and 11% in the bitwise
   CRC-16 at `-O2` (B1). Subnormals cost another 3% in both floating-point
   benchmarks (C4).
-- **Reliability: fewer than 1% of random programs do not compile** at `-O1` and
-  above ("ran out of registers"); it was about 2.5% before the fix for B1. Of
-  larger ones, with 14 functions each, it is about 2%.
+- **Reliability: random programs all compile.** "Ran out of registers" stopped
+  about 2.5% of them at first; its three known causes are fixed (B1).
 
 ## Bugs, in suggested order of fixing
 
@@ -63,7 +62,7 @@ random programs run at `-O0`, which the first round of random testing left out.
 
 | # | Repro | Levels | Problem |
 |---|---|---|---|
-| B1 | 18 | O1+ | **Mostly fixed** by `patches/0010-regalloc-spill-two-address-chains.patch`: "ran out of registers during register allocation". See below. For what is left, `scripts/ccRegallocFallback.sh` retries with `-mllvm -regalloc=basic`. Test: `regalloc-two-address-chain.ll` |
+| B1 | 18, 34 | O1+ | **Fixed** by `patches/0010-regalloc-spill-two-address-chains.patch` and `0011-regalloc-single-register-class.patch`: "ran out of registers during register allocation". See below. No failure is known; `scripts/ccRegallocFallback.sh`, which retries with `-mllvm -regalloc=basic`, stays as a safety net. Tests: `regalloc-two-address-chain.ll`, `regalloc-two-address-move.ll`, `regalloc-spill-fragments.ll` |
 | B2 | 09 | O1+ | **Fixed.** Compiler crash on `((u64)hi << 32) \| lo`, 64-bit `x << 32`, `x << 48` and `* 2^32`: `copyPhysReg` could copy the high word of an `i64` return value only from and to A. It now takes any register. Tests: `i64-return-high-word.ll`, `copy-dpf0.mir` |
 | B3 | 08 | all | **Fixed.** `(float)LONG_MIN` never returned: `__floatsisf` negated it as a signed long |
 | B4 | 13 | all | **Mostly fixed.** `long long` ↔ `float`/`double` did not link (`__floatdidf`, `__fixdfdi` and relatives); all eight are there now. Still missing: complex `*` and `/`, `__powi*`, `__mulodi4`, `__atomic_*` |
@@ -73,19 +72,33 @@ random programs run at `-O0`, which the first round of random testing left out.
 | B8 | 27 | O1+ | **Fixed.** Dividing a GCC vector of signed elements by differing powers of two that include 1, `v / (SV){1,4,2,8,16,64,32,128}`, returned `v`; `%` was wrong too. The backend had no `getSetCCResultType` for vectors, so "is the divisor 1?" was asked once for all elements. Test: `vector-setcc-type.ll` |
 | B9 | 28 | all | **Fixed.** `link816` ignored the alignment of globals: `__attribute__((aligned(16))) int x` could land on any address, and GCC's `pr91597` and `alloca-1` passed or failed by luck of layout. It now aligns every section except `.init_array`. A program the GS/OS Loader places can count on 256 bytes at most, the most the Loader is known to honor. Also fixed: with pinned (`.text.segN`) and ordinary code in one segment, symbols could point into the wrong function. Test: `tests/quality/linkfuzz.py` |
 
-**B1 in detail.** LLVM marks a live range as impossible to spill when each of
-its segments is tiny (`CalcSpillWeights.cpp`). Every two-address instruction
-starts a new segment, so on this one-accumulator machine a chain like
-`copy ; asl ; sta` looked tiny piece by piece, although spilling inside it would
-free A. Adjoining segments now count as one. The basic allocator then has to be
-told not to spill its own spill code again, or it never ends.
+**B1 in detail.** There were three causes, all in generic LLVM code that does not
+expect a register class with one register.
 
-This fixed 36 of 38 collected failures, `pr72824-2`, the masked-blit benchmark
-at `-Os`, and Lua's `lvm.c` and `ltablib.c`. In 480 builds of new random
-programs 3 did not compile (about 1 in 40 before) and none gave a wrong answer.
-The bitwise CRC-16 benchmark is 11% slower at O2; the other 38 benchmark builds
-and CoreMark did not change. Two of the 38 fail under every allocator, cause
-unknown. The patch changes generic LLVM code.
+1. LLVM marks a live range as impossible to spill when each of its segments is
+   tiny (`CalcSpillWeights.cpp`). Every two-address instruction starts a new
+   segment, so a chain like `copy ; asl ; sta` looked tiny piece by piece,
+   although spilling inside it would free A. Adjoining segments now count as
+   one. The basic allocator then has to be told not to spill its own spill code
+   again, or it never ends.
+2. The two-address pass moves an instruction up to save a copy
+   (`TwoAddressInstructionPass.cpp`). It moved "copy the call's argument to A"
+   above an instruction that needs A too, which no allocator can solve. It now
+   leaves the instruction where it is if one it would cross has no register
+   left. This hit 32-bit multiplications above all.
+3. Spilling one live range can break up another. The greedy allocator took the
+   pieces for spill code and never spilled them, however long they were
+   (`RegAllocGreedy.cpp`). They now go through allocation like any other range,
+   in both allocators.
+
+The first fix cured 36 of 38 collected failures, `pr72824-2`, the masked-blit
+benchmark at `-Os`, and Lua's `lvm.c` and `ltablib.c`. It made the bitwise CRC-16
+benchmark 11% slower at O2. After it, 1 of 835 builds of small random programs
+still failed, 2 of 345 of large ones, 2 of GCC's 3,908 torture sources and 3% of
+the vector operations. The other two fixes cured all of these. Since then none of
+about 1,850 builds of new random programs at O1, O2, O3, Os and Oz has failed, and
+none of the 3,908 sources at O2 or Os. Lua, the runtime and `bench.c` compile to
+the same code as before them.
 
 ### C. Library
 
@@ -183,8 +196,8 @@ strings and `main`).
 
 | Suite | Before | After the fixes |
 |---|---|---|
-| GCC C torture, 1,684 tests: O0 / O1 / O2 | 1,477 / 1,487 / 1,491 pass | 1,508 / 1,511 / 1,511 |
-| Same: O3 / Os / O2 with the basic allocator | 1,492 / 1,486 / 1,495 | 1,511 / 1,511 / 1,511 |
+| GCC C torture, 1,684 tests: O0 / O1 / O2 | 1,477 / 1,487 / 1,491 pass | 1,508 / 1,513 / 1,512 |
+| Same: O3 / Os / O2 with the basic allocator | 1,492 / 1,486 / 1,495 | 1,512 / 1,512 / 1,512 |
 | GCC IEEE, 69 tests: O0 / O1 / O2 / Os | 62 / 65 / 64 / 65 | 65 / 66 / 66 / 66 |
 | ORCA/C conformance, 272 tests: O0 / O1 / O2 / Os | 165 / 170 / 171 / 170 | 174 / 176 / 176 / 176 |
 | Every operator × every pair of integer types at O2, 20,155 functions | Wrong for A1 | All correct, no crashes |
@@ -194,10 +207,10 @@ strings and `main`).
 | Same tool: `float` and `double` `+ - * /`, compares and conversions with many subnormals, `strtod` and `strtof`, and the exact functions of `math.h`, 3,276 checks a seed | 48 of 48 programs wrong for the first two | All correct |
 | Random array loops, optimized builds against `-O0` (`loopfuzz.py`) | – | 0 wrong of 600 builds at O1, O2 and Os, once A16 was patched |
 | Random quicksort-like nests of scan loops, optimized builds against `-O0` (`scanfuzz.py`) | – | 0 wrong of 507 builds at O1, O2 and Os |
-| Random operations on GCC vectors against the host compiler (`vecfuzz.py`) | – | 0 wrong in 300 programs of 12 operations, half at O0 and O1, half at O2 and Os. About 3% of the operations hit B1 at O1 and above and are left out |
+| Random operations on GCC vectors against the host compiler (`vecfuzz.py`) | – | 0 wrong in 300 programs of 12 operations, half at O0 and O1, half at O2 and Os. About 3% of the operations hit B1 at O1 and above and were left out; since its last fixes none does, and 480 more operations are right |
 | Random links, every symbol's alignment, address and bytes (`linkfuzz.py`) | 0 of 60 right | 300 of 300 right |
-| The 33 repros | – | All pass at O0, O1, O2, Os and O2 with the basic allocator |
-| The repo's FileCheck tests | 86 of 86 pass | 108 of 108 pass (22 are new) |
+| The 34 repros | – | All pass at O0, O1, O2, Os and O2 with the basic allocator |
+| The repo's FileCheck tests | 86 of 86 pass | 110 of 110 pass (24 are new) |
 
 No test that passed before now fails.
 
