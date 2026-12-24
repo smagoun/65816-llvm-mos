@@ -1724,7 +1724,12 @@ static bool promoteCalleeSavedPairs(MachineFunction &MF,
     BeforeIn.insert(&*It);
 
   // The swap-back points: every exit is an RTL, the swap goes in front of
-  // the frame release that leads to it.
+  // the frame release that leads to it.  A release that returns something in
+  // Y too keeps A in $E0: STA_DP $E0 ; TSC ; CLC ; ADC ; TCS ; LDA_DP $E0.
+  auto isDpE0 = [](const MachineInstr &MI, unsigned Opc) {
+    return MI.getOpcode() == Opc && MI.getOperand(0).isImm() &&
+           MI.getOperand(0).getImm() == 0xE0;
+  };
   SmallVector<std::pair<MachineBasicBlock *, MachineBasicBlock::iterator>, 4>
       OutPts;
   double ExitFreq = 0;
@@ -1737,9 +1742,19 @@ static bool promoteCalleeSavedPairs(MachineFunction &MF,
     if (!EntrySp.count(&MBB))
       continue;
     MachineBasicBlock::iterator Pt = Last;
+    bool AInE0 = false;
     while (Pt != MBB.begin()) {
       auto Prev = std::prev(Pt);
       unsigned Op = Prev->getOpcode();
+      if (!AInE0 && isDpE0(*Prev, W65816::LDA_DP)) {
+        AInE0 = true;
+        Pt = Prev;
+        continue;
+      }
+      if (AInE0 && isDpE0(*Prev, W65816::STA_DP)) {
+        Pt = Prev;
+        break;
+      }
       if (Prev->isDebugInstr() || Op == W65816::TCS || Op == W65816::TSC ||
           Op == W65816::CLC || Op == W65816::ADC_Imm16 ||
           Op == W65816::TAY || Op == W65816::TYA || Op == W65816::TAX ||
@@ -1751,6 +1766,14 @@ static bool promoteCalleeSavedPairs(MachineFunction &MF,
     }
     if (!m16At(MBB, Pt))
       return false;
+    // The slots must still be there: no other TCS on the way to Pt than the
+    // prologue's.
+    for (auto It = &MBB == &Entry ? InPt : MBB.begin(); It != MBB.end(); ++It) {
+      if (It == Pt)
+        break;
+      if (It->getOpcode() == W65816::TCS)
+        return false;
+    }
     // A return in the entry block must swap back after it swapped in.
     if (&MBB == &Entry && (Pt == InPt || BeforeIn.count(&*Pt)))
       return false;

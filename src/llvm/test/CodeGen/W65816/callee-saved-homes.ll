@@ -78,6 +78,48 @@ done:
   ret void
 }
 
+; An i64 comes back in Y too, so the frame goes with A kept in $E0.  The
+; caller's words are swapped back ahead of that, while their slots are there.
+define i64 @walk64(ptr %p, ptr %q, ptr %r, i16 %n) {
+; CHECK-LABEL: walk64:
+; CHECK:       jsl ext
+; CHECK:       lda [0xc{{[0-9a-f]}}], y
+; CHECK:       lda 0x18, s
+; CHECK-NEXT:  sta 0xc8
+; CHECK-NEXT:  pla
+; CHECK-NEXT:  sta 0xe0
+; CHECK-NEXT:  tsc
+; CHECK-NEXT:  clc
+; CHECK-NEXT:  adc
+; CHECK-NEXT:  tcs
+; CHECK-NEXT:  lda 0xe0
+; CHECK-NEXT:  rtl
+entry:
+  br label %loop
+
+loop:
+  %i = phi i16 [ 0, %entry ], [ %i1, %loop ]
+  %a = load i16, ptr %p, align 2
+  call void @ext(i16 %a)
+  %qb = getelementptr inbounds i16, ptr %q, i32 1
+  %b = load i16, ptr %qb, align 2
+  %b1 = add i16 %b, %i
+  store i16 %b1, ptr %qb, align 2
+  %rc = getelementptr inbounds i16, ptr %r, i32 2
+  %cc = load i16, ptr %rc, align 2
+  %c1 = xor i16 %cc, %b1
+  store i16 %c1, ptr %rc, align 2
+  %pc = getelementptr inbounds i16, ptr %p, i32 2
+  store i16 %c1, ptr %pc, align 2
+  %i1 = add i16 %i, 1
+  %e = icmp eq i16 %i1, %n
+  br i1 %e, label %done, label %loop
+
+done:
+  %w = sext i16 %c1 to i64
+  ret i64 %w
+}
+
 ; The same loop behind a zero-trip guard: the call that skips it would
 ; pay for the swaps and save nothing.
 define void @guarded(ptr %p, ptr %q, ptr %r, i16 %n) {
