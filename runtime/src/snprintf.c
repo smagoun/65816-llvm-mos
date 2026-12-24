@@ -13,6 +13,7 @@
 //   int snprintf (char *buf, size_t n, const char *fmt, ...);
 //   int vsprintf (char *buf, const char *fmt, va_list ap);
 //   int sprintf  (char *buf, const char *fmt, ...);
+//   int __vformatTo(out, ctx, fmt, ap);    for printf and fprintf
 //
 // Format support:
 //   conversions   %d %i %u %x %X %o %c %s %p %f %F %e %E %g %G %n %%
@@ -57,6 +58,13 @@ static char   *gCur;
 static char   *gEnd;
 static size_t  gTotal;
 
+// __vformatTo only: gCur runs from gBase to gEnd, and what is there goes to
+// gOut whenever it fills up.  gOut is 0 otherwise.
+typedef void (*OutFn)(void *ctx, const char *p, int n);
+static OutFn   gOut;
+static void   *gOutCtx;
+static char   *gBase;
+
 
 // This file is about size, not speed: inlining everything into format made
 // one 15 KB function.
@@ -65,6 +73,10 @@ static size_t  gTotal;
 static NOINLINE void emit(char c) {
     if (gCur < gEnd) {
         *gCur++ = c;
+        if (gCur == gEnd && gOut) {
+            gOut(gOutCtx, gBase, (int)(gCur - gBase));
+            gCur = gBase;
+        }
     }
     gTotal++;
 }
@@ -964,4 +976,22 @@ int vsprintf(char *buf, const char *fmt, va_list ap) {
     gEnd   = SPRINTF_END_SENTINEL;
     gTotal = 0;
     return format(fmt, ap);
+}
+
+
+// Format to a function, a buffer at a time: no limit on the length.
+#define OUT_BUF 256
+
+int __vformatTo(OutFn out, void *ctx, const char *fmt, va_list ap) {
+    char buf[OUT_BUF];
+    gBase   = buf;
+    gCur    = buf;
+    gEnd    = buf + OUT_BUF;
+    gTotal  = 0;
+    gOut    = out;
+    gOutCtx = ctx;
+    int r = format(fmt, ap);
+    gOut = 0;
+    if (gCur != buf) out(ctx, buf, (int)(gCur - buf));
+    return r;
 }

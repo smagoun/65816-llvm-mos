@@ -145,68 +145,306 @@ long long atoll(const char *s) {
 
 
 // ---- Float parsing (atof / strtod / strtof) -------------------------
+//
+// The result is the exact value of the text rounded once, to nearest, ties
+// to even, subnormals included.  The digits go into one big integer.  It is
+// multiplied by a power of ten, or shifted up by whole words and divided by
+// one: floor(floor(x / a) / b) is floor(x / (a * b)), so dividing by 10000
+// again and again is exact, and a remainder anywhere only has to be
+// remembered.  The top 64 bits and whether anything is below them decide the
+// rounding.  Short inputs take a few words; only extreme ones are slow.
 
-extern double pow(double, double);   // for 10^N scaling
+typedef unsigned long long u64;
+
+// A number halfway between two doubles has at most 768 significant digits;
+// of the digits after that many it only matters whether one is not 0.
+#define FP_DIGITS 772
+#define FP_WORDS  240       // 10^(772 + 324), and 6 more words
+
+// w[0..n-1] = w * mul + add, least significant word first; the new n.
+static __attribute__((noinline)) int bigMulAdd(unsigned int *w, int n,
+                                               unsigned int mul,
+                                               unsigned int add) {
+    for (int i = 0; i < n; i++) {
+        unsigned long t = (unsigned long)w[i] * mul + add;
+        w[i] = (unsigned int)t;
+        add  = (unsigned int)(t >> 16);
+    }
+    if (add) w[n++] = add;
+    return n;
+}
 
 
-// strtod parses [whitespace][+|-]<digits>[.digits][e|E[+|-]<digits>].
-// Pure-double accumulation; precision degrades for very long inputs but
-// sufficient for typical config / data parsing.
-double strtod(const char *nptr, char **endptr) {
-    const char *s = nptr;
-    while (isspace(*s)) s++;
-    int neg = 0;
-    if (*s == '-') { neg = 1; s++; }
-    else if (*s == '+') s++;
+// w /= 10000; the remainder.  See divBy10000 in snprintf.c.
+static __attribute__((noinline)) unsigned int bigDiv10000(unsigned int *w,
+                                                          int n) {
+    unsigned int rem = 0;
+    while (n-- > 0) {
+        unsigned int lo = w[n];
+        unsigned int q =
+            (unsigned int)(((unsigned long)rem * 53687u) >> 13) + (lo >> 14);
+        rem = lo - q * 10000u;
+        while (rem >= 10000u) {
+            rem -= 10000u;
+            q++;
+        }
+        w[n] = q;
+    }
+    return rem;
+}
 
-    double whole = 0.0;
-    int saw_digit = 0;
+
+// The bits of m * 2^(e - 63), m's leading 1 at bit 63 and `more` saying that
+// the value goes on below m, as a double or (single) a float.
+static __attribute__((noinline)) u64 fpRound(u64 m, long e, int more,
+                                             int single) {
+    int  mbits = single ? 23 : 52;
+    int  emax  = single ? 127 : 1023;
+    int  drop  = 63 - mbits;
+    int  biased;
+    u64  q;
+    u64  half;
+    u64  rest;
+    if (e > emax) {
+        errno = ERANGE;
+        return (u64)(2 * emax + 1) << mbits;
+    }
+    if (e < -emax - 100) e = -emax - 100;       // far below the smallest one
+    biased = (int)e + emax;
+    if (biased <= 0) {
+        drop += 1 - biased;
+        biased = 1;
+    }
+    q = 0;
+    if (drop <= 64) {
+        if (drop < 64) q = m >> drop;
+        half = 1ULL << (drop - 1);
+        rest = m & (half + half - 1);
+        if (rest > half || (rest == half && (more || ((unsigned int)q & 1)))) q++;
+        if (rest) more = 1;
+    } else {
+        more = 1;
+    }
+    // The leading 1, if there is one, adds itself to the exponent, and so
+    // does a carry.
+    q += (u64)(unsigned int)(biased - 1) << mbits;
+    rest = q >> mbits;
+    if ((unsigned int)rest == 2 * emax + 1 || ((unsigned int)rest == 0 && more)) {
+        errno = ERANGE;
+    }
+    return q;
+}
+
+
+static int fpWord(const char *s, const char *word) {
+    int n = 0;
+    while (word[n]) {
+        if ((s[n] | 0x20) != word[n]) return 0;
+        n++;
+    }
+    return n;
+}
+
+
+// [e|p][+|-]digits after a number, or nothing at all.
+static __attribute__((noinline)) long fpExponent(const char **sp, char mark) {
+    const char *s = *sp;
+    int  neg;
+    long e = 0;
+    if ((*s | 0x20) != mark) return 0;
+    s++;
+    neg = *s == '-';
+    if (*s == '-' || *s == '+') s++;
+    if (*s < '0' || *s > '9') return 0;
     while (*s >= '0' && *s <= '9') {
-        whole = whole * 10.0 + (double)(*s - '0');
+        if (e < 1000000L) e = e * 10 + (*s - '0');
         s++;
-        saw_digit = 1;
     }
-    double frac = 0.0;
-    double scale = 1.0;
-    if (*s == '.') {
-        s++;
-        while (*s >= '0' && *s <= '9') {
-            frac = frac * 10.0 + (double)(*s - '0');
-            scale *= 10.0;
-            s++;
-            saw_digit = 1;
+    *sp = s;
+    return neg ? -e : e;
+}
+
+
+static int fpHexDigit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    c |= 0x20;
+    return c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
+
+static u64 fpParseHex(const char **sp, int single) {
+    const char *s = *sp;
+    u64  m = 0;
+    long e = 63;            // the exponent of m's bit 63
+    int  more = 0;
+    int  point = 0;
+    for (;; s++) {
+        int d;
+        if (*s == '.' && !point) {
+            point = 1;
+            continue;
         }
-    }
-    if (!saw_digit) {
-        if (endptr) *endptr = (char *)nptr;
-        return 0.0;
-    }
-    double v = whole + frac / scale;
-    if (*s == 'e' || *s == 'E') {
-        const char *eMark = s;
-        s++;
-        int eNeg = 0;
-        if (*s == '-') { eNeg = 1; s++; }
-        else if (*s == '+') s++;
-        if (*s < '0' || *s > '9') {
-            // No exponent digits — leave 'e' unconsumed.
-            s = eMark;
+        d = fpHexDigit(*s);
+        if (d < 0) break;
+        if ((unsigned int)(m >> 48) >> 12) {
+            if (d) more = 1;
+            if (!point) e += 4;
         } else {
-            int e = 0;
-            while (*s >= '0' && *s <= '9') {
-                e = e * 10 + (*s - '0');
-                s++;
-            }
-            v *= pow(10.0, eNeg ? -e : e);
+            m = (m << 4) | (unsigned int)d;
+            if (point) e -= 4;
         }
+    }
+    e += fpExponent(&s, 'p');
+    *sp = s;
+    if (m == 0) return 0;
+    while (!((unsigned int)(m >> 48) & 0x8000u)) {
+        m <<= 1;
+        e--;
+    }
+    return fpRound(m, e, more, single);
+}
+
+
+static u64 fpParseDec(const char **sp, int single) {
+    static const unsigned int kPow10[5] = { 1, 10, 100, 1000, 10000 };
+    const char *s = *sp;
+    unsigned int  w[FP_WORDS];
+    unsigned int  chunk = 0;    // up to 4 digits not in w yet
+    int  have  = 0;
+    int  n     = 0;             // words in w
+    int  kept  = 0;             // digits taken, from the first that is not 0
+    int  more  = 0;
+    int  point = 0;
+    long e10   = 0;
+    long e;
+    u64  m;
+    unsigned int next;
+    int  i;
+    for (;; s++) {
+        char c = *s;
+        if (c == '.' && !point) {
+            point = 1;
+            continue;
+        }
+        if (c < '0' || c > '9') break;
+        if (kept == FP_DIGITS) {
+            if (c != '0') more = 1;
+            if (!point) e10++;
+            continue;
+        }
+        if (point) e10--;
+        if (kept == 0 && c == '0') continue;
+        kept++;
+        chunk = chunk * 10 + (unsigned int)(c - '0');
+        if (++have == 4) {
+            n = bigMulAdd(w, n, 10000, chunk);
+            have = chunk = 0;
+        }
+    }
+    e10 += fpExponent(&s, 'e');
+    *sp = s;
+    if (kept == 0) return 0;
+    // The value is at least 10^(kept + e10 - 1) and below 10^(kept + e10).
+    if (kept + e10 > 310 || kept + e10 < -324) {
+        return fpRound(1ULL << 63, kept + e10 > 0 ? 5000 : -5000, 1, single);
+    }
+    n = bigMulAdd(w, n, kPow10[have], chunk);
+    e = 0;
+    i = (int)e10;
+    if (i < 0) {
+        // Room for a quotient of at least 64 bits; 27/128 words a digit.
+        int up = (int)(((long)-i * 27) >> 7) + 6 - n;
+        int k  = (-i + 3) >> 2;             // that many divisions by 10000
+        n = bigMulAdd(w, n, kPow10[4 * k + i], 0);
+        if (up > 0) {
+            int j;
+            for (j = n - 1; j >= 0; j--) w[j + up] = w[j];
+            for (j = 0; j < up; j++) w[j] = 0;
+            n += up;
+            e = -16L * up;
+        }
+        while (k-- > 0) {
+            if (bigDiv10000(w, n)) more = 1;
+            if (w[n - 1] == 0) n--;
+        }
+    } else {
+        for (; i >= 4; i -= 4) n = bigMulAdd(w, n, 10000, 0);
+        n = bigMulAdd(w, n, kPow10[i], 0);
+    }
+    // The top 64 bits.
+    e += 16L * n - 1;
+    m = 0;
+    for (i = 0; i < 4; i++) m = (m << 16) | (--n >= 0 ? w[n] : 0u);
+    next = --n >= 0 ? w[n] : 0u;
+    while (!((unsigned int)(m >> 48) & 0x8000u)) {
+        m = (m << 1) | (next >> 15);
+        next <<= 1;
+        e--;
+    }
+    if (next) more = 1;
+    while (--n >= 0) {
+        if (w[n]) more = 1;
+    }
+    return fpRound(m, e, more, single);
+}
+
+
+static u64 fpParse(const char *nptr, char **endptr, int single, int *neg) {
+    const char *s = nptr;
+    u64 inf = single ? 0x7F800000ULL : 0x7FF0000000000000ULL;
+    u64 r;
+    while (isspace(*s)) s++;
+    *neg = *s == '-';
+    if (*s == '-' || *s == '+') s++;
+    const char *d = s;
+    if (s[0] == '0' && (s[1] | 0x20) == 'x' &&
+        fpHexDigit(s[2] == '.' ? s[3] : s[2]) >= 0) {
+        s += 2;
+        r = fpParseHex(&s, single);
+    } else if ((d[*d == '.'] >= '0' && d[*d == '.'] <= '9')) {
+        r = fpParseDec(&s, single);
+    } else if (fpWord(s, "inf")) {
+        s += 3;
+        s += fpWord(s, "inity");
+        r = inf;
+    } else if (fpWord(s, "nan")) {
+        s += 3;
+        if (*s == '(') {
+            d = s + 1;
+            while (fpHexDigit(*d) >= 0 || *d == '_' ||
+                   ((*d | 0x20) >= 'a' && (*d | 0x20) <= 'z')) d++;
+            if (*d == ')') s = d + 1;
+        }
+        r = inf | (inf >> 1);               // the quiet bit and an exponent bit
+    } else {
+        s = nptr;
+        *neg = 0;
+        r = 0;
     }
     if (endptr) *endptr = (char *)s;
-    return neg ? -v : v;
+    return r;
+}
+
+
+// strtod parses [whitespace][+|-] and then <digits>[.digits][e[+|-]<digits>],
+// 0x<hex digits>[.hex digits][p[+|-]<digits>], inf[inity] or nan[(chars)].
+double strtod(const char *nptr, char **endptr) {
+    int    neg;
+    double v;
+    u64    b = fpParse(nptr, endptr, 0, &neg);
+    if (neg) b |= 0x8000000000000000ULL;
+    __builtin_memcpy(&v, &b, 8);
+    return v;
 }
 
 
 float strtof(const char *nptr, char **endptr) {
-    return (float)strtod(nptr, endptr);
+    int           neg;
+    float         v;
+    unsigned long b = (unsigned long)fpParse(nptr, endptr, 1, &neg);
+    if (neg) b |= 0x80000000UL;
+    __builtin_memcpy(&v, &b, 4);
+    return v;
 }
 
 

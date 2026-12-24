@@ -147,12 +147,11 @@ __start:
 	; calls), so TL is up before __start runs.  Per-process tool init
 	; (MM/QD/EM/WM) is the program's responsibility.
 
-	; Seed rand() from the IIgs RTC via ReadTimeHex ($0D03).  Same
-	; rationale as crt0Gsos.s: default seed=1 produces identical PRNG
-	; output across runs.  TL is already up (GNO kernel brought it up),
-	; so this JSL is safe.
+	; Seed tmpnam's names from the clock (ReadTimeHex, $0D03).  The Tool
+	; Locator is up, so the JSL in there is safe.  A weak symbol: a no-op
+	; when extras.o is not in the link.
 	rep #0x30
-	jsl __srandInitFromTime
+	jsl __nameSeedFromTime
 
 	; Reload cmdline ptr from our private DP page ($B0..$B3) into A:X.
 	; DP-form (not `lda long`) so we read the per-process copy.

@@ -144,16 +144,11 @@ __start:
 	; bare MMStartUp above is NOT that: it only fetches our existing MM user
 	; ID for __heapInitMM and starts no tool set.
 
-	; Seed rand() from the IIgs RTC via ReadTimeHex ($0D03).  Without
-	; this, srand defaults to seed=1 and every run produces an identical
-	; PRNG sequence -- a correctness bug for mkstemp / tmpnam and any
-	; user code relying on Monte-Carlo-style uniqueness.  TL is up
-	; (Loader brought it up), so the JSL inside __srandInitFromTime is
-	; safe.  Linker drops the symbol when no rand-consuming code is in
-	; the link, so this costs ~0 bytes for non-PRNG programs (the
-	; reference is one weak-resolved JSL).
+	; Seed tmpnam's names from the clock (ReadTimeHex, $0D03).  The Tool
+	; Locator is up, so the JSL in there is safe.  A weak symbol: a no-op
+	; when extras.o is not in the link.
 	rep #0x30
-	jsl __srandInitFromTime
+	jsl __nameSeedFromTime
 
 	; Call main. Standard W65816 C ABI: arg0 in A; we pass none.
 	rep #0x30

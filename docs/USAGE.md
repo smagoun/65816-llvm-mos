@@ -822,15 +822,16 @@ points to memory inside DBR's current bank.**  Some examples:
 
 | Pointer | Bank? | Safe with the flag? |
 |---|---|---|
-| `malloc()` result | DBR's bank (crt0 sets DBR to load bank; malloc allocates from BSS heap there) | Yes |
+| `malloc()` result | Bare metal: DBR's bank.  GS/OS and GNO: any bank, wherever the Memory Manager put the heap | Bare metal only |
 | Global variable address | DBR's bank (linker puts globals in the load segment) | Yes |
 | `&local_array[i]` in a stack frame | Bank 0 (stack is always bank 0) | Yes IF DBR is 0 (typical) |
 | Pointer returned by GS/OS Loader | The Loader's bank (might differ from yours) | **No** — would miscompile |
 | Pointer cast from a `0x010000+addr` integer literal in bank 1 | Bank 1 | **No** if DBR is not bank 1 |
 | `&ROMVECTORS[0]` from `iigs/`-style headers | Various IIgs system banks | **No** in general |
 
-For Lua, Picol, plain C programs that allocate via `malloc` and
-operate on globals, this flag is safe.  For GS/OS demos that interact
+For bare-metal programs that allocate via `malloc` and operate on
+globals, this flag is safe.  For GS/OS and GNO programs that use
+`malloc`, and for demos that interact
 with Loader-returned segments or system memory, it would miscompile.
 
 Default is **off**.  Opt in per-TU:

@@ -18,9 +18,7 @@
 // multiplying mantissas) and shift helpers, which already exist in
 // libgcc.s.
 //
-// Limitations (V1):
-//   - No subnormal / denormal handling — values flush to zero.
-//   - Round-to-nearest, ties-to-even is the only rounding mode.
+// Round-to-nearest, ties-to-even is the only rounding mode.
 //
 // NaN and infinity follow IEEE 754 (and compiler-rt, whose libcall
 // contract LLVM lowers to): a NaN operand comes back quieted with its
@@ -59,13 +57,30 @@ typedef long long          s64;
 #define COLD __attribute__((noinline))
 
 COLD s16 __unordsf2(u32 a, u32 b);
+u32 __addsf3(u32 a, u32 b);
+u32 __mulsf3(u32 a, u32 b);
+u32 __divsf3(u32 a, u32 b);
+static u32 fpPack(u32 sign, s16 exp, u32 mant);
+#define GRS_BITS   3             // see fpPack
+
+// x * 2^n for a finite x, n at most 32 either way.
+static COLD u32 fpScale(u32 x, s16 n) {
+    s16 e = (s16)((x >> EXP_SHIFT) & 0xFF);
+    u32 m = x & MANT_MASK;
+    if (e != 0) m |= MANT_LEAD;
+    else e = 1;
+    return fpPack(x & SIGN_BIT, e - EXP_BIAS + n, m << GRS_BITS);
+}
+
+// The exponent field.
+#define FFIELD(x) ((s16)((u16)((x) >> 16) & 0x7F80) >> 7)
 
 static u16 fpClass(u32 x, u32 *out_sign, s16 *out_exp, u32 *out_mant) {
     *out_sign = x & SIGN_BIT;
     s16 e = (s16)((x >> EXP_SHIFT) & 0xFF);
     u32 m = x & MANT_MASK;
     if (e == 0) {
-        // Zero or subnormal — treat as zero (flush).
+        // Zero or subnormal: the callers tell them apart, out of line.
         *out_exp = 0;
         *out_mant = 0;
         return FPC_ZERO;
@@ -82,7 +97,7 @@ static u16 fpClass(u32 x, u32 *out_sign, s16 *out_exp, u32 *out_mant) {
     return FPC_NORMAL;
 }
 
-// a op b when an operand is a zero, an infinity or a NaN, apart from the
+// a op b when an operand is a zero, a subnormal, an infinity or a NaN, apart from the
 // zero cases the hot routines answer themselves (op: SP_ADD / SP_MUL /
 // SP_DIV).  One out-of-line routine for all three keeps the rarely used
 // code small, and it reclassifies the operands itself so the call sites
@@ -100,33 +115,56 @@ static COLD u32 fpSpecial(u16 op, u32 a, u32 b) {
     if (ca == FPC_NAN) return a | QUIET_BIT;
     if (cb == FPC_NAN) return b | QUIET_BIT;
     u32 sign = (a ^ b) & SIGN_BIT;
+    if (ca == FPC_ZERO && (a << 1) != 0) ca = FPC_NORMAL;
+    if (cb == FPC_ZERO && (b << 1) != 0) cb = FPC_NORMAL;
+    s16 fa = FFIELD(a);
+    s16 fb = FFIELD(b);
     if (op == SP_ADD) {
         // Opposite infinities cancel to nothing representable: invalid.
         if (ca == FPC_INF) return (cb == FPC_INF && sign) ? DEFAULT_NAN : a;
         if (cb == FPC_INF) return b;
         // 0 + 0 is -0 only when both are -0 (round to nearest).
         if (ca == FPC_ZERO) return (cb == FPC_ZERO) ? (a & b & SIGN_BIT) : b;
-        return a;  // x + 0
+        if (cb == FPC_ZERO) return a;
+        if (fa > 200) return a;
+        if (fb > 200) return b;
+        return fpScale(__addsf3(fpScale(a, 32), fpScale(b, 32)), -32);
     }
     if (op == SP_MUL) {
         // 0 * inf has no meaningful magnitude: invalid.
         if (ca == FPC_INF || cb == FPC_INF) {
             return (ca == FPC_ZERO || cb == FPC_ZERO) ? DEFAULT_NAN : (sign | EXP_MASK);
         }
-        return sign;  // a zero operand
+        if (ca == FPC_ZERO || cb == FPC_ZERO) return sign;
+        if (fa == 0) return fb <= 32 ? sign : __mulsf3(fpScale(a, 32), fpScale(b, -32));
+        return fa <= 32 ? sign : __mulsf3(fpScale(a, -32), fpScale(b, 32));
     }
     if (ca == FPC_INF) return (cb == FPC_INF) ? DEFAULT_NAN : (sign | EXP_MASK);
     if (cb == FPC_INF) return sign;  // finite / inf = signed zero
     // x / 0 is a signed infinity, but 0 / 0 is invalid.
     if (cb == FPC_ZERO) return (ca == FPC_ZERO) ? DEFAULT_NAN : (sign | EXP_MASK);
-    return sign;  // 0 / x
+    if (ca == FPC_ZERO) return sign;
+    if (fa > 254 - 32) return sign | EXP_MASK;
+    if (fb > 254 - 32) return sign;
+    return __divsf3(fpScale(a, 32), fpScale(b, 32));
 }
 
 // Mantissas on their way to fpPack carry 3 extra low bits: two guard bits
 // and a sticky bit (set when anything below it was lost), enough to round
 // every operation here correctly.
-#define GRS_BITS   3
 #define GRS_LEAD   (MANT_LEAD << GRS_BITS)   // leading 1 of a normal value
+
+// The part of fpPack that makes a subnormal or zero: biased is 0 or less.
+// A carry into bit 23 makes the smallest normal value.
+static COLD u32 fpUnder(u32 sign, s16 biased, u32 mant) {
+    if (biased < -23) return sign;          // under half the smallest one
+    s16 drop = GRS_BITS + 1 - biased;
+    u32 r = mant >> drop;
+    u32 half = 1UL << (drop - 1);
+    u32 rest = mant & (half + half - 1);
+    if (rest > half || (rest == half && ((u16)r & 1))) r++;
+    return sign | r;
+}
 
 // Round mant * 2^(exp - 26) to nearest, ties to even, and assemble it.
 static u32 fpPack(u32 sign, s16 exp, u32 mant) {
@@ -140,7 +178,7 @@ static u32 fpPack(u32 sign, s16 exp, u32 mant) {
         exp++;
     }
     s16 biased = exp + EXP_BIAS;
-    if (biased <= 0) return sign;          // underflow -> 0
+    if (__builtin_expect(biased <= 0, 0)) return fpUnder(sign, biased, mant);
     if (biased >= 0xFF) return sign | EXP_MASK;  // overflow -> +/-inf
     u16 grs = (u16)mant & 7;
     u32 r = ((u32)biased << EXP_SHIFT) | ((mant >> GRS_BITS) & MANT_MASK);
@@ -160,10 +198,10 @@ u32 __addsf3(u32 a, u32 b) {
     s16 ea, eb;
     u16 ca = fpClass(a, &sa, &ea, &ma);
     u16 cb = fpClass(b, &sb, &eb, &mb);
-    // x + 0 and 0 + x stay fast; every other zero, infinity or NaN case
-    // goes out of line.
-    if (ca == FPC_ZERO) return (cb == FPC_NORMAL) ? b : fpSpecial(SP_ADD, a, b);
-    if (cb == FPC_ZERO) return (ca == FPC_NORMAL) ? a : fpSpecial(SP_ADD, a, b);
+    // x + 0 and 0 + x stay fast; every other zero, subnormal, infinity or
+    // NaN case goes out of line.
+    if (ca == FPC_ZERO) return (cb == FPC_NORMAL && (a << 1) == 0) ? b : fpSpecial(SP_ADD, a, b);
+    if (cb == FPC_ZERO) return (ca == FPC_NORMAL && (b << 1) == 0) ? a : fpSpecial(SP_ADD, a, b);
     if (__builtin_expect((ca | cb) & FPC_SPECIAL, 0)) return fpSpecial(SP_ADD, a, b);
 
     // Align: shift the smaller-exponent mantissa right.  More than 25
@@ -218,7 +256,8 @@ u32 __mulsf3(u32 a, u32 b) {
     // goes out of line.  (This spelling measured faster than softDouble.c's
     // for this routine: the difference is register allocation, not work.)
     if (ca == FPC_ZERO || cb == FPC_ZERO) {
-        return ((ca | cb) & FPC_SPECIAL) ? fpSpecial(SP_MUL, a, b) : sign;
+        return ((ca | cb) & FPC_SPECIAL) || ((a << 1) != 0 && (b << 1) != 0)
+                   ? fpSpecial(SP_MUL, a, b) : sign;
     }
     if (__builtin_expect((ca | cb) & FPC_SPECIAL, 0)) return fpSpecial(SP_MUL, a, b);
 
@@ -248,7 +287,7 @@ u32 __divsf3(u32 a, u32 b) {
     u32 sign = sa ^ sb;
     // 0 / x stays fast; every other zero, infinity or NaN case goes out of
     // line.
-    if (ca == FPC_ZERO && cb == FPC_NORMAL) return sign;
+    if (ca == FPC_ZERO && cb == FPC_NORMAL && (a << 1) == 0) return sign;
     if (__builtin_expect(ca != FPC_NORMAL || cb != FPC_NORMAL, 0)) return fpSpecial(SP_DIV, a, b);
 
     // Long division: 24 quotient bits and 2 guard bits, plus one more in

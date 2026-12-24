@@ -1,11 +1,9 @@
-// randProbe.c -- verify that crt0's __srandInitFromTime hook ran.
+// randProbe.c -- rand() without srand() gives the same sequence every run.
 //
-// With the old (pre-Phase 1.8) crt0 the seed was a constant 1, so the
-// first rand() output was deterministically:
-//     (1*1103515245 + 12345) = 0x41C64E4D
-//     (>> 16) & 0x7FFF       = 0x41C6 & 0x7FFF = 0x41C6 (16838)
-// If __srandInitFromTime ran, rand() now starts from a time-derived
-// seed and the first output is overwhelmingly unlikely to be 0x41C6.
+// C has it start as if by srand(1), so the first output is
+//     (1*1103515245 + 12345) = 0x41C67EA6
+//     (>> 16) & 0x7FFF       = 0x41C6 (16838)
+// crt0 used to seed it from the clock.
 //
 // We probe via bank-0 single-byte writes ($70..$73) because the
 // runViaFinder harness reads u8 and the const-int byte-store path in
@@ -17,8 +15,7 @@
 //
 //   $70 (u8) : low byte of rand() #1
 //   $71 (u8) : high byte of rand() #1
-//   $72 (u8) : non-zero IF rand1 != the deterministic 0x41C6.
-//              0x99 = seeded ok, 0x00 = still seed=1 default = test failed.
+//   $72 (u8) : 0x99 if rand1 is 0x41C6, else 0x00.
 //   $73 (u8) : marker 0x99 -- proves the program executed at all.
 //
 // Build + run (GS/OS Finder path):
@@ -42,7 +39,7 @@ int main(void) {
     uint16_t r1 = (uint16_t)rand();
     *(volatile uint8_t *)0x70 = (uint8_t)(r1 & 0xFFu);
     *(volatile uint8_t *)0x71 = (uint8_t)((r1 >> 8) & 0xFFu);
-    *(volatile uint8_t *)0x72 = (r1 == 0x41C6u) ? 0x00u : 0x99u;
+    *(volatile uint8_t *)0x72 = (r1 == 0x41C6u) ? 0x99u : 0x00u;
     *(volatile uint8_t *)0x73 = 0x99u;
     for (volatile unsigned long i = 0; i < 300000UL; i++) {}
     return 0;

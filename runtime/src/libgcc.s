@@ -147,15 +147,14 @@ __heapUnlock:
 	rtl
 
 ; --------------------------------------------------------------------
-; __srandInitFromTime — weak no-op fallback.
+; __nameSeedFromTime — weak no-op fallback.
 ;
-; crt0Gsos / crt0Gno call `jsl __srandInitFromTime` after .init_array to
-; seed rand() from ReadTimeHex.  Programs that don't link extras.o (smoke
-; harness link-tests) must still resolve the symbol; the no-op fallback
-; leaves rand() at its deterministic seed-1 starting state.
+; crt0Gsos / crt0Gno call `jsl __nameSeedFromTime` after .init_array to
+; seed tmpnam's names from ReadTimeHex.  Programs that don't link extras.o
+; (smoke harness link-tests) must still resolve the symbol.
 ; --------------------------------------------------------------------
-	.weak __srandInitFromTime
-__srandInitFromTime:
+	.weak __nameSeedFromTime
+__nameSeedFromTime:
 	rtl
 
 ; --------------------------------------------------------------------

@@ -360,17 +360,17 @@ typedef __builtin_va_list  va_list;
 extern int vsnprintf(char *buf, size_t n, const char *fmt, va_list ap);
 
 
-// vprintf used to carry its own format dispatcher (subset of vsnprintf's).
-// That meant `%lld`, `%zu`, `%n`, flag/width/`*` etc. quietly worked in
-// snprintf but NOT in printf — confusing for portable code.  Route
-// through vsnprintf via a stack buffer; the buffer is sized to handle
-// most lines in one shot.  Single-threaded use only.
+// The formatter of snprintf.c, handing its output to a function in pieces.
+extern int __vformatTo(void (*out)(void *ctx, const char *p, int n), void *ctx,
+                       const char *fmt, va_list ap);
+
+static void outStdout(void *ctx, const char *p, int n) {
+    (void)ctx;
+    while (n-- > 0) putchar(*p++);
+}
+
 int vprintf(const char *fmt, va_list ap) {
-    char tmp[256];
-    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
-    int emitted = n < (int)sizeof(tmp) ? n : (int)sizeof(tmp) - 1;
-    for (int i = 0; i < emitted; i++) putchar(tmp[i]);
-    return n;
+    return __vformatTo(outStdout, 0, fmt, ap);
 }
 
 int printf(const char *fmt, ...) {
@@ -462,7 +462,9 @@ char *stpncpy(char *dst, const char *src, size_t n) {
 // adjacent free blocks (forward and backward via free-list scan).
 //
 // The bump fallback (top of heap) is used when the free list has no
-// suitable block.
+// suitable block.  When that runs out too and there is a Memory Manager,
+// another window comes from it; what is left of the old one goes on the free
+// list.  A request that needs most of a bank gets a handle of its own.
 
 // Linker-supplied weak symbols; fallback to fixed defaults so a static
 // link without crt0 still has SOMETHING.
@@ -472,10 +474,10 @@ extern char __heap_end[]   __attribute__((weak));
 #define HEAP_DEFAULT_START  ((char *)0x4000)
 #define HEAP_DEFAULT_END    ((char *)0xBF00)
 
-// Heap is bounded to <32KB so the size field stays uint16_t even
-// under 32-bit size_t (saves 2 bytes/header).  next-pointer width
-// follows the data layout (2 bytes under p:16, 4 under p:32) — bake
-// it into FREE_NODE_SZ via sizeof.
+// A window lies within one bank and no block in it is over MAX_BLOCK, so the
+// size field stays uint16_t even under 32-bit size_t (saves 2 bytes/header).
+// next-pointer width follows the data layout (2 bytes under p:16, 4 under
+// p:32) — bake it into FREE_NODE_SZ via sizeof.
 typedef struct FreeBlk {
     u16              size;       // payload size, NOT including header
     struct FreeBlk  *next;       // valid only while in the free list
@@ -488,6 +490,22 @@ typedef struct FreeBlk {
 static FreeBlk      *freeList = (FreeBlk *)0;
 static char         *bumpPtr  = (char *)0;
 static char         *heapEnd  = (char *)0;
+
+// A larger request goes to the Memory Manager by itself.  Its block has the
+// odd "size" BIG_MARK where others have their header, and before that:
+#define MAX_BLOCK       ((size_t)0x7FF0)
+#define BIG_MARK        1
+typedef struct {
+    void  *handle;
+    size_t size;
+    u16    mark;
+} BigHdr;
+
+// NewHandle, locked: the block's address, or 0.  0 to begin with, and always
+// without a Memory Manager; a pointer so that such programs do not need the
+// toolbox glue, and volatile or clang sees its one value and calls that
+// directly.  `dispose` gives a handle back instead.
+static char *(*volatile heapNew)(size_t size, u16 attr, void **handle, void *dispose);
 
 
 // Point the allocator at a fresh [start, end) window: bump pointer at the
@@ -553,6 +571,63 @@ static void mallocInitOnce(void) {
 // before.
 extern void *NewHandle(unsigned long size, unsigned short userID, unsigned short attr, void *loc);
 extern void  DisposeHandle(void *h);
+static u16 heapUser;
+
+static char *heapNewMM(size_t size, u16 attr, void **handle, void *dispose) {
+    if (dispose) {
+        DisposeHandle(dispose);
+        return (char *)0;
+    }
+    void *h = NewHandle(size, heapUser, attr, (void *)0);
+    if (!h) return (char *)0;
+    char *base = *(char **)h;
+    if (!base) DisposeHandle(h);
+    *handle = h;
+    return base;
+}
+
+// Get a window of `want` bytes from the Memory Manager.
+static int heapMapWindow(size_t want) {
+    void *h;
+    // attr 0x8014 = attrLocked | attrNoCross | attrPage.  Every bit here is
+    // set in the proven-good desktop.c DP-block value 0xC015, minus
+    // attrFixed and attrBank -- so the MM is free to place the block in any
+    // bank and then pin it.  attrLocked keeps the master pointer stable,
+    // which malloc relies on (it hands out raw pointers into the block).
+    char *base = heapNew(want, (u16)0x8014, &h, (void *)0);
+    if (!base) return 0;
+    // The allocator does flat, intra-bank (16-bit) pointer arithmetic and
+    // assumes a single bank; reject (rather than corrupt on) a straddling
+    // block.  This also makes correctness independent of the attrNoCross
+    // bit guess above.
+    unsigned long lo = (unsigned long)(void *)base;
+    unsigned long hi = lo + want - 1UL;
+    if ((lo & 0xFF0000UL) != (hi & 0xFF0000UL)) {
+        heapNew(0, 0, (void **)0, h);
+        return 0;
+    }
+    // heapEnd is one-PAST-end.  A block flush against the bank top (last
+    // byte 0xXXFFFF) passes the straddle check above (its last byte is
+    // in-bank), but base+want is then 0xXX0000 of the NEXT bank -- and since
+    // pointer arithmetic does not carry into the bank byte, heapEnd would
+    // wrap to the bank base, below bumpPtr, wedging every malloc.  Give up
+    // the top bytes so the exclusive end stays inside base's bank.
+    if (((lo + want) & 0xFFFFUL) == 0UL) {
+        want -= 2UL;
+    }
+    // What is left of the window before this one.
+    size_t rest = (size_t)(heapEnd - bumpPtr) & ~(size_t)1;
+    if (bumpPtr && rest >= FREE_NODE_SZ) {
+        FreeBlk *b = (FreeBlk *)bumpPtr;
+        b->size  = (u16)(rest - HDR_SZ);
+        b->next  = freeList;
+        freeList = b;
+    }
+    bumpPtr = base;
+    heapEnd = base + want;
+    return 1;
+}
+
 void __heapInitMM(unsigned short userID) {
     // Idempotency guard: keep the first window that was installed.  Each
     // entry crt (crt0Gsos for GS/OS, crt0Gno for GNO) invokes this once
@@ -561,6 +636,8 @@ void __heapInitMM(unsigned short userID) {
     if (bumpPtr) {
         return;
     }
+    heapUser = userID;
+    heapNew  = heapNewMM;
     // Heap size to ask the Memory Manager for.
     //
     // The link-time window is the space left in the ENTRY BANK above bss.
@@ -588,40 +665,7 @@ void __heapInitMM(unsigned short userID) {
     } else if (want > HEAP_MM_MAX) {
         want = HEAP_MM_MAX;
     }
-    // attr 0x8014 = attrLocked | attrNoCross | attrPage.  Every bit here is
-    // set in the proven-good desktop.c DP-block value 0xC015, minus
-    // attrFixed and attrBank -- so the MM is free to place the block in any
-    // bank and then pin it.  attrLocked keeps the master pointer stable,
-    // which malloc relies on (it hands out raw pointers into the block).
-    void *h = NewHandle(want, userID, (unsigned short)0x8014, (void *)0);
-    if (!h) {
-        return;                             // fall back to link-time window
-    }
-    char *base = *(char **)h;
-    if (!base) {
-        DisposeHandle(h);
-        return;
-    }
-    // The allocator does flat, intra-bank (16-bit) pointer arithmetic and
-    // assumes a single bank; reject (rather than corrupt on) a straddling
-    // block.  This also makes correctness independent of the attrNoCross
-    // bit guess above.
-    unsigned long lo = (unsigned long)(void *)base;
-    unsigned long hi = lo + want - 1UL;
-    if ((lo & 0xFF0000UL) != (hi & 0xFF0000UL)) {
-        DisposeHandle(h);
-        return;
-    }
-    // heapEnd is one-PAST-end.  A block flush against the bank top (last
-    // byte 0xXXFFFF) passes the straddle check above (its last byte is
-    // in-bank), but base+want is then 0xXX0000 of the NEXT bank -- and since
-    // pointer arithmetic does not carry into the bank byte, heapEnd would
-    // wrap to the bank base, below bumpPtr, wedging every malloc.  Give up
-    // the top byte so the exclusive end stays inside base's bank.
-    if (((lo + want) & 0xFFFFUL) == 0UL) {
-        want -= 1UL;
-    }
-    heapSetWindow(base, base + want);
+    heapMapWindow(want);                    // or else the link-time window
 }
 
 // Heap serialization hooks -- weak no-ops (libgcc.s) for single-threaded
@@ -630,17 +674,29 @@ void __heapInitMM(unsigned short userID) {
 extern void __heapLock(void);
 extern void __heapUnlock(void);
 
+// A block with a handle of its own.
+static __attribute__((noinline)) void *mallocBig(size_t n) {
+    void *h;
+    if (!heapNew || n > (size_t)0xFFFFFF) return (void *)0;
+    size_t total = n + sizeof(BigHdr);
+    // attrLocked, and attrNoCross if a bank can hold it.
+    __heapLock();
+    BigHdr *b = (BigHdr *)heapNew(total, total > 0x10000UL ? (u16)0x8000 : (u16)0x8010,
+                                  &h, (void *)0);
+    __heapUnlock();
+    if (!b) return (void *)0;
+    b->handle = h;
+    b->size   = n;
+    b->mark   = BIG_MARK;
+    return b + 1;
+}
+
 void *malloc(size_t n0) {
     mallocInitOnce();
-    // Heap ceiling is ~32KB so anything > 0x7FF0 is unsatisfiable.
-    if (n0 > (size_t)0x7FF0) return (void *)0;
+    if (n0 > MAX_BLOCK) return mallocBig(n0);
     // Round up to 2-byte alignment, with a minimum of FREE_NODE_SZ-HDR_SZ.
-    // Keep this in 16-bit arithmetic: the 0x7FF0 cap above guarantees the
-    // value fits, and 16-bit ops are cheaper than i32 on the 65816.  (An
-    // earlier comment here blamed an "i32 umax miscompile" for staying
-    // 16-bit; that was a misattribution.  The i32 path is correct, verified
-    // in MAME; the real over-heap bug was a control-flow live-in staleness
-    // bug in W65816BranchExpand, since fixed.)
+    // Keep this in 16-bit arithmetic: the MAX_BLOCK cap above guarantees the
+    // value fits, and 16-bit ops are cheaper than i32 on the 65816.
     u16 n = (u16)n0;
     if (n == 0) n = 1;
     n = (u16)((n + 1) & ~(u16)1);
@@ -671,13 +727,7 @@ void *malloc(size_t n0) {
         link = &cur->next;
         cur  = cur->next;
     }
-    // Bump-allocate from the high end.  This heap only serves small
-    // allocations: the 0x7FF0 cap at the top of malloc() bounds n, and
-    // callers needing big buffers (e.g. a 16 KB sprite scratch) get them
-    // straight from the GS/OS Memory Manager, not malloc.  (There is no
-    // "halBigAlloc" routing -- an older comment here described one that was
-    // never implemented; oversized requests simply hit the 0x7FF0 cap and
-    // return NULL.)
+    // Bump-allocate from the high end.
     //
     // Ceiling test compares bytes-needed against bytes-remaining rather than
     // the obvious `p + HDR_SZ + n > heapEnd`: that sum can wrap past a bank
@@ -687,11 +737,15 @@ void *malloc(size_t n0) {
     // heap.  heapEnd - p stays in-bank -- __heapInitMM guarantees heapEnd
     // and every p share a bank and heapEnd >= p -- so it is a small
     // non-negative remaining-byte count.  Covered by smoke check #176.
-    char *p = bumpPtr;
-    if ((size_t)(HDR_SZ + n) > (size_t)(heapEnd - p)) {
-        __heapUnlock();
-        return (void *)0;
+    if ((size_t)(HDR_SZ + n) > (size_t)(heapEnd - bumpPtr)) {
+        // The usual window, or else one that just does.
+        if (!heapNew || (!heapMapWindow(HEAP_MM_DEFAULT) &&
+                         !heapMapWindow((size_t)n + 16))) {
+            __heapUnlock();
+            return (void *)0;
+        }
     }
+    char *p = bumpPtr;
     *(u16 *)p = (u16)n;
     bumpPtr = p + HDR_SZ + n;
     __heapUnlock();
@@ -702,6 +756,11 @@ void free(void *p) {
     if (!p) return;
     __heapLock();
     FreeBlk *blk = (FreeBlk *)((char *)p - HDR_SZ);
+    if (blk->size == BIG_MARK) {
+        heapNew(0, 0, (void **)0, ((BigHdr *)p)[-1].handle);
+        __heapUnlock();
+        return;
+    }
     blk->next = freeList;
     freeList = blk;
     // Coalesce: walk the free list and merge adjacent blocks.  Outer
@@ -751,12 +810,9 @@ void free(void *p) {
 }
 
 void *calloc(size_t nmemb, size_t size) {
-    // size_t is 32-bit, so the multiply itself won't overflow for any
-    // realistic input.  The 0xFFFF cap is a "fits in one 64KB bank"
-    // sanity check: the heap lives in bank 0 below the IO window, so
-    // any single allocation must fit there.  calloc(65536, 1) returns
-    // null rather than silently truncating into the IO range.
-    if (size != 0 && nmemb > (size_t)0xFFFF / size) return (void *)0;
+    // Two factors below 64 K cannot overflow.
+    if ((nmemb | size) > (size_t)0xFFFF && size != 0 &&
+        nmemb > ~(size_t)0 / size) return (void *)0;
     size_t total = nmemb * size;
     void *p = malloc(total);
     if (p) memset(p, 0, total);
@@ -767,6 +823,7 @@ void *realloc(void *ptr, size_t n) {
     if (!ptr) return malloc(n);
     if (n == 0) { free(ptr); return (void *)0; }
     size_t old = *(u16 *)((char *)ptr - HDR_SZ);
+    if (old == BIG_MARK) old = ((BigHdr *)ptr)[-1].size;
     if (n <= old) return ptr;
     void *q = malloc(n);
     if (!q) return (void *)0;
@@ -1401,36 +1458,37 @@ int fprintf(FILE *stream, const char *fmt, ...) {
     return r;
 }
 
+static void outStderr(void *ctx, const char *p, int n) {
+    (void)ctx;
+    while (n-- > 0) putcharStd(FILE_KIND_STDERR, *p++);
+}
+
+typedef struct {
+    FILE *stream;
+    int   failed;
+} OutFile;
+
+static void outFile(void *ctx, const char *p, int n) {
+    OutFile *o = (OutFile *)ctx;
+    if (!o->failed && fwrite(p, 1, (size_t)n, o->stream) != (size_t)n) {
+        o->failed = 1;
+    }
+}
+
 int vfprintf(FILE *stream, const char *fmt, va_list ap) {
     if (!stream) return -1;
     if (stream->kind == FILE_KIND_STDOUT)
         return vprintf(fmt, ap);
     if (stream->kind == FILE_KIND_STDERR) {
         // Route formatted stderr output to the stderr console hook (GNO
-        // fd 3) rather than vprintf's stdout putchar.  Format into a
-        // stack buffer, then emit byte-by-byte via putcharStd.
-        char tmp[256];
-        int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
-        if (n < 0) return -1;
-        size_t outLen = ((size_t)n < sizeof(tmp) - 1)
-                          ? (size_t)n : sizeof(tmp) - 1;
-        for (size_t i = 0; i < outLen; i++)
-            putcharStd(FILE_KIND_STDERR, tmp[i]);
-        return n;
+        // fd 3) rather than vprintf's stdout putchar.
+        return __vformatTo(outStderr, 0, fmt, ap);
     }
     if (stream->kind == FILE_KIND_GSOS) {
-        // Format into a stack buffer, then push to GS/OS via fwrite.
-        // 256 bytes covers most format-string outputs; longer strings
-        // get truncated (caller can break up the format if needed).
         if (!stream->writable) { stream->err = 1; return -1; }
-        char tmp[256];
-        int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
-        if (n < 0) { stream->err = 1; return -1; }
-        size_t outLen = ((size_t)n < sizeof(tmp) - 1)
-                          ? (size_t)n : sizeof(tmp) - 1;
-        size_t w = fwrite(tmp, 1, outLen, stream);
-        if (w != outLen) return -1;
-        return n;
+        OutFile o = { stream, 0 };
+        int n = __vformatTo(outFile, &o, fmt, ap);
+        return o.failed ? -1 : n;
     }
     if (stream->kind == FILE_KIND_MEM) {
         // Format into the file's tail.  Use the memory buffer that
@@ -2006,7 +2064,7 @@ void setbuf(FILE *stream, char *buf) {
 // GS/OS.  This matches both ProDOS `/VOL/FILE` and HFS `:Vol:File:`
 // conventions without forcing the caller to declare which.
 
-extern int rand(void);
+extern unsigned int __nameRand(void);
 
 // True when `path` looks like a GS/OS volume path (contains `/` or
 // `:`).  Pure-name strings ("greet", "out.tmp") are treated as mfs
@@ -2254,12 +2312,9 @@ int rename(const char *old, const char *neu) {
 // fill it (must be L_tmpnam bytes or larger); else return a pointer
 // to a static buffer overwritten on each call.  Format:
 //   /RAM5/Txxxxxxxx.TMP  (19 chars + NUL = 20)
-// The 8 hex chars come from two rand() calls (15 bits each); since
-// rand() is seeded from ReadTimeHex via __srandInitFromTime in
-// crt0Gsos.s / crt0Gno.s, distinct invocations of the same program
-// produce distinct names.  Within a single program the LCG advance
-// of `rand() << 16 | rand()` cycles long enough for practical use
-// (>2^30 calls before a repeat at the 8-hex-digit resolution).
+// The 8 hex chars come from two __nameRand() calls.  crt0Gsos.s and
+// crt0Gno.s seed that from the clock, so distinct invocations of the same
+// program produce distinct names.
 static char __tmpnamStatic[LIBC_L_TMPNAM];
 
 char *tmpnam(char *s) {
@@ -2273,8 +2328,8 @@ char *tmpnam(char *s) {
     dst[5]  = '/';
     dst[6]  = 'T';
     // 8 hex digits from 32 bits of entropy.
-    unsigned long r1 = (unsigned long)rand();
-    unsigned long r2 = (unsigned long)rand();
+    unsigned long r1 = __nameRand();
+    unsigned long r2 = __nameRand();
     unsigned long bits = (r1 << 16) | r2;
     static const char hex[] = "0123456789ABCDEF";
     for (int i = 0; i < 8; i++) {
@@ -2676,7 +2731,7 @@ int fnmatch(const char *pattern, const char *string, int flags) {
 }
 
 // mkstemp — create a unique temp file from a template ending in
-// `XXXXXX`.  The X's are replaced with random hex from rand() (which
+// `XXXXXX`.  The X's are replaced with random hex from __nameRand() (which
 // crt0 seeds from ReadTimeHex).  Returns an int "fd" — we model fds
 // 3..MFS_MAX_FILES-1 as 1:1 with FILE* slots, so a subsequent
 // fdopen()/close()/etc. can manipulate the same slot.  On error
@@ -2706,8 +2761,8 @@ int mkstemp(char *template_) {
     // Try up to TRIES distinct names before giving up.
     enum { MKSTEMP_TRIES = 64 };
     for (int t = 0; t < MKSTEMP_TRIES; t++) {
-        unsigned long r1 = (unsigned long)rand();
-        unsigned long r2 = (unsigned long)rand();
+        unsigned long r1 = __nameRand();
+        unsigned long r2 = __nameRand();
         unsigned long bits = (r1 << 16) ^ r2 ^ ((unsigned long)t * 2654435761UL);
         for (int i = 0; i < 6; i++) {
             template_[xStart + i] = hex[(bits >> (i * 4)) & 0xF];

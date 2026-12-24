@@ -45,19 +45,39 @@ typedef unsigned char      u8;
 #define COLD __attribute__((noinline))
 
 COLD s16 __unorddf2(u64 a, u64 b);
+u64 __adddf3(u64 a, u64 b);
+u64 __muldf3(u64 a, u64 b);
+u64 __divdf3(u64 a, u64 b);
+
+// Round m * 2^(exp - 55), leading 1 at bit 55 and exp below the normal
+// range, into a subnormal or zero: once, from the bits the operation still
+// has.  A carry into bit 52 makes it the smallest normal value.
+static COLD u64 dunder(u64 sign, s16 exp, u64 m) {
+    s16 drop = 1 - DEXP_BIAS - exp + 3;
+    if (drop > 57) return sign;             // under half the smallest one
+    u64 q = m >> drop;
+    u64 half = 1ULL << (drop - 1);
+    u64 rest = m & (half + half - 1);
+    if (rest > half || (rest == half && ((u16)q & 1))) q++;
+    return sign | q;
+}
 
 // Pack sign / unbiased-exp / mantissa-with-leading-bit into IEEE-754
-// double.  Returns sign for zero or underflow; sign|inf for overflow.
+// double.  Returns sign for zero, sign|inf for overflow.  Rounding a second
+// time here would be wrong for a subnormal: where one may be inexact, the
+// caller goes to dunder first.
 static u64 dpack(u64 sign, s16 exp, u64 mant) {
     if (mant == 0) return sign;
     s16 eS = exp + DEXP_BIAS;
-    if (eS <= 0) return sign;
+    if (eS <= 0) return dunder(sign, exp, mant << 3);
     if (eS >= 2047) return sign | DEXP_MASK;
     return sign | (mant & DMANT_MASK) | ((u64)(u16)eS << DEXP_SHIFT);
 }
 
 // Decompose `x` into sign / unbiased-exp / mantissa-with-leading-bit.
-// Returns the class: 0=zero, 1=normal, 2=infinity, 3=NaN.
+// Returns the class: 0=zero, 1=normal, 2=infinity, 3=NaN.  A subnormal comes
+// back as a zero: the callers tell the two apart, out of line.  Normalizing
+// it here made every operation up to 60% slower.
 //
 // Kept inline: passing pointer args from a noinline boundary lowers to
 // `sta (d,s),y` (DBR-relative) — broken under DBR != 0.  Inlining keeps
@@ -81,12 +101,36 @@ static u16 dclass(u64 x, u64 *out_sign, s16 *out_exp, u64 *out_mant) {
     return DPC_NORMAL;
 }
 
-// a op b when an operand is a zero, an infinity or a NaN, apart from the
+// x * 2^n for a finite x, n at most 64 either way.
+static COLD u64 dscale(u64 x, s16 n) {
+    u64 sign = x & DSIGN_BIT;
+    s16 e = (s16)((x >> DEXP_SHIFT) & 0x7FF);
+    u64 m = x & DMANT_MASK;
+    if (e != 0) {
+        m |= DMANT_LEAD;
+    } else {
+        if (m == 0) return x;
+        e = 1;
+        while (((u16)(m >> 48) & 0x10) == 0) {
+            m <<= 1;
+            e--;
+        }
+    }
+    return dpack(sign, e - DEXP_BIAS + n, m);
+}
+
+// The exponent field.
+#define DFIELD(x) ((s16)((u16)((x) >> 48) & 0x7FF0) >> 4)
+
+// a op b when an operand is a zero, a subnormal, an infinity or a NaN, apart from the
 // zero cases the hot routines answer themselves (op: DSP_ADD / DSP_MUL /
 // DSP_DIV).  One out-of-line routine for all three keeps the rarely used
 // code small, and it reclassifies the operands itself so the call sites
 // stay small: bigger ones perturbed the hot routines' register allocation
 // enough to cost the ordinary path 2-4%.
+//
+// With a subnormal operand the same operation is done on operands moved into
+// the normal range, by powers of two that leave the result as it is.
 #define DSP_ADD 0
 #define DSP_MUL 1
 #define DSP_DIV 2
@@ -100,26 +144,42 @@ static COLD u64 dpSpecial(u16 op, u64 a, u64 b) {
     if (ca == DPC_NAN) return a | DQUIET_BIT;
     if (cb == DPC_NAN) return b | DQUIET_BIT;
     u64 sign = (a ^ b) & DSIGN_BIT;
+    if (ca == DPC_ZERO && (a << 1) != 0) ca = DPC_NORMAL;
+    if (cb == DPC_ZERO && (b << 1) != 0) cb = DPC_NORMAL;
+    s16 fa = DFIELD(a);
+    s16 fb = DFIELD(b);
     if (op == DSP_ADD) {
         // Opposite infinities cancel to nothing representable: invalid.
         if (ca == DPC_INF) return (cb == DPC_INF && sign) ? DDEFAULT_NAN : a;
         if (cb == DPC_INF) return b;
         // 0 + 0 is -0 only when both are -0 (round to nearest).
         if (ca == DPC_ZERO) return (cb == DPC_ZERO) ? (a & b & DSIGN_BIT) : b;
-        return a;  // x + 0
+        if (cb == DPC_ZERO) return a;
+        // Next to a large number a subnormal is nothing.  Else the sum is
+        // exact if it is a subnormal, so scaling it back does not round.
+        if (fa > 1900) return a;
+        if (fb > 1900) return b;
+        return dscale(__adddf3(dscale(a, 64), dscale(b, 64)), -64);
     }
     if (op == DSP_MUL) {
         // 0 * inf has no meaningful magnitude: invalid.
         if (ca == DPC_INF || cb == DPC_INF) {
             return (ca == DPC_ZERO || cb == DPC_ZERO) ? DDEFAULT_NAN : (sign | DEXP_MASK);
         }
-        return sign;  // a zero operand
+        if (ca == DPC_ZERO || cb == DPC_ZERO) return sign;
+        // One goes up and the other down, if there is room; if not, the
+        // product is far too small.
+        if (fa == 0) return fb <= 64 ? sign : __muldf3(dscale(a, 64), dscale(b, -64));
+        return fa <= 64 ? sign : __muldf3(dscale(a, -64), dscale(b, 64));
     }
     if (ca == DPC_INF) return (cb == DPC_INF) ? DDEFAULT_NAN : (sign | DEXP_MASK);
     if (cb == DPC_INF) return sign;  // finite / inf = signed zero
     // x / 0 is a signed infinity, but 0 / 0 is invalid.
     if (cb == DPC_ZERO) return (ca == DPC_ZERO) ? DDEFAULT_NAN : (sign | DEXP_MASK);
-    return sign;  // 0 / x
+    if (ca == DPC_ZERO) return sign;
+    if (fa > 2046 - 64) return sign | DEXP_MASK;
+    if (fb > 2046 - 64) return sign;
+    return __divdf3(dscale(a, 64), dscale(b, 64));
 }
 
 u64 __adddf3(u64 a, u64 b) {
@@ -127,10 +187,10 @@ u64 __adddf3(u64 a, u64 b) {
     s16 ea, eb;
     u16 ca = dclass(a, &sa, &ea, &ma);
     u16 cb = dclass(b, &sb, &eb, &mb);
-    // x + 0 and 0 + x stay fast; every other zero, infinity or NaN case
-    // goes out of line.
-    if (ca == DPC_ZERO) return (cb == DPC_NORMAL) ? b : dpSpecial(DSP_ADD, a, b);
-    if (cb == DPC_ZERO) return (ca == DPC_NORMAL) ? a : dpSpecial(DSP_ADD, a, b);
+    // x + 0 and 0 + x stay fast; every other zero, subnormal, infinity or
+    // NaN case goes out of line.
+    if (ca == DPC_ZERO) return (cb == DPC_NORMAL && (a << 1) == 0) ? b : dpSpecial(DSP_ADD, a, b);
+    if (cb == DPC_ZERO) return (ca == DPC_NORMAL && (b << 1) == 0) ? a : dpSpecial(DSP_ADD, a, b);
     if (__builtin_expect((ca | cb) & DPC_SPECIAL, 0)) return dpSpecial(DSP_ADD, a, b);
     // Shift mantissas left by 3 to reserve guard / round / sticky bits
     // below position 0.  Lead bit is now at position 55 instead of 52.
@@ -285,14 +345,16 @@ u64 __muldf3(u64 a, u64 b) {
     u64 sr = sa ^ sb;
     // x * 0 and 0 * x stay fast; every other zero, infinity or NaN case
     // goes out of line.
-    if ((ca == DPC_ZERO && cb == DPC_NORMAL) || (cb == DPC_ZERO && ca == DPC_NORMAL)) {
-        return sr;
-    }
+    if (ca == DPC_ZERO && cb == DPC_NORMAL && (a << 1) == 0) return sr;
+    if (cb == DPC_ZERO && ca == DPC_NORMAL && (b << 1) == 0) return sr;
     if (__builtin_expect(ca != DPC_NORMAL || cb != DPC_NORMAL, 0)) return dpSpecial(DSP_MUL, a, b);
     u16 carry;
     u16 round_bits;
     u64 mr = mulhi64Aligned(ma, mb, &carry, &round_bits);
     s16 er = ea + eb + (s16)carry;
+    if (__builtin_expect(er <= -DEXP_BIAS, 0)) {
+        return dunder(sr, er, (mr << 3) | ((round_bits & 2) << 1) | (round_bits & 1));
+    }
     // Round to nearest, ties to even.
     int guard = (round_bits >> 1) & 1;
     int sticky = round_bits & 1;
@@ -314,7 +376,7 @@ u64 __divdf3(u64 a, u64 b) {
     u64 sr = sa ^ sb;
     // 0 / x stays fast; every other zero, infinity or NaN case goes out of
     // line.
-    if (ca == DPC_ZERO && cb == DPC_NORMAL) return sr;
+    if (ca == DPC_ZERO && cb == DPC_NORMAL && (a << 1) == 0) return sr;
     if (__builtin_expect(ca != DPC_NORMAL || cb != DPC_NORMAL, 0)) return dpSpecial(DSP_DIV, a, b);
     // Long division: handle the leading quotient bit explicitly (since
     // we need to "consume" the dividend's leading 1 by subtracting),
@@ -348,6 +410,9 @@ u64 __divdf3(u64 a, u64 b) {
     int guard = (r >= mb) ? 1 : 0;
     if (guard) r -= mb;
     int sticky = (r != 0) ? 1 : 0;
+    if (__builtin_expect(er <= -DEXP_BIAS, 0)) {
+        return dunder(sr, er, (q << 3) | (guard << 2) | sticky);
+    }
     if (guard && (sticky || (q & 1))) {
         q++;
         if (q & (1ULL << 53)) {  // mantissa overflow into bit 53 -> renormalize
@@ -443,11 +508,18 @@ s16 __gtdf2(u64 a, u64 b) { return dcmp(a, b, -1); }
 s16 __gedf2(u64 a, u64 b) { return dcmp(a, b, -1); }
 
 // double <-> float conversions.
+u64 __floatunsidf(u32 x);
+
+// The subnormal float m * 2^-149, a normal double.
+static COLD u64 dextendUnder(u64 sign, u32 m) {
+    return m == 0 ? sign : sign | __muldf3(__floatunsidf(m), 0x36A0000000000000ULL);
+}
+
 u64 __extendsfdf2(u32 x) {
     u64 sign = ((u64)x & 0x80000000UL) << 32;
     s16 e = (s16)((x >> 23) & 0xFF);
     u32 m = x & 0x7FFFFFUL;
-    if (e == 0) return sign;
+    if (e == 0) return dextendUnder(sign, m);
     if (e == 0xFF) {
         // Infinity, or a NaN quieted with its payload moved up to the
         // top of the wider mantissa (so a float NaN's payload survives a
@@ -458,6 +530,18 @@ u64 __extendsfdf2(u32 x) {
     }
     s16 unbiased = e - 127;
     return dpack(sign, unbiased, ((u64)m << 29) | DMANT_LEAD);
+}
+
+// The part of __truncdfsf2 that makes a subnormal float or zero: m has its
+// leading 1 at bit 52, fexp is the biased float exponent, 0 or less.
+static COLD u32 dtruncUnder(u32 sign, s16 fexp, u64 m) {
+    if (fexp < -23) return sign;            // under half the smallest one
+    s16 drop = 30 - fexp;
+    u32 r = (u32)(m >> drop);
+    u64 half = 1ULL << (drop - 1);
+    u64 rest = m & (half + half - 1);
+    if (rest > half || (rest == half && ((u16)r & 1))) r++;
+    return sign | r;
 }
 
 u32 __truncdfsf2(u64 x) {
@@ -474,7 +558,7 @@ u32 __truncdfsf2(u64 x) {
     s16 unbiased = e - DEXP_BIAS;
     s16 fexp = unbiased + 127;
     if (fexp >= 255) return (u32)sign | 0x7F800000UL;
-    if (fexp <= 0) return (u32)sign;
+    if (fexp <= 0) return dtruncUnder((u32)sign, fexp, m | DMANT_LEAD);
     // Round to nearest, ties to even, on the 29 bits that do not fit.  A
     // carry out of the mantissa steps the exponent, up to infinity.
     u32 r = ((u32)fexp << 23) | (u32)(m >> 29);

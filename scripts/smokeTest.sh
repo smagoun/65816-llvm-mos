@@ -9247,8 +9247,8 @@ if [ "${SMOKE_SKIP_GSOSBIGBSS:-0}" != "1" ] \
 // reserve the whole segment (BSS included), so no Memory Manager block --
 // malloc's heap handle (__heapInitMM), GS/OS's own file buffers, a 32 KB
 // NewHandle -- may land on it, and fopen must work.  $70 = 0x11 the BSS
-// pattern survived everything, $71 = 0x22 the heap filled up with no
-// block on the BSS and then said NULL, $72 = 0x33 the NewHandle block is
+// pattern survived everything, $71 = 0x22 100 KB
+// came from the heap, which is several handles, with no block on the BSS, $72 = 0x33 the NewHandle block is
 // clear of the BSS, $73 = 0x44 a file written and read back matched.
 #include <stdio.h>
 #include <stdlib.h>
@@ -9301,7 +9301,7 @@ int main(void) {
         memset(p, 0xEE, CHUNK);
         n++;
     }
-    if (n > 0u && n < MAX_CHUNK && bad == 0u) {
+    if (n == MAX_CHUNK && bad == 0u) {
         MB[1] = 0x22u;
     }
     h = (void **)NewHandle(NH_LEN, MMStartUp(), NH_LOCKED, 0);

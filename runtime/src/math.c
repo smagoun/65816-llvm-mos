@@ -80,6 +80,7 @@ static float fFromBits(uint32_t b) {
 // Used before their definitions (this file does not include math.h).
 double exp(double x);
 double log(double x);
+double ldexp(double x, int n);
 double rint(double x);
 
 
@@ -129,7 +130,7 @@ static int isZeroBits(uint64_t b) {
 
 // The mantissa of the finite, nonzero magnitude a with its leading 1 at
 // bit 52, and its unbiased exponent: a subnormal is shifted up until it
-// has one (the soft-float flushes subnormals, so this works on the bits).
+// has one.
 static uint64_t dUnpack(uint64_t a, int *eOut) {
     int      e = (int)(a >> D_MBITS);
     uint64_t m = a & D_MANT;
@@ -331,9 +332,8 @@ float fmodf(float x, float y) {
 }
 
 
-// sqrt via Newton iteration with a bit-trick initial guess that
-// uses the IEEE-754 layout: y0 = bits >> 1 + bias_shift.  Then ~6
-// Newton iterations land within ~1 ULP for double precision.
+// sqrt, one result bit at a time in integers: exact, rounded to nearest, and
+// cheaper than Newton's method, which needs a division per step.
 //
 // The sign and zero tests read the IEEE-754 bits directly: cheaper than
 // a `<` / `>=` libcall compare.
@@ -351,17 +351,41 @@ double sqrt(double x) {
     if (b & ((uint64_t)1 << 63)) {
         return 0.0 / 0.0;  // NaN for negatives
     }
-    // Initial guess: halve the exponent.  IEEE-754 trick gives a
-    // surprisingly good starting point — within 2x of the true value.
-    uint64_t guess_b = ((b - ((uint64_t)1023 << 52)) >> 1)
-                       + ((uint64_t)1023 << 52);
-    double y;
-    __builtin_memcpy(&y, &guess_b, sizeof(y));
-    // Newton: y_{n+1} = (y_n + x / y_n) / 2.  6 iterations for double.
-    for (int i = 0; i < 6; i++) {
-        y = (y + x / y) * 0.5;
+    int e = (int)((topWord(b) & 0x7FF0u) >> 4);
+    uint64_t m = b & D_MANT;
+    if (e != 0) {
+        m |= D_LEAD;
+    } else {
+        e = 1;
+        while ((m & D_LEAD) == 0) {
+            m <<= 1;
+            e--;
+        }
     }
-    return y;
+    // x = m * 2^(e - 1075), and the exponent left over has to be even.
+    e -= 1023;
+    if (e & 1) {
+        m <<= 1;
+        e--;
+    }
+    m <<= 1;
+    // q gets 53 bits and one more to round by; s is 2q, m what is left.
+    uint64_t q = 0;
+    uint64_t s = 0;
+    for (uint64_t r = (uint64_t)1 << 53; r != 0; r >>= 1) {
+        uint64_t t = s + r;
+        if (t <= m) {
+            s = t + r;
+            m -= t;
+            q += r;
+        }
+        m <<= 1;
+    }
+    // Never a tie: a root with 54 bits has a square with more than 53.
+    q = (q + 1) >> 1;
+    b = q + ((uint64_t)(unsigned int)(e / 2 + 1022) << 52);
+    __builtin_memcpy(&x, &b, sizeof(x));
+    return x;
 }
 
 
@@ -424,6 +448,7 @@ static COLD double powSpecial(double x, double y, uint64_t xb, uint64_t yb) {
 // x raised to the integer n (1 / x^n when neg) by repeated squaring,
 // exact whenever the result is representable.
 static double powInt(double x, unsigned int n, int neg) {
+    const unsigned int n0 = n;
     double r = 1.0;
     double base = x;
     while (n > 0) {
@@ -434,7 +459,8 @@ static double powInt(double x, unsigned int n, int neg) {
         n = n >> 1;
     }
     if (neg) {
-        r = 1.0 / r;
+        // x^n may overflow although 1 / x^n is a subnormal.
+        r = isNonFinite(dToBits(r)) ? powInt(1.0 / x, n0, 0) : 1.0 / r;
     }
     return r;
 }
@@ -615,7 +641,7 @@ double exp(double x) {
         return 1.0 / 0.0;  // overflow -> inf
     }
     if (en <= 0) {
-        return 0.0;        // underflow
+        return dBuild(0, (b & D_MANT) | D_LEAD, (long)en - D_BIAS);
     }
     b = (b & ~((uint64_t)0x7FF << 52)) | ((uint64_t)en << 52);
     __builtin_memcpy(&s, &b, sizeof(s));
@@ -658,9 +684,9 @@ double log(double x) {
     if (b & ((uint64_t)1 << 63)) {
         return 0.0 / 0.0;  // log(negative) = NaN (domain error)
     }
-    int e = (int)((b >> 52) & 0x7FF) - 1023;
-    // Force the exponent field to 1023 so m lands in [1, 2).
-    b = (b & ~((uint64_t)0x7FF << 52)) | ((uint64_t)1023 << 52);
+    int e;
+    // With the exponent field at 1023, m lands in [1, 2).
+    b = (dUnpack(b, &e) & D_MANT) | D_ONE;
     double m;
     __builtin_memcpy(&m, &b, sizeof(m));
     double u  = (m - 1.0) / (m + 1.0);
@@ -972,8 +998,7 @@ float fdimf(float x, float y) { return (float)fdim((double)x, (double)y); }
 // ldexp(x, n) = x * 2^n on the bits: exact unless the result leaves the
 // double range, where it is +-inf or a correctly rounded subnormal / zero.
 // It used to multiply a zero or subnormal x by 2 n times (ldexp(0, 30000)
-// ran 30000 soft multiplies, and the soft-float flushed the subnormal to
-// 0 on the first), and its 16-bit exponent sum wrapped: ldexp(1, 32767)
+// ran 30000 soft multiplies), and its 16-bit exponent sum wrapped: ldexp(1, 32767)
 // was 0, not inf.
 double ldexp(double x, int n) {
     uint64_t b = dToBits(x);
@@ -1043,8 +1068,7 @@ double modf(double x, double *iptr) {
 }
 
 
-// modff on the float's own bits: through double, a subnormal float
-// flushed to zero on the widening.
+// modff on the float's own bits.
 float modff(float x, float *iptr) {
     uint32_t b    = fToBits(x);
     uint32_t sign = b & F_SIGN;
@@ -1172,7 +1196,7 @@ float hypotf(float x, float y) {
 // ---- cbrt ----------------------------------------------------------
 //
 // Newton-Raphson for cube root: r_{n+1} = (2*r_n + a/r_n²) / 3.
-// Converges quadratically; 30 iters more than enough for double.
+// Converges quadratically; 8 steps are enough on [1, 8).
 // Implemented WITHOUT calling pow because clang treats pow as a
 // known builtin and either inlines it (with bad fold of pow(x,1/3))
 // or DCEs the call entirely (cbrt body collapses to "return 0").
@@ -1186,13 +1210,17 @@ double cbrt(double x) {
     if (isZeroBits(xb)) {
         return x;
     }
-    int neg = (int)(dToBits(x) >> 63) & 1;
-    double a = neg ? -x : x;
-    double r = a;                        // crude initial guess
-    for (int i = 0; i < 30; i++) {
+    // x = +-a * 2^(3 k) with a in [1, 8), so that r * r stays in range
+    // (cbrt(1e-200) was +inf) and the guess is never far off.
+    int e;
+    uint64_t m = dUnpack(xb & ~D_SIGN, &e);
+    int k = (e + 1200) / 3 - 400;           // rounded down
+    double a = dFromBits(((uint64_t)(D_BIAS + e - 3 * k) << D_MBITS) | (m & D_MANT));
+    double r = 1.5;
+    for (int i = 0; i < 8; i++) {
         r = (2.0 * r + a / (r * r)) * (1.0 / 3.0);
     }
-    return neg ? -r : r;
+    return dFromBits((dToBits(r) + ((uint64_t)(int64_t)k << D_MBITS)) | (xb & D_SIGN));
 }
 
 
@@ -1289,8 +1317,8 @@ float nanf(const char *tagp) { (void)tagp; return __builtin_nanf(""); }
 // fmod(x, 2|y|) is x - n*y for the even n just below, then one or two
 // subtractions of |y| (exact: r is within a factor of two of |y|) land on
 // the nearest, ties going to the even n.  A |y| so small that |y| / 2 is
-// subnormal is scaled up first (ldexp is exact), because the soft-float
-// flushes subnormal operands to zero.  x - rint(x / y) * y, used before,
+// subnormal is scaled up first (ldexp is exact), because half of it may not
+// be representable.  x - rint(x / y) * y, used before,
 // rounded x / y (remainder(1e20, 0.1) was off by units of 0.1) and gave
 // remainder(-4, 2) = +0, not -0: a zero result takes x's sign.  C99
 // F.9.7.2: a NaN operand, an infinite x or a zero y give NaN;
