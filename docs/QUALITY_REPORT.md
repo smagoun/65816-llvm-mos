@@ -22,6 +22,8 @@ compiler backend, the runtime and, for B1, LLVM itself. Repros, harness and benc
   Mandelbrot benchmark, which now rounds correctly, and 11% in the bitwise
   CRC-16 at `-O2` (B1). Subnormals cost another 3% in both floating-point
   benchmarks (C4).
+- **Against Calypsi 5.19:** CoreMark takes 0.24× its time and ten small programs
+  0.58× (geometric mean, 24-bit pointers), but the code is 1.5× as large.
 - **Reliability: random programs all compile.** "Ran out of registers" stopped
   about 2.5% of them at first; its three known causes are fixed (B1).
 
@@ -161,6 +163,38 @@ not a general win. Counting code only, `-Os` output is roughly 10% larger than
 ORCA's and `-O2` roughly 35% larger (approximate: ORCA's object sizes include
 strings and `main`).
 
+### Against Calypsi
+
+Calypsi 5.19, `-O 2 --speed`, by `tests/quality/bench/calypsi.py`: cycles per call
+in MAME at 1.023 MHz. The full tables, with 16-bit pointers and code sizes, are in
+[`STATUS.md`](../STATUS.md). 24-bit pointers on both sides:
+
+| Benchmark | Ours | Calypsi | Ratio |
+|---|---:|---:|---:|
+| **CoreMark**, one iteration | 6,371,011 | 26,878,330 | **0.24×** |
+| dotProduct | 1,154 | 6,013 | **0.19×** |
+| bsearch | 428 | 2,616 | **0.16×** |
+| sumOfSquares | 6,474 | 16,376 | **0.40×** |
+| bubbleSort | 10,178 | 26,729 | **0.38×** |
+| strLen | 1,624 | 1,098 | 1.48× |
+| djb2Hash | 1,716 | 2,409 | **0.71×** |
+| popcount | 1,163 | 1,762 | **0.66×** |
+| strcpy | 930 | 1,003 | **0.93×** |
+| memcmp | 663 | 464 | 1.43× |
+| fib | 11,516 | 11,402 | 1.01× |
+| **Geometric mean of the ten small ones** | | | **0.58×** |
+
+The published 0.62× is reproduced in substance: the same scripts give Calypsi the
+same figures for half of the programs and close ones for four, and the mean with
+16-bit pointers is 0.65×. `strLen` accounts for the difference; without it our side
+is faster than in May. The published *size* ratios are not: they compared object
+files. In code and constants CoreMark is 1.49× Calypsi's and Lua 1.50×.
+
+Three faults of Calypsi 5.19 came up: `>> 16` of a negative `long long` is wrong (so
+`mandelbrot` is left out), a loop counter is lost across a 32-bit multiply (CoreMark
+hangs without a change to its setup), and Lua's `ldo.c` stops it with an internal
+error in the large data model.
+
 ### What to improve
 
 1. **Done: array loops.** Loop strength reduction turned `flags[k]` into a
@@ -194,7 +228,13 @@ strings and `main`).
    1,100, 2,700 and 4,200).
 5. **Locals whose address is taken** are reached through `[dp]` with
    `tsc; clc; adc; sta` before each access. A stack-relative access would do.
-6. **Small waste**: `rep #0x30` on entry to every function, adjacent
+6. **`strLen`**, `while (*p) p++`, takes 1,624 cycles for 44 characters, or 2,182
+   with `-w65816-dbr-safe-ptrs`; Calypsi takes 1,098 and 893, and we took 767 in
+   May. It was already slow at `e7ce90a`. Pointer and count stay in memory.
+7. **Code size**: 1.5× Calypsi's on CoreMark and Lua with 24-bit pointers, 1.9–2.0×
+   with 16-bit ones.
+8. **`-w65816-omit-entry-rep`** makes the demos 2.3% larger; it once saved 0.17%.
+9. **Small waste**: `rep #0x30` on entry to every function, adjacent
    `rep`/`sep` pairs, `pha` … `pla` around register saves in prologues,
    `lda #0; sta` instead of `stz` in 8-bit code, and `>> 28` as a shift loop.
 
@@ -245,7 +285,8 @@ is honoured.
 - The growing heap (C6) was tested with `iix`'s Memory Manager only, not under
   GS/OS itself. The smoke test for it was updated but has not been run.
 - C++ was not tested, nor were GS/OS desktop programs or multi-segment builds.
-- The README's comparison with Calypsi was not reproduced.
+- Of the README's comparison with Calypsi, version 5.16 itself was not run, only
+  5.19.
 - The random programs contain no floating point or variable-length arrays, and
   inline asm only of its own (`asmfuzz.py`). Those are the areas where hand-written tests found most bugs, so
   expect more there. The A14 and A15 bugs were found late, so more of that kind
@@ -263,7 +304,8 @@ Other tools in the same folder: `suite.py torture|ieee|orca CONFIG WORKERS`,
 `asmfuzz.py SEED COUNT CONFIGS WORKERS`,
 `reduce.py`,
 `bench/bench.py CONFIGS WORKERS` (with `W65_BENCH=loops.c` and `W65_BSS=` for the
-array loops), `bench/ops.py`, and
+array loops), `bench/ops.py`, `bench/calypsi.py speed|coremark|size`
+(needs Calypsi), and
 `mame/compare.py rep|bench`, which repeats the repros or benchmarks in MAME.
 CoreMark was built from `tests/coremark/coremark-src` with floating point off,
 one file at a time; that script is not included. They need `iix` on the

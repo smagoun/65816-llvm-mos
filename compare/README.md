@@ -1,4 +1,4 @@
-# compare/ — backend output side-by-side with Calypsi 5.16
+# compare/ — backend output side-by-side with Calypsi
 
 Each test case lives as three files:
 
@@ -24,12 +24,14 @@ instruction-count summary:
 ```
 test                          ours  calypsi    ratio
 ----                          ----  -------    -----
-evalAt                         472      254    1.86x
+evalAt                         345      254    1.36x
+fib                             32       19    1.68x
 mul16to32                        1        4    0.25x
-sumSquares                      26       31    0.84x
+sumSquares                      30       31    0.97x
 ```
 
-(Numbers above are current as of 2026-05-20 — re-run for latest.)
+(2026-12-24, Calypsi 5.19. It is taken from the `PATH`, else from
+`tools/calypsi/`.)
 
 ## Adding a new comparison
 
@@ -41,4 +43,4 @@ The summary counts asm-line opcodes (lda/sta/jsl/...) on our side and listing
 lines that begin with a hex byte (Calypsi's emit-byte column) on theirs.
 Both metrics are static instruction counts, NOT bytes. They underestimate
 calls-to-runtime (each libcall counts as one `jsl`, not the body it expands to).
-For cycle counts, use `scripts/benchCycles.sh`.
+For cycle counts and code bytes, use `tests/quality/bench/calypsi.py`.

@@ -814,8 +814,10 @@ pointer to a stack slot, sets Y to the offset, and emits
 `lda (slot,S),Y` (or `sta (slot,S),Y`).  Bank byte = whatever DBR
 holds at runtime.
 
-Per-deref cost drops from ~5 instructions to 1.  Lua 5.1.5 shrinks
-by 20.6% with the flag on.
+Per-deref cost can drop from ~5 instructions to 1.  **Measure before
+you use it:** the default has caught up since the flag was added.  In
+December 2026 it made `dotProduct` 5% and `bubbleSort` 2% faster, but
+CoreMark 5%, `strcpy` 18% and `strLen` 34% slower, and Lua 1% larger.
 
 **This is correct only when every pointer dereferenced in the TU
 points to memory inside DBR's current bank.**  Some examples:
@@ -871,7 +873,9 @@ inlined pointer dereference expands to multiple instructions even
 with Layer 2.  Aggressive inlining bloats code without commensurate
 cycle wins.
 
-The W65816 backend lowers the default to **50**.  Calibration:
+The W65816 backend lowers the default to **50**.  Calibration, from May
+2026 (sizes are object files on disk against Calypsi's, so good for
+comparing rows, not for how large the code is):
 
 | Threshold | Lua size | CoreMark size | Cycle benches |
 |----------:|---------:|--------------:|--------------|
@@ -905,8 +909,9 @@ specific cases.
 
 | Goal | Compile flag |
 |---|---|
-| Smallest, safest binary (default) | `clang --target=w65816 -O2 ...` — Layer 1 is on, Layer 2 is off, threshold=50 |
-| Smallest binary for code that touches only same-bank memory | Add `-mllvm -w65816-dbr-safe-ptrs` |
+| The default: fast, any pointer works | `clang --target=w65816 -O2 ...` — Layer 1 is on, Layer 2 is off, threshold=50 |
+| Smallest binary | `-Os`: about 15% less code than `-O2` on our benchmarks, 7% slower |
+| Loops over arrays in one bank | Try `-mllvm -w65816-dbr-safe-ptrs`, and measure |
 | Fastest possible code (size be damned) | Add `-mllvm -inline-threshold=500` |
 | Reproduce LLVM's stock inlining behavior | Add `-mllvm -inline-threshold=225` |
 | Maximum safety review of inlining decisions | Mark hot helpers `__attribute__((noinline))` explicitly |
@@ -1106,40 +1111,30 @@ Touchpoints if you ever need to change the value:
 Microbenchmarks live under [`benchmarks/`](../benchmarks/) — integer/
 string micro-benches plus soft-double FP benches.
 
+`tests/quality/bench/calypsi.py` times them, and CoreMark, to the cycle in
+MAME, with this compiler and with Calypsi's `cc65816`, checks that both give
+the same answers, and compares code size:
+
 ```bash
-W65816_CC_EXTRA="-mllvm -w65816-dbr-safe-ptrs" bash scripts/benchCyclesPrecise.sh
+python3 tests/quality/bench/calypsi.py speed       # benchmarks/, about 4 minutes
+python3 tests/quality/bench/calypsi.py coremark
+python3 tests/quality/bench/calypsi.py size
 ```
 
-This measures per-call cycle counts via MAME's `emu.time()` between
-markers — apples-to-apples vs the matching
-`scripts/benchCyclesCalypsi.sh` runner (commercial Calypsi 5.16).
-Current ratios (2026-05-27, Layer 2):
+It needs Python 3, MAME with the IIgs ROMs, and `cc65816` and `ln65816` on the
+`PATH` (or `CALYPSI=` their directory).  `MAME` names the MAME program and
+`MAME_ROMPATH` its ROMs.  It has been run on macOS only.
 
-```
-| Benchmark    | Ours  | Calypsi | Ratio |
-|--------------|------:|--------:|------:|
-| dotProduct   | 1534  | 5712    | 0.27× |
-| bsearch      | 682   | 2387    | 0.29× |
-| sumOfSquares | 6820  | 16368   | 0.42× |
-| bubbleSort   | 11594 | 17050   | 0.68× |
-| strLen       | 767   | 1023    | 0.75× |
-| djb2Hash     | 2046  | 2643    | 0.77× |
-| popcount     | 1194  | 1534    | 0.78× |
-| strcpy       | 1108  | 1194    | 0.93× |
-| memcmp       | 682   | 716     | 0.95× |
-| fib          | 11594 | 10912   | 1.06× |
-```
+With 24-bit pointers our code takes 0.58× Calypsi 5.19's time (geometric mean
+of ten small programs) and 0.24× on CoreMark; with 16-bit pointers, 0.65× and
+0.30×.  It is larger: see the tables in [STATUS.md](../STATUS.md).
 
-**Geomean: 0.62× Calypsi.**  9 of 10 below 1.0×.  The Layer 2 flag
-(`-mllvm -w65816-dbr-safe-ptrs`) enables stack-rel-indirect-Y ptr32
-derefs — required for parity since Calypsi's pointer ABI assumes
-DBR matches the pointer's bank.
-
-The `scripts/benchCycles.sh` (HBL-tick-based) script is still around
-but lower-resolution.  Prefer the `Precise` runner above.
+`scripts/benchCyclesPrecise.sh` and `scripts/benchCyclesCalypsi.sh` are the
+older way.  They need GNU `mktemp` and `timeout`, and read the clock once a
+video frame (17,050 cycles).  `scripts/benchCycles.sh` is coarser still.
 
 The [`compare/`](../compare/) directory has side-by-side `.s` files vs
-Calypsi 5.16 for sumSquares, evalAt, and mul16to32.  Rerun with:
+Calypsi for sumSquares, evalAt, fib and mul16to32.  Rerun with:
 
 ```bash
 bash compare/regen.sh

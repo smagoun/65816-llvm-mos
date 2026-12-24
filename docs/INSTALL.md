@@ -43,6 +43,9 @@ everywhere.
   if you can find equivalents for the apt packages).  Pure Arch / Fedora
   installs need package-name translation but the project itself is
   distro-neutral.
+- **macOS:** the compiler, runtime, linker and `tests/quality/` build and run,
+  but the install scripts use `apt`, and `scripts/smokeTest.sh` and the MAME
+  scripts need GNU tools (`timeout`, `mapfile`, `mktemp --suffix`).
 - **CPU:** any 64-bit x86 or ARM Linux machine.  We're cross-compiling,
   so the host CPU only matters for build speed.
 - **Disk:** ~20 GB free during install (~12 GB peak for LLVM's cmake

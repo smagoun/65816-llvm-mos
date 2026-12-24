@@ -30,8 +30,8 @@ sanity check on our backend's code-quality.
 bash tests/coremark/build.sh --layer2
 ```
 
-`--layer2` enables `-mllvm -w65816-dbr-safe-ptrs` (smaller, faster
-pointer code; correct here because CoreMark only touches malloc/static-
+`--layer2` enables `-mllvm -w65816-dbr-safe-ptrs` (16-bit
+pointers; correct here because CoreMark only touches malloc/static-
 array memory).  It is optional: CoreMark plus the runtime it pulls in
 (printf, soft-float) no longer fits the ~44 KB below the IO window at
 `0xC000` either way, so `runCoreMark.sh` links it multi-segment like the
@@ -73,20 +73,33 @@ binary; the run only works in an unrestricted shell.  Workaround: copy
 `coreMark.bin` out of the sandbox and run with the same
 `runInMame.sh` invocation directly.
 
-## Size vs Calypsi (5 core files, ITERATIONS=1, PERFORMANCE_RUN)
+## Against Calypsi 5.19
 
-| File | Ours (L2+threshold=50) | Calypsi 5.16 | Ratio |
-|------|----------------------:|-------------:|------:|
-| core_list_join.o | 10,008 | 9,073 | 1.10× |
-| core_main.o      | 11,588 | 19,772 | 0.59× |
-| core_matrix.o    | 10,660 | 11,078 | 0.96× |
-| core_state.o     | 7,256 | 9,944 | 0.73× |
-| core_util.o      | 3,156 | 4,631 | 0.68× |
-| **TOTAL**        | **42,668** | **54,498** | **0.78×** |
+`python3 tests/quality/bench/calypsi.py coremark` runs one iteration under both
+compilers (2026-12-24, 1.023 MHz MAME, all CRCs right in both):
 
-We beat Calypsi by 22% on CoreMark overall.  (Since the inline-
-threshold dropped from 75 to 50 target-wide, `core_matrix.o` improved
-from 1.37× → 0.96× by no longer inlining 5 nested-loop helpers.)
+| Pointers | Ours, cycles | Calypsi, cycles | Ratio |
+|---|---:|---:|---:|
+| 24-bit (our default) | 6,371,011 | 26,878,330 | 0.24× |
+| 16-bit (`--layer2`) | 6,700,004 | 22,424,706 | 0.30× |
+
+So `--layer2` no longer helps here.  Calypsi 5.19 hangs in `core_init_matrix`
+unless its loop counter is `volatile`; the script does that for both, in a copy.
+
+Code and constants, bytes, `-O2` against `--speed`, 24-bit pointers
+(`calypsi.py size -v` has the rest):
+
+| File | Ours | Calypsi | Ratio |
+|---|---:|---:|---:|
+| core_list_join | 4,696 | 3,276 | 1.43× |
+| core_main | 6,469 | 4,343 | 1.49× |
+| core_matrix | 3,531 | 2,991 | 1.18× |
+| core_state | 4,338 | 2,101 | 2.06× |
+| core_util | 844 | 615 | 1.37× |
+| **Total** | **19,878** | **13,326** | **1.49×** |
+
+This page used to give 0.78×.  That was object files on disk, which hold
+mostly relocations and symbols.
 
 ## Notes on the porting layer
 
@@ -116,6 +129,4 @@ Lua and CoreMark together cover roughly disjoint code patterns:
 | CRC | yes (in smoke) | yes |
 | Recursion-heavy | yes | no |
 
-So they complement each other for backend coverage.  Both now compile
-to under-or-near Calypsi size with the standard Layer 2 + threshold=75
-config.
+So they complement each other for backend coverage.

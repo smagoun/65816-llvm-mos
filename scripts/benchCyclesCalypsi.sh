@@ -3,6 +3,10 @@
 # benchmarks/ compiled with Calypsi cc65816 5.16 (--speed -O 2).
 # Mirrors benchCyclesPrecise.sh but for Calypsi.  Output: markdown
 # table; per-call cycles via MAME emu.time().
+#
+# Good to one video frame (17,050 cycles) over the whole run, and needs GNU
+# mktemp and timeout.  tests/quality/bench/calypsi.py is exact and does both
+# compilers.
 
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"

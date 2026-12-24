@@ -58,7 +58,7 @@ which runs correctly under MAME (apple2gs).
   arbitrary opcode bytes (used for the `pha;plb` bank-switch idiom).
 - C++ minimal: clang++ compiles a class with virtual + non-trivial
   ctor (vtable + RTTI omitted; no exceptions).
-- printf with `%d %x %s %c %p %a %A` and width/precision specifiers.
+- printf with the same conversions as sprintf, below.
 - sprintf / snprintf / vsprintf / vsnprintf with the same format
   coverage as printf (`%d %u %x %o %ld %lu %s %c %f %F %e %E %g %G
   %a %A %p %n %%` + flags `- + (space) # 0` + width + precision +
@@ -227,8 +227,9 @@ which runs correctly under MAME (apple2gs).
 - `<stdio.h>`: adds C standard buffer-control surface
   (`setvbuf` / `setbuf` as no-ops, `_IOFBF` / `_IOLBF` / `_IONBF`
   / `BUFSIZ`); `fgetpos` / `fsetpos` wrap `ftell` / `fseek`;
-  `remove` routes through `mfsUnregister`; `rename` / `tmpfile`
-  / `tmpnam` are stubs.
+  `remove` and `rename` work on memory files and, for a path with
+  a `/` or `:`, on disk; `tmpfile` / `tmpnam` use `/RAM5`;
+  `freopen` works on files.
 - C++ subset: classes, single inheritance, multiple inheritance
   (Drawable+Movable through one Sprite), virtual base diamond
   (A and B virtually derive Base; Diamond inherits from both
@@ -351,33 +352,82 @@ which runs correctly under MAME (apple2gs).
   + dispatch + chained collisions over fprintf-to-mfs),
   scripts/bench.sh size-vs-Calypsi harness.  100% pass.
 
-- `scripts/benchCyclesPrecise.sh` measures per-call cycle counts via
-  MAME's `emu.time()` between A1A1/A2A2 markers.  Runs vs commercial
-  Calypsi 5.16 (`scripts/benchCyclesCalypsi.sh`) for an apples-to-
-  apples speed comparison.  Current numbers (2026-05-27, Layer 2):
+- **Speed and size against Calypsi**, measured 2026-12-24 with Calypsi 5.19 by
+  `tests/quality/bench/calypsi.py` (`speed`, `coremark`, `size`).  Cycles are
+  MAME's emulated time from the write of one marker to the next at 1.023 MHz,
+  and repeat exactly from run to run.  They include the loop around the call,
+  the same for both; the script checks that both
+  compilers' programs give the same answers.  "24-bit" is our default against
+  Calypsi's large code and data models; "16-bit" is
+  `-mllvm -w65816-dbr-safe-ptrs` against its small ones.  Ratios are ours over
+  Calypsi's; below 1 is faster.
 
-  | Bench        | Ours  | Calypsi | Ratio  |
-  |--------------|------:|--------:|-------:|
-  | dotProduct   | 1534  | 5712    | 0.27×  |
-  | bsearch      | 682   | 2387    | 0.29×  |
-  | sumOfSquares | 6820  | 16368   | 0.42×  |
-  | bubbleSort   | 11594 | 17050   | 0.68×  |
-  | strLen       | 767   | 1023    | 0.75×  |
-  | djb2Hash     | 2046  | 2643    | 0.77×  |
-  | popcount     | 1194  | 1534    | 0.78×  |
-  | strcpy       | 1108  | 1194    | 0.93×  |
-  | memcmp       | 682   | 716     | 0.95×  |
-  | fib          | 11594 | 10912   | 1.06×  |
+| Benchmark | Ours, 24-bit | Calypsi, 24-bit | Ratio | Ours, 16-bit | Calypsi, 16-bit | Ratio | Published in May |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **CoreMark**, one iteration | 6,371,011 | 26,878,330 | **0.24×** | 6,700,004 | 22,424,706 | **0.30×** | – |
+| dotProduct | 1,154 | 6,013 | **0.19×** | 1,094 | 5,672 | **0.19×** | 0.27× |
+| bsearch | 428 | 2,616 | **0.16×** | 428 | 2,352 | **0.18×** | 0.29× |
+| sumOfSquares | 6,474 | 16,376 | **0.40×** | 6,474 | 16,268 | **0.40×** | 0.42× |
+| bubbleSort | 10,178 | 26,729 | **0.38×** | 9,938 | 11,582 | **0.86×** | 0.68× |
+| strLen | 1,624 | 1,098 | 1.48× | 2,182 | 893 | 2.44× | 0.75× |
+| djb2Hash | 1,716 | 2,409 | **0.71×** | 1,723 | 2,499 | **0.69×** | 0.77× |
+| popcount | 1,163 | 1,762 | **0.66×** | 1,163 | 1,754 | **0.66×** | 0.78× |
+| strcpy | 930 | 1,003 | **0.93×** | 1,099 | 1,201 | **0.91×** | 0.93× |
+| memcmp | 663 | 464 | 1.43× | 663 | 663 | 1.00× | 0.95× |
+| fib | 11,516 | 11,402 | 1.01× | 11,516 | 11,041 | 1.04× | 1.06× |
+| **Geometric mean of these ten** | | | **0.58×** | | | **0.65×** | 0.62× |
+| crc32 | 4,333 | 7,349 | **0.59×** | 4,156 | 7,736 | **0.54×** | – |
+| globalArrSum | 2,669 | 3,431 | **0.78×** | 2,669 | 3,372 | **0.79×** | – |
+| globalArrFill | 2,373 | 2,567 | **0.92×** | 2,373 | 2,561 | **0.93×** | – |
+| globalArr8Sum | 2,129 | 3,130 | **0.68×** | 2,129 | 3,071 | **0.69×** | – |
+| particles | 4,763 | 7,435 | **0.64×** | 4,763 | 9,728 | **0.49×** | – |
+| dadd | 2,555 | 22,727 | **0.11×** | 2,555 | 21,902 | **0.12×** | – |
+| dmul | 13,429 | 36,225 | **0.37×** | 13,429 | 35,183 | **0.38×** | – |
+| ddiv | 45,108 | 59,642 | **0.76×** | 45,108 | 58,622 | **0.77×** | – |
 
-  **Geomean: 0.62× Calypsi.**  9 of 10 below 1.0×; only fib trails.
-  The ~6% gap is the per-call defensive `REP #$30` mode-set our
-  FrameLowering emits at every function entry (Calypsi omits it via a
-  global M/X=16 invariant) plus a marginally larger stack frame.  Both
-  are deliberate correctness choices; eliding the entry REP safely by
-  default needs the deferred per-region REP/SEP scheduling pass (design
-  §3.3) -- a naive global elision risks the silent i16-immediate-in-M=1
-  miscompile documented in W65816FrameLowering.cpp.  Speed is the
-  optimization priority, not size.
+  - **Published in May** is the earlier table (Calypsi 5.16, 16-bit pointers,
+    `scripts/benchCyclesPrecise.sh` and `benchCyclesCalypsi.sh`).  Those
+    scripts look at the clock once a video frame, 17,050 cycles, so a figure
+    was a multiple of 17,050 over the number of calls: 85 for `strcpy`,
+    called 200 times, and 1,705 for `bubbleSort` on Calypsi, called 10.
+    Run again with 5.19 they give Calypsi the same figures for fib, dotProduct, bsearch, sumOfSquares and strcpy; memcmp, djb2Hash,
+    popcount and strLen differ by up to 17%, and bubbleSort is 11,935 where
+    17,050 was published.
+  - **strLen got slower** on our side, 767 to 2,182 cycles, some time between
+    May and 2026-12-22.  The loop keeps its pointer and its count in memory.
+    Not fixed.  `memcmp` with 24-bit pointers and `fib` are the others where
+    Calypsi is level or ahead.
+  - `bubbleSort` sorts an array that the first call already sorted, in both.
+  - `mandelbrot` is not in the table: Calypsi 5.19 returns 125 where the right
+    answer, ours and the host's, is 86.  It shifts a negative `long long`
+    right by 16 wrongly: `-0xC0000000LL >> 16` gives `-0x6000`.  It took
+    2,215,259 cycles here and 3,296,973 there.
+  - Calypsi 5.19 never leaves `core_init_matrix` in CoreMark as it is
+    distributed: a loop counter is kept in the direct-page word its 32-bit
+    multiply destroys.  The counter is made `volatile` for both compilers; the
+    loop is setup and not timed.  All of CoreMark's CRCs are right in both.
+
+| Code and constants, bytes | Ours, 24-bit | Calypsi, 24-bit | Ratio | Ours, 16-bit | Calypsi, 16-bit | Ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| CoreMark, 5 files, `-O2` | 19,878 | 13,326 | 1.49× | 19,839 | 10,626 | 1.87× |
+| CoreMark, 5 files, `-Os` | 17,309 | 13,215 | 1.31× | 17,303 | 10,602 | 1.63× |
+| Lua 5.1.5, 23 files, `-O2` | 185,478 | 123,870 | 1.50× | 187,200 | 92,500 | 2.02× |
+| Lua 5.1.5, 23 files, `-Os` | 183,472 | 121,768 | 1.51× | 185,199 | 91,524 | 2.02× |
+| `benchmarks/`, 19 files, `-O2` | 6,287 | 2,390 | 2.63× | 6,215 | 2,216 | 2.80× |
+| `benchmarks/`, 19 files, `-Os` | 2,306 | 2,381 | 0.97× | 2,233 | 2,204 | 1.01× |
+
+  - These are bytes of code and constants, with Calypsi's large code model
+    throughout, since Lua is over a bank.  The figures given before, 0.93× for
+    Lua and 0.73× for CoreMark, were for object files on disk; by that measure
+    they are 0.77× and 0.60× now, but what they compare is mostly relocations
+    and symbol tables.
+  - Without `ldo.c`, on which Calypsi 5.19 stops with an internal error.
+
+- **The entry `REP`.**  Every function starts with `REP #$30`, which Calypsi
+  does without by keeping M and X at 16 bits everywhere.  Eliding it safely by
+  default needs the per-region REP/SEP scheduling pass (design §3.3); a naive
+  global elision risks the silent i16-immediate-in-M=1 miscompile documented
+  in W65816FrameLowering.cpp.
 
   An opt-in `-mllvm -w65816-omit-entry-rep` flag (default off, hidden)
   drops the per-function entry `REP #$30` for whole-program builds that
@@ -390,28 +440,26 @@ which runs correctly under MAME (apple2gs).
   Use only for deliberate whole-program builds; the safe-by-default
   version remains the §3.3 dataflow pass above.
 
-  Measured whole-program win (runtime + demo both built with the flag,
-  final linked `.bin`; `--gc-sections` on so the saving scales with live
-  function count):
+  It does not pay at present.  Whole programs, runtime and demo both built
+  with the flag, linked `.bin` (2026-12-24):
 
-  | demo        | base   | omit-rep | saved | %      |
-  |-------------|-------:|---------:|------:|-------:|
-  | helloBeep   |   3611 |     3607 |     4 | 0.11%  |
-  | helloWindow |   5493 |     5487 |     6 | 0.11%  |
-  | frame       |  10492 |    10460 |    32 | 0.30%  |
-  | minicad     |  15311 |    15275 |    36 | 0.24%  |
-  | reversi     |  19425 |    19371 |    54 | 0.28%  |
-  | printfProbe |  36791 |    36771 |    20 | 0.05%  |
-  | **9 demos** | 108588 |   108404 |   184 | 0.17%  |
+  | demo        | base   | omit-rep | change |
+  |-------------|-------:|---------:|-------:|
+  | helloBeep   |  4,964 |    4,964 |     0  |
+  | helloWindow |  6,836 |    6,876 |   +40  |
+  | frame       |  9,898 |   10,086 |  +188  |
+  | minicad     | 14,472 |   14,684 |  +212  |
+  | reversi     | 17,318 |   17,562 |  +244  |
+  | printfProbe | 21,250 |   22,678 | +1,428 |
+  | **9 demos** | 94,366 |   96,510 | **+2.3%** |
 
-  So ~0.17% overall (2 bytes per live function + ~3 cyc/call): a small,
-  uniform win, largest where function count is high (reversi/minicad) and
-  smallest where a few big functions dominate (printfProbe).  Confirms
-  the gain does not justify making elision the default.
+  In May it saved 0.17%.  Why it now costs space has not been looked into.
+  (The other three: helloText, orcaFrame, qdProbe.)
 
-- `compare/` holds three side-by-side C tests with our asm and
-  Calypsi's listing for static-size comparison:
-  `sumSquares`/`evalAt`/`mul16to32`.  `bash compare/regen.sh`
+- `compare/` holds four side-by-side C tests with our asm and
+  Calypsi's listing for static-size comparison: `sumSquares` (30
+  instructions against 31), `evalAt` (345 against 254), `fib` (32
+  against 19) and `mul16to32` (1 against 4).  `bash compare/regen.sh`
   recompiles each under both `clang --target=w65816 -O2 -S` and
   `cc65816 --speed -O 2 --64bit-doubles` and prints an
   ours/Calypsi instruction-count ratio.  See `compare/README.md`.
@@ -816,8 +864,9 @@ input +7..14%); corpus .text 935424 -> 764879 bytes (-18%).
   one-instruction `lda (d,S),Y` (opcode 0xB3) at the cost of reading
   only 16 bits of pointer.  Bank byte is implicit DBR.  Correct only
   for code that touches memory inside DBR's bank — typical for
-  malloc/globals/BSS-only programs (Lua, Picol).  Lua 5.1.5 shrinks
-  20.6%, dropping our total from 1.45× to 1.15× Calypsi.  Default
+  malloc/globals/BSS-only programs (Lua, Picol).  When it landed Lua
+  5.1.5 shrank 20.6%.  Default 24-bit pointers have caught up since:
+  with the flag Lua is now 1% larger and CoreMark 5% slower.  Default
   off; per-TU opt-in.  See `feedback_ptr32_layer2_landed.md` and
   `docs/USAGE.md` for the safety rules.
 
@@ -828,9 +877,8 @@ input +7..14%); corpus .text 935424 -> 764879 bytes (-18%).
   even with Layer 2 — the tradeoff inverts.  At 225, Lua's
   `index2adr` (41 callers in lapi.c) and CoreMark's `matrix_test`
   helpers got copied everywhere.  At 50, neither does, and the cycle
-  benchmark suite is unchanged.  With Layer 2 + threshold=50, total
-  Lua is **0.93× Calypsi** and total CoreMark is **0.73× Calypsi
-  (we beat by 27%)** — the latter improved from 0.79× after the
+  benchmark suite is unchanged.  (The size ratios against Calypsi first given
+  here were for object files, not code; see the table above.)  The
   STA_DP / LDA_DP form pickup landed (W65816AsmPrinter now emits
   the 2-byte DP form for constant addresses in `$00..$FF`, saving
   ~1 byte per applicable op).  Override per-TU with
@@ -841,11 +889,10 @@ input +7..14%); corpus .text 935424 -> 764879 bytes (-18%).
 - **CoreMark 1.0 ported** (`tests/coremark/`).  EEMBC's standard
   embedded benchmark, ~2K LOC.  Exercises linked-list traversal,
   matrix multiply, formal state machine, CRC — patterns Lua doesn't
-  hit.  Build requires `--layer2` to fit a single bank
-  (otherwise crosses the IO window at 0xC000).  See
+  hit.  See
   `tests/coremark/README.md` and `feedback_coremark_landed.md`.
 
-**Speed wins queued, ranked by expected impact:**
+**Speed work, May 2026** (dated notes; the figures are those of the day):
 
 - **ptr32 pointer-increment overhead** (partially addressed).  The
   `i32 += 1` post-PEI peephole (`W65816I32IncFold`) detects the

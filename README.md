@@ -4,8 +4,8 @@ LLVM/Clang C compiler for the WDC 65816 / Apple IIgs.
 
 Compiles C (and a minimal subset of C++) to native 65816 machine code,
 links to a relocatable OMF binary, and runs under MAME's apple2gs.
-Speed-tuned: matches or beats hand-written 65816 assembly on the
-tight loops in benchmarks like sumOfSquares, popcount, and strcpy.
+Tuned for speed: CoreMark runs about 4 times as fast as with Calypsi or
+ORCA/C.  Its code is larger than theirs.
 
 ## What you get
 
@@ -97,42 +97,68 @@ src/             our LLVM/Clang sources (W65816 target backend)
   link816/       relocating linker
 patches/         patches against vanilla llvm-mos
 scripts/         install scripts, MAME runners, benchmarks
+tests/           regression tests; tests/quality/ measures accuracy and speed
 tools/           installed compilers, MAME, ROMs, Calypsi (reference)
-benchmarks/      cycle-count and instruction-count benchmarks
+benchmarks/      small programs for cycle counts and code size
 compare/         side-by-side asm vs Calypsi
 docs/            this directory — INSTALL.md, USAGE.md, design notes
 ```
 
 ## Status
 
-Stable enough to build real programs.  Per-call cycle measurements
-against commercial Calypsi 5.16, measured under MAME via `emu.time()`
-(IIgs slow-mode 1.023 MHz, `-mllvm -w65816-dbr-safe-ptrs` enabled):
+Stable enough to build real programs.  Every bug we know of that made the
+compiler produce wrong results without an error is fixed; what is left is
+listed, with how it was tested, in
+[docs/QUALITY_REPORT.md](docs/QUALITY_REPORT.md).  The larger gaps: `log`,
+`sin` and their relatives are good to 7–11 digits, and all
+testing was in emulators, not on a real IIgs.
+
+**Speed against Calypsi 5.19**, cycles per call in MAME (2026-12-24), 24-bit
+pointers on both sides, `-O2` against `-O 2 --speed`; lower is better:
 
 | Benchmark | Ours | Calypsi | Ratio |
 |---|---:|---:|---:|
-| dotProduct | 1,534 | 5,712 | **0.27×** ✓ |
-| bsearch | 682 | 2,387 | **0.29×** ✓ |
-| sumOfSquares | 6,820 | 16,368 | **0.42×** ✓ |
-| bubbleSort | 11,594 | 17,050 | **0.68×** ✓ |
-| strLen | 767 | 1,023 | **0.75×** ✓ |
-| djb2Hash | 2,046 | 2,643 | **0.77×** ✓ |
-| popcount | 1,194 | 1,534 | **0.78×** ✓ |
-| strcpy | 1,108 | 1,194 | **0.93×** ✓ |
-| memcmp | 682 | 716 | **0.95×** ✓ |
-| fib | 11,594 | 10,912 | 1.06× |
+| **CoreMark**, one iteration | 6,371,011 | 26,878,330 | **0.24×** |
+| dotProduct | 1,154 | 6,013 | **0.19×** |
+| bsearch | 428 | 2,616 | **0.16×** |
+| sumOfSquares | 6,474 | 16,376 | **0.40×** |
+| bubbleSort | 10,178 | 26,729 | **0.38×** |
+| strLen | 1,624 | 1,098 | 1.48× |
+| djb2Hash | 1,716 | 2,409 | **0.71×** |
+| popcount | 1,163 | 1,762 | **0.66×** |
+| strcpy | 930 | 1,003 | **0.93×** |
+| memcmp | 663 | 464 | 1.43× |
+| fib | 11,516 | 11,402 | 1.01× |
+| **Geometric mean of the ten small ones** | | | **0.58×** |
 
-**Geomean: 0.62× Calypsi** across this suite.  Nine of ten benches beat
-Calypsi outright; only fib trails at 1.06×.  Run
-`scripts/benchCyclesPrecise.sh` (ours, with
-`W65816_CC_EXTRA="-mllvm -w65816-dbr-safe-ptrs"`) and
-`scripts/benchCyclesCalypsi.sh` (Calypsi) to reproduce.
+Calypsi's default is 16-bit data pointers, which are faster but reach one
+bank.  With those on both sides (`-mllvm -w65816-dbr-safe-ptrs` here) the mean
+is 0.65× and CoreMark 0.30×.  `strLen` is a known regression: it was 0.75× in
+May.  Both compilers' programs gave the same answers, except that Calypsi 5.19
+gets `benchmarks/mandelbrot.c` wrong and needed one line of CoreMark's setup
+changed.  [STATUS.md](STATUS.md) has all the figures.
+
+**Size against Calypsi 5.19**: ours is larger, more so than this page used to
+say.  With 24-bit pointers CoreMark is 1.49× at `-O2` and 1.31× at `-Os`, and Lua
+5.1.5 1.50×; with 16-bit pointers CoreMark is 1.87× and Lua 2.02×.  The earlier
+0.73× and 0.93× compared object files on disk, which are mostly relocations
+and symbols.
+
+To reproduce, with `cc65816` on the `PATH` and MAME (`MAME` and
+`MAME_ROMPATH` say where, if not in the default place):
+
+```bash
+python3 tests/quality/bench/calypsi.py speed       # benchmarks/, about 4 minutes
+python3 tests/quality/bench/calypsi.py coremark
+python3 tests/quality/bench/calypsi.py size
+```
+
+**Speed against ORCA/C 2.3**: 2.15 times as fast on 17 integer benchmarks,
+3.9 times on CoreMark.
 
 On real programs:
-- **Lua 5.1.5** (17K LoC, 24 source files) compiles + links clean.
-  Object total 0.93× Calypsi.
-- **CoreMark 1.0** (EEMBC standard benchmark) compiles + links clean.
-  Linked binary 39.6 KB (0.73× Calypsi's 54.5 KB).
+- **Lua 5.1.5** (17K LoC, 24 source files) compiles and links clean.
+- **CoreMark 1.0** compiles, runs, and passes its own checks.
 - **ETL** containers (vector, string, map, optional, delegate) — full
   end-to-end probe in `demos/etlProbe.cpp`, ~20 KB total under GNO.
 

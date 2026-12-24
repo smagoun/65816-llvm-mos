@@ -28,6 +28,10 @@
 #                    so callers can disable Layer 2 themselves
 #                    (`W65816_CC_EXTRA="" --no-layer2 ...`) or stack
 #                    extra `-mllvm` knobs on top of Layer 2.
+#
+# Good to one video frame (17,050 cycles) over the whole run, and needs GNU
+# mktemp and timeout.  tests/quality/bench/calypsi.py is exact and does both
+# compilers.
 
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
