@@ -14,6 +14,8 @@ declare void @llvm.stackrestore.p0(ptr)
 ; CHECK:       tsc
 ; CHECK-NEXT:  sta	0xf4
 ; CHECK:       sbc	0xe0
+; CHECK-NEXT:  dec a
+; CHECK-NEXT:  ora	#0x1
 ; CHECK-NEXT:  tcs
 ; CHECK-NOT:   tsc
 ; CHECK:       lda	0xf6

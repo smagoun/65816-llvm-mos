@@ -1234,6 +1234,9 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     //   TSC                ; A = SP
     //   SEC                ; clear borrow
     //   SBC size  (in $E0) ; A = SP - size
+    //   DEC A ; ORA #1     ; down to an odd SP if it is even: the region
+    //                      ; starts at SP + 1, and an int in it is promised
+    //                      ; an even address
     //   TCS                ; SP = A
     //   INC A              ; A = SP + 1, the lowest byte of the region
     // Size is in A on entry — but we need A=SP after TSC, so first
@@ -1242,6 +1245,8 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     emitOp(W65816::TSC);
     emitOp(W65816::SEC);
     emitOpImm(W65816::SBC_DP, kDpScratch0);
+    emitOp(W65816::DEA);
+    emitOpImm(W65816::ORA_Imm16, 1);
     emitOp(W65816::TCS);
     emitOp(W65816::INA);
     return;

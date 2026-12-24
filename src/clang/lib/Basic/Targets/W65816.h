@@ -40,6 +40,8 @@ public:
     PointerWidth = 32;
     PointerAlign = 16;
     SuitableAlign = 16;
+    // What a plain __attribute__((aligned)) means: the most any type needs.
+    DefaultAlignForAttributeAligned = 16;
     SizeType = UnsignedLong;
     IntMaxType = SignedLongLong;
     IntPtrType = SignedLong;

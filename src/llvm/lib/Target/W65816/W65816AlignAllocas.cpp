@@ -10,15 +10,17 @@
 // alloca's alignment says nothing about where the object lands.  The natural
 // types do not care (their alignment is at most 2, and the CPU reads a word
 // from any address), but `_Alignas(16) char buf[16]` is a promise the
-// program can see, and the optimizer relies on it (`p | 8` for `p + 8`).  Give such an alloca room to spare and round its address
-// up:
+// program can see, and the optimizer relies on it (`p | 8` for `p + 8`).
+// Give such an alloca room to spare and round its address up:
 //
 //   %p = alloca [N x i8], align 16
 //     =>
 //   %r = alloca [N + 15 x i8]
 //   %p = (%r + 15) & -16
 //
-// Only over-aligned objects pay for it.  Runs right before instruction
+// Only over-aligned objects pay for it, and bytes aligned to 2: that is
+// __builtin_alloca(32), whose address is promised to suit any type.  (One of
+// variable size is aligned where it is allocated, see ALLOCAfi.)  Runs right before instruction
 // selection, at every optimization level.
 //
 //===---------------------------------------------------------------------===//
@@ -70,12 +72,24 @@ FunctionPass *llvm::createW65816AlignAllocas() {
 // The largest alignment any type has by itself (see the data layout).
 static constexpr uint64_t NaturalAlign = 2;
 
+static bool needsRounding(const AllocaInst &AI) {
+  if (AI.isSwiftError() || AI.isUsedWithInAlloca())
+    return false;
+  if (AI.getAlign().value() > NaturalAlign)
+    return true;
+  if (AI.getAlign().value() < NaturalAlign || !isa<ConstantInt>(AI.getArraySize()))
+    return false;
+  Type *Ty = AI.getAllocatedType();
+  if (auto *Array = dyn_cast<ArrayType>(Ty))
+    return Array->getElementType()->isIntegerTy(8);
+  return Ty->isIntegerTy(8) && AI.isArrayAllocation();
+}
+
 bool W65816AlignAllocas::runOnFunction(Function &F) {
   SmallVector<AllocaInst *, 4> Work;
   for (Instruction &I : instructions(F))
     if (auto *AI = dyn_cast<AllocaInst>(&I))
-      if (AI->getAlign().value() > NaturalAlign && !AI->isSwiftError() &&
-          !AI->isUsedWithInAlloca())
+      if (needsRounding(*AI))
         Work.push_back(AI);
 
   const DataLayout &DL = F.getDataLayout();
