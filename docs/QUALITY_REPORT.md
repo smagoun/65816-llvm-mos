@@ -9,7 +9,7 @@ compiler backend, the runtime and, for B1, LLVM itself. Repros, harness and benc
 ## Summary
 
 - **Accuracy: the known silent wrong results in compiled C are fixed**,
-  eighteen causes in all, and so are the one in inline asm (B5) and two in the
+  nineteen causes in all, and so are the one in inline asm (B5) and two in the
   linker (B9). So are the library's:
   `printf`, `strtol`, `strtod`, `sqrt`, subnormal numbers and others (section C).
   What is left open is in sections B and C below; the largest item is that
@@ -54,6 +54,7 @@ Backend files are in `src/llvm/lib/Target/W65816/`, tests in
 | A15 | 22 | O2, Os | A `switch` in a loop took the wrong case | As A4, for 8-bit add and subtract. The pass now treats any arithmetic pseudo that does not declare flags this way, instead of relying on its list | `orafi-flag-wrap.mir` |
 | A16 | 25 | O1+ | A loop could end after one turn, for example a nested loop that sums its outer counter | When `W65816NarrowI32Mul.cpp` made a 32-bit counter 16 bits wide, a loop test on the stepped counter became undefined | `narrow-iv-stepped-use.ll` |
 | A17 | 26 | O1+ | A function returning `long long` or `double` could change its caller's variables | It restored the caller's `$C0`–`$CE` words from the stack after freeing the frame they were in (`W65816StackRelToImg.cpp`) | `callee-saved-homes.ll` |
+| A18 | 41 | O0 | An inline asm with one value for an `"x"` and an `"r"` operand and another for `"y"` got the `"y"` value in the `"r"` one | A copy from A to the direct page did not say that it reads A, so the instruction loading A was deleted (`copyPhysReg`) | `copy-to-dp-reads-a.mir` |
 
 A12–A15 were not in the first report. They turned up in the GCC tests and in
 random programs run at `-O0`, which the first round of random testing left out.
@@ -66,7 +67,7 @@ random programs run at `-O0`, which the first round of random testing left out.
 | B2 | 09 | O1+ | **Fixed.** Compiler crash on `((u64)hi << 32) \| lo`, 64-bit `x << 32`, `x << 48` and `* 2^32`: `copyPhysReg` could copy the high word of an `i64` return value only from and to A. It now takes any register. Tests: `i64-return-high-word.ll`, `copy-dpf0.mir` |
 | B3 | 08 | all | **Fixed.** `(float)LONG_MIN` never returned: `__floatsisf` negated it as a signed long |
 | B4 | 13 | all | **Mostly fixed.** `long long` ↔ `float`/`double` did not link (`__floatdidf`, `__fixdfdi` and relatives); all eight are there now. Still missing: complex `*` and `/`, `__powi*`, `__mulodi4`, `__atomic_*` |
-| B5 | 23 | all | **Mostly fixed.** Two `"r"` operands of an inline asm silently shared A, and `%0` was rejected. Each is now in the direct page and prints as its address; two values for one `"a"`, `"x"` or `"y"` are an error. Tests: `inline-asm-r.ll`, `inline-asm-same-reg.ll`. Still open: `"m"` operands crash the compiler |
+| B5 | 23, 40 | all | **Fixed.** Two `"r"` operands of an inline asm silently shared A, and `%0` was rejected. Each is now in the direct page and prints as its address; two values for one `"a"`, `"x"` or `"y"` are an error. Tests: `inline-asm-r.ll`, `inline-asm-same-reg.ll`. `"m"` operands crashed the compiler; one now prints as `[0xd0]`, its address being in the direct page. Test: `inline-asm-m.ll` |
 | B6 | – | all | The compiler runs for more than 40 s on large inline `memcpy`/`memset` tests (GCC `memclr`, `memcpy-a1`, `-a2`, `-a4`, `-a8`) |
 | B7 | – | – | Single-segment programs must fit bank 0. CoreMark at `-O2` missed by 292 bytes until `printf` shrank by 7 KB; moving data to another bank links, but the program then fails to load. Separately, `demos/buildGno.sh:90` fixes `--bss-base 0xA000`, which stops a program with an 8 KB static array from linking; without that option it links |
 | B8 | 27 | O1+ | **Fixed.** Dividing a GCC vector of signed elements by differing powers of two that include 1, `v / (SV){1,4,2,8,16,64,32,128}`, returned `v`; `%` was wrong too. The backend had no `getSetCCResultType` for vectors, so "is the divisor 1?" was asked once for all elements. Test: `vector-setcc-type.ll` |
@@ -201,7 +202,7 @@ strings and `main`).
 
 | Suite | Before | After the fixes |
 |---|---|---|
-| GCC C torture, 1,684 tests: O0 / O1 / O2 | 1,477 / 1,487 / 1,491 pass | 1,507 / 1,513 / 1,512 |
+| GCC C torture, 1,684 tests: O0 / O1 / O2 | 1,477 / 1,487 / 1,491 pass | 1,518 / 1,523 / 1,522 |
 | Same: O3 / Os / O2 with the basic allocator | 1,492 / 1,486 / 1,495 | 1,512 / 1,512 / 1,512 |
 | GCC IEEE, 69 tests: O0 / O1 / O2 / Os | 62 / 65 / 64 / 65 | 65 / 66 / 66 / 66 |
 | ORCA/C conformance, 272 tests: O0 / O1 / O2 / Os | 165 / 170 / 171 / 170 | 193 / 201 / 201 / 201 |
@@ -211,11 +212,12 @@ strings and `main`).
 | `printf`, `strto*` and `long long` ↔ floating conversions against the host, 6,480 random checks a seed (`lib.py`), and since then 576 of floating `scanf` | – | All correct |
 | Same tool: `float` and `double` `+ - * /`, compares and conversions with many subnormals, `strtod` and `strtof`, and the exact functions of `math.h`, 3,276 checks a seed | 48 of 48 programs wrong for the first two | All correct |
 | Random array loops, optimized builds against `-O0` (`loopfuzz.py`) | – | 0 wrong of 600 builds at O1, O2 and Os, once A16 was patched |
+| Random inline asm mixing `"a"`, `"x"`, `"y"`, `"r"` and `"m"` operands, against values worked out in Python (`asmfuzz.py`) | – | 0 wrong of 800 builds at O0, O1, O2, Os and O2 with the basic allocator, 3 functions each |
 | Random quicksort-like nests of scan loops, optimized builds against `-O0` (`scanfuzz.py`) | – | 0 wrong of 507 builds at O1, O2 and Os |
 | Random operations on GCC vectors against the host compiler (`vecfuzz.py`) | – | 0 wrong in 300 programs of 12 operations, half at O0 and O1, half at O2 and Os. About 3% of the operations hit B1 at O1 and above and were left out; since its last fixes none does, and 480 more operations are right |
 | Random links, every symbol's alignment, address and bytes (`linkfuzz.py`) | 0 of 60 right | 300 of 300 right |
-| The 39 repros | – | All pass at O0, O1, O2, Os and O2 with the basic allocator |
-| The repo's FileCheck tests | 86 of 86 pass | 110 of 110 pass (24 are new) |
+| The 41 repros | – | All pass at O0, O1, O2, Os and O2 with the basic allocator |
+| The repo's FileCheck tests | 86 of 86 pass | 112 of 112 pass (26 are new) |
 
 No test that passed before now fails.
 
@@ -244,8 +246,8 @@ is honoured.
   GS/OS itself. The smoke test for it was updated but has not been run.
 - C++ was not tested, nor were GS/OS desktop programs or multi-segment builds.
 - The README's comparison with Calypsi was not reproduced.
-- The random programs contain no floating point, variable-length arrays or
-  inline asm. Those are the areas where hand-written tests found most bugs, so
+- The random programs contain no floating point or variable-length arrays, and
+  inline asm only of its own (`asmfuzz.py`). Those are the areas where hand-written tests found most bugs, so
   expect more there. The A14 and A15 bugs were found late, so more of that kind
   at a lower rate would not be surprising.
 
@@ -258,6 +260,7 @@ python3 tests/quality/runRepros.py
 Other tools in the same folder: `suite.py torture|ieee|orca CONFIG WORKERS`,
 `ops.py`, `lib.py SEED WORKERS`, `fuzz.py SEED COUNT CONFIGS WORKERS SIZE`,
 `loopfuzz.py SEED COUNT CONFIGS WORKERS`, `scanfuzz.py` (same arguments),
+`asmfuzz.py SEED COUNT CONFIGS WORKERS`,
 `reduce.py`,
 `bench/bench.py CONFIGS WORKERS` (with `W65_BENCH=loops.c` and `W65_BSS=` for the
 array loops), `bench/ops.py`, and

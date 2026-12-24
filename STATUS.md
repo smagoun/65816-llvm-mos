@@ -54,7 +54,7 @@ which runs correctly under MAME (apple2gs).
   subnormals included (float too).  Compiles at -O2 throughout.  Long-
   running iterations may hit MAME's 1-second sim-time budget (test
   config issue, not a compiler bug).
-- Inline assembly with `"a"`, `"x"`, `"y"` and `"r"` constraints and
+- Inline assembly with `"a"`, `"x"`, `"y"`, `"r"` and `"m"` constraints and
   arbitrary opcode bytes (used for the `pha;plb` bank-switch idiom).
 - C++ minimal: clang++ compiles a class with virtual + non-trivial
   ctor (vtable + RTTI omitted; no exceptions).

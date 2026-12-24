@@ -315,7 +315,7 @@ The compiler is invoked just like a normal clang, with one extra flag:
 - All control flow: `if`, `for`, `while`, `goto`, `switch`, recursion
 - `<stdarg.h>` varargs
 - `<setjmp.h>` setjmp/longjmp (SJLJ, no DWARF unwinder)
-- Inline `__asm__` with `"a"`, `"x"`, `"y"` and `"r"` constraints (see
+- Inline `__asm__` with `"a"`, `"x"`, `"y"`, `"r"` and `"m"` constraints (see
   [Operands](#operands-of-inline-asm))
 - C++ subset: classes, single + multiple inheritance, virtual base
   diamonds, RTTI, `dynamic_cast`, `new` / `delete` / `new[]` / `delete[]`,
@@ -916,7 +916,7 @@ specific cases.
 ## Inline assembly
 
 The W65816 backend supports `__asm__` with operand constraints
-`"a"`, `"x"`, `"y"`:
+`"a"`, `"x"`, `"y"`, `"r"` and `"m"`:
 
 ```c
 unsigned short addOne(unsigned short x) {
@@ -946,6 +946,7 @@ assembler).  Hand-encoding is a stopgap; report opcodes that need it.
 |---|---|---|
 | `"a"`, `"x"`, `"y"` | that register | `a`, `x`, `y` |
 | `"r"` | a direct-page word of its own, or two in a row for a 32-bit value or a pointer | the address, for example `0xd0` |
+| `"m"` | in memory, any bank; its address is in two direct-page words of its own | the operand through that address, for example `[0xd0]` |
 | `"i"` | a constant | the constant |
 
 ```c
@@ -964,7 +965,23 @@ int first(int *p) {
 The high word of a 32-bit operand is `%1+2`.  Write `"=&r"` for an output
 that is stored before every input has been read, and list `"a"`, `"x"` or
 `"y"` as clobbered if the asm changes it.  Two different values for the same
-register (`"a"(x), "a"(y)`) are an error.  `"m"` is not supported.
+register (`"a"(x), "a"(y)`) are an error.
+
+An `"m"` operand works with every instruction that uses A and memory, such as
+`lda %1`, `adc %1` and `sta %0`; the others (`inc`, `asl`, `ldx`, `stz`) have
+no such addressing mode.  Y reaches further into it:
+
+```c
+void bump(long *p) {
+    __asm__("lda %0\n clc\n adc #1\n sta %0\n"
+            "ldy #2\n lda %0,y\n adc #0\n sta %0,y"
+            : "+m"(*p) : : "a", "y");
+}
+```
+
+There is room for eight `"m"` or 32-bit `"r"` operands in one asm at most.  As
+with `"r"`, a `"=r"` output can share its place with the address of an `"m"`
+operand; write `"=&r"` if the asm stores it before it is done with that one.
 
 ### Operand widths (inline asm and `.s` files)
 
