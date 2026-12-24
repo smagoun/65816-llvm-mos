@@ -78,6 +78,17 @@ public:
     return TargetLoweringBase::getScalarShiftAmountTy(DL, LHSTy);
   }
 
+  // A compare of vectors gives one result per element.  The default only
+  // knows scalars and, without assertions, answers i32 for a vector too:
+  // the combine for a signed division by powers of two then asked "is the
+  // divisor 1?" once for the whole vector and returned the dividend.
+  EVT getSetCCResultType(const DataLayout &DL, LLVMContext &Ctx,
+                         EVT VT) const override {
+    if (VT.isVector())
+      return VT.changeVectorElementTypeToInteger();
+    return TargetLoweringBase::getSetCCResultType(DL, Ctx, VT);
+  }
+
   // The soft-float compare helpers (__ltsf2, __gedf2, __unorddf2, ...)
   // return C `int`, which is 16 bits here: the result is in A alone.  The
   // i32 default read the i32 return pair A:X and tested the sign of X, a

@@ -492,6 +492,11 @@ puts on a stepped i32 counter undef (narrow-iv-stepped-use.ll), and the
 IMG8..15 homes were swapped back after the frame was gone in functions that
 return in Y too, i64 and double (callee-saved-homes.ll, walk64).
 
+A compare of vectors has one result per element (getSetCCResultType; the
+default is for scalars only).  Signed vector division by powers of two that
+include 1 returned the dividend (vector-setcc-type.ll).
+Open: link816 ignores the alignment of globals.
+
 - **16-bit array offsets for LSR** (W65816ShortIndex, SHORT_INDEX).  An
   address is 32 bits to LSR, so `flags[k]` became a far-pointer IV beside
   the loop's own i16 counter; no cost weighting helps, as the formula with
