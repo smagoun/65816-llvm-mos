@@ -183,6 +183,10 @@ static inline bool overlapsIoWindow(uint32_t start, uint32_t size) {
 
 // ---------------------------------------------------------------- Helpers
 
+static inline uint32_t alignUp(uint32_t v, uint32_t align) {
+    return (v + align - 1) & ~(align - 1);
+}
+
 [[noreturn]] static void die(const std::string &msg) {
     std::fprintf(stderr, "link816: %s\n", msg.c_str());
     std::exit(1);
@@ -267,6 +271,7 @@ struct Section {
     uint32_t    fileOffset;
     uint32_t    link;
     uint32_t    info;
+    uint32_t    align;     // a power of two, at least 1
 };
 
 struct Symbol {
@@ -340,6 +345,10 @@ struct InputObject {
             sections[i].fileOffset = shdrs[i].sh_offset;
             sections[i].link       = shdrs[i].sh_link;
             sections[i].info       = shdrs[i].sh_info;
+            sections[i].align      = std::max(shdrs[i].sh_addralign, 1u);
+            if (sections[i].align & (sections[i].align - 1))
+                die("'" + path + "': section '" + sections[i].name +
+                    "' has an alignment that is not a power of two");
         }
 
         // Find the symbol table and its string table.
@@ -1420,6 +1429,12 @@ struct Linker {
         // accumulated in source-order alongside non-pinned sections so
         // intra-object section ordering stays stable for `__text_*`
         // boundary symbols.
+        // The next offset in a segment at which `align` holds for the
+        // address.  Only segment 1's base may be less than bank-aligned.
+        auto alignedIn = [&](uint32_t seg, uint32_t align) {
+            uint32_t base = seg == 1 ? textBase : 0;
+            return alignUp(base + segSizes[seg - 1], align) - base;
+        };
         auto growToSeg = [&](uint32_t seg) {
             while (segSizes.size() < seg) segSizes.push_back(0);
         };
@@ -1433,8 +1448,9 @@ struct Linker {
                 if (wanted == 0) continue;   // unpinned — pass 2 handles it
                 growToSeg(wanted);
                 oo.textSegOf[idx]  = wanted;
-                oo.textWithin[idx] = segSizes[wanted - 1];
-                segSizes[wanted - 1] += sz;
+                oo.textWithin[idx] =
+                    alignedIn(wanted, objs[fi]->sections[idx].align);
+                segSizes[wanted - 1] = oo.textWithin[idx] + sz;
                 curText += sz;
                 if (segmentCap && segSizes[wanted - 1] > segmentCap) {
                     char msg[200];
@@ -1460,6 +1476,7 @@ struct Linker {
                 if (!isLive(fi, idx)) continue;
                 if (requestedSegment(objs[fi]->sections[idx].name) != 0) continue;
                 uint32_t sz = objs[fi]->sections[idx].size;
+                const uint32_t align = objs[fi]->sections[idx].align;
                 if (sz > 0x10000u)
                     die(objs[fi]->path + ": section '" +
                         objs[fi]->sections[idx].name + "' is " +
@@ -1474,15 +1491,15 @@ struct Linker {
                         uint32_t capHere = (curSeg == 1 || overflowCap == 0)
                                                ? segmentCap : overflowCap;
                         if (!capHere) break;
-                        if (segSizes[curSeg - 1] + sz <= capHere) break;
+                        if (alignedIn(curSeg, align) + sz <= capHere) break;
                         curSeg++;
                     }
                 } else if (curSeg > segSizes.size()) {
                     segSizes.push_back(0);
                 }
                 oo.textSegOf[idx]  = curSeg;
-                oo.textWithin[idx] = segSizes[curSeg - 1];
-                segSizes[curSeg - 1] += sz;
+                oo.textWithin[idx] = alignedIn(curSeg, align);
+                segSizes[curSeg - 1] = oo.textWithin[idx] + sz;
                 curText += sz;
             }
         }
@@ -1499,28 +1516,41 @@ struct Linker {
                     die(objs[fi]->path + ": far section '" +
                         objs[fi]->sections[idx].name + "' is " +
                         std::to_string(sz) + " bytes; one bank is the limit");
+                const uint32_t align = objs[fi]->sections[idx].align;
                 size_t k = numTextSegs;
-                while (k < segSizes.size() && segSizes[k] + sz > 0x10000u) ++k;
+                while (k < segSizes.size() &&
+                       alignUp(segSizes[k], align) + sz > 0x10000u) ++k;
                 if (k == segSizes.size()) segSizes.push_back(0);
                 oo.textSegOf[idx]  = static_cast<uint32_t>(k + 1);
-                oo.textWithin[idx] = segSizes[k];
-                segSizes[k] += sz;
+                oo.textWithin[idx] = alignUp(segSizes[k], align);
+                segSizes[k] = oo.textWithin[idx] + sz;
             }
         }
         if (segSizes.size() > 255)
             die("more than 255 segments");
 
+        // The merged data starts at an address with the largest alignment in
+        // it, so an aligned offset is an aligned address.  .init_array stays
+        // packed: crt0 calls every word of it, and padding would be a call
+        // to 0.
+        uint32_t rodataAlign = 1, bssAlign = 1;
         for (size_t fi = 0; fi < objs.size(); ++fi) {
             ObjOffsets &oo = objOff[fi];
             oo.rodataBaseInMerged = curRodata;
             for (uint32_t idx : objs[fi]->sectionsByKind("rodata")) {
                 if (!isLive(fi, idx)) continue;
+                const uint32_t align = objs[fi]->sections[idx].align;
+                rodataAlign = std::max(rodataAlign, align);
+                curRodata = alignUp(curRodata, align);
                 oo.rodataWithin[idx] = curRodata - oo.rodataBaseInMerged;
                 curRodata += objs[fi]->sections[idx].size;
             }
             oo.bssBaseInMerged = curBss;
             for (uint32_t idx : objs[fi]->sectionsByKind("bss")) {
                 if (!isLive(fi, idx)) continue;
+                const uint32_t align = objs[fi]->sections[idx].align;
+                bssAlign = std::max(bssAlign, align);
+                curBss = alignUp(curBss, align);
                 oo.bssWithin[idx] = curBss - oo.bssBaseInMerged;
                 curBss += objs[fi]->sections[idx].size;
             }
@@ -1702,7 +1732,8 @@ struct Linker {
         L.textBase   = textBase;
         L.textSize   = segSizes[0];   // segment-1 text size (bank 0)
         L.bssSize    = curBss;
-        L.rodataBase = rodataBase ? rodataBase : (textBase + segSizes[0]);
+        L.rodataBase = alignUp(rodataBase ? rodataBase : textBase + segSizes[0],
+                               rodataAlign);
         L.rodataSize = curRodata;
         L.segments   = std::move(segments);
         // Reject a --rodata-base that overlaps text.  Without this
@@ -1746,7 +1777,7 @@ struct Linker {
         if (!fullBank && !rodataBase &&
             overlapsIoWindow(L.rodataBase, L.rodataSize)) {
             // Page-align upward past the IO window.
-            L.rodataBase = kIoWindowEnd;
+            L.rodataBase = alignUp(kIoWindowEnd, rodataAlign);
             // Pad the image so the gap between text-end and rodata-
             // start is just zeros.  The runInMame loader skips
             // writes to the IO range so the soft switches stay
@@ -1796,7 +1827,7 @@ struct Linker {
         // enable.  Above $DFFF means BSS exceeds 16-bit range —
         // bail clearly rather than silently corrupt.
         uint32_t loadEnd = L.initBase + L.initSize;
-        L.bssBase    = bssBase;
+        L.bssBase    = alignUp(bssBase, bssAlign);
         // If --bss-base specifies a non-bank-0 address, the user is
         // explicitly placing BSS in a different bank — don't auto-
         // adjust around bank-0 hazard zones (IO window, LC1) or
@@ -1806,10 +1837,10 @@ struct Linker {
         if (!bssOutOfBank0) {
             if (L.bssBase < loadEnd) {
                 // Page-align upward for nicer addresses in the map.
-                L.bssBase = (loadEnd + 0xFF) & ~0xFFu;
+                L.bssBase = alignUp(loadEnd, std::max(bssAlign, 0x100u));
                 if (!fullBank && L.bssBase >= kIoWindowStart &&
                     L.bssBase < kIoWindowEnd) {
-                    L.bssBase = kIoWindowEnd;
+                    L.bssBase = alignUp(kIoWindowEnd, bssAlign);
                 }
             }
             // Also bump past the IO window if BSS would SPAN it
@@ -1818,7 +1849,7 @@ struct Linker {
             // by smoke #128 hex dumper, where ~954-byte BSS pushed
             // past kIoWindowStart and BSS-clear writes crashed MAME.
             if (!fullBank && overlapsIoWindow(L.bssBase, L.bssSize)) {
-                L.bssBase = kIoWindowEnd;
+                L.bssBase = alignUp(kIoWindowEnd, bssAlign);
             }
             if (L.bssBase + L.bssSize > kBank0Ceiling) {
                 char msg[256];
@@ -2054,8 +2085,11 @@ struct Linker {
         // 3. Build per-segment text buffers + rodata.  Skip dead
         // sections under gc-sections.
         std::vector<std::vector<uint8_t>> segTextBufs(L.segments.size());
+        // Every section goes to the offset the layout gave it: there is
+        // padding between sections, and pinned text comes first in its
+        // segment whatever the object order.
         for (size_t k = 0; k < L.segments.size(); ++k)
-            segTextBufs[k].reserve(L.segments[k].size);
+            segTextBufs[k].resize(L.segments[k].size, 0);
         for (size_t fi = 0; fi < objs.size(); ++fi) {
             const auto &oo = objOff[fi];
             for (uint32_t idx : objs[fi]->sectionsByKind("text")) {
@@ -2063,8 +2097,9 @@ struct Linker {
                 auto sIt = oo.textSegOf.find(idx);
                 uint32_t segNum = (sIt == oo.textSegOf.end()) ? 1 : sIt->second;
                 const uint8_t *p = objs[fi]->sectionData(idx);
-                auto &buf = segTextBufs[segNum - 1];
-                buf.insert(buf.end(), p, p + objs[fi]->sections[idx].size);
+                std::memcpy(segTextBufs[segNum - 1].data() +
+                                oo.textWithin.at(idx),
+                            p, objs[fi]->sections[idx].size);
             }
             // Far data.  Its bss is written as zeros: no startup code
             // clears a bank the Loader chose.
@@ -2072,7 +2107,6 @@ struct Linker {
                 if (!isLive(fi, idx)) continue;
                 uint32_t segNum = oo.textSegOf.at(idx);
                 auto &buf = segTextBufs[segNum - 1];
-                buf.resize(L.segments[segNum - 1].size, 0);
                 const Section &sec = objs[fi]->sections[idx];
                 if (sec.type != SHT_NOBITS)
                     std::memcpy(buf.data() + oo.textWithin.at(idx),
@@ -2084,20 +2118,19 @@ struct Linker {
         // the target is zeroed and its cINTERSEG site makes the Loader patch
         // func's runtime bank:offset; a bare-metal link's segment bases are
         // final, so the absolute target is baked in.
-        // segTextBufs[0] holds exactly gTrampBase bytes here (all seg-1 text),
-        // so entry i lands at offset gTrampBase + 4*i, and applyTextReloc
-        // redirects each cross-seg IMM16 &func to that offset.
+        // Entry i goes to offset gTrampBase + 4*i, after all of seg 1's text,
+        // and applyTextReloc redirects each cross-seg IMM16 &func to it.
         if (!gTrampList.empty()) {
-            auto &b0 = segTextBufs[0];
+            uint8_t *b0 = segTextBufs[0].data() + gTrampBase;
             for (size_t i = 0; i < gTrampList.size(); ++i) {
                 uint32_t tgt = gMultiSegRelocMode
                              ? 0u
                              : L.segments[gTrampList[i].seg - 1].base
                                + gTrampList[i].off;
-                b0.push_back(0x5C);                    // JML abs-long opcode
-                b0.push_back(static_cast<uint8_t>(tgt & 0xFF));
-                b0.push_back(static_cast<uint8_t>((tgt >> 8) & 0xFF));
-                b0.push_back(static_cast<uint8_t>((tgt >> 16) & 0xFF));
+                *b0++ = 0x5C;                          // JML abs-long opcode
+                *b0++ = static_cast<uint8_t>(tgt & 0xFF);
+                *b0++ = static_cast<uint8_t>((tgt >> 8) & 0xFF);
+                *b0++ = static_cast<uint8_t>((tgt >> 16) & 0xFF);
                 if (gRecordSites) {
                     InterImm24Site s;
                     s.patchSeg  = 1;
@@ -2110,14 +2143,15 @@ struct Linker {
                 }
             }
         }
-        std::vector<uint8_t> rodataBuf;
-        rodataBuf.reserve(curRodata);
+        std::vector<uint8_t> rodataBuf(curRodata, 0);
         for (size_t fi = 0; fi < objs.size(); ++fi) {
+            const auto &oo = objOff[fi];
             for (uint32_t idx : objs[fi]->sectionsByKind("rodata")) {
                 if (!isLive(fi, idx)) continue;
-                const uint8_t *p = objs[fi]->sectionData(idx);
-                rodataBuf.insert(rodataBuf.end(), p,
-                                 p + objs[fi]->sections[idx].size);
+                std::memcpy(rodataBuf.data() + oo.rodataBaseInMerged +
+                                oo.rodataWithin.at(idx),
+                            objs[fi]->sectionData(idx),
+                            objs[fi]->sections[idx].size);
             }
         }
 

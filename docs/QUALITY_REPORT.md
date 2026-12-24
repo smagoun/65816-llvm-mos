@@ -9,8 +9,8 @@ compiler backend, the runtime and, for B1, LLVM itself. Repros, harness and benc
 ## Summary
 
 - **Accuracy: the known silent wrong results in compiled C are fixed**,
-  eighteen causes in all, with one rare exception (B9), and so is the one in
-  inline asm (B5). `printf`, `strtol` and
+  eighteen causes in all, and so are the one in inline asm (B5) and two in the
+  linker (B9). `printf`, `strtol` and
   the `long long` ↔ floating conversions are fixed too. What is left open is in
   sections B and C below.
 - **Speed: good.** On 17 integer benchmarks `-O2` code is 2.09× as fast as
@@ -69,7 +69,7 @@ random programs run at `-O0`, which the first round of random testing left out.
 | B6 | – | all | The compiler runs for more than 40 s on large inline `memcpy`/`memset` tests (GCC `memclr`, `memcpy-a1`, `-a2`, `-a4`, `-a8`) |
 | B7 | – | – | Single-segment programs must fit bank 0. CoreMark at `-O2` missed by 292 bytes until `printf` shrank by 7 KB; moving data to another bank links, but the program then fails to load. Separately, `demos/buildGno.sh:90` fixes `--bss-base 0xA000`, which stops a program with an 8 KB static array from linking; without that option it links |
 | B8 | 27 | O1+ | **Fixed.** Dividing a GCC vector of signed elements by differing powers of two that include 1, `v / (SV){1,4,2,8,16,64,32,128}`, returned `v`; `%` was wrong too. The backend had no `getSetCCResultType` for vectors, so "is the divisor 1?" was asked once for all elements. Test: `vector-setcc-type.ll` |
-| B9 | – | all | **Open.** `link816` ignores the alignment of global variables: `__attribute__((aligned(16))) int x` can land on any address. The 65816 does not need alignment, so only code that tests or masks addresses goes wrong. GCC's `pr91597` passes or fails at `-O0` by luck of layout |
+| B9 | 28 | all | **Fixed.** `link816` ignored the alignment of globals: `__attribute__((aligned(16))) int x` could land on any address, and GCC's `pr91597` and `alloca-1` passed or failed by luck of layout. It now aligns every section except `.init_array`. A program the GS/OS Loader places can count on 256 bytes at most, the most the Loader is known to honor. Also fixed: with pinned (`.text.segN`) and ordinary code in one segment, symbols could point into the wrong function. Test: `tests/quality/linkfuzz.py` |
 
 **B1 in detail.** LLVM marks a live range as impossible to spill when each of
 its segments is tiny (`CalcSpillWeights.cpp`). Every two-address instruction
@@ -172,7 +172,7 @@ strings and `main`).
 
 | Suite | Before | After the fixes |
 |---|---|---|
-| GCC C torture, 1,684 tests: O0 / O1 / O2 | 1,477 / 1,487 / 1,491 pass | 1,507 / 1,510 / 1,510 |
+| GCC C torture, 1,684 tests: O0 / O1 / O2 | 1,477 / 1,487 / 1,491 pass | 1,508 / 1,510 / 1,510 |
 | Same: O3 / Os / O2 with the basic allocator | 1,492 / 1,486 / 1,495 | 1,510 / 1,510 / 1,510 |
 | GCC IEEE, 69 tests: O0 / O1 / O2 / Os | 62 / 65 / 64 / 65 | 65 / 66 / 66 / 66 |
 | ORCA/C conformance, 272 tests: O0 / O1 / O2 / Os | 165 / 170 / 171 / 170 | 173 / 175 / 175 / 175 |
@@ -182,7 +182,8 @@ strings and `main`).
 | `printf`, `strto*` and `long long` ↔ floating conversions against the host, 6,480 random checks a seed (`lib.py`) | – | All correct |
 | Random array loops, optimized builds against `-O0` (`loopfuzz.py`) | – | 0 wrong of 600 builds at O1, O2 and Os, once A16 was patched |
 | Random operations on GCC vectors against the host compiler (`vecfuzz.py`) | – | 0 wrong in 300 programs of 12 operations, half at O0 and O1, half at O2 and Os. About 3% of the operations hit B1 at O1 and above and are left out |
-| The 27 repros | – | All pass at O0, O1, O2, Os and O2 with the basic allocator |
+| Random links, every symbol's alignment, address and bytes (`linkfuzz.py`) | 0 of 60 right | 300 of 300 right |
+| The 28 repros | – | All pass at O0, O1, O2, Os and O2 with the basic allocator |
 | The repo's FileCheck tests | 86 of 86 pass | 104 of 104 pass (18 are new) |
 
 No test that passed before now fails.
