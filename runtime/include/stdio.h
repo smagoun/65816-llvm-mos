@@ -116,14 +116,42 @@ int   putc(int c, FILE *stream);
 
 // scanf family — sscanf/vsscanf read a string, fscanf/vfscanf a FILE*,
 // scanf/vscanf stdin.  What a call does not use is there for the next read.
-// %d %i %u %x %X %o %p %s %c %[...] %n %%, with `*`, a width and
-// hh h l z t j; not ll nor the floating conversions.
+// %d %i %u %x %X %o %p %f %e %g %a %s %c %[...] %n %%, with `*`, a width
+// and hh h l z t j L; not ll.
 int sscanf (const char *str, const char *fmt, ...);
 int vsscanf(const char *str, const char *fmt, va_list ap);
 int fscanf (FILE *stream, const char *fmt, ...);
 int vfscanf(FILE *stream, const char *fmt, va_list ap);
 int scanf  (const char *fmt, ...);
 int vscanf (const char *fmt, va_list ap);
+
+#ifndef __cplusplus
+// The same without the floating conversions, which take 10 KB.  Used when the
+// format is a literal without any of their letters; the test is made by the
+// compiler, at -O0 too.  (sscanf)(...) or #undef sscanf avoids it.  Any such
+// letter counts, even one outside a conversion ("age %d"); a program that is
+// too big for that and reads no floating numbers can define
+// LLVM816_NO_FLOAT_SCANF.
+int __isscanf(const char *str, const char *fmt, ...);
+int __ifscanf(FILE *stream, const char *fmt, ...);
+int __iscanf (const char *fmt, ...);
+#define __scanfHas(f, c) (__builtin_strchr(f, c) != 0)
+#ifdef LLVM816_NO_FLOAT_SCANF
+#define __scanfInt(f) 1
+#else
+#define __scanfInt(f) (__builtin_constant_p(f) &&                              \
+    !(__scanfHas(f, 'f') || __scanfHas(f, 'e') || __scanfHas(f, 'g') ||        \
+      __scanfHas(f, 'a') || __scanfHas(f, 'F') || __scanfHas(f, 'E') ||        \
+      __scanfHas(f, 'G') || __scanfHas(f, 'A')))
+#endif
+#define __scanfFmt(f, ...) f
+#define sscanf(s, ...) (__scanfInt(__scanfFmt(__VA_ARGS__, 0))                 \
+    ? __isscanf(s, __VA_ARGS__) : sscanf(s, __VA_ARGS__))
+#define fscanf(s, ...) (__scanfInt(__scanfFmt(__VA_ARGS__, 0))                 \
+    ? __ifscanf(s, __VA_ARGS__) : fscanf(s, __VA_ARGS__))
+#define scanf(...) (__scanfInt(__scanfFmt(__VA_ARGS__, 0))                     \
+    ? __iscanf(__VA_ARGS__) : scanf(__VA_ARGS__))
+#endif
 void  rewind(FILE *stream);  // = fseek(s, 0, SEEK_SET) + clearerr
 
 // Memory-backed FS: register a memory region as a named file so

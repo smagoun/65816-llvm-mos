@@ -2012,7 +2012,7 @@ int fseek(FILE *stream, long offset, int whence) {
     if (stream->kind != FILE_KIND_MEM) return -1;
     long base;
     if (whence == SEEK_SET)      base = 0;
-    else if (whence == SEEK_CUR) base = (long)stream->pos;
+    else if (whence == SEEK_CUR) base = (long)stream->pos - (stream->unget >= 0);
     else if (whence == SEEK_END) base = (long)stream->size;
     else return -1;
     long target = base + offset;
@@ -2031,7 +2031,7 @@ long ftell(FILE *stream) {
         return (long)m.position - gsosUntaken(stream);
     }
     if (stream->kind != FILE_KIND_MEM) return -1L;
-    return (long)stream->pos;
+    return (long)stream->pos - (stream->unget >= 0);     // as if not read
 }
 
 int fgetc(FILE *stream) {

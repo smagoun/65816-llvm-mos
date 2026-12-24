@@ -177,8 +177,7 @@ static void C(int i,U x,u f,u y,U d){volatile double p;volatile float o;memcpy((
         c=(x<y)|(x<=y)<<1|(x==y)<<2|(x>y)<<3|(x>=y)<<4|(x!=y)<<5; u='UL' if sg else 'ULL'
         L.append(f'<{"F" if sg else "D"},'+','.join(f'0x{v:x}{u}' for v in(xb,yb,op('+'),op('-'),op('*'),op('/')))+f',{c}>')
     return H,L
-def t_strtod(r):
-    L=[]; H="""#include <stdio.h>
+STRTOD_H="""#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
@@ -186,6 +185,7 @@ typedef unsigned long long U; typedef unsigned long u;
 static void t(int i,const char*s,U d,u f,int o,int er){char*e[2];U g;u h;errno=0;double a=strtod(s,e);int q=errno;errno=0;float b=strtof(s,e+1);int p=errno;
 memcpy(&g,&a,8);memcpy(&h,&b,4);if(g!=d||h!=f||e[0]-s!=o||e[1]-s!=o||((q==ERANGE)|(p==ERANGE)<<1)!=er)printf("BAD %d %.60s got %08lx%08lx %08lx end %ld %ld errno %d %d\\n",i,s,(u)(g>>32),(u)g,h,(long)(e[0]-s),(long)(e[1]-s),q,p);}
 """
+def fptexts(r):            # texts that begin with a floating number, or nearly
     def dec(x,n):          # n significant digits of the Fraction x>0, cut off, as text; and what is left
         e=0
         while x>=10: x/=10; e+=1
@@ -211,19 +211,38 @@ memcpy(&g,&a,8);memcpy(&h,&b,4);if(g!=d||h!=f||e[0]-s!=o||e[1]-s!=o||((q==ERANGE
             sfx=r.choice(['','p',' ','g'])
         elif k==6: t=r.choice(['0','0.0','.5','5.','.','e5','','0e999','1e999','1e-999','1e99999999999','1e-99999999999','0.'+'0'*350+'1e351','1'+'0'*350+'e-350','0x','0x.','0x.p1','0xg','inf','INFINITY','infinit','nan','NaN(12_a)','nan(','nanx','in','1.2.3','--1'])
         else: t=str(r.randrange(100000))+'.'+str(r.randrange(1000))
-        s=r.choice(['','',' ','\t'])+sign+t+sfx
-        m=re.match(r'[ \t]*([+-]?)(0x(?:[0-9a-f]+\.?[0-9a-f]*|\.[0-9a-f]+)(?:p[+-]?\d+)?|(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?|inf(?:inity)?|nan(?:\([0-9a-z_]*\))?)',s,re.I)
-        er=0
-        if not m: d=f=end=0
-        else:
-            end=m.end(); neg=m[1]=='-'; v=m[2].lower()
-            if v[:3] in('inf','nan'): d,f=(0x7ff0<<48,0x7f8<<20) if v[0]=='i' else (0x7ff8<<48,0x7fc<<20)
-            else:
-                h=v[:2]=='0x'; man,_,ex=(v[2:] if h else v).partition('p' if h else 'e'); a,_,b=man.partition('.'); ex=max(-3000,min(3000,int(ex or 0)))
-                x=Fraction(int((a+b) or '0',16 if h else 10))*(Fraction(2)**(ex-4*len(b)) if h else Fraction(10)**(ex-len(b)))
-                (d,p),(f,q)=near(x,0),near(x,1); er=p|q<<1
-            d|=neg<<63; f|=neg<<31
-        L.append(f'<{esc(s)},0x{d:x}ULL,0x{f:x}UL,{end},{er}>')
+        yield r.choice(['','',' ','\t'])+sign+t+sfx
+FPNUM=r'([+-]?)(0x(?:[0-9a-f]+\.?[0-9a-f]*|\.[0-9a-f]+)(?:p[+-]?\d+)?|(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?|inf(?:inity)?|nan(?:\([0-9a-z_]*\))?)'
+def fpbits(m):             # the double, the float and which are out of range, for a match of FPNUM
+    neg=m[1]=='-'; v=m[2].lower(); er=0
+    if v[:3] in('inf','nan'): d,f=(0x7ff0<<48,0x7f8<<20) if v[0]=='i' else (0x7ff8<<48,0x7fc<<20)
+    else:
+        h=v[:2]=='0x'; man,_,ex=(v[2:] if h else v).partition('p' if h else 'e'); a,_,b=man.partition('.'); ex=max(-3000,min(3000,int(ex or 0)))
+        x=Fraction(int((a+b) or '0',16 if h else 10))*(Fraction(2)**(ex-4*len(b)) if h else Fraction(10)**(ex-len(b)))
+        (d,p),(f,q)=near(x,0),near(x,1); er=p|q<<1
+    return d|neg<<63,f|neg<<31,er
+def t_strtod(r):
+    L=[]
+    for s in fptexts(r):
+        m=re.match(r'[ \t]*'+FPNUM,s,re.I)
+        d,f,er=fpbits(m) if m else (0,0,0)
+        L.append(f'<{esc(s)},0x{d:x}ULL,0x{f:x}UL,{m.end() if m else 0},{er}>')
+    return STRTOD_H,L
+def t_scanf(r):            # one character at a time, so "1e+" is all used up and then no number
+    L=[]; H="""#include <stdio.h>
+#include <string.h>
+typedef unsigned long long U; typedef unsigned long u; static char m[1700];
+static void hx(u v){int k;for(k=28;k>=0;k-=4)putchar("0123456789abcdef"[v>>k&15]);putchar(' ');} /* no printf: the program is too big with it */
+static void t(int i,const char*s,const char*F,const char*G,U d,u f,int k,int o){U g=1;u h=1;int n=-1,p,q;FILE*x;long at;
+p=sscanf(s,F,&g,&n);q=sscanf(s,G,&h);strcpy(m,s);mfsRegister("m",m,strlen(s),1700,0);x=fopen("m","r");int y=fscanf(x,G,&h);at=ftell(x);fclose(x);mfsUnregister("m");
+if(g!=d||h!=f||p!=k||q!=k||y!=k||at!=o||n!=(k==1?o:-1)){fputs("BAD ",stdout);hx(i);puts(F);puts(s);hx(g>>32);hx(g);hx(h);hx(p);hx(q);hx(y);hx(at);hx(n);puts("");}}
+"""
+    PRE=re.compile(r'[+-]?(?:in?|inf(?:i(?:n(?:i(?:ty?)?)?)?)?|na?|nan(?:\([0-9a-z_]*\)?)?|0x(?:(?:[0-9a-f]+\.?[0-9a-f]*|\.[0-9a-f]+)(?:p[+-]?\d*)?|\.?)|(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d*)?|\.?)',re.I)
+    for s in fptexts(r):
+        b=s.lstrip(' \t'); w=r.choice([0,0,0,1,2,3,4,5,8,12,20]); c=b[:w] if w else b
+        use=max((x.end() for x in (PRE.fullmatch(c,0,j) for j in range(min(len(c),1500)+1)) if x),default=0)
+        m=re.fullmatch(FPNUM,c[:use],re.I); d,f,_=fpbits(m) if m else (1,1,0); w=str(w or ''); o=len(s)-len(b)+use; v=r.choice('fFeEgGa')
+        L.append(f'<{esc(s)},"%{w}l{v}%n","%{w}{v}",0x{d:x}ULL,0x{f:x}UL,{1 if m else 0 if b else -1},{o}>')
     return H,L
 def t_math(r):             # the functions of math.h whose result is exact, one a program; volatile, or the compiler does them
     n=r.choice(['sqrt']*3+['floor','ceil','trunc','round','rint','fmod','remainder','fmax','fmin','fdim','copysign','ldexp']); L=[]
@@ -243,7 +262,7 @@ def t_math(r):             # the functions of math.h whose result is exact, one 
     return H,L
 def one(a):
     kind,i,opt=a; r=random.Random(f'{SEED}{kind}{i}')
-    H,L={'float':lambda r:t_float(r,0),'wide':lambda r:t_float(r,1),'int':t_int,'strto':t_strto,'conv':t_conv,'arith':t_arith,'strtod':t_strtod,'math':t_math}[kind](r)
+    H,L={'float':lambda r:t_float(r,0),'wide':lambda r:t_float(r,1),'int':t_int,'strto':t_strto,'conv':t_conv,'arith':t_arith,'strtod':t_strtod,'scanf':t_scanf,'math':t_math}[kind](r)
     p=f'{D}/{kind}{i}{opt}'; src=H; fn=0
     for q in range(0,len(L),20):
         src+=f'__attribute__((noinline)) static void f{fn}(void){{\n'+''.join(f' t({q+j},{l[1:-1]});\n' for j,l in enumerate(L[q:q+20]))+'}\n'; fn+=1
@@ -255,9 +274,9 @@ def one(a):
     rc,o,cy=iigs.run(p,60); iigs.clean(p)
     return a,len(L),'' if o.strip()=='done' else f'rc={rc} '+o[:1200]
 if __name__=='__main__':
-    N={'float':12,'wide':4,'int':8,'strto':8,'conv':16,'arith':24,'strtod':24,'math':30}; tot={}; bad=0
+    N={'float':12,'wide':4,'int':8,'strto':8,'conv':16,'arith':24,'strtod':24,'scanf':24,'math':30}; tot={}; bad=0
     with TP(W) as e:
-        for a,n,m in e.map(one,[(k,i,o) for k in(os.environ.get('ONLY') or ' '.join(N)).split() for i in range(N[k]) for o in(('-O2',) if k in('float','wide','int','arith','strtod','math') else ('-O0','-O2'))]):
+        for a,n,m in e.map(one,[(k,i,o) for k in(os.environ.get('ONLY') or ' '.join(N)).split() for i in range(N[k]) for o in(('-O2',) if k in('float','wide','int','arith','strtod','scanf','math') else ('-O0','-O2'))]):
             tot[a[0]]=tot.get(a[0],0)+n
             if m: bad+=1; print(a,m)
     print('checks',tot,'failing programs',bad)

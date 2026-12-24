@@ -16,7 +16,8 @@ def one(f):
             fl+=[x for x in m.split() if x.startswith(('-fwrapv','-std=','-fgnu89','-fno-strict','-ffinite','-ffast','-fsigned','-funsigned','-D','-lm'))and x!='-lm']
         p=f
     else:
-        p=f'{work}/{n}.c'; open(p,'w',encoding='latin1').write(t); fl+=['-fpascal-strings','-trigraphs','-D__ORCAC__=1','-include',SHIM]
+        p=f'{work}/{n}.c'; t=re.sub(r'"(3/te?mp2?|14:tmp)"',lambda m:f'"3/T{re.sub(chr(92)+"W","",n+cfg)}{len(m[1])}"',t)  # they run at the same time
+        open(p,'w',encoding='latin1').write(t); fl+=['-fpascal-strings','-trigraphs','-D__ORCAC__=1','-include',SHIM]
     o=f'{work}/{n}.x'
     rc,out=iigs.compile(p,o+'.o',CFG[cfg]+fl)
     if rc:
@@ -30,6 +31,7 @@ def one(f):
             r=('timeout','') if rc=='timeout' else ('pass','') if rc==0 and (suite!='orca' or 'ailed' not in out) else ('fail',f'rc={rc} {out[-500:]}')
             if r[0]=='pass': r=('pass',cyc)
     iigs.clean(o); return n,(*r,req)
+os.chdir(work)  # the tests' own files
 fs=sorted(glob.glob(src)); F=os.environ.get('ONLY'); fs=[f for f in fs if not F or re.search(F,f)]; t0=time.time()
 with TP(W) as p: res=dict(p.map(one,fs))
 json.dump(res,open(f'{iigs.S}/results/{suite}.{cfg}.json','w'),indent=0)

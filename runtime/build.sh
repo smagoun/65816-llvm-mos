@@ -64,7 +64,7 @@ echo "  CC  snprintf.c (no-float)"
 "$CLANG" -target w65816 -Oz -ffunction-sections -DLLVM816_NO_FLOAT_PRINTF \
     -I"$PROJECT_ROOT/runtime/include" \
     -c "$SRC/snprintf.c" -o "$OUT/snprintfNoFloat.o"
-cc  "$SRC/sscanf.c"
+cc  "$SRC/sscanf.c" -Oz
 cc  "$SRC/qsort.c"
 cc  "$SRC/extras.c"
 cc  "$SRC/strtok.c"

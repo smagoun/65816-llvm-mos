@@ -12,8 +12,10 @@ int main(void) { FILE *f; int i, v, sum = 0, n = 0, a = 0, b = 0, ok = 1; long a
   if (n != 120 || sum != 7140) ok = 0, printf("list %d %d\n", n, sum);
   if (fscanf(f, "%d", &a) != 1 || a != 12 || fgetc(f) != 'a') ok = 0, printf("number\n");
   if (fscanf(f, "%d", &a) != 0 || fgetc(f) != 'b') ok = 0, printf("mismatch\n");
+  at = ftell(f); if (fscanf(f, "%d", &a) != 1 || ftell(f) != at + 3 || fseek(f, -2, SEEK_CUR) || fgetc(f) != '-') ok = 0, printf("position\n");
+  fseek(f, at, SEEK_SET);
   if (fscanf(f, "%d,%i%c%n", &a, &b, &c, &v) != 3 || a != -7 || b != 31 || c != 'z' || v != 9) ok = 0, printf("mixed %d %d %d %d\n", a, b, c, v);
-  if (fscanf(f, " %[a-z]", w) != 1 || strcmp(w, "word") || fgetc(f) != ':') ok = 0, printf("set\n");
+  if (fscanf(f, " %[^:]", w) != 1 || strcmp(w, "word") || fgetc(f) != ':') ok = 0, printf("set\n");
   if (fscanf(f, "%2s", w) != 1 || strcmp(w, "re") || (at = ftell(f), fgetc(f)) != 's' || mem[at] != 's') ok = 0, printf("width\n");
   if (fscanf(f, "%s", w) != 1 || strcmp(w, "t")) ok = 0, printf("word\n");
   if (fscanf(f, "%x", &a) != 0 || fgetc(f) != 'g') ok = 0, printf("0x\n");
