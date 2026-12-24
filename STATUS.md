@@ -33,10 +33,11 @@ which runs correctly under MAME (apple2gs).
 - `<stdarg.h>` varargs with int / long / unsigned long long mixed args.
 - Heap: `malloc` / `free` (libc.c first-fit allocator) — linked-list
   reverse with `cons` works; free-list coalesce verified.  Under GS/OS
-  and GNO the heap is a locked Memory Manager handle (`__heapInitMM`);
+  and GNO the heap is locked Memory Manager handles (`__heapInitMM`),
+  another each time one fills up, and one to itself for a block over 32 KB;
   bare metal uses link816's window above BSS, stopped at the $C000 I/O
   page in banks $00/$01/$E0/$E1.  Running the heap out returns NULL
-  (smoke: bare-metal exhaustion, GS/OS 26 KB BSS + heap + NewHandle).
+  (smoke: bare-metal exhaustion, GS/OS 26 KB BSS + 100 KB heap + NewHandle).
 - `memcpy` / `memmove` / `memset` (libgcc.s): MVN / MVP block moves at
   7 cycles a byte (the old C byte loops were ~70 / ~100 / ~55), a 16-bit
   `[dp],y` loop below 34 bytes, runs split at every 64 KB bank boundary
@@ -49,8 +50,8 @@ which runs correctly under MAME (apple2gs).
   roundtrip.
 - Soft-float (single): all four ops + comparisons, MAME-verified.
 - Soft-double: add, sub, mul, div all return correct bit patterns
-  bit-for-bit against gcc with round-to-nearest-even rounding;
-  3-iter Newton sqrt converges.  Compiles at -O2 throughout.  Long-
+  bit-for-bit against gcc with round-to-nearest-even rounding,
+  subnormals included (float too).  Compiles at -O2 throughout.  Long-
   running iterations may hit MAME's 1-second sim-time budget (test
   config issue, not a compiler bug).
 - Inline assembly with `"a"`, `"x"`, `"y"` and `"r"` constraints and
@@ -83,7 +84,7 @@ which runs correctly under MAME (apple2gs).
 - `<math.h>`: fabs, floor, ceil, fmod, copysign, sqrt, pow,
   sin, cos, tan, exp, log, atan, atan2, asin, acos, sinh, cosh,
   tanh (and float variants).  Bit-twiddling for fabs/floor/ceil/
-  copysign; Newton iteration for sqrt; range-reduction + Taylor
+  copysign; sqrt bit by bit, exactly rounded; range-reduction + Taylor
   for sin/cos/exp/log/atan; identities for asin/acos/atan2/sinh/
   cosh/tanh.  Accuracy is in the ~1e-6 range — good enough for
   typical numeric work, far short of glibc-quality.  These are
@@ -94,9 +95,7 @@ which runs correctly under MAME (apple2gs).
   rounded subnormal results, no 16-bit exponent wrap), fpclassify /
   isnormal in the argument's own width (subnormals included).  hypot
   scales instead of overflowing; atan2 has every signed-zero /
-  infinity case.  The soft-float itself flushes subnormal operands
-  and results to zero, so subnormals survive only these bit-level
-  functions.  Smoke: tests/fpNan/genFpTables.py tables (special,
+  infinity case.  Smoke: tests/fpNan/genFpTables.py tables (special,
   Annex F, edge) compared bit for bit on MAME.
 - `setjmp` / `longjmp` from libgcc.s.
 - Static constructors via crt0's init_array walk.

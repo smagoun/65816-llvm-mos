@@ -10,16 +10,18 @@ compiler backend, the runtime and, for B1, LLVM itself. Repros, harness and benc
 
 - **Accuracy: the known silent wrong results in compiled C are fixed**,
   eighteen causes in all, and so are the one in inline asm (B5) and two in the
-  linker (B9). `printf`, `strtol` and
-  the `long long` ↔ floating conversions are fixed too. What is left open is in
-  sections B and C below.
+  linker (B9). So are the library's:
+  `printf`, `strtol`, `strtod`, `sqrt`, subnormal numbers and others (section C).
+  What is left open is in sections B and C below; the largest item is that
+  `log`, `sin` and their relatives are good to only 7–11 digits (C9).
 - **Speed: good.** On 17 integer benchmarks `-O2` code is 2.15× as fast as
   ORCA/C (geometric mean), and CoreMark is 3.9× as fast. Loops over arrays got
   faster after the first measurement, the sieve by 2.5×. ORCA/C is about level
   on quicksort and on a `switch`-based VM, and slower on the rest. Software floating point is
   slow. The bug fixes cost speed in two places: about 3.5% in the `float`
   Mandelbrot benchmark, which now rounds correctly, and 11% in the bitwise
-  CRC-16 at `-O2` (B1).
+  CRC-16 at `-O2` (B1). Subnormals cost another 3% in both floating-point
+  benchmarks (C4).
 - **Reliability: fewer than 1% of random programs do not compile** at `-O1` and
   above ("ran out of registers"); it was about 2.5% before the fix for B1. Of
   larger ones, with 14 functions each, it is about 2%.
@@ -89,13 +91,15 @@ unknown. The patch changes generic LLVM code.
 
 | # | Repro | Problem |
 |---|---|---|
-| C1 | 14, 24 | **Fixed.** `printf` formatted `%e` and `%g` as `%f`, ignored the width for all three, printed any value ≥ 2³¹ as `2147483648` and stopped at 9 decimals. The digits are now exact. `%llo` of a large value also wrote past the digit buffer. `printf` and `fprintf` still cut one call off at 255 characters |
-| C2 | 15 | **Fixed.** `strtol` and its relatives wrapped on overflow; they now return the limit and set `errno`. They also accepted `+-5`, and gave the wrong end for `"0"` in base 0. `strtod` is not exact |
+| C1 | 14, 24 | **Fixed.** `printf` formatted `%e` and `%g` as `%f`, ignored the width for all three, printed any value ≥ 2³¹ as `2147483648` and stopped at 9 decimals. The digits are now exact. `%llo` of a large value also wrote past the digit buffer. Nor do `printf` and `fprintf` cut a call off at 255 characters any more (repro 29) |
+| C2 | 15 | **Fixed.** `strtol` and its relatives wrapped on overflow; they now return the limit and set `errno`. They also accepted `+-5`, and gave the wrong end for `"0"` in base 0. `strtod` and `strtof` are now exact, rounded to nearest even, and read hexadecimal, `inf` and `nan`; an ordinary number takes a sixth of the time it did (repro 30) |
 | C3 | 16 | **Fixed.** `ptrdiff_t` was 16-bit `int` in `stddef.h`; it is `long` now, like the compiler's own type, and so are `PTRDIFF_MAX`, `PRIdPTR` and `%td` |
-| C4 | – | `double` flushes subnormals to zero; `1/subnormal` gives a NaN pattern |
-| C7 | – | `alloca` results are 2-byte aligned, but `__attribute__((aligned))` with no number means 16, so GCC's `alloca-1` fails |
-| C5 | – | Missing: `difftime`, `freopen`, `ilogb`. `rand()` without `srand()` is seeded from the clock (C requires a fixed sequence) |
-| C6 | – | `malloc` is capped at 48 KB in total |
+| C4 | 30, 32 | **Fixed.** `float` and `double` flushed subnormals to zero, and `1/subnormal` gave a NaN pattern. `+ - * /`, the conversions and the functions of `math.h` that have to scale now handle them. The common path costs up to 3% more (`+` and `*` of `float`) |
+| C7 | 31 | **Fixed.** `alloca` results could be odd, and `__attribute__((aligned))` with no number meant 16 although no type needs more than 2. It means 2 now, the results are even, and GCC's `alloca-1` passes. Test: `overaligned-alloca.ll` |
+| C5 | 29 | Missing: `difftime`, `freopen`, `ilogb`; `sscanf` has no `%f`. **Fixed:** `rand()` without `srand()` was seeded from the clock, and C requires a fixed sequence. A program that relied on that has to call `srand(time(0))`. `tmpnam` and `mkstemp` keep their own clock-seeded generator |
+| C6 | 29, 33 | **Fixed for GS/OS and GNO programs.** `malloc` ended at 48 KB in total and 32 KB at once. It now asks the Memory Manager for more, and a block over 32 KB gets a handle of its own, which `free` gives back. Heap windows are kept until the program ends. Bare-metal programs still have one window |
+| C8 | 32 | **Fixed.** `sqrt` returned the negative root of every number below 1: `sqrt(0.25)` was `-0.5`. It showed only when the compiler could not work the result out itself. `asin`, `acos`, `hypot` and others use it. It is now exact, rounded to nearest, and takes a tenth of the time. `cbrt` of very small numbers was infinite |
+| C9 | – | **Open.** Several `double` functions are not accurate to `double`. `sin`, `cos` and `tan` are right to 7–8 digits, `log`, `log2`, `log10` and `pow` to 8–11, fewer for `log` near 1. `sinh`, `tanh`, `asinh`, `atanh`, `log1p` and `expm1` lose digits as the argument nears 0 and return 0 for tiny ones. `sin`, `cos` and `tan` of huge arguments (1e60) are wrong or NaN. `fma` rounds twice. C sets no accuracy for most of these |
 
 ## Speed
 
@@ -166,8 +170,8 @@ strings and `main`).
    a multiplication instead of a 64-bit division each. A `double` near `1e300`
    takes about 2 million cycles, because all its digits are exact. A program that
    uses `printf` is 7 KB smaller, or 2.7 KB if it computes with `double` too.
-4. **`double` is slow**: `+` 2,600 cycles, `*` 15,500, `/` 54,700, `sqrt`
-   350,000. `float`: `+` 1,500, `*` 2,400, `/` 5,100 (before the rounding fix
+4. **`double` is slow**: `+` 2,600 cycles, `*` 15,500, `/` 49,000, `sqrt`
+   40,000 (it was 375,000). `float`: `+` 1,300, `*` 2,500, `/` 5,100 (before the rounding fix
    1,100, 2,700 and 4,200).
 5. **Locals whose address is taken** are reached through `[dp]` with
    `tsc; clc; adc; sta` before each access. A stack-relative access would do.
@@ -179,19 +183,20 @@ strings and `main`).
 
 | Suite | Before | After the fixes |
 |---|---|---|
-| GCC C torture, 1,684 tests: O0 / O1 / O2 | 1,477 / 1,487 / 1,491 pass | 1,508 / 1,510 / 1,510 |
-| Same: O3 / Os / O2 with the basic allocator | 1,492 / 1,486 / 1,495 | 1,510 / 1,510 / 1,510 |
+| GCC C torture, 1,684 tests: O0 / O1 / O2 | 1,477 / 1,487 / 1,491 pass | 1,508 / 1,511 / 1,511 |
+| Same: O3 / Os / O2 with the basic allocator | 1,492 / 1,486 / 1,495 | 1,511 / 1,511 / 1,511 |
 | GCC IEEE, 69 tests: O0 / O1 / O2 / Os | 62 / 65 / 64 / 65 | 65 / 66 / 66 / 66 |
-| ORCA/C conformance, 272 tests: O0 / O1 / O2 / Os | 165 / 170 / 171 / 170 | 173 / 175 / 175 / 175 |
+| ORCA/C conformance, 272 tests: O0 / O1 / O2 / Os | 165 / 170 / 171 / 170 | 174 / 176 / 176 / 176 |
 | Every operator × every pair of integer types at O2, 20,155 functions | Wrong for A1 | All correct, no crashes |
 | Random UB-free programs checked against a host model | 0 wrong of about 850 at O1–O3, Os, Oz, once A1 was patched | 0 wrong of 540 builds at O0–O3 and Os before the B1 fix (13 hit B1, 11 were too big to link at O0), and 0 of 480 at O1–O3 and Os after it (3 hit B1). With 14 functions a program instead of 3, the array-loop work turned up A17; since then 0 of 192 at O2 and Os (4 hit B1) |
-| 300 random `double` operations each for `+ - * /` and compare | – | All correct except subnormals (C4) |
+| 300 random `double` operations each for `+ - * /` and compare | – | All correct |
 | `printf`, `strto*` and `long long` ↔ floating conversions against the host, 6,480 random checks a seed (`lib.py`) | – | All correct |
+| Same tool: `float` and `double` `+ - * /`, compares and conversions with many subnormals, `strtod` and `strtof`, and the exact functions of `math.h`, 3,276 checks a seed | 48 of 48 programs wrong for the first two | All correct |
 | Random array loops, optimized builds against `-O0` (`loopfuzz.py`) | – | 0 wrong of 600 builds at O1, O2 and Os, once A16 was patched |
 | Random quicksort-like nests of scan loops, optimized builds against `-O0` (`scanfuzz.py`) | – | 0 wrong of 507 builds at O1, O2 and Os |
 | Random operations on GCC vectors against the host compiler (`vecfuzz.py`) | – | 0 wrong in 300 programs of 12 operations, half at O0 and O1, half at O2 and Os. About 3% of the operations hit B1 at O1 and above and are left out |
 | Random links, every symbol's alignment, address and bytes (`linkfuzz.py`) | 0 of 60 right | 300 of 300 right |
-| The 28 repros | – | All pass at O0, O1, O2, Os and O2 with the basic allocator |
+| The 33 repros | – | All pass at O0, O1, O2, Os and O2 with the basic allocator |
 | The repo's FileCheck tests | 86 of 86 pass | 108 of 108 pass (22 are new) |
 
 No test that passed before now fails.
@@ -215,6 +220,8 @@ is honoured.
   ROM 01. Nothing was tried on a real IIgs.
 - `scripts/smokeTest.sh` was not run. The repo's MAME scripts need GNU tools that
   macOS lacks (`timeout`, `mapfile`, `mktemp --suffix`).
+- The growing heap (C6) was tested with `iix`'s Memory Manager only, not under
+  GS/OS itself. The smoke test for it was updated but has not been run.
 - C++ was not tested, nor were GS/OS desktop programs or multi-segment builds.
 - The README's comparison with Calypsi was not reproduced.
 - The random programs contain no floating point, variable-length arrays or
