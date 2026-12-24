@@ -1,6 +1,7 @@
-"""printf, strto* and the long long <-> float conversions on the target vs the
-host's C library and Python's exact arithmetic.  usage: lib.py [SEED] [WORKERS]"""
-import iigs,os,random,struct,subprocess,sys,ctypes
+"""printf, strto*, + - * / and the conversions between number types on the target
+vs the host's C library and Python's exact arithmetic.  usage: lib.py [SEED] [WORKERS]"""
+import iigs,os,random,struct,subprocess,sys,ctypes,re,math
+from fractions import Fraction
 from concurrent.futures import ThreadPoolExecutor as TP
 SEED=int(sys.argv[1]) if len(sys.argv)>1 else 1; W=int(sys.argv[2]) if len(sys.argv)>2 else 4
 D=iigs.S+'/w/lib'; os.makedirs(D,exist_ok=True)
@@ -127,9 +128,122 @@ static void f2i(int i,u b,U s,U un){volatile float d;memcpy((void*)&d,&b,4);U g=
             if r.random()<.1: b=r.choice([0,1<<31,0xff<<23,0x1ff<<23,0x7fc00000])
             s,u=sat(b2f(b)); L.append(f'<f2i,0x{b:x}UL,0x{s:x}ULL,0x{u:x}ULL>')
     return H,L
+def near(x,single):        # the bits of the Fraction x rounded to nearest, ties to even; and is it out of range?
+    mb,mx=(23,127) if single else (52,1023); s=x<0; x=abs(x); top=(2*mx+1)<<mb; sg=s<<(31 if single else 63)
+    if x==0: return sg,0
+    n,d=x.numerator,x.denominator; e=n.bit_length()-d.bit_length()
+    if (n<<max(0,-e))<(d<<max(0,e)): e-=1
+    lsb=max(e,1-mx)-mb; n<<=max(0,-lsb); d<<=max(0,lsb); q,m=divmod(n,d); q+=2*m>d or(2*m==d and q&1)
+    b=q+((lsb+mb+mx-1)<<mb); return sg|min(b,top),b>=top or(b>>mb==0 and m!=0)
+def rbits(r,single):       # any float or double, often a subnormal or next to one
+    mb,eb=(23,8) if single else (52,11); mx=(1<<eb)-1; k=r.random()
+    e=0 if k<.3 else r.randrange(1,60) if k<.5 else r.randrange(mx//2-30,mx//2+31) if k<.8 else r.randrange(mx)
+    m=r.getrandbits(mb) if r.random()<.7 else r.choice([0,1,(1<<mb)-1,1<<(mb-1),r.getrandbits(8),r.getrandbits(8)<<(mb-8)])
+    if e==0 and r.random()<.4: m>>=r.randrange(mb)
+    if r.random()<.04: e,m=mx,r.choice([0,1<<(mb-1)])
+    return r.getrandbits(1)<<(mb+eb)|e<<mb|m
+def t_arith(r):
+    L=[]; H="""#include <stdio.h>
+#include <string.h>
+typedef unsigned long long U; typedef unsigned long u;
+static void bad(int i,const char*w,U g,U e){printf("BAD %d %s got %08lx%08lx want %08lx%08lx\\n",i,w,(u)(g>>32),(u)g,(u)(e>>32),(u)e);}
+static int nan(U x){return (x&0x7fffffffffffffffULL)>0x7ff0000000000000ULL;} static int nanf_(u x){return (x&0x7fffffffUL)>0x7f800000UL;}
+static void ck(int i,const char*w,double d,U e){U g;memcpy(&g,&d,8);if(g!=e&&!(nan(g)&&nan(e)))bad(i,w,g,e);}
+static void ckf(int i,const char*w,float d,u e){u g;memcpy(&g,&d,4);if(g!=e&&!(nanf_(g)&&nanf_(e)))bad(i,w,g,e);}
+static void D(int i,U x,U y,U a,U s,U m,U q,int c){volatile double p,o;memcpy((void*)&p,&x,8);memcpy((void*)&o,&y,8);
+ck(i,"+",p+o,a);ck(i,"-",p-o,s);ck(i,"*",p*o,m);ck(i,"/",p/o,q);int g=(p<o)|(p<=o)<<1|(p==o)<<2|(p>o)<<3|(p>=o)<<4|(p!=o)<<5;if(g!=c)bad(i,"cmp",g,c);}
+static void F(int i,u x,u y,u a,u s,u m,u q,int c){volatile float p,o;memcpy((void*)&p,&x,4);memcpy((void*)&o,&y,4);
+ckf(i,"+f",p+o,a);ckf(i,"-f",p-o,s);ckf(i,"*f",p*o,m);ckf(i,"/f",p/o,q);int g=(p<o)|(p<=o)<<1|(p==o)<<2|(p>o)<<3|(p>=o)<<4|(p!=o)<<5;if(g!=c)bad(i,"cmpf",g,c);}
+static void C(int i,U x,u f,u y,U d){volatile double p;volatile float o;memcpy((void*)&p,&x,8);memcpy((void*)&o,&y,4);ckf(i,"d->f",(float)p,f);ck(i,"f->d",(double)o,d);}
+#define t(i,k,...) k(i,__VA_ARGS__)
+"""
+    I=float('inf'); N=float('nan')
+    for i in range(50):
+        k=r.randrange(5); sg=k in(2,3); w=32 if sg else 64; to=b2f if sg else b2d; bt=f2b if sg else d2b
+        def pick(o):
+            if o is not None and r.random()<.35: return o^(r.getrandbits(1)<<(w-1))^r.choice([0,1,2,3,r.getrandbits(w-12)])
+            return rbits(r,sg)
+        xb=pick(None); yb=pick(xb); x,y=to(xb),to(yb)
+        if k==4:
+            xb=r.getrandbits(1)<<63|(1023+r.randrange(-155,130))<<52|(r.getrandbits(52)>>(z:=r.choice([0,20,29,30,45]))<<z)
+            f=near(Fraction(b2d(xb)),1)[0]; yb=rbits(r,1); L.append(f'<C,0x{xb:x}ULL,0x{f:x}UL,0x{yb:x}UL,0x{d2b(b2f(yb)):x}ULL>'); continue
+        fin=all(abs(v)<I for v in(x,y))
+        def op(c):
+            if not fin or(c=='/' and y==0) or(c in '*/' and 0 in(x,y)) or(c in '+-' and x==0 and y==0) or(c in '+-' and (x+y if c=='+' else x-y)==0):
+                if c=='/' and y==0: v=N if x==0 or x!=x else math.copysign(I,x)*math.copysign(1,y)
+                else: v={'+':lambda:x+y,'-':lambda:x-y,'*':lambda:x*y,'/':lambda:x/y}[c]()
+                return bt(v)
+            a,b=Fraction(x),Fraction(y); return near({'+':a+b,'-':a-b}[c] if c in '+-' else a*b if c=='*' else a/b,sg)[0]
+        c=(x<y)|(x<=y)<<1|(x==y)<<2|(x>y)<<3|(x>=y)<<4|(x!=y)<<5; u='UL' if sg else 'ULL'
+        L.append(f'<{"F" if sg else "D"},'+','.join(f'0x{v:x}{u}' for v in(xb,yb,op('+'),op('-'),op('*'),op('/')))+f',{c}>')
+    return H,L
+def t_strtod(r):
+    L=[]; H="""#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+typedef unsigned long long U; typedef unsigned long u;
+static void t(int i,const char*s,U d,u f,int o,int er){char*e[2];U g;u h;errno=0;double a=strtod(s,e);int q=errno;errno=0;float b=strtof(s,e+1);int p=errno;
+memcpy(&g,&a,8);memcpy(&h,&b,4);if(g!=d||h!=f||e[0]-s!=o||e[1]-s!=o||((q==ERANGE)|(p==ERANGE)<<1)!=er)printf("BAD %d %.60s got %08lx%08lx %08lx end %ld %ld errno %d %d\\n",i,s,(u)(g>>32),(u)g,h,(long)(e[0]-s),(long)(e[1]-s),q,p);}
+"""
+    def dec(x,n):          # n significant digits of the Fraction x>0, cut off, as text; and what is left
+        e=0
+        while x>=10: x/=10; e+=1
+        while x<1: x*=10; e-=1
+        t=''
+        for _ in range(n):
+            d=int(x); t+=str(d); x=(x-d)*10
+        return t,e,x
+    for i in range(24):
+        k=r.randrange(8); sfx=r.choice(['','','x','e','e+',' 1','f','.']); sign=r.choice(['','','-','+'])
+        if k<3:            # an ordinary number, or with any exponent
+            t=''.join(r.choice('0123456789') for _ in range(r.choice([1,2,3,6,9,17,20,30]))); p=r.randrange(len(t)+1); t=t[:p]+r.choice(['.','.','']) +t[p:]
+            if k or r.random()<.3: t+=r.choice('eE')+r.choice(['','+','-'])+str(r.randrange(r.choice([5,30,50,345])))
+        elif k<5:          # a double or float, or halfway to the next, or a little off that
+            sg=r.getrandbits(1); b=rbits(r,sg)&((1<<(31 if sg else 63))-1); x=Fraction(to) if abs(to:=(b2f if sg else b2d)(b))<float('inf') and to else Fraction(1,3)
+            if r.random()<.6: x+=(Fraction((b2f if sg else b2d)(b+1))-x)/2 if b+1<((255<<23) if sg else (2047<<52)) and x!=Fraction(1,3) else 0
+            t,e,left=dec(x,r.choice([17,25,60,800])); t=t.rstrip('0') or '0'
+            if r.random()<.3: t+='0'*r.choice([3,40])+'1'
+            t=t[0]+'.'+t[1:]+f'e{e}'
+        elif k==5:         # hexadecimal
+            t=''.join(r.choice('0123456789abcdefABCDEF') for _ in range(r.choice([1,3,8,14,17,20]))); p=r.randrange(len(t)+1); t='0x'+t[:p]+'.'+t[p:]
+            if r.random()<.8: t+=r.choice('pP')+r.choice(['','+','-'])+str(r.randrange(r.choice([5,60,160,1080])))
+            sfx=r.choice(['','p',' ','g'])
+        elif k==6: t=r.choice(['0','0.0','.5','5.','.','e5','','0e999','1e999','1e-999','1e99999999999','1e-99999999999','0.'+'0'*350+'1e351','1'+'0'*350+'e-350','0x','0x.','0x.p1','0xg','inf','INFINITY','infinit','nan','NaN(12_a)','nan(','nanx','in','1.2.3','--1'])
+        else: t=str(r.randrange(100000))+'.'+str(r.randrange(1000))
+        s=r.choice(['','',' ','\t'])+sign+t+sfx
+        m=re.match(r'[ \t]*([+-]?)(0x(?:[0-9a-f]+\.?[0-9a-f]*|\.[0-9a-f]+)(?:p[+-]?\d+)?|(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?|inf(?:inity)?|nan(?:\([0-9a-z_]*\))?)',s,re.I)
+        er=0
+        if not m: d=f=end=0
+        else:
+            end=m.end(); neg=m[1]=='-'; v=m[2].lower()
+            if v[:3] in('inf','nan'): d,f=(0x7ff0<<48,0x7f8<<20) if v[0]=='i' else (0x7ff8<<48,0x7fc<<20)
+            else:
+                h=v[:2]=='0x'; man,_,ex=(v[2:] if h else v).partition('p' if h else 'e'); a,_,b=man.partition('.'); ex=max(-3000,min(3000,int(ex or 0)))
+                x=Fraction(int((a+b) or '0',16 if h else 10))*(Fraction(2)**(ex-4*len(b)) if h else Fraction(10)**(ex-len(b)))
+                (d,p),(f,q)=near(x,0),near(x,1); er=p|q<<1
+            d|=neg<<63; f|=neg<<31
+        L.append(f'<{esc(s)},0x{d:x}ULL,0x{f:x}UL,{end},{er}>')
+    return H,L
+def t_math(r):             # the functions of math.h whose result is exact, one a program; volatile, or the compiler does them
+    n=r.choice(['sqrt']*3+['floor','ceil','trunc','round','rint','fmod','remainder','fmax','fmin','fdim','copysign','ldexp']); L=[]
+    two=n in('fmod','remainder','fmax','fmin','fdim','copysign'); lm=ctypes.CDLL(None); D=ctypes.c_double
+    f=getattr(lm,n); f.restype=D; f.argtypes=[D,D] if two else [D,ctypes.c_int] if n=='ldexp' else [D]
+    call=n+('(p,o)' if two else '(p,k)' if n=='ldexp' else '(p)')
+    H='#include <stdio.h>\n#include <math.h>\n#include <string.h>\ntypedef unsigned long long U; typedef unsigned long u;\n'\
+      'static void t(int i,U x,U y,int k,U e){U g;volatile double p,o;memcpy((void*)&p,&x,8);memcpy((void*)&o,&y,8);double d='+call+';memcpy(&g,&d,8);\n'\
+      'if(g!=e&&!(d!=d&&(e&~0ULL>>1)>0x7ffULL<<52))printf("BAD %d '+n+' got %08lx%08lx want %08lx%08lx\\n",i,(u)(g>>32),(u)g,(u)(e>>32),(u)e);}\n'
+    for i in range(50):
+        x=rbits(r,0) if r.random()<.4 else d2b(r.choice([-1,1])*r.choice([r.random(),r.uniform(0,1e5),r.randrange(9)/2,r.randrange(2**53)/2,math.exp(r.uniform(-40,40))]))
+        y=rbits(r,0) if r.random()<.3 else x^r.choice([0,1,1<<63]) if r.random()<.2 else d2b(r.uniform(-1,1)*(abs(b2d(x)) if abs(b2d(x))<1e300 else 1))
+        if n=='sqrt' and r.random()<.9: x&=~(1<<63)
+        if b2d(x)==0==b2d(y): y=1       # fmax(-0,+0) may be either
+        k=r.choice([0,1,-1,r.randrange(-60,60),r.randrange(-2100,2100)])
+        e=f(b2d(x),b2d(y)) if two else f(b2d(x),k) if n=='ldexp' else f(b2d(x)); L.append(f'<0x{x:x}ULL,0x{y:x}ULL,{k},0x{d2b(e):x}ULL>')
+    return H,L
 def one(a):
     kind,i,opt=a; r=random.Random(f'{SEED}{kind}{i}')
-    H,L={'float':lambda r:t_float(r,0),'wide':lambda r:t_float(r,1),'int':t_int,'strto':t_strto,'conv':t_conv}[kind](r)
+    H,L={'float':lambda r:t_float(r,0),'wide':lambda r:t_float(r,1),'int':t_int,'strto':t_strto,'conv':t_conv,'arith':t_arith,'strtod':t_strtod,'math':t_math}[kind](r)
     p=f'{D}/{kind}{i}{opt}'; src=H; fn=0
     for q in range(0,len(L),20):
         src+=f'__attribute__((noinline)) static void f{fn}(void){{\n'+''.join(f' t({q+j},{l[1:-1]});\n' for j,l in enumerate(L[q:q+20]))+'}\n'; fn+=1
@@ -141,9 +255,9 @@ def one(a):
     rc,o,cy=iigs.run(p,60); iigs.clean(p)
     return a,len(L),'' if o.strip()=='done' else f'rc={rc} '+o[:1200]
 if __name__=='__main__':
-    N={'float':12,'wide':4,'int':8,'strto':8,'conv':16}; tot={}; bad=0
+    N={'float':12,'wide':4,'int':8,'strto':8,'conv':16,'arith':24,'strtod':24,'math':30}; tot={}; bad=0
     with TP(W) as e:
-        for a,n,m in e.map(one,[(k,i,o) for k in N for i in range(N[k]) for o in(('-O2',) if k in('float','wide','int') else ('-O0','-O2'))]):
+        for a,n,m in e.map(one,[(k,i,o) for k in(os.environ.get('ONLY') or ' '.join(N)).split() for i in range(N[k]) for o in(('-O2',) if k in('float','wide','int','arith','strtod','math') else ('-O0','-O2'))]):
             tot[a[0]]=tot.get(a[0],0)+n
             if m: bad+=1; print(a,m)
     print('checks',tot,'failing programs',bad)
