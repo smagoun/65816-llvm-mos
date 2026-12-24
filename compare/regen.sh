@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Regenerate compare/ artifacts: for each *.c, produce both
 # <name>.ours.s (our backend) and <name>.calypsi.lst (Calypsi listing).
-# Run from the project root or anywhere; uses absolute paths.
+# Run from anywhere.
 
 set -eu
 
-PROJECT_ROOT="/home/scott/claude/llvm816"
+PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 COMPARE_DIR="$PROJECT_ROOT/compare"
 OUR_CLANG="$PROJECT_ROOT/tools/llvm-mos-build/bin/clang"
 OUR_SYSROOT="$PROJECT_ROOT/runtime"
-CALYPSI_CC="$PROJECT_ROOT/tools/calypsi/usr/local/lib/calypsi-65816-5.16/bin/cc65816"
+# Calypsi on the PATH, or as scripts/installCalypsi.sh leaves it.
+CALYPSI_CC="$(command -v cc65816 || echo "$PROJECT_ROOT/tools/calypsi/bin/cc65816")"
 
 OURS_FLAGS=(--target=w65816 --sysroot="$OUR_SYSROOT" -O2 -S)
 # --64bit-doubles for fair FP comparison (Calypsi default is 32-bit doubles).

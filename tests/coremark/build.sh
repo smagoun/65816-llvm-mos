@@ -36,7 +36,7 @@ CFLAGS=(--target=w65816 -O2 -ffunction-sections
         -I "$CM_SRC" -I "$SCRIPT_DIR"
         "-DITERATIONS=$ITERATIONS"
         "-DPERFORMANCE_RUN=1"
-        "${LAYER2[@]}")
+        ${LAYER2[@]+"${LAYER2[@]}"})
 
 CORE_FILES="core_list_join core_main core_matrix core_state core_util"
 for f in $CORE_FILES; do

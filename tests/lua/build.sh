@@ -26,7 +26,7 @@ done
 
 CFLAGS=(-target w65816 -O2 -ffunction-sections -DLUA_USE_C89
         -I "$PROJECT_ROOT/runtime/include" -I "$LUA_SRC"
-        "${LAYER2[@]}")
+        ${LAYER2[@]+"${LAYER2[@]}"})
 CC="$PROJECT_ROOT/scripts/ccRegallocFallback.sh"
 
 # Core Lua: VM, parser, GC, string/table libs.  Skip: liolib (no FILE*
