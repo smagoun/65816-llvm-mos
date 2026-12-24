@@ -62,11 +62,11 @@ multi-segment builds and the Apple IIgs Toolbox.
 
 ### Register-heavy code and the regalloc fallback
 
-The 65816 has a single accumulator, and LLVM's default `greedy` allocator
-now and then fails to place a register-heavy function and aborts with
-`ran out of registers during register allocation`.  This is not a
-miscompile.  `patches/0010-regalloc-spill-two-address-chains.patch` cured
-the common cause; for most of what is left, LLVM's `basic` allocator works.
+The 65816 has a single accumulator, which LLVM's register allocation does
+not expect: register-heavy functions used to abort with `ran out of
+registers during register allocation`.  `patches/0010-*` and `0011-*` cured
+every cause we know of.  Should the error come back, it is not a miscompile,
+and LLVM's `basic` allocator may still place the function.
 
 The project build scripts handle this automatically via
 `scripts/ccRegallocFallback.sh`, which compiles with greedy and silently

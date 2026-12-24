@@ -1218,10 +1218,8 @@ is a follow-up under the `cxxsmoke` GNO MAME harness.
   trigger FP-relative addressing.  Most programs fit under that limit.
   See the `frame-rel` discussion in
   [LLVM_65816_DESIGN.md](../LLVM_65816_DESIGN.md).
-- **Register-heavy functions** can, rarely, exceed what the `greedy`
-  allocator places with the 65816's single accumulator and abort with
-  `ran out of registers`.
-  This is handled automatically by `scripts/ccRegallocFallback.sh`
+- **Register-heavy functions** used to abort with `ran out of registers`
+  now and then.  Every known cause is fixed.  If it does happen, it is handled automatically by `scripts/ccRegallocFallback.sh`
   (retries the TU with `-mllvm -regalloc=basic`); the project build
   scripts route through it.  For a direct `clang` invocation, use the
   wrapper or add `-mllvm -regalloc=basic`.  See the Quick start note in

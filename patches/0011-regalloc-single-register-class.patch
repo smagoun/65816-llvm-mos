@@ -1,0 +1,131 @@
+diff --git a/llvm/lib/CodeGen/RegAllocGreedy.cpp b/llvm/lib/CodeGen/RegAllocGreedy.cpp
+index de22a0b46..92f9f2024 100644
+--- a/llvm/lib/CodeGen/RegAllocGreedy.cpp
++++ b/llvm/lib/CodeGen/RegAllocGreedy.cpp
+@@ -399,6 +399,7 @@ void RAGreedy::LRE_WillShrinkVirtReg(Register VirtReg) {
+ 
+ void RAGreedy::LRE_DidCloneVirtReg(Register New, Register Old) {
+   ExtraInfo->LRE_DidCloneVirtReg(New, Old);
++  ClonedRegs.insert(New);
+ }
+ 
+ void RAGreedy::ExtraRegInfo::LRE_DidCloneVirtReg(Register New, Register Old) {
+@@ -2732,10 +2733,16 @@ MCRegister RAGreedy::selectOrSplitImpl(const LiveInterval &VirtReg,
+   NamedRegionTimer T("spill", "Spiller", TimerGroupName,
+                      TimerGroupDescription, TimePassesIsEnabled);
+   LiveRangeEdit LRE(&VirtReg, NewVRegs, *MF, *LIS, VRM, this, &DeadRemats);
++  ClonedRegs.clear();
+   spiller().spill(LRE, &Order);
+-  ExtraInfo->setStage(NewVRegs.begin(), NewVRegs.end(), RS_Done);
+-  for (Register VReg : NewVRegs)
++  for (Register VReg : NewVRegs) {
++    // Spilling may break up another live range, by removing copies of it. Its
++    // pieces are not spill code: they can be long, and may have to be spilled.
++    if (ClonedRegs.contains(VReg))
++      continue;
++    ExtraInfo->setStage(LIS->getInterval(VReg), RS_Done);
+     LIS->getInterval(VReg).markNotSpillable();
++  }
+ 
+   // Tell LiveDebugVariables about the new ranges. Ranges not being covered by
+   // the new regs are kept in LDV (still mapping to the old register), until
+diff --git a/llvm/lib/CodeGen/RegAllocGreedy.h b/llvm/lib/CodeGen/RegAllocGreedy.h
+index 3fd20bdf2..59b97c9dc 100644
+--- a/llvm/lib/CodeGen/RegAllocGreedy.h
++++ b/llvm/lib/CodeGen/RegAllocGreedy.h
+@@ -19,6 +19,7 @@
+ #include "llvm/ADT/BitVector.h"
+ #include "llvm/ADT/IndexedMap.h"
+ #include "llvm/ADT/SetVector.h"
++#include "llvm/ADT/SmallSet.h"
+ #include "llvm/ADT/SmallVector.h"
+ #include "llvm/ADT/StringRef.h"
+ #include "llvm/CodeGen/CalcSpillWeights.h"
+@@ -275,6 +276,9 @@ private:
+   /// Set of broken hints that may be reconciled later because of eviction.
+   SmallSetVector<const LiveInterval *, 8> SetOfBrokenHints;
+ 
++  /// The components that the last spill broke other live ranges into.
++  SmallSet<Register, 8> ClonedRegs;
++
+   /// The register cost values. This list will be recreated for each Machine
+   /// Function
+   ArrayRef<uint8_t> RegCosts;
+diff --git a/llvm/lib/CodeGen/TwoAddressInstructionPass.cpp b/llvm/lib/CodeGen/TwoAddressInstructionPass.cpp
+index 351aa6179..ecd8dec30 100644
+--- a/llvm/lib/CodeGen/TwoAddressInstructionPass.cpp
++++ b/llvm/lib/CodeGen/TwoAddressInstructionPass.cpp
+@@ -166,6 +166,11 @@ class TwoAddressInstructionImpl {
+ 
+   bool isDefTooClose(Register Reg, unsigned Dist, MachineInstr *MI);
+ 
++  // Whether MI has an operand that no register is left for while those in Live
++  // are taken.
++  bool isStarvedBy(const MachineInstr &MI,
++                   const SmallVectorImpl<Register> &Live) const;
++
+   bool rescheduleMIBelowKill(MachineBasicBlock::iterator &mi,
+                              MachineBasicBlock::iterator &nmi, Register Reg);
+   bool rescheduleKillAboveMI(MachineBasicBlock::iterator &mi,
+@@ -930,6 +935,20 @@ void TwoAddressInstructionImpl::processCopy(MachineInstr *MI) {
+ /// If there is one more local instruction that reads 'Reg' and it kills 'Reg,
+ /// consider moving the instruction below the kill instruction in order to
+ /// eliminate the need for the copy.
++bool TwoAddressInstructionImpl::isStarvedBy(
++    const MachineInstr &MI, const SmallVectorImpl<Register> &Live) const {
++  if (Live.empty())
++    return false;
++  return any_of(MI.operands(), [&](const MachineOperand &MO) {
++    if (!MO.isReg() || !MO.getReg().isVirtual())
++      return false;
++    const TargetRegisterClass *RC = MRI->getRegClassOrNull(MO.getReg());
++    return RC && all_of(*RC, [&](MCPhysReg R) {
++             return MRI->isReserved(R) || regOverlapsSet(Live, R);
++           });
++  });
++}
++
+ bool TwoAddressInstructionImpl::rescheduleMIBelowKill(
+     MachineBasicBlock::iterator &mi, MachineBasicBlock::iterator &nmi,
+     Register Reg) {
+@@ -1014,6 +1033,7 @@ bool TwoAddressInstructionImpl::rescheduleMIBelowKill(
+ 
+   // Check if the reschedule will not break dependencies.
+   unsigned NumVisited = 0;
++  SmallVector<Register, 2> LivePhys;
+   MachineBasicBlock::iterator KillPos = KillMI;
+   ++KillPos;
+   for (MachineInstr &OtherMI : make_range(End, KillPos)) {
+@@ -1033,7 +1053,11 @@ bool TwoAddressInstructionImpl::rescheduleMIBelowKill(
+       Register MOReg = MO.getReg();
+       if (!MOReg)
+         continue;
++      if (MOReg.isPhysical() && (MO.isDef() || MO.isKill()))
++        llvm::erase(LivePhys, MOReg);
+       if (MO.isDef()) {
++        if (MOReg.isPhysical() && !MO.isDead())
++          LivePhys.push_back(MOReg);
+         if (regOverlapsSet(Uses, MOReg))
+           // Physical register use would be clobbered.
+           return false;
+@@ -1060,6 +1084,10 @@ bool TwoAddressInstructionImpl::rescheduleMIBelowKill(
+     }
+   }
+ 
++  // The register MI needs may be taken where it would go.
++  if (isStarvedBy(*MI, LivePhys))
++    return false;
++
+   // Move debug info as well.
+   while (Begin != MBB->begin() && std::prev(Begin)->isDebugInstr())
+     --Begin;
+@@ -1217,6 +1245,9 @@ bool TwoAddressInstructionImpl::rescheduleKillAboveMI(
+         OtherMI.isBranch() || OtherMI.isTerminator())
+       // Don't move pass calls, etc.
+       return false;
++    if (isStarvedBy(OtherMI, LiveDefs))
++      // What KillMI sets would be live across OtherMI, which needs it.
++      return false;
+     SmallVector<Register, 2> OtherDefs;
+     for (const MachineOperand &MO : OtherMI.operands()) {
+       if (!MO.isReg())

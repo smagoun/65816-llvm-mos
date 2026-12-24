@@ -5,10 +5,10 @@
 # allocation").
 #
 # Why this exists: the 65816 has exactly one accumulator (the Acc16
-# register class has a single physreg, A).  Most of these failures came
-# from LLVM taking a chain of two-address instructions for a live range
-# too short to spill; patches/0010-regalloc-spill-two-address-chains.patch
-# cured that.  A few functions still fail, and `basic` places most of them.
+# register class has a single physreg, A), and LLVM's generic code does not
+# expect that.  patches/0010-regalloc-spill-two-address-chains.patch and
+# patches/0011-regalloc-single-register-class.patch cured every cause we
+# know of.  This stays as a safety net.
 #
 # greedy stays the default because its codegen is smaller/faster
 # everywhere it succeeds; basic is used ONLY for the rare function greedy
