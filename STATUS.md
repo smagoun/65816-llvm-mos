@@ -70,10 +70,9 @@ which runs correctly under MAME (apple2gs).
   subnormals canonicalize as `0x0.{hex}p-1022`.  Inf/NaN parity
   across all FP conversions (`%f %F %g %G %e %E %a %A`).
 - scanf family: `sscanf` / `vsscanf` parse a C string; `fscanf` /
-  `vfscanf` bridge to vsscanf via a per-call line buffer (caps at
-  255 bytes / line; a longer line silently truncates).  `scanf`
-  reads from stdin which always returns EOF on this target — the
-  surface compiles but isn't useful without a stdin source.
+  `vfscanf` read a FILE with the same code, one character at a time,
+  and leave what they do not use for the next read.  `scanf` does so
+  with stdin: the GNO console, the keyboard, or a file from `freopen`.
   Format directives: `%d %i %u %x %X %o %p %s %c %[...] %n %%`, with
   `*`, a field width and `hh h l z t j`; not `ll` nor the floating ones.
 - qsort + bsearch over arbitrary element size with a user `cmp`

@@ -1206,8 +1206,9 @@ is a follow-up under the `cxxsmoke` GNO MAME harness.
 - **C++ exceptions** are not implemented for DWARF unwinding.
   `try` / `catch` compiles but doesn't unwind.  `-fsjlj-exceptions`
   works for limited SJLJ-style throwing.
-- **`stdin`** always returns EOF.  `scanf` compiles but isn't useful.
-  Use `sscanf` on a buffer instead.
+- **`stdin`** is the GNO console, or else the keyboard, unedited and
+  without an echo.  `freopen` points it at a file.  `fread` does not read
+  the console.
 - **File I/O** through `fopen` requires a backing implementation.  The
   default `mfs` backing (memory-file-system) lets you simulate files
   via `mfsRegister()` — useful for tests, not for real disk I/O.  GS/OS

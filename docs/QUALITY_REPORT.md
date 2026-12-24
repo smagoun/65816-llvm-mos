@@ -109,10 +109,14 @@ the same code as before them.
 | C3 | 16 | **Fixed.** `ptrdiff_t` was 16-bit `int` in `stddef.h`; it is `long` now, like the compiler's own type, and so are `PTRDIFF_MAX`, `PRIdPTR` and `%td` |
 | C4 | 30, 32 | **Fixed.** `float` and `double` flushed subnormals to zero, and `1/subnormal` gave a NaN pattern. `+ - * /`, the conversions and the functions of `math.h` that have to scale now handle them. The common path costs up to 3% more (`+` and `*` of `float`) |
 | C7 | 31 | **Fixed.** `alloca` results could be odd, and `__attribute__((aligned))` with no number meant 16 although no type needs more than 2. It means 2 now, the results are even, and GCC's `alloca-1` passes. Test: `overaligned-alloca.ll` |
-| C5 | 29 | Missing: `difftime`, `freopen`, `ilogb`; `sscanf` has no `%f`. **Fixed:** `rand()` without `srand()` was seeded from the clock, and C requires a fixed sequence. A program that relied on that has to call `srand(time(0))`. `tmpnam` and `mkstemp` keep their own clock-seeded generator |
+| C5 | 29, 38 | Missing: `ilogb`; `sscanf` has no `%f`. **Fixed:** `freopen`, `putc` and the function `getc` were missing. (`difftime` was listed here by mistake: it is in `timeExt.o`, which the harness did not link.) **Fixed:** `rand()` without `srand()` was seeded from the clock, and C requires a fixed sequence. A program that relied on that has to call `srand(time(0))`. `tmpnam` and `mkstemp` keep their own clock-seeded generator |
 | C6 | 29, 33 | **Fixed for GS/OS and GNO programs.** `malloc` ended at 48 KB in total and 32 KB at once. It now asks the Memory Manager for more, and a block over 32 KB gets a handle of its own, which `free` gives back. Heap windows are kept until the program ends. Bare-metal programs still have one window |
 | C8 | 32 | **Fixed.** `sqrt` returned the negative root of every number below 1: `sqrt(0.25)` was `-0.5`. It showed only when the compiler could not work the result out itself. `asin`, `acos`, `hypot` and others use it. It is now exact, rounded to nearest, and takes a tenth of the time. `cbrt` of very small numbers was infinite |
 | C9 | – | **Open.** Several `double` functions are not accurate to `double`. `sin`, `cos` and `tan` are right to 7–8 digits, `log`, `log2`, `log10` and `pow` to 8–11, fewer for `log` near 1. `sinh`, `tanh`, `asinh`, `atanh`, `log1p` and `expm1` lose digits as the argument nears 0 and return 0 for tiny ones. `sin`, `cos` and `tan` of huge arguments (1e60) are wrong or NaN. `fma` rounds twice. C sets no accuracy for most of these |
+| C10 | 35 | **Fixed.** `fscanf` took a whole line, or 255 characters, and dropped what the format did not use, so reading numbers one at a time got only the first of each line. It now stops just past what it used |
+| C11 | 36 | **Fixed.** `printf` printed the value 0 with precision 0 (`%.0d`, `%5.d`) as `0`; C asks for no digits |
+| C12 | 37 | **Fixed.** Memory files (`mfsRegister`) came back empty after writing and closing them. `fprintf` to one also put a NUL after its text, and lost the last character of a text that just fitted |
+| C13 | – | **Open.** Text files keep LF line ends, where Apple IIGS files have CR: `fgets` reads such a file as one line. Not tried on real GS/OS. GoldenGate converts LF to CR, which is why three ORCA tests fail |
 
 ## Speed
 
@@ -196,10 +200,10 @@ strings and `main`).
 
 | Suite | Before | After the fixes |
 |---|---|---|
-| GCC C torture, 1,684 tests: O0 / O1 / O2 | 1,477 / 1,487 / 1,491 pass | 1,508 / 1,513 / 1,512 |
+| GCC C torture, 1,684 tests: O0 / O1 / O2 | 1,477 / 1,487 / 1,491 pass | 1,507 / 1,513 / 1,512 |
 | Same: O3 / Os / O2 with the basic allocator | 1,492 / 1,486 / 1,495 | 1,512 / 1,512 / 1,512 |
 | GCC IEEE, 69 tests: O0 / O1 / O2 / Os | 62 / 65 / 64 / 65 | 65 / 66 / 66 / 66 |
-| ORCA/C conformance, 272 tests: O0 / O1 / O2 / Os | 165 / 170 / 171 / 170 | 174 / 176 / 176 / 176 |
+| ORCA/C conformance, 272 tests: O0 / O1 / O2 / Os | 165 / 170 / 171 / 170 | 194 / 197 / 198 / 198 |
 | Every operator × every pair of integer types at O2, 20,155 functions | Wrong for A1 | All correct, no crashes |
 | Random UB-free programs checked against a host model | 0 wrong of about 850 at O1–O3, Os, Oz, once A1 was patched | 0 wrong of 540 builds at O0–O3 and Os before the B1 fix (13 hit B1, 11 were too big to link at O0), and 0 of 480 at O1–O3 and Os after it (3 hit B1). With 14 functions a program instead of 3, the array-loop work turned up A17; since then 0 of 192 at O2 and Os (4 hit B1) |
 | 300 random `double` operations each for `+ - * /` and compare | – | All correct |
@@ -209,15 +213,16 @@ strings and `main`).
 | Random quicksort-like nests of scan loops, optimized builds against `-O0` (`scanfuzz.py`) | – | 0 wrong of 507 builds at O1, O2 and Os |
 | Random operations on GCC vectors against the host compiler (`vecfuzz.py`) | – | 0 wrong in 300 programs of 12 operations, half at O0 and O1, half at O2 and Os. About 3% of the operations hit B1 at O1 and above and were left out; since its last fixes none does, and 480 more operations are right |
 | Random links, every symbol's alignment, address and bytes (`linkfuzz.py`) | 0 of 60 right | 300 of 300 right |
-| The 34 repros | – | All pass at O0, O1, O2, Os and O2 with the basic allocator |
+| The 38 repros | – | All pass at O0, O1, O2, Os and O2 with the basic allocator |
 | The repo's FileCheck tests | 86 of 86 pass | 110 of 110 pass (24 are new) |
 
 No test that passed before now fails.
 
 Most torture failures are not bugs. They use GCC-only features or assume a
 32-bit `int`. Each O2 failure that ran and gave a wrong result or timed out was
-reviewed; the genuine ones are listed above. ORCA failures were only sampled:
-most use ORCA extensions or need files.
+reviewed; the genuine ones are listed above. So were the ORCA tests that build
+and fail. They assume ORCA's types and extensions, have undefined behaviour,
+need `%f` in `scanf` (C5) or meet GoldenGate's line ends (C13).
 
 **Undefined behaviour** was consistent between O0 and O2 in every probe, with no
 hangs. Oversized shifts give 0 (or the sign), `INT_MIN / -1` gives `INT_MIN`,
