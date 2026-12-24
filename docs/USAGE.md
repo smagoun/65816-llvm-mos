@@ -394,7 +394,7 @@ the rest.
 | `runtime/libc.o` | `printf`, `malloc`, `strlen`, the usual.  Almost always. |
 | `runtime/libgcc.o` | Compiler helpers — multiply, divide, shift — and `memcpy` / `memmove` / `memset`.  Almost always. |
 | `runtime/snprintf.o` | If you use `sprintf` / `snprintf` / `vsnprintf`. |
-| `runtime/sscanf.o` | If you use `sscanf` / `vsscanf` / `fscanf`. |
+| `runtime/sscanf.o` | If you use `sscanf` / `vsscanf` / `fscanf`.  Needs `strtol.o` too, for `%f`: 10 KB, linked only if a format may have a floating conversion.  `-DLLVM816_NO_FLOAT_SCANF` rules them out for formats that only look like it (`"age %d"` has an `a`, an `e` and a `g`). |
 | `runtime/softDouble.o` | If you use `double`-precision arithmetic anywhere. |
 | `runtime/softFloat.o` | If you use `float`-precision arithmetic. |
 | `runtime/math.o` | `fabs`, `floor`, `sqrt`, `sin`, `cos`, `pow`, etc. |
@@ -726,7 +726,7 @@ Build (snprintf needs soft-double + sscanf to link cleanly):
 
 ./tools/link816 -o fib.bin --text-base 0x1000 \
     runtime/crt0.o runtime/libc.o runtime/libgcc.o \
-    runtime/snprintf.o runtime/softDouble.o runtime/sscanf.o \
+    runtime/snprintf.o runtime/softDouble.o runtime/sscanf.o runtime/strtol.o \
     fib.o
 
 bash scripts/runInMame.sh fib.bin --check 0x025000=0066    # 'f' (start of "fib")

@@ -73,8 +73,11 @@ which runs correctly under MAME (apple2gs).
   `vfscanf` read a FILE with the same code, one character at a time,
   and leave what they do not use for the next read.  `scanf` does so
   with stdin: the GNO console, the keyboard, or a file from `freopen`.
-  Format directives: `%d %i %u %x %X %o %p %s %c %[...] %n %%`, with
-  `*`, a field width and `hh h l z t j`; not `ll` nor the floating ones.
+  Format directives: `%d %i %u %x %X %o %p %f %e %g %a %s %c %[...] %n
+  %%`, with `*`, a field width and `hh h l z t j L`; not `ll`.  The
+  floating ones use `strtod`, which takes 10 KB; `<stdio.h>` calls a
+  version without them when the format is a literal with none of the
+  letters `a e f g` in either case (C only, not C++).
 - qsort + bsearch over arbitrary element size with a user `cmp`
   callback.
 - Standard string/stdlib glue: strcat, strncat, strpbrk, strspn,
