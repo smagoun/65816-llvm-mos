@@ -239,7 +239,8 @@ bool W65816NarrowI32Mul::runOnFunction(Function &F) {
 
   // Phase 2: narrow LSR-introduced i32 PHIs whose only uses (after
   // the mul-rewrite above) are trunc-to-i16 + a single self-feeding
-  // `add %P, const` increment.  Without this, even though the mul
+  // `add %P, const` increment, itself read only by %P and by truncs to
+  // i16 (the loop test CounterFold makes).  Without this, even though the mul
   // operates on i16, the i32 PHI still requires 4 bytes of frame +
   // an i32 increment chain (post-PEI).  LSR widened these from i16
   // to i32 to support a sub-expression that we've now narrowed —
@@ -248,8 +249,8 @@ bool W65816NarrowI32Mul::runOnFunction(Function &F) {
   // Guard with SCEV: `getUnsignedRange(%P).getActiveBits() <= 16`
   // proves the PHI never escapes u16, so the i16 add gives the same
   // low-16 bits as the original i32 add at every observable point
-  // (the back-edge value can wrap on the exit iteration but is
-  // never observed — exit takes the trip-end branch first).
+  // (the back-edge value can wrap on the exit iteration, where only its
+  // low 16 bits are observed).
   SmallVector<PHINode *, 4> PhiWorklist;
   for (BasicBlock &BB : F) {
     for (PHINode &PN : BB.phis()) {
@@ -280,6 +281,14 @@ bool W65816NarrowI32Mul::runOnFunction(Function &F) {
       Incr = BO;
     }
     if (!ok || !Incr || Truncs.empty()) continue;
+    SmallVector<TruncInst *, 2> IncrTruncs;
+    for (User *U : Incr->users()) {
+      if (U == PN) continue;
+      auto *TI = dyn_cast<TruncInst>(U);
+      if (!TI || !TI->getDestTy()->isIntegerTy(16)) { ok = false; break; }
+      IncrTruncs.push_back(TI);
+    }
+    if (!ok) continue;
 
     // Increment const must fit i16.
     auto *IncrCI = cast<ConstantInt>(Incr->getOperand(1));
@@ -321,10 +330,6 @@ bool W65816NarrowI32Mul::runOnFunction(Function &F) {
         NewPN,
         ConstantInt::get(I16, IncrCI->getZExtValue() & 0xFFFF),
         Incr->getName() + ".narrow");
-    if (auto *NewIncrBO = dyn_cast<BinaryOperator>(NewIncr)) {
-      NewIncrBO->setHasNoUnsignedWrap(Incr->hasNoUnsignedWrap());
-      NewIncrBO->setHasNoSignedWrap(Incr->hasNoSignedWrap());
-    }
     for (unsigned i = 0; i < NewPN->getNumIncomingValues(); ++i) {
       if (isa<UndefValue>(NewPN->getIncomingValue(i))) {
         NewPN->setIncomingValue(i, NewIncr);
@@ -334,6 +339,10 @@ bool W65816NarrowI32Mul::runOnFunction(Function &F) {
     // PHI/Incr use-cycle before erasing.
     for (TruncInst *TI : Truncs) {
       TI->replaceAllUsesWith(NewPN);
+      TI->eraseFromParent();
+    }
+    for (TruncInst *TI : IncrTruncs) {
+      TI->replaceAllUsesWith(NewIncr);
       TI->eraseFromParent();
     }
     // Incr is `add %PN, const`; PN's back-edge incoming references Incr.
