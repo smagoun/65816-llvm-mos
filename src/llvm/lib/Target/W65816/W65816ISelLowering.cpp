@@ -2962,6 +2962,15 @@ SDValue W65816TargetLowering::LowerShift(SDValue Op, SelectionDAG &DAG) const {
         if (Op0 == ISD::SHL) {
           // (Hi:Lo) << N == ((Hi << N) | (Lo >> (16-N))) : (Lo << N)
           SDValue NewLo  = DAG.getNode(ISD::SHL, DL, MVT::i16, Lo, ShN);
+          // Of a sign-extended i16 (an `int` index scaled to an offset)
+          // the high half is the low one's sign and top bits together.
+          // X may be lowered to its halves already, or not yet.
+          if ((Hi.getOpcode() == ISD::SRA && Hi.getOperand(0) == Lo &&
+               isa<ConstantSDNode>(Hi.getOperand(1)) &&
+               Hi.getConstantOperandVal(1) == 15) ||
+              DAG.ComputeNumSignBits(X) > 16)
+            return buildWide32(DAG, DL, NewLo,
+                               DAG.getNode(ISD::SRA, DL, MVT::i16, Lo, ShCo));
           SDValue HiTop  = DAG.getNode(ISD::SRL, DL, MVT::i16, Lo, ShCo);
           SDValue HiShl  = DAG.getNode(ISD::SHL, DL, MVT::i16, Hi, ShN);
           SDValue NewHi  = DAG.getNode(ISD::OR,  DL, MVT::i16, HiShl, HiTop);

@@ -160,6 +160,10 @@ FunctionPass *createW65816UnLSR();
 // W65816ShortIndex.cpp.
 FunctionPass *createW65816ShortIndex(bool Reveal);
 
+// Before LSR: `int` indexes that go round nested loops take the address of
+// the element with them.  See W65816CarryPointer.cpp.
+FunctionPass *createW65816CarryPointer();
+
 // End a loop on a counter it keeps anyway, and drop the one it had only for
 // that.  See W65816CounterFold.cpp.
 FunctionPass *createW65816CounterFold();
@@ -214,7 +218,7 @@ FunctionPass *createW65816DeadCycles();
 // stack-rel halves) and rewrite to LDA-INA-STA + INC_HI_IF_CARRY.
 // Saves ~13 cyc per pointer increment in the common no-carry path.
 // See W65816I32IncFold.cpp.
-FunctionPass *createW65816I32IncFold();
+FunctionPass *createW65816I32IncFold(bool Late = false);
 
 // Pre-emit: where a path to a return is only stack releases (the last
 // call's argument cleanup, then the epilogue, often behind a branch to a
@@ -260,6 +264,7 @@ void initializeW65816TiedDefSpillPass(PassRegistry &);
 void initializeW65816ABridgeViaXPass(PassRegistry &);
 void initializeW65816UnLSRPass(PassRegistry &);
 void initializeW65816ShortIndexPass(PassRegistry &);
+void initializeW65816CarryPointerPass(PassRegistry &);
 void initializeW65816CounterFoldPass(PassRegistry &);
 void initializeW65816IndexSignPass(PassRegistry &);
 void initializeW65816WidenAcc16Pass(PassRegistry &);

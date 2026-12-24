@@ -37,6 +37,17 @@
 // direct page (where StackRelToImg also turns the increment's
 // LDA / INA / STA into INC dp).
 //
+// The late instance of the pass, after the stack slots have moved to the
+// direct page, does the other steps a far pointer takes (K = 2 for an
+// `int *`, -2, the size of a struct ...):
+//   $a = LDA lo
+//   $a = ADCi16imm $a, K
+//   STA lo                              ; STA leaves C alone
+//   INC_HI_IF_CSET hi                   ; bcc L ; <hi + 1> ; L:
+// and for a negative K, whose high half is -1,
+//   DEC_HI_IF_CCLR hi                   ; bcs L ; <hi - 1> ; L:
+// 3 cycles for the high half instead of 11 in the direct page or 13.
+//
 // The rewrite leaves A holding the low half (or, on the stack-relative
 // carry path, the high half) where the original left the high half, and
 // leaves different flags; it only fires when nothing reads either before
@@ -58,7 +69,7 @@ namespace {
 class W65816I32IncFold : public MachineFunctionPass {
 public:
   static char ID;
-  W65816I32IncFold() : MachineFunctionPass(ID) {}
+  W65816I32IncFold(bool Late = false) : MachineFunctionPass(ID), Late(Late) {}
   bool runOnMachineFunction(MachineFunction &MF) override;
   StringRef getPassName() const override {
     return "W65816 i32 +/- 1 -> INC/DEC + conditional skip";
@@ -66,6 +77,9 @@ public:
   void getAnalysisUsage(AnalysisUsage &AU) const override {
     MachineFunctionPass::getAnalysisUsage(AU);
   }
+
+private:
+  bool Late;
 };
 
 // Where one half lives: a stack-relative offset or a direct-page address.
@@ -122,7 +136,8 @@ static bool adcImm(const MachineInstr &MI, unsigned Opc, int64_t &K) {
 // brackets around STAfi's conservative Defs=[A]); they are collected into
 // KillMe so the rewrite can erase them too.
 static bool matchI32Step(MachineBasicBlock::iterator It,
-                         MachineBasicBlock::iterator End, I32Step &S,
+                         MachineBasicBlock::iterator End, bool AnyStep,
+                         I32Step &S,
                          SmallVectorImpl<MachineInstr *> &KillMe) {
   auto skipDebug = [&]() {
     while (It != End && It->isDebugInstr())
@@ -144,7 +159,7 @@ static bool matchI32Step(MachineBasicBlock::iterator It,
   S.LdaLo = &*It++;
   skipTaxTxa();
   if (It == End || !adcImm(*It, W65816::ADCi16imm, K) ||
-      (K != 1 && K != 0xFFFF))
+      (!AnyStep && K != 1 && K != 0xFFFF))
     return false;
   S.IsDec = K == 0xFFFF;
   S.AdcLo = &*It++;
@@ -157,9 +172,15 @@ static bool matchI32Step(MachineBasicBlock::iterator It,
     return false;
   S.LdaHi = &*It++;
   skipDebug();
-  if (It == End || !adcImm(*It, W65816::ADCEi16imm, K) ||
-      K != (S.IsDec ? 0xFFFF : 0))
+  if (It == End || !adcImm(*It, W65816::ADCEi16imm, K))
     return false;
+  if (AnyStep) {
+    if (K != 0 && K != 0xFFFF)
+      return false;
+    S.IsDec = K == 0xFFFF;
+  } else if (K != (S.IsDec ? 0xFFFF : 0)) {
+    return false;
+  }
   S.AdcHi = &*It++;
   skipDebug();
   if (It == End || !storesTo(*It, S.Hi))
@@ -168,7 +189,7 @@ static bool matchI32Step(MachineBasicBlock::iterator It,
   S.End = It;
   // The TAX/TXA brackets only ever sat around the increment's stores; a
   // decrement that needs them is left alone rather than trusting that.
-  return !S.IsDec || KillMe.empty();
+  return (!AnyStep && !S.IsDec) || KillMe.empty();
 }
 
 // A full 16-bit definition of A that reads nothing: after one of these
@@ -230,7 +251,7 @@ bool W65816I32IncFold::runOnMachineFunction(MachineFunction &MF) {
     while (It != MBB.end()) {
       I32Step S;
       SmallVector<MachineInstr *, 4> KillMe;
-      if (!matchI32Step(It, MBB.end(), S, KillMe)) {
+      if (!matchI32Step(It, MBB.end(), Late, S, KillMe)) {
         ++It;
         continue;
       }
@@ -251,6 +272,20 @@ bool W65816I32IncFold::runOnMachineFunction(MachineFunction &MF) {
       for (MachineInstr *MI : KillMe)
         MI->eraseFromParent();
       DebugLoc DL = S.AdcLo->getDebugLoc();
+      if (Late) {
+        unsigned Opc = S.IsDec ? (S.Hi.IsDP ? W65816::DEC_HI_IF_CCLR_DP
+                                            : W65816::DEC_HI_IF_CCLR_StackRel)
+                               : (S.Hi.IsDP ? W65816::INC_HI_IF_CSET_DP
+                                            : W65816::INC_HI_IF_CSET_StackRel);
+        BuildMI(MBB, S.LdaHi->getIterator(), DL, TII->get(Opc))
+            .addImm(S.Hi.Addr);
+        S.LdaHi->eraseFromParent();
+        S.AdcHi->eraseFromParent();
+        S.StaHi->eraseFromParent();
+        Changed = true;
+        It = S.End;
+        continue;
+      }
       if (S.IsDec) {
         // lda lo ; DEC_HI_IF_BORROW hi ; dea ; sta lo
         BuildMI(MBB, S.AdcLo->getIterator(), DL,
@@ -281,6 +316,6 @@ bool W65816I32IncFold::runOnMachineFunction(MachineFunction &MF) {
   return Changed;
 }
 
-FunctionPass *llvm::createW65816I32IncFold() {
-  return new W65816I32IncFold();
+FunctionPass *llvm::createW65816I32IncFold(bool Late) {
+  return new W65816I32IncFold(Late);
 }

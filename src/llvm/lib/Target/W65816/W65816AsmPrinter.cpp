@@ -507,6 +507,31 @@ void W65816AsmPrinter::emitInstruction(const MachineInstr *MI) {
     OutStreamer->emitLabel(SkipSym);
     return;
   }
+  case W65816::INC_HI_IF_CSET_DP:
+  case W65816::INC_HI_IF_CSET_StackRel:
+  case W65816::DEC_HI_IF_CCLR_DP:
+  case W65816::DEC_HI_IF_CCLR_StackRel: {
+    // The carry of `adc #k` on an i32's low half (see the .td).
+    unsigned Opc = MI->getOpcode();
+    bool IsInc = Opc == W65816::INC_HI_IF_CSET_DP ||
+                 Opc == W65816::INC_HI_IF_CSET_StackRel;
+    bool IsDP = Opc == W65816::INC_HI_IF_CSET_DP ||
+                Opc == W65816::DEC_HI_IF_CCLR_DP;
+    int64_t Off = MI->getOperand(0).getImm();
+    MCSymbol *SkipSym = OutContext.createTempSymbol();
+    EmitToStreamer(*OutStreamer,
+        MCInstBuilder(IsInc ? W65816::BCC : W65816::BCS).addExpr(
+            MCSymbolRefExpr::create(SkipSym, OutContext)));
+    if (IsDP) {
+      emitOpImm(IsInc ? W65816::INC_DP : W65816::DEC_DP, Off);
+    } else {
+      emitOpImm(W65816::LDA_StackRel, Off);
+      emitOp(IsInc ? W65816::INA : W65816::DEA);
+      emitOpImm(W65816::STA_StackRel, Off);
+    }
+    OutStreamer->emitLabel(SkipSym);
+    return;
+  }
   case W65816::ADJCALLSTACKDOWN: {
     // DOWN is a no-op in our scheme — the PUSH16 sequence in LowerCall
     // already shifted SP incrementally as args were pushed.  Nothing

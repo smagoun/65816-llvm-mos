@@ -56,6 +56,7 @@ LLVMInitializeW65816Target() {
   initializeW65816ABridgeViaXPass(PR);
   initializeW65816UnLSRPass(PR);
   initializeW65816ShortIndexPass(PR);
+  initializeW65816CarryPointerPass(PR);
   initializeW65816CounterFoldPass(PR);
   initializeW65816IndexSignPass(PR);
   initializeW65816WidenAcc16Pass(PR);
@@ -211,8 +212,10 @@ void W65816PassConfig::addIRPasses() {
   addPass(createW65816Layer2Stamp());
   // Around LSR, which TargetPassConfig::addIRPasses() starts with: 16-bit
   // offsets for global arrays, instead of far pointers.
-  if (getOptLevel() != CodeGenOptLevel::None)
+  if (getOptLevel() != CodeGenOptLevel::None) {
     addPass(createW65816ShortIndex(/*Reveal=*/false));
+    addPass(createW65816CarryPointer());
+  }
   TargetPassConfig::addIRPasses();
   if (getOptLevel() != CodeGenOptLevel::None)
     addPass(createW65816ShortIndex(/*Reveal=*/true));
@@ -403,6 +406,8 @@ void W65816PassConfig::addPreEmitPass() {
   if (!getenv("W65816_DISABLE_STACKOPT")) {
     addPass(createW65816StackRelToImg());
   }
+  // Steps other than +/- 1, once every half has its final place.
+  addPass(createW65816I32IncFold(/*Late=*/true));
   // Last: only now is every instruction concrete (far frames decided,
   // stack slots promoted), so the far-pointer staging into $E0..$E3 can be
   // tracked across the whole function.

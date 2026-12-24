@@ -250,6 +250,9 @@ private:
   unsigned stageReads(const MachineInstr &MI) const;
   unsigned stageDefs(const MachineInstr &MI) const;
   bool foldEmptyFlagSaves();
+  bool carryDeadFrom(MachineBasicBlock &Start,
+                     MachineBasicBlock::iterator From) const;
+  bool foldSavedCompare();
 };
 
 } // namespace
@@ -450,9 +453,9 @@ Effects W65816FarPtrStageReuse::effects(const MachineInstr &MI,
     E.UseA = E.UseX = E.UseY = true;
     E.DefA = E.DefX = E.DefY = false;
   }
-  // N/Z.  The i32 carry / borrow pseudos branch on Z (bne inside).
-  bool CarryPseudo =
-      startsWithAny(N, {"INC_HI_IF_CARRY", "DEC_HI_IF_BORROW"});
+  // N/Z.  The i32 carry / borrow pseudos branch on Z (bne inside) or, the
+  // _CSET / _CCLR ones, on C.
+  bool CarryPseudo = startsWithAny(N, {"INC_HI_IF_", "DEC_HI_IF_"});
   if (isNZBranch(N) || N == "PHP" || CarryPseudo)
     E.UseNZ = true;
   // EORVS leaves the flags alone where V is clear.
@@ -1809,6 +1812,11 @@ bool W65816FarPtrStageReuse::runOnMachineFunction(MachineFunction &Fn) {
     Changed = true;
   }
   Changed |= foldEmptyFlagSaves();
+  if (foldSavedCompare()) {
+    Changed = true;
+    for (unsigned Round = 0; Round < 6 && runRound(); ++Round)
+      ;
+  }
   return Changed;
 }
 
@@ -1844,7 +1852,7 @@ bool W65816FarPtrStageReuse::foldEmptyFlagSaves() {
     for (auto It = MBB.begin(); It != MBB.end();) {
       MachineInstr &MI = *It++;
       unsigned Opc = MI.getOpcode();
-      if (Opc != W65816::PHP && Opc != W65816::TAX)
+      if (Opc != W65816::PHP && Opc != W65816::TAX && Opc != W65816::PHA)
         continue;
       auto Next = nextReal(MBB, It);
       if (Next == MBB.end())
@@ -1854,6 +1862,19 @@ bool W65816FarPtrStageReuse::foldEmptyFlagSaves() {
         Next->eraseFromParent();
         MI.eraseFromParent();
         Changed = true;
+        continue;
+      }
+      // The same for A, where N / Z already are A's.
+      if (Opc == W65816::PHA && Next->getOpcode() == W65816::PLA &&
+          MI.getIterator() != MBB.begin()) {
+        auto Prev = std::prev(MI.getIterator());
+        if (Prev->getOpcode() == W65816::LDA_DP ||
+            Prev->getOpcode() == W65816::LDA_StackRel) {
+          It = std::next(Next);
+          Next->eraseFromParent();
+          MI.eraseFromParent();
+          Changed = true;
+        }
         continue;
       }
       if (Opc != W65816::TAX || Next->getOpcode() != W65816::CPX_Imm16 ||
@@ -1868,6 +1889,159 @@ bool W65816FarPtrStageReuse::foldEmptyFlagSaves() {
       MI.eraseFromParent();
       Changed = true;
     }
+  }
+  return Changed;
+}
+
+// Nothing from It on reads the carry before it is set again.
+bool W65816FarPtrStageReuse::carryDeadFrom(
+    MachineBasicBlock &Start, MachineBasicBlock::iterator From) const {
+  SmallPtrSet<MachineBasicBlock *, 8> Seen;
+  SmallVector<std::pair<MachineBasicBlock *, MachineBasicBlock::iterator>, 8>
+      Work = {{&Start, From}};
+  while (!Work.empty()) {
+    auto [MBB, It] = Work.pop_back_val();
+    bool Set = false;
+    for (; It != MBB->end() && !Set; ++It) {
+      if (It->isDebugInstr() || It->isMetaInstruction())
+        continue;
+      StringRef N = name(*It);
+      if (It->isCall() || It->isReturn() ||
+          startsWithAny(N, {"CLC", "SEC", "CMP", "CPX", "CPY", "ASL_A",
+                            "ASLA16", "LSR_A", "LSRA16", "PLP",
+                            // These begin with a CLC, SEC or ASL.
+                            "ADCi16imm", "SBCi16imm", "SRA15A", "SRL15A"}))
+        Set = true;
+      else if (!startsWithAny(N, {"LDA_", "LDX_", "LDY_", "STA_", "STX_",
+                                  "STY_", "STZ_", "TAX", "TXA", "TAY", "TYA",
+                                  "INA", "DEA", "INX", "INY", "DEX", "DEY",
+                                  "INC_DP", "DEC_DP", "PHA", "PLA", "PHX",
+                                  "PLX", "PHY", "PLY", "AND_", "ORA_", "EOR_",
+                                  "BRA", "BMI", "BPL", "BEQ", "BNE",
+                                  "LDAi16imm", "LDXi16imm"}))
+        return false;
+    }
+    if (Set)
+      continue;
+    for (MachineBasicBlock *Succ : MBB->successors())
+      if (Seen.insert(Succ).second)
+        Work.push_back({Succ, Succ->begin()});
+  }
+  return true;
+}
+
+// A value that is compared and also kept bounces off X, and the difference
+// off a scratch word:
+//
+//     tax ; sec ; sbc M ; sta D ; txa ; sta K ; lda D
+//
+// A holds the value before the subtraction already, so it can be kept there
+// and then:
+//
+//     sta K ; sec ; sbc M ; sta D
+//
+// (runRound drops the store to D if nothing reads it).  C and V are the
+// subtraction's either way, and N / Z the difference's.  X must be free
+// after, and K must not overlap M or D.
+//
+// EORVS (bvc ; eor #$8000) leaves N as the sign of A on both ways through, so
+// a `cmp #0` between it and BMI / BPL does nothing either.
+bool W65816FarPtrStageReuse::foldSavedCompare() {
+  bool Changed = false;
+  computeLiveness();
+  auto next = [](MachineInstr *MI) -> MachineInstr * {
+    MachineBasicBlock::iterator It = std::next(MI->getIterator());
+    while (It != MI->getParent()->end() && It->isDebugInstr())
+      ++It;
+    return It == MI->getParent()->end() ? nullptr : &*It;
+  };
+  // A word in the direct page or on the stack: which, and where.
+  auto word = [&](const MachineInstr &MI, bool &DP, int64_t &Off) {
+    StringRef N = name(MI);
+    DP = isDPDirect(N);
+    return (DP || isStackRel(N)) && firstImm(MI, Off);
+  };
+  auto xDeadAfter = [&](MachineInstr &MI) {
+    MachineBasicBlock &MBB = *MI.getParent();
+    for (auto It = std::next(MI.getIterator()); It != MBB.end(); ++It) {
+      if (It->isDebugInstr() || It->isMetaInstruction())
+        continue;
+      Effects E = effects(*It, modeM(*It));
+      if (E.UseX)
+        return false;
+      if (E.DefX)
+        return true;
+    }
+    auto Out = LiveOut.find(&MBB);
+    return Out != LiveOut.end() && !(Out->second & 2);
+  };
+  for (MachineBasicBlock &MBB : *MF) {
+    SmallVector<MachineInstr *, 8> Doomed;
+    for (MachineInstr &MI : MBB) {
+      if (MI.getOpcode() == W65816::EORVS) {
+        MachineInstr *Cmp = next(&MI);
+        MachineInstr *Br = Cmp ? next(Cmp) : nullptr;
+        int64_t K;
+        if (!Br || (Cmp->getOpcode() != W65816::CMP_Imm16 &&
+                    Cmp->getOpcode() != W65816::CMPi16imm))
+          continue;
+        auto Imm = find_if(Cmp->operands(),
+                           [](const MachineOperand &MO) { return MO.isImm(); });
+        K = Imm == Cmp->operands_end() ? -1 : Imm->getImm();
+        if (K != 0 ||
+            (Br->getOpcode() != W65816::BMI &&
+             Br->getOpcode() != W65816::BPL) ||
+            !carryDeadFrom(MBB, Br->getIterator()))
+          continue;
+        // N must be A's where the BVC jumps over the EOR, too.
+        MachineBasicBlock::iterator Set = MI.getIterator();
+        do {
+          if (Set == MBB.begin())
+            break;
+          --Set;
+        } while (Set->isDebugInstr() || name(*Set).starts_with("STA_"));
+        if (!startsWithAny(name(*Set), {"SBC", "LDA_"}))
+          continue;
+        for (MachineOperand &MO : MI.all_defs())
+          MO.setIsDead(false);
+        Doomed.push_back(Cmp);
+        continue;
+      }
+      if (MI.getOpcode() != W65816::TAX || modeM(MI) != W16)
+        continue;
+      MachineInstr *Sec = next(&MI);
+      MachineInstr *Sbc = Sec ? next(Sec) : nullptr;
+      MachineInstr *StD = Sbc ? next(Sbc) : nullptr;
+      MachineInstr *Txa = StD ? next(StD) : nullptr;
+      MachineInstr *StK = Txa ? next(Txa) : nullptr;
+      MachineInstr *LdD = StK ? next(StK) : nullptr;
+      if (!LdD || Sec->getOpcode() != W65816::SEC ||
+          !name(*Sbc).starts_with("SBC") ||
+          (StD->getOpcode() != W65816::STA_DP &&
+           StD->getOpcode() != W65816::STA_StackRel) ||
+          Txa->getOpcode() != W65816::TXA ||
+          (StK->getOpcode() != W65816::STA_DP &&
+           StK->getOpcode() != W65816::STA_StackRel) ||
+          (LdD->getOpcode() != W65816::LDA_DP &&
+           LdD->getOpcode() != W65816::LDA_StackRel))
+        continue;
+      bool DPm, DPd, DPk, DPl;
+      int64_t M, D, K, L;
+      if (!word(*Sbc, DPm, M) || !word(*StD, DPd, D) || !word(*StK, DPk, K) ||
+          !word(*LdD, DPl, L) || DPd != DPl || D != L)
+        continue;
+      auto overlap = [](bool DPa, int64_t A, bool DPb, int64_t B) {
+        return DPa == DPb && A < B + 2 && B < A + 2;
+      };
+      if (overlap(DPk, K, DPm, M) || overlap(DPk, K, DPd, D) ||
+          !xDeadAfter(*LdD))
+        continue;
+      StK->moveBefore(Sec);
+      Doomed.append({&MI, Txa, LdD});
+    }
+    for (MachineInstr *MI : Doomed)
+      MI->eraseFromParent();
+    Changed |= !Doomed.empty();
   }
   return Changed;
 }

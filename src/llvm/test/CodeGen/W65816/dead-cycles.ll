@@ -8,7 +8,7 @@
 declare i16 @visit(i16, i16)
 
 ; CHECK-LABEL: walk:
-; CHECK-NOT: adc #0x0
+; CHECK-NOT: {{adc #0x0|bcc .Ltmp}}
 ; CHECK: rtl
 define void @walk(i16 %x, i16 %y) {
 entry:
@@ -33,7 +33,8 @@ exit:
 
 ; The high half is read after the loop: it stays.
 ; CHECK-LABEL: kept:
-; CHECK: adc #0x0
+; CHECK: bcc .Ltmp
+; CHECK: inc a
 ; CHECK: rtl
 define i32 @kept(i16 %x) {
 entry:

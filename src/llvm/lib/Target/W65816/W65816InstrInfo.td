@@ -2012,6 +2012,28 @@ def DEC_HI_IF_BORROW_DP : W65816Pseudo<(outs), (ins i16imm:$dp),
                                        "# DEC_HI_IF_BORROW_DP $dp", []>;
 }
 
+// The carry of any other constant step, straight after `adc #k ; sta lo`
+// (STA leaves C alone):
+//   INC_HI_IF_CSET    bcc L ; <hi + 1> ; L:     k in 1..$FFFF
+//   DEC_HI_IF_CCLR    bcs L ; <hi - 1> ; L:     k - $10000, a step down
+// Emitted by the late W65816I32IncFold.  The stack forms go through A.
+let mayLoad = 1, mayStore = 1, hasSideEffects = 0, Uses = [P] in {
+let Size = 4 in {
+def INC_HI_IF_CSET_DP : W65816Pseudo<(outs), (ins i16imm:$dp),
+                                     "# INC_HI_IF_CSET_DP $dp", []>;
+def DEC_HI_IF_CCLR_DP : W65816Pseudo<(outs), (ins i16imm:$dp),
+                                     "# DEC_HI_IF_CCLR_DP $dp", []>;
+}
+let Defs = [A], Size = 7 in {
+def INC_HI_IF_CSET_StackRel : W65816Pseudo<(outs), (ins i16imm:$off),
+                                           "# INC_HI_IF_CSET_StackRel $off",
+                                           []>;
+def DEC_HI_IF_CCLR_StackRel : W65816Pseudo<(outs), (ins i16imm:$off),
+                                           "# DEC_HI_IF_CCLR_StackRel $off",
+                                           []>;
+}
+}
+
 //===----------------------------------------------------------------------===//
 // Branch patterns (placed after the Bxx defs).
 //

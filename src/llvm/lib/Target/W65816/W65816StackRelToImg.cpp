@@ -1267,7 +1267,14 @@ static bool slotReadFrom(MachineBasicBlock *E, int64_t S,
 // address; every one of those functions' 1449 LEAs lands in an alloca or
 // the va_list area, no home in either.  The test that once guarded this
 // matched ADDframe, which PEI has already expanded here.)
+//
+// A loop around such loops gets homes the same way, before the loops in it:
+// what its inner loops hand to each other then stays put instead of going
+// through the stack between them (the partition loop of a quicksort).  Its
+// slots are weighed by block frequency, must earn their copies, and the
+// loops inside make do with the words it leaves.
 static bool promoteLoopLocal(MachineFunction &MF, MachineLoopInfo &MLI,
+                             const MachineBlockFrequencyInfo &MBFI,
                              const TargetInstrInfo *TII, uint8_t ImgBase) {
   // A plain slot pays its copies back at a cycle per access per trip; a
   // far pointer's pair also drops its staging (about 17 cycles per
@@ -1299,18 +1306,26 @@ static bool promoteLoopLocal(MachineFunction &MF, MachineLoopInfo &MLI,
       Sp += spDelta(MI);
     }
   }
-  BitVector Used = usedImgWords(MF, ImgBase);
-  SmallVector<MachineLoop *, 8> Worklist(MLI.begin(), MLI.end());
-  SmallVector<MachineLoop *, 8> Innermost;
-  while (!Worklist.empty()) {
-    MachineLoop *L = Worklist.pop_back_val();
-    if (L->getSubLoops().empty())
-      Innermost.push_back(L);
-    else
-      Worklist.append(L->begin(), L->end());
+  // Words the code had before, and the ones loops were given here: those
+  // count against the loops inside only.
+  const BitVector UsedBefore = usedImgWords(MF, ImgBase);
+  DenseMap<const MachineLoop *, BitVector> Given;
+  // Outer loops before the loops in them.
+  SmallVector<MachineLoop *, 8> Loops(MLI.begin(), MLI.end());
+  for (unsigned I = 0; I < Loops.size(); ++I) {
+    MachineLoop *L = Loops[I];
+    Loops.append(L->begin(), L->end());
   }
+  static const bool InnermostOnly = getenv("W65816_DISABLE_NEST_HOMES");
   bool Changed = false;
-  for (MachineLoop *L : Innermost) {
+  for (MachineLoop *L : Loops) {
+    const bool Nest = !L->getSubLoops().empty();
+    if (Nest && InnermostOnly)
+      continue;
+    BitVector Used = UsedBefore;
+    for (const MachineLoop *P = L->getParentLoop(); P; P = P->getParentLoop())
+      if (auto It = Given.find(P); It != Given.end())
+        Used |= It->second;
     MachineBasicBlock *Pre = L->getLoopPreheader();
     if (!Pre || !EntrySp.count(Pre))
       continue;
@@ -1391,7 +1406,7 @@ static bool promoteLoopLocal(MachineFunction &MF, MachineLoopInfo &MLI,
       continue;
 
     // Homes: far-pointer pairs first, side by side, then the hottest
-    // slots.  A home is taken for the loop only: innermost loops never
+    // slots.  A home is taken for the loop only: loops side by side never
     // overlap in time and each copies its own homes in and out, so the
     // next loop may use the same words (an exit's copy-out sits at the
     // start of its block, before any copy-in a following loop puts there).
@@ -1403,12 +1418,27 @@ static bool promoteLoopLocal(MachineFunction &MF, MachineLoopInfo &MLI,
         return false;
       return true;
     };
+    // Accesses per entry into the loop.
+    const double PreFreq =
+        std::max(MBFI.getBlockFreqRelativeToEntryBlock(Pre), 1e-6);
+    auto weight = [&](int64_t S) {
+      if (!Nest)
+        return static_cast<double>(Sites[S].size());
+      double W = 0;
+      for (MachineInstr *MI : Sites[S])
+        W += MBFI.getBlockFreqRelativeToEntryBlock(MI->getParent()) / PreFreq;
+      return W;
+    };
+    // A cycle saved per access; 9 for a copy, in and perhaps out.
+    const double Threshold = Nest ? 18.0 : kLoopThreshold;
     SmallPtrSet<MachineBasicBlock *, 8> Blocks(L->block_begin(),
                                               L->block_end());
     for (const FarPtrPair &FP : collectFarPtrPairs(MF, EntrySp, ImgBase,
                                                    &Blocks)) {
       if (FP.LoIsDp || FP.HiIsDp || FP.Lo == FP.Hi || !usable(FP.Lo) ||
           !usable(FP.Hi))
+        continue;
+      if (Nest && weight(FP.Lo) + weight(FP.Hi) < Threshold)
         continue;
       for (unsigned Idx = 0; Idx + 1 < 8; ++Idx) {
         if (!Taken.test(Idx) && !Taken.test(Idx + 1)) {
@@ -1420,16 +1450,12 @@ static bool promoteLoopLocal(MachineFunction &MF, MachineLoopInfo &MLI,
         }
       }
     }
-    SmallVector<int64_t, 8> Hot;
+    SmallVector<std::pair<double, int64_t>, 8> Hot;
     for (auto &KV : Sites)
-      if (KV.second.size() >= kLoopThreshold)
-        Hot.push_back(KV.first);
-    llvm::sort(Hot, [&](int64_t A, int64_t B) {
-      if (Sites[A].size() != Sites[B].size())
-        return Sites[A].size() > Sites[B].size();
-      return A < B;
-    });
-    for (int64_t S : Hot) {
+      if (double W = weight(KV.first); W >= Threshold)
+        Hot.push_back({-W, KV.first});
+    llvm::sort(Hot);
+    for (auto [W, S] : Hot) {
       if (!usable(S))
         continue;
       int Idx = Taken.find_first_unset();
@@ -1490,6 +1516,10 @@ static bool promoteLoopLocal(MachineFunction &MF, MachineLoopInfo &MLI,
     }
     if (Home.empty())
       continue;
+
+    BitVector &Mine = Given.try_emplace(L, BitVector(8, false)).first->second;
+    for (auto &KV : Home)
+      Mine.set((KV.second - ImgBase) / 2);
 
     // Copy in, rewrite the loop, copy back.
     DebugLoc DL;
@@ -1943,13 +1973,13 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
       if (isSelfCall) {
         ChangedEarly |= elideStackRelDeadStore(MF);
         ChangedEarly |= elideStoreForwarding(MF);
-        ChangedEarly |= promoteLoopLocal(MF, MLI, STIp.getInstrInfo(), 0xD0u);
+        ChangedEarly |= promoteLoopLocal(MF, MLI, MBFI, STIp.getInstrInfo(), 0xD0u);
         ChangedEarly |= promoteCalleeSavedPairs(MF, MBFI, STIp.getInstrInfo());
         return ChangedEarly;
       }
       if (!isImgSafeCall(MI)) {
         ChangedEarly |= elideStoreForwarding(MF);
-        ChangedEarly |= promoteLoopLocal(MF, MLI, STIp.getInstrInfo(), 0xD0u);
+        ChangedEarly |= promoteLoopLocal(MF, MLI, MBFI, STIp.getInstrInfo(), 0xD0u);
         ChangedEarly |= promoteCalleeSavedPairs(MF, MBFI, STIp.getInstrInfo());
         return ChangedEarly;
       }
@@ -2077,6 +2107,7 @@ bool W65816StackRelToImg::runOnMachineFunction(MachineFunction &MF) {
     if (!getenv("W65816_DISABLE_LOOP_HOMES_HOT"))
       ChangedEarly |= promoteLoopLocal(
           MF, getAnalysis<MachineLoopInfoWrapperPass>().getLI(),
+          getAnalysis<MachineBlockFrequencyInfoWrapperPass>().getMBFI(),
           STIp.getInstrInfo(), 0xD0u);
     return ChangedEarly;
   }
