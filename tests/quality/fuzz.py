@@ -231,7 +231,7 @@ def one(a):
             import re; m=re.search(r"(ran out of registers.*|error in backend.*|.*unhandled.*|Assertion.*)",o); R.append((c,'CC',str(rc)+' '+(m.group(1) if m else o[:200])[:160])); continue
         rc,o=iigs.link([p+'.o'],p)
         if rc: R.append((c,'LINK',o[-150:])); continue
-        rc,o,cyc=iigs.run(p,3); R.append((c,'ok' if o==exp and rc==0 else 'WRONG',cyc if o==exp and rc==0 else f'rc={rc} firstdiff={next((i for i,(x,y) in enumerate(zip(o.split(),exp.split())) if x!=y),"len")}'))
+        rc,o,cyc=iigs.run(p,30); R.append((c,'ok' if o==exp and rc==0 else 'WRONG',cyc if o==exp and rc==0 else f'rc={rc} firstdiff={next((i for i,(x,y) in enumerate(zip(o.split(),exp.split())) if x!=y),"len")}'))
     iigs.clean(p)
     if all(r[1]=='ok' for r in R): os.unlink(p+'.c')
     else: open(p+'.exp','w').write(exp)

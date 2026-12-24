@@ -8,19 +8,21 @@ compiler backend, the runtime and, for B1, LLVM itself. Repros, harness and benc
 
 ## Summary
 
-- **Accuracy: the known silent wrong results in compiled C are fixed**, fifteen
-  causes in all, and so is the one in inline asm (B5). `printf`, `strtol` and
+- **Accuracy: the known silent wrong results in compiled C are fixed**,
+  seventeen causes in all, with one rare exception (B8), and so is the one in
+  inline asm (B5). `printf`, `strtol` and
   the `long long` ↔ floating conversions are fixed too. What is left open is in
   sections B and C below.
-- **Speed: good, and unchanged by the fixes** with two exceptions: `float` costs
-  about 3.5% more in the Mandelbrot benchmark because it now rounds correctly,
-  and the bitwise CRC-16 benchmark is 11% slower at `-O2` (B1).
-  On 17 integer benchmarks `-O2` code is 1.94× as fast as ORCA/C (geometric
-  mean), and CoreMark is 3.8× as fast. ORCA/C is faster on the sieve and
-  quicksort, which walk arrays through pointers, and level on a `switch`-based
-  VM. Software floating point is slow.
+- **Speed: good.** On 17 integer benchmarks `-O2` code is 2.09× as fast as
+  ORCA/C (geometric mean), and CoreMark is 3.8× as fast. Loops over arrays got
+  faster after the first measurement, the sieve by 2.3×. ORCA/C is still faster
+  on quicksort, and level on a `switch`-based VM. Software floating point is
+  slow. The bug fixes cost speed in two places: about 3.5% in the `float`
+  Mandelbrot benchmark, which now rounds correctly, and 11% in the bitwise
+  CRC-16 at `-O2` (B1).
 - **Reliability: fewer than 1% of random programs do not compile** at `-O1` and
-  above ("ran out of registers"); it was about 2.5% before the fix for B1.
+  above ("ran out of registers"); it was about 2.5% before the fix for B1. Of
+  larger ones, with 14 functions each, it is about 2%.
 
 ## Bugs, in suggested order of fixing
 
@@ -49,6 +51,8 @@ Backend files are in `src/llvm/lib/Target/W65816/`, tests in
 | A13 | 20 | O0 | `return 0` from a `long` function could leave garbage in the low half | `lda #0; tax` became `ldx #0` although A was still needed | `lda-tax-a-live.mir` |
 | A14 | 21 | O0 | A value was read from a stale A, for example the sign when widening `int` to `long long` | Three rewrites that forward a copied stack slot dropped the load without checking that A was unused | `slot-copy-a-live.mir` |
 | A15 | 22 | O2, Os | A `switch` in a loop took the wrong case | As A4, for 8-bit add and subtract. The pass now treats any arithmetic pseudo that does not declare flags this way, instead of relying on its list | `orafi-flag-wrap.mir` |
+| A16 | 25 | O1+ | A loop could end after one turn, for example a nested loop that sums its outer counter | When `W65816NarrowI32Mul.cpp` made a 32-bit counter 16 bits wide, a loop test on the stepped counter became undefined | `narrow-iv-stepped-use.ll` |
+| A17 | 26 | O1+ | A function returning `long long` or `double` could change its caller's variables | It restored the caller's `$C0`–`$CE` words from the stack after freeing the frame they were in (`W65816StackRelToImg.cpp`) | `callee-saved-homes.ll` |
 
 A12–A15 were not in the first report. They turned up in the GCC tests and in
 random programs run at `-O0`, which the first round of random testing left out.
@@ -64,6 +68,7 @@ random programs run at `-O0`, which the first round of random testing left out.
 | B5 | 23 | all | **Mostly fixed.** Two `"r"` operands of an inline asm silently shared A, and `%0` was rejected. Each is now in the direct page and prints as its address; two values for one `"a"`, `"x"` or `"y"` are an error. Tests: `inline-asm-r.ll`, `inline-asm-same-reg.ll`. Still open: `"m"` operands crash the compiler |
 | B6 | – | all | The compiler runs for more than 40 s on large inline `memcpy`/`memset` tests (GCC `memclr`, `memcpy-a1`, `-a2`, `-a4`, `-a8`) |
 | B7 | – | – | Single-segment programs must fit bank 0. CoreMark at `-O2` missed by 292 bytes until `printf` shrank by 7 KB; moving data to another bank links, but the program then fails to load. Separately, `demos/buildGno.sh:90` fixes `--bss-base 0xA000`, which stops a program with an 8 KB static array from linking; without that option it links |
+| B8 | – | O1+ | **Open, wrong result.** Dividing a GCC vector of signed elements by differing powers of two that include 1, `v / (SV){1,4,2,8,16,64,32,128}`, returns `v`; `%` is wrong too. Unsigned vectors and scalars are right. GCC's `pr53645-2` shows it, which was too big to link before |
 
 **B1 in detail.** LLVM marks a live range as impossible to spill when each of
 its segments is tiny (`CalcSpillWeights.cpp`). Every two-address instruction
@@ -102,24 +107,24 @@ Every program printed the same answer from both compilers.
 
 | Benchmark | `-O2` | `-Os` | ORCA | ORCA ÷ `-O2` |
 |---|---:|---:|---:|---:|
-| CoreMark, one iteration | 6,489,826 | 6,784,252 | 24,694,457 | 3.81 |
-| 32-bit xorshift | 58,486 | 58,559 | 376,187 | 6.43 |
-| 32-bit multiply/divide | 210,914 | 210,987 | 716,149 | 3.40 |
+| CoreMark, one iteration | 6,486,798 | 6,781,100 | 24,694,457 | 3.81 |
+| 32-bit xorshift | 58,486 | 58,558 | 376,187 | 6.43 |
+| 32-bit multiply/divide | 210,914 | 210,986 | 716,149 | 3.40 |
+| CRC-32, table | 205,138 | 228,884 | 684,780 | 3.34 |
+| linked list | 76,526 | 96,556 | 245,712 | 3.21 |
 | 32-bit popcount | 52,167 | 52,240 | 163,684 | 3.14 |
-| CRC-16, bitwise | 74,723 | 136,536 | 208,807 | 2.79 |
-| CRC-32, table | 220,049 | 228,884 | 684,780 | 3.11 |
-| linked list | 80,519 | 96,557 | 245,712 | 3.05 |
-| masked blit | 132,635 | 132,771 | 269,884 | 2.03 |
-| particles (structs) | 121,412 | 123,634 | 224,829 | 1.85 |
-| matrix multiply | 800,456 | 1,154,777 | 1,479,812 | 1.85 |
-| string loops | 21,039 | 21,113 | 38,720 | 1.84 |
-| bubble sort | 203,967 | 203,049 | 353,986 | 1.74 |
-| 16-bit multiply/divide | 223,215 | 223,290 | 379,038 | 1.70 |
-| memcpy/memset/memcmp | 24,232 | 24,305 | 38,762 | 1.60 |
-| recursive Fibonacci | 153,972 | 154,045 | 229,483 | 1.49 |
-| switch-based VM | 124,766 | 124,531 | 123,466 | **0.99** |
-| quicksort | 619,387 | 615,121 | 481,259 | **0.78** |
-| sieve | 1,193,580 | 1,208,438 | 729,267 | **0.61** |
+| CRC-16, bitwise | 74,722 | 136,536 | 208,807 | 2.79 |
+| masked blit | 102,729 | 102,734 | 269,884 | 2.63 |
+| particles (structs) | 115,737 | 117,954 | 224,829 | 1.94 |
+| matrix multiply | 792,313 | 1,073,144 | 1,479,812 | 1.87 |
+| string loops | 21,039 | 21,112 | 38,720 | 1.84 |
+| bubble sort | 203,466 | 202,544 | 353,986 | 1.74 |
+| 16-bit multiply/divide | 223,211 | 223,286 | 379,038 | 1.70 |
+| memcpy/memset/memcmp | 24,232 | 24,304 | 38,762 | 1.60 |
+| recursive Fibonacci | 153,972 | 154,044 | 229,483 | 1.49 |
+| sieve | 512,578 | 515,550 | 729,267 | 1.42 |
+| switch-based VM | 124,766 | 124,530 | 123,466 | **0.99** |
+| quicksort | 619,386 | 615,120 | 481,259 | **0.78** |
 
 Floating point cannot be compared this way: iix runs ORCA's SANE calls natively
 (`+`, `*` and `/` all cost exactly 336 cycles). ORCA's `sprintf` may benefit in
@@ -134,11 +139,17 @@ strings and `main`).
 
 ### What to improve
 
-1. **Loop strength reduction hurts array loops.** It turns `flags[k]` into a
-   32-bit far pointer kept on the stack. With `-mllvm -disable-lsr` the sieve is
-   2.3× faster (512,578, ahead of ORCA) and the blit 24% faster, but bubble sort
-   is 35% slower and popcount 59% slower. The cost model should prefer
-   `abs,x`/`long,x` indexing for global arrays.
+1. **Done: array loops.** Loop strength reduction turned `flags[k]` into a
+   32-bit far pointer kept on the stack, because an address is a 32-bit value to
+   it. It now gets 16-bit offsets for global arrays under 64 KB
+   (`W65816ShortIndex.cpp`), and the loop keeps `sta flags,x`. Counters that
+   repeat a value the loop works out anyway are dropped, far pointers that move
+   together in an inner loop share one index, and an array's size now bounds a
+   loop's turns, so `for (long i...)` ends on a 16-bit test. The sieve takes 43%
+   of the time it did, the blit 77%, and no benchmark got slower. Over 24 further
+   loop shapes (`bench/loops.c`) time falls by 11% on average: from 45% less for
+   a `long` index to 2% more for summing a `long` array. Loops over arrays passed
+   as pointers mostly stay as they were, and so do arrays of 64 KB or more.
 2. **Far-pointer updates.** Advancing a pointer costs two 16-bit adds plus
    copies between two pairs of direct-page slots. This is quicksort's main cost,
    along with recomputing the sign extension of `int` indices.
@@ -160,16 +171,17 @@ strings and `main`).
 
 | Suite | Before | After the fixes |
 |---|---|---|
-| GCC C torture, 1,684 tests: O0 / O1 / O2 | 1,477 / 1,487 / 1,491 pass | 1,507 / 1,508 / 1,510 |
+| GCC C torture, 1,684 tests: O0 / O1 / O2 | 1,477 / 1,487 / 1,491 pass | 1,507 / 1,509 / 1,510 |
 | Same: O3 / Os / O2 with the basic allocator | 1,492 / 1,486 / 1,495 | 1,510 / 1,510 / 1,510 |
 | GCC IEEE, 69 tests: O0 / O1 / O2 / Os | 62 / 65 / 64 / 65 | 65 / 66 / 66 / 66 |
 | ORCA/C conformance, 272 tests: O0 / O1 / O2 / Os | 165 / 170 / 171 / 170 | 173 / 175 / 175 / 175 |
 | Every operator × every pair of integer types at O2, 20,155 functions | Wrong for A1 | All correct, no crashes |
-| Random UB-free programs checked against a host model | 0 wrong of about 850 at O1–O3, Os, Oz, once A1 was patched | 0 wrong of 540 builds at O0–O3 and Os before the B1 fix (13 hit B1, 11 were too big to link at O0), and 0 of 480 at O1–O3 and Os after it (3 hit B1) |
+| Random UB-free programs checked against a host model | 0 wrong of about 850 at O1–O3, Os, Oz, once A1 was patched | 0 wrong of 540 builds at O0–O3 and Os before the B1 fix (13 hit B1, 11 were too big to link at O0), and 0 of 480 at O1–O3 and Os after it (3 hit B1). With 14 functions a program instead of 3, the array-loop work turned up A17; since then 0 of 192 at O2 and Os (4 hit B1) |
 | 300 random `double` operations each for `+ - * /` and compare | – | All correct except subnormals (C4) |
 | `printf`, `strto*` and `long long` ↔ floating conversions against the host, 6,480 random checks a seed (`lib.py`) | – | All correct |
-| The 24 repros | – | All pass at O0, O1, O2, Os and O2 with the basic allocator |
-| The repo's FileCheck tests | 86 of 86 pass | 101 of 101 pass (15 are new) |
+| Random array loops, optimized builds against `-O0` (`loopfuzz.py`) | – | 0 wrong of 600 builds at O1, O2 and Os, once A16 was patched |
+| The 26 repros | – | All pass at O0, O1, O2, Os and O2 with the basic allocator |
+| The repo's FileCheck tests | 86 of 86 pass | 103 of 103 pass (17 are new) |
 
 No test that passed before now fails.
 
@@ -206,8 +218,10 @@ python3 tests/quality/runRepros.py
 ```
 
 Other tools in the same folder: `suite.py torture|ieee|orca CONFIG WORKERS`,
-`ops.py`, `lib.py SEED WORKERS`, `fuzz.py SEED COUNT CONFIGS WORKERS SIZE`, `reduce.py`,
-`bench/bench.py CONFIGS WORKERS`, `bench/ops.py`, and
+`ops.py`, `lib.py SEED WORKERS`, `fuzz.py SEED COUNT CONFIGS WORKERS SIZE`,
+`loopfuzz.py SEED COUNT CONFIGS WORKERS`, `reduce.py`,
+`bench/bench.py CONFIGS WORKERS` (with `W65_BENCH=loops.c` and `W65_BSS=` for the
+array loops), `bench/ops.py`, and
 `mame/compare.py rep|bench`, which repeats the repros or benchmarks in MAME.
 CoreMark was built from `tests/coremark/coremark-src` with floating point off,
 one file at a time; that script is not included. They need `iix` on the

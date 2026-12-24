@@ -482,6 +482,33 @@ Work is now optimization-focused; the toolchain is feature-complete
 for the common-case C / minimal-C++ workload.  Priority is speed
 (cycle counts), not size.
 
+**Recently landed (2026-12-23, array loops):**
+
+Sieve 1193580 -> 512578 cycles, masked blit 132635 -> 102729, 24 array-loop
+shapes (tests/quality/bench/loops.c) -11% on average, none of the 20
+benchmarks slower, CoreMark -0.05%, Lua's code size level.  The fuzzing done for it found two
+older miscompiles, both fixed: NarrowI32Mul left the loop test CounterFold
+puts on a stepped i32 counter undef (narrow-iv-stepped-use.ll), and the
+IMG8..15 homes were swapped back after the frame was gone in functions that
+return in Y too, i64 and double (callee-saved-homes.ll, walk64).
+
+- **16-bit array offsets for LSR** (W65816ShortIndex, SHORT_INDEX).  An
+  address is 32 bits to LSR, so `flags[k]` became a far-pointer IV beside
+  the loop's own i16 counter; no cost weighting helps, as the formula with
+  the i16 register does not exist.  Ahead of LSR the address of an access to
+  a sized global under 64 KB is rewritten to `gep @g, ext(i16 offset)`, the
+  i16 hidden behind an llvm.expect that SCEV does not see through; the
+  llvm.expects go right after LSR.  Offsets a constant apart share the least
+  one, and those of 2x/4x elements share it shifted.  Test short-index.ll.
+- **UnLSR**: outer-loop IVs LSR adds for an inner loop's start and step go
+  where the body computes the same SCEV (REUSE_VALUES); pointer IVs of one
+  step share a Y index (SHARE_INDEX), only if their starts are not arguments
+  or the loop has calls: see "Y-indexed pointer loops" below for why;
+  `n == i` exit tests are put the other way round, where CounterFold and
+  selection expect them.
+- **CounterFold** takes a bound on the turns from the size of a global
+  that every turn accesses, so an i32 counter ends on 16 bits.
+
 **Recently landed (2026-10-06, what round 5 left):**
 
 CoreMark 20583 -> 20449 ticks (-0.65%, CRCs validated); Space Taxi's
@@ -797,9 +824,9 @@ input +7..14%); corpus .text 935424 -> 764879 bytes (-18%).
   3154 (−5.1%).  Now also tolerates intervening TAX/TXA pseudo-saves
   in the matcher (regalloc inserts them around STAfi's conservative
   `Defs=[A]`); LSR-introduced i32 PHIs like `lsr.iv9 += 1` now match.
-  LSR's `*p++ → base+offset` rewrite remains unaddressed; tried
-  `-disable-lsr` and `isLSRCostLess` override, both regressed
-  dotProduct.
+  LSR's `*p++ → base+offset` rewrite: tried `-disable-lsr` and an
+  `isLSRCostLess` override, both regressed dotProduct; for global arrays
+  see W65816ShortIndex (2026-12-23).
 
 - **W65816StackSlotMerge — value-equivalent stack slot coalesce**
   (2026-05-13).  Pre-emit pass that merges PHI src/dst stack-slot
