@@ -3,7 +3,7 @@ import sys,re,os,glob,subprocess,time; from concurrent.futures import ThreadPool
 HERE=os.path.dirname(os.path.abspath(__file__)); sys.path[:0]=[HERE,HERE+'/..']; sys.dont_write_bytecode=True
 os.environ['W65_BSS']=''; import iigs; from mrun import run
 P=iigs.T; W='/private/tmp/w65quality/mame/w'
-L=[f'{P}/runtime/{x}.o' for x in 'libc snprintf extras sscanf strtol strtok qsort softFloat softDouble math libgcc'.split()]
+L=[f'{P}/runtime/{x}.o' for x in 'libc snprintf extras sscanf strtol strtok qsort softFloat softDouble math timeExt libgcc'.split()]
 def build(n,srcs):
     os_=[]
     for i,(s,f) in enumerate(srcs):

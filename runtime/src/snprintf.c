@@ -229,6 +229,8 @@ static void emitNumber(unsigned long long value,
     } else {
         len = u64ToDec(value, buf);
     }
+    // Zero to no places is no digits at all ("%#.0o" still has its 0).
+    if (value == 0ull && s->prec == 0) len = 0;
     // Sign / alt-form prefix.
     char  prefix1 = 0;        // '-', '+', or ' '
     char  prefix2 = 0;        // 'x' / 'X' / '0' for # alt-form
@@ -243,7 +245,7 @@ static void emitNumber(unsigned long long value,
         prefix2 = upper ? 'X' : 'x';
     } else if (s->altForm && base == 8 && (s->prec < 0 || s->prec < len + 1)) {
         // Octal alt-form: ensure leading 0.  Easiest: bump precision.
-        if (buf[len - 1] != '0') {
+        if (len == 0 || buf[len - 1] != '0') {
             buf[len++] = '0';
         }
     }

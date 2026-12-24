@@ -15,6 +15,8 @@
 // Whitespace in format matches zero or more whitespace chars in input.
 // Not supported: ll (64 bits) and the floating conversions; they stop the
 // scan as a mismatch does, storing nothing.
+// One character at a time is looked at, so a FILE is left just past what was
+// used: the one that ended a number or word is pushed back.
 // The result is the number of items stored, or -1 if the input ended before
 // the first conversion.
 
@@ -22,31 +24,50 @@
 #include <stdarg.h>
 
 extern int isspace(int);
-extern int fgetc(FILE *);
-extern int ungetc(int, FILE *);
 
 
-// ---- string-source variant ----
+// Where the characters come from.  The next one is only fetched when it is
+// needed: scanf must not wait for a key it has no use for.
+#define UNREAD (-2)
+typedef struct Input {
+    int (*get)(struct Input *in);   // the next character, or -1 at the end
+    const void *from;               // a string or a FILE
+    int  next;                      // looked at but not used, or UNREAD
+    long used;
+} Input;
 
 
-static const char *skipWsStr(const char *s) {
-    while (*s && isspace(*s)) s++;
-    return s;
+static int peek(Input *in) {
+    if (in->next == UNREAD) in->next = in->get(in);
+    return in->next;
+}
+
+
+static void take(Input *in) {
+    in->next = UNREAD;
+    in->used++;
+}
+
+
+static int skipSpace(Input *in) {
+    int c;
+    while ((c = peek(in)) >= 0 && isspace(c)) take(in);
+    return c;
 }
 
 
 // Is c one of the characters between set and end (a %[ ]'s)?
-static int inSet(const char *set, const char *end, char c) {
+static int inSet(const char *set, const char *end, int c) {
     int negate = 0, found = 0;
     if (*set == '^') { negate = 1; set++; }
     while (set < end) {
         if (set + 2 < end && set[1] == '-') {
-            if ((unsigned char)c >= (unsigned char)set[0] &&
-                (unsigned char)c <= (unsigned char)set[2])
+            if (c >= (unsigned char)set[0] &&
+                c <= (unsigned char)set[2])
                 found = 1;
             set += 3;
         } else {
-            if (c == *set) found = 1;
+            if (c == (unsigned char)*set) found = 1;
             set++;
         }
     }
@@ -54,7 +75,7 @@ static int inSet(const char *set, const char *end, char c) {
 }
 
 
-static int digitOf(char c) {
+static int digitOf(int c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
@@ -74,27 +95,19 @@ static void store(void *out, int size, unsigned long v) {
 }
 
 
-int vsscanf(const char *str, const char *fmt, va_list ap) {
+static int scan(Input *in, const char *fmt, va_list ap) {
     int matched = 0;        // items stored
     int converted = 0;      // conversions done, the %* ones too
-    const char *s = str;
     for (; *fmt; fmt++) {
         if (isspace((unsigned char)*fmt)) {
-            s = skipWsStr(s);
+            skipSpace(in);
             continue;
         }
-        if (*fmt == '%' && fmt[1] == '%') {
-            fmt++;
-            s = skipWsStr(s);
-            if (!*s) goto ended;
-            if (*s != '%') break;
-            s++;
-            continue;
-        }
-        if (*fmt != '%') {
-            if (!*s) goto ended;
-            if (*s != *fmt) break;
-            s++;
+        if (*fmt != '%' || fmt[1] == '%') {
+            int c = (*fmt == '%') ? (fmt++, skipSpace(in)) : peek(in);
+            if (c < 0) goto ended;
+            if (c != (unsigned char)*fmt) break;
+            take(in);
             continue;
         }
         fmt++;
@@ -113,12 +126,12 @@ int vsscanf(const char *str, const char *fmt, va_list ap) {
         char spec = *fmt;
         if (spec == 0 || size == SIZE_LLONG) break;
         if (spec == 'n') {
-            if (!skip) store(va_arg(ap, void *), size, (unsigned long)(s - str));
+            if (!skip) store(va_arg(ap, void *), size, (unsigned long)in->used);
             continue;
         }
         int isText = (spec == 's' || spec == 'c' || spec == '[');
-        if (spec != 'c' && spec != '[') s = skipWsStr(s);
-        if (!*s) goto ended;
+        int c = (spec != 'c' && spec != '[') ? skipSpace(in) : peek(in);
+        if (c < 0) goto ended;
         if (isText) {
             const char *set = fmt + 1, *end = set;
             if (spec == '[') {
@@ -131,11 +144,11 @@ int vsscanf(const char *str, const char *fmt, va_list ap) {
             if (width == 0) width = (spec == 'c') ? 1 : 0x7FFF;
             char *out = skip ? (char *)0 : va_arg(ap, char *);
             int n = 0;
-            while (n < width && *s) {
-                if (spec == 's' && isspace((unsigned char)*s)) break;
-                if (spec == '[' && !inSet(set, end, *s)) break;
-                if (out) *out++ = *s;
-                s++; n++;
+            while (n < width && (c = peek(in)) >= 0) {
+                if (spec == 's' && isspace(c)) break;
+                if (spec == '[' && !inSet(set, end, c)) break;
+                if (out) *out++ = (char)c;
+                take(in); n++;
             }
             if (n == 0) break;
             if (spec == 'c' && n < width) goto ended;
@@ -148,18 +161,22 @@ int vsscanf(const char *str, const char *fmt, va_list ap) {
             else if (spec != 'd' && spec != 'u') break;
             if (spec == 'p') size = SIZE_LONG;
             if (width == 0) width = 0x7FFF;
-            if (*s == '+' || *s == '-') { neg = (*s == '-'); s++; width--; }
-            if ((base == 0 || base == 16) && width > 1 && s[0] == '0' &&
-                (s[1] == 'x' || s[1] == 'X')) {
-                base = 16; s += 2; width -= 2;
+            if (c == '+' || c == '-') { neg = (c == '-'); take(in); width--; }
+            if ((base == 0 || base == 16) && width > 0 && peek(in) == '0') {
+                take(in); width--; digits = 1;
+                if (width > 0 && ((c = peek(in)) == 'x' || c == 'X')) {
+                    take(in); width--; digits = 0;      // some must follow
+                    base = 16;
+                }
+                if (base == 0) base = 8;
             }
-            if (base == 0) base = (*s == '0') ? 8 : 10;
+            if (base == 0) base = 10;
             unsigned long v = 0;
             while (width > 0) {
-                int d = digitOf(*s);
+                int d = digitOf(peek(in));
                 if (d >= base) break;
                 v = v * (unsigned long)base + (unsigned long)d;
-                s++; width--; digits = 1;
+                take(in); width--; digits = 1;
             }
             if (!digits) break;
             if (neg) v = 0UL - v;
@@ -174,6 +191,21 @@ ended:
 }
 
 
+static int getStr(Input *in) {
+    const char *s = (const char *)in->from;
+    int c = (unsigned char)*s;
+    if (c == 0) return -1;
+    in->from = s + 1;
+    return c;
+}
+
+
+int vsscanf(const char *str, const char *fmt, va_list ap) {
+    Input in = { getStr, str, UNREAD, 0 };
+    return scan(&in, fmt, ap);
+}
+
+
 int sscanf(const char *str, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -183,34 +215,16 @@ int sscanf(const char *str, const char *fmt, ...) {
 }
 
 
-// ---- file-source variant ----
-//
-// Bridge fscanf to vsscanf via a stack buffer.  Reads up to BUF-1
-// bytes from the file (stopping at the first newline) into buf and
-// runs vsscanf on it.  The trailing tail of buf is silently discarded
-// — fine for single-line records, less so for streamed parsing.
-//
-// Why bridge instead of an inline vfscanf body: a from-scratch vfscanf
-// hit a high-pressure regalloc bug where `fmt` got register-clobbered
-// across fgetc/ungetc helper calls, exiting the outer loop after one
-// conversion.  Re-using vsscanf side-steps the issue by keeping all
-// the parsing in a single tight function.
-#define VFSCANF_BUF 256
+static int getFile(Input *in) {
+    return fgetc((FILE *)in->from);
+}
+
+
 int vfscanf(FILE *f, const char *fmt, va_list ap) {
-    char buf[VFSCANF_BUF];
-    int n = 0;
-    int c;
-    int sawAny = 0;
-    while (n < VFSCANF_BUF - 1) {
-        c = fgetc(f);
-        if (c < 0) break;
-        sawAny = 1;
-        buf[n++] = (char)c;
-        if (c == '\n') break;
-    }
-    buf[n] = 0;
-    if (!sawAny) return -1;
-    int r = vsscanf(buf, fmt, ap);
+    if (!f) return -1;
+    Input in = { getFile, f, UNREAD, 0 };
+    int r = scan(&in, fmt, ap);
+    if (in.next >= 0) ungetc(in.next, f);
     return r;
 }
 

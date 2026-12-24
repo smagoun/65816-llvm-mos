@@ -4,7 +4,7 @@ S=os.environ.get('W65_WORK') or '/private/tmp/w65quality'
 T=os.environ.get('W65_TC') or os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); R=T+'/runtime'; os.makedirs(S+'/w',exist_ok=True)
 BSS=os.environ.get('W65_BSS','0xA000')  # demos/buildGno.sh uses 0xA000; set W65_BSS= to let link816 choose
 CC=T+'/tools/llvm-mos-build/bin/clang'
-LIBS=[f'{R}/{x}.o' for x in 'libcGno gnoKernel gnoGsos libc snprintf extras sscanf strtol strtok qsort softFloat softDouble math iigsToolbox iigsToolboxExtra libgcc'.split()]
+LIBS=[f'{R}/{x}.o' for x in 'libcGno gnoKernel gnoGsos libc snprintf extras sscanf strtol strtok qsort softFloat softDouble math timeExt iigsToolbox iigsToolboxExtra libgcc'.split()]
 def sh(cmd,timeout,**k):
     try:
         p=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL,start_new_session=True,**k)

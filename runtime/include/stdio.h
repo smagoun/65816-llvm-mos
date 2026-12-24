@@ -109,13 +109,15 @@ int   getchar(void);
 int   fgetc(FILE *stream);
 char *fgets(char *buf, int n, FILE *stream);
 int   ungetc(int c, FILE *stream);
-#define getc(s) fgetc(s)
+int   getc(FILE *stream);
+int   putc(int c, FILE *stream);
+#define getc(s)    fgetc(s)
+#define putc(c, s) fputc(c, s)
 
-// scanf family — sscanf/vsscanf parse a string; fscanf/vfscanf parse
-// from a FILE* via fgetc/ungetc.  scanf/vscanf read from stdin (which
-// returns EOF on the IIgs because there is no integrated keyboard
-// stdin) so they're rarely useful but the surface compiles.  Supports
-// %d %i %u %x %X %o %s %c %ld %lu %lx %li %lo %% with optional `l`.
+// scanf family — sscanf/vsscanf read a string, fscanf/vfscanf a FILE*,
+// scanf/vscanf stdin.  What a call does not use is there for the next read.
+// %d %i %u %x %X %o %p %s %c %[...] %n %%, with `*`, a width and
+// hh h l z t j; not ll nor the floating conversions.
 int sscanf (const char *str, const char *fmt, ...);
 int vsscanf(const char *str, const char *fmt, va_list ap);
 int fscanf (FILE *stream, const char *fmt, ...);
@@ -127,7 +129,8 @@ void  rewind(FILE *stream);  // = fseek(s, 0, SEEK_SET) + clearerr
 // Memory-backed FS: register a memory region as a named file so
 // fopen can open it.  `cap` should be >= size; use cap > size for
 // files that may grow on write.  `writable` controls whether
-// fopen("...", "w") / "a" / "r+" succeeds.  Returns 0 on success,
+// fopen("...", "w") / "a" / "r+" succeeds.  The file's length is kept
+// when a stream that wrote to it is closed or flushed.  Returns 0 on success,
 // -1 on duplicate name or table full.
 int  mfsRegister(const char *path, void *buf, size_t size, size_t cap,
                  int writable);

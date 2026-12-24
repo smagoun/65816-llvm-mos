@@ -297,18 +297,34 @@ int atoi(const char *s) {
 // recording a cRELOC for a sub-text-base (weak-null) target.
 extern void __putByte(char c) __attribute__((weak, retain, used));
 
-int putchar(int c) {
+static void conPut(char c) {
     if (__putByte)
-        __putByte((char)c);
+        __putByte(c);
     else
-        *(volatile char *)0xE2 = (char)c;
+        *(volatile char *)0xE2 = c;
+}
+
+// Where stdout goes once freopen has pointed it at a file; 0 for the
+// console.  Returns 0, or -1 if the write failed.  A pointer, so that a
+// program without freopen does not link the file layer through printf, and
+// `volatile` for the same reason as __autoDeleteFn below.
+typedef int (*__StdoutFn)(const char *p, int n);
+static __StdoutFn volatile __stdoutFn = (__StdoutFn)0;
+
+int putchar(int c) {
+    char b = (char)c;
+    __StdoutFn fn = __stdoutFn;
+    if (fn) return fn(&b, 1) == 0 ? (int)(unsigned char)b : -1;
+    conPut(b);
     return c;
 }
 
 int puts(const char *s) {
-    while (*s) { putchar(*s); s++; }
-    putchar('\n');
-    return 0;
+    while (*s) {
+        if (putchar((unsigned char)*s) < 0) return -1;
+        s++;
+    }
+    return putchar('\n') < 0 ? -1 : 0;
 }
 
 // ---- input ----
@@ -328,7 +344,12 @@ int puts(const char *s) {
 // definition — see __putByte for why.
 extern int __getByte(void) __attribute__((weak, retain, used));
 
-int getchar(void) {
+// stdin's reader once there is more to it than the console: a character
+// pushed back with ungetc (scanf does that), or a file from freopen.
+typedef int (*__StdinFn)(void);
+static __StdinFn volatile __stdinFn = (__StdinFn)0;
+
+static int conGet(void) {
     if (__getByte)
         return __getByte();
     volatile unsigned char *kbd  = (volatile unsigned char *)0xC000;
@@ -339,6 +360,11 @@ int getchar(void) {
     int c = (*kbd) & 0x7F;
     (void)*strb;  // clear strobe
     return c;
+}
+
+int getchar(void) {
+    __StdinFn fn = __stdinFn;
+    return fn ? fn() : conGet();
 }
 
 // ---- minimal printf ----
@@ -365,12 +391,18 @@ extern int __vformatTo(void (*out)(void *ctx, const char *p, int n), void *ctx,
                        const char *fmt, va_list ap);
 
 static void outStdout(void *ctx, const char *p, int n) {
-    (void)ctx;
-    while (n-- > 0) putchar(*p++);
+    __StdoutFn fn = __stdoutFn;
+    if (fn) {
+        if (fn(p, n) != 0) *(int *)ctx = 1;
+        return;
+    }
+    while (n-- > 0) conPut(*p++);
 }
 
 int vprintf(const char *fmt, va_list ap) {
-    return __vformatTo(outStdout, 0, fmt, ap);
+    int failed = 0;
+    int n = __vformatTo(outStdout, &failed, fmt, ap);
+    return failed ? -1 : n;
 }
 
 int printf(const char *fmt, ...) {
@@ -1183,7 +1215,8 @@ static int putcharStd(int kind, int c) {
         __putByteErr((char)c);
         return c;
     }
-    return putchar(c);
+    conPut((char)c);
+    return c;
 }
 
 typedef struct __sFILE {
@@ -1358,9 +1391,13 @@ static __GsosFlushFn volatile __gsosFlushFn = (__GsosFlushFn)0;
 // GS/OS at once -- but the FST keeps written blocks and the file's EOF in
 // memory until Flush or Close, so a crash or a power-off loses whatever
 // was written since the open.  fflush issues Flush for a GS/OS stream;
-// other streams have nothing to push.  Returns 0, or EOF (-1) with the
+// a memory file's length becomes visible to
+// a later fopen; other streams have nothing to push.  Returns 0, or EOF (-1) with the
 // stream's error flag set and __gsosLastOp = 10 when GS/OS fails.
+static void mfsKeepSize(const FILE *stream);
+
 static int fflushOne(FILE *stream) {
+    if (stream->kind == FILE_KIND_MEM) mfsKeepSize(stream);
     if (stream->kind != FILE_KIND_GSOS || !__gsosFlushFn) {
         return 0;
     }
@@ -1411,9 +1448,36 @@ static __AutoDeleteFn volatile __autoDeleteFn = (__AutoDeleteFn)0;
 #define GSOS_AHEAD_BUFS 4
 static FILE *__gsosAheadOf[GSOS_AHEAD_BUFS];
 
+// A memory file's length outlives the stream: hand it to the registration.
+static void mfsKeepSize(const FILE *stream) {
+    if (!stream->writable) return;
+    for (int i = 0; i < MFS_MAX_REG; i++) {
+        if (__mfsReg[i].inUse && __mfsReg[i].buf == stream->buf) {
+            __mfsReg[i].size = stream->size;
+            return;
+        }
+    }
+}
+
+// After a file: stdin, stdout and stderr are the console again, so that
+// what a program prints next is not lost.  Any other slot is free (0).
+static void closedSlot(FILE *stream) {
+    stream->kind = 0;
+    if (stream == &__mfs[0]) {
+        stream->unget = -1;
+        stream->eof = stream->err = 0;
+    } else if (stream == &__mfs[1] || stream == &__mfs[2]) {
+        if (stream == &__mfs[1]) __stdoutFn = (__StdoutFn)0;
+        stream->kind = (u8)(stream == &__mfs[1] ? FILE_KIND_STDOUT : FILE_KIND_STDERR);
+        stream->writable = 1;
+        stream->unget = -1;
+        stream->eof = stream->err = 0;
+    }
+}
+
 int fclose(FILE *stream) {
     if (!stream) return -1;
-    // Don't close stdin/stdout/stderr — they're long-lived statics.
+    // The console streams stay open.
     u8 autoDel       = stream->autoDelete;
     const char *path = stream->path;
     if (stream->kind == FILE_KIND_GSOS) {
@@ -1423,23 +1487,24 @@ int fclose(FILE *stream) {
             if (__gsosAheadOf[i] == stream) __gsosAheadOf[i] = (FILE *)0;
         }
         stream->buf    = (char *)0;
-        stream->kind   = 0;
         stream->refNum = 0;
         stream->path   = (const char *)0;
         stream->autoDelete = 0;
+        closedSlot(stream);
         if (autoDel && path && __autoDeleteFn) {
             (void)__autoDeleteFn(path);
         }
         return 0;
     }
     if (stream->kind != FILE_KIND_MEM) return 0;
-    stream->kind = 0;
+    mfsKeepSize(stream);
     stream->buf  = (char *)0;
     stream->size = 0;
     stream->cap  = 0;
     stream->pos  = 0;
     stream->path = (const char *)0;
     stream->autoDelete = 0;
+    closedSlot(stream);
     if (autoDel && path && __autoDeleteFn) {
         (void)__autoDeleteFn(path);
     }
@@ -1484,26 +1549,11 @@ int vfprintf(FILE *stream, const char *fmt, va_list ap) {
         // fd 3) rather than vprintf's stdout putchar.
         return __vformatTo(outStderr, 0, fmt, ap);
     }
-    if (stream->kind == FILE_KIND_GSOS) {
+    if (stream->kind == FILE_KIND_GSOS || stream->kind == FILE_KIND_MEM) {
         if (!stream->writable) { stream->err = 1; return -1; }
         OutFile o = { stream, 0 };
         int n = __vformatTo(outFile, &o, fmt, ap);
         return o.failed ? -1 : n;
-    }
-    if (stream->kind == FILE_KIND_MEM) {
-        // Format into the file's tail.  Use the memory buffer that
-        // remains as a snprintf target.  Caller is responsible for
-        // sizing the file's buffer.
-        if (!stream->writable) { stream->err = 1; return -1; }
-        size_t remain = (stream->cap > stream->pos)
-                            ? stream->cap - stream->pos : 0;
-        if (remain == 0) { stream->err = 1; return -1; }
-        int n = vsnprintf(stream->buf + stream->pos, remain, fmt, ap);
-        if (n < 0) { stream->err = 1; return -1; }
-        size_t written = ((size_t)n < remain) ? (size_t)n : remain - 1;
-        stream->pos += written;
-        if (stream->pos > stream->size) stream->size = stream->pos;
-        return n;
     }
     return -1;
 }
@@ -1625,7 +1675,9 @@ static int __buildGSString(const char *path) {
     return __fillGSString(&__gsosPathBuf, path);
 }
 
-FILE *fopen(const char *path, const char *mode) {
+// Open path on the FILE slot f, or on the first free one if f is 0.
+static __attribute__((noinline)) FILE *openOn(FILE *f, const char *path,
+                                             const char *mode) {
     if (!path || !mode) return (FILE *)0;
     int wantWrite = 0;
     int wantRead  = 1;
@@ -1648,8 +1700,7 @@ FILE *fopen(const char *path, const char *mode) {
     if (reg && wantWrite && !reg->writable) return (FILE *)0;
 
     // Allocate a FILE slot (3..MAX-1 — 0..2 are stdin/out/err).
-    FILE *f = (FILE *)0;
-    for (int i = 3; i < MFS_MAX_FILES; i++) {
+    for (int i = 3; !f && i < MFS_MAX_FILES; i++) {
         if (__mfs[i].kind == 0) {
             f = &__mfs[i];
             break;
@@ -1659,7 +1710,7 @@ FILE *fopen(const char *path, const char *mode) {
 
     if (reg) {
         initFileMem(f, reg, wantWrite);
-        if (truncate) f->size = 0;
+        if (truncate) f->size = reg->size = 0;
         if (append)   f->pos  = f->size;
         return f;
     }
@@ -1723,6 +1774,33 @@ FILE *fopen(const char *path, const char *mode) {
         }
     }
     return f;
+}
+
+FILE *fopen(const char *path, const char *mode) {
+    return openOn((FILE *)0, path, mode);
+}
+
+int fgetc(FILE *stream);
+
+static int stdinGet(void) {
+    return fgetc(&__mfs[0]);
+}
+
+static int stdoutPut(const char *p, int n) {
+    return fwrite(p, 1, (size_t)n, &__mfs[1]) == (size_t)n ? 0 : -1;
+}
+
+// The stream itself changes, so a copy of the pointer follows along.  When
+// the open fails the stream is closed all the same, which for stdin, stdout
+// and stderr means the console; so does closing it later.  A null path (the
+// same file in another mode) is not supported.
+FILE *freopen(const char *path, const char *mode, FILE *stream) {
+    if (!stream) return (FILE *)0;
+    fclose(stream);
+    if (!openOn(stream, path, mode)) return (FILE *)0;
+    if (stream == &__mfs[0]) __stdinFn = stdinGet;
+    if (stream == &__mfs[1]) __stdoutFn = stdoutPut;
+    return stream;
 }
 
 // A GS/OS stream open only for reading reads ahead, this much at a time:
@@ -1967,7 +2045,11 @@ int fgetc(FILE *stream) {
         if (stream->pos >= stream->size) { stream->eof = 1; return -1; }
         return (int)(unsigned char)stream->buf[stream->pos++];
     }
-    if (stream->kind == FILE_KIND_STDIN) return getchar();
+    if (stream->kind == FILE_KIND_STDIN) {
+        int c = conGet();
+        if (c < 0) stream->eof = 1;
+        return c;
+    }
     if (stream->kind == FILE_KIND_GSOS) {
         unsigned char b;
         if (stream->pos < stream->size) return (int)(unsigned char)stream->buf[stream->pos++];
@@ -1975,6 +2057,9 @@ int fgetc(FILE *stream) {
     }
     return -1;
 }
+
+int getc(FILE *stream) { return fgetc(stream); }
+int putc(int c, FILE *stream) { return fputc(c, stream); }
 
 char *fgets(char *buf, int n, FILE *stream) {
     if (!buf || n <= 0 || !stream) return (char *)0;
@@ -1997,6 +2082,7 @@ int ungetc(int c, FILE *stream) {
     if (stream->unget >= 0) return -1;  // only one slot
     stream->unget = c & 0xFF;
     stream->eof = 0;
+    if (stream == &__mfs[0]) __stdinFn = stdinGet;    // getchar has it next
     return c & 0xFF;
 }
 
