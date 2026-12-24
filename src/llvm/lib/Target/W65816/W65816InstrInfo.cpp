@@ -405,6 +405,10 @@ void W65816InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
     BuildMI(MBB, I, DL, get(W65816::TYA));
     return;
   }
+  // Name the register these read or write, which their descriptions do not:
+  // SpillToX took A for dead before a copy to the direct page and deleted the
+  // instruction that loaded it.
+  //
   // A → IMGn / IMGn → A: STA dp / LDA dp.  IMGn is DP-backed at fixed
   // addresses $D0..$DE — see W65816Helpers::imgDPAddr above.
   int srcImg = W65816Helpers::imgDPAddr(SrcReg);
@@ -420,11 +424,15 @@ void W65816InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   if (DestReg == W65816::DPF0)
     dstImg = 0xF0;
   if (DestReg == W65816::A && srcImg >= 0) {
-    BuildMI(MBB, I, DL, get(W65816::LDA_DP)).addImm(srcImg);
+    BuildMI(MBB, I, DL, get(W65816::LDA_DP))
+        .addImm(srcImg)
+        .addReg(W65816::A, RegState::ImplicitDefine);
     return;
   }
   if (dstImg >= 0 && SrcReg == W65816::A) {
-    BuildMI(MBB, I, DL, get(W65816::STA_DP)).addImm(dstImg);
+    BuildMI(MBB, I, DL, get(W65816::STA_DP))
+        .addImm(dstImg)
+        .addReg(W65816::A, RegState::Implicit);
     return;
   }
   // IMGn → IMGm: route through A, but PHA-bracket so A is preserved.
@@ -444,8 +452,12 @@ void W65816InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   // dst), so the cost is small.
   if (srcImg >= 0 && dstImg >= 0) {
     BuildMI(MBB, I, DL, get(W65816::PHA));
-    BuildMI(MBB, I, DL, get(W65816::LDA_DP)).addImm(srcImg);
-    BuildMI(MBB, I, DL, get(W65816::STA_DP)).addImm(dstImg);
+    BuildMI(MBB, I, DL, get(W65816::LDA_DP))
+        .addImm(srcImg)
+        .addReg(W65816::A, RegState::ImplicitDefine);
+    BuildMI(MBB, I, DL, get(W65816::STA_DP))
+        .addImm(dstImg)
+        .addReg(W65816::A, RegState::Implicit);
     BuildMI(MBB, I, DL, get(W65816::PLA));
     return;
   }
@@ -474,11 +486,15 @@ void W65816InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   // dodge the TXA-bridge-clobbers-A spill bug for udivmod-shaped
   // signatures).
   if (dstImg >= 0 && SrcReg == W65816::X) {
-    BuildMI(MBB, I, DL, get(W65816::STX_DP)).addImm(dstImg);
+    BuildMI(MBB, I, DL, get(W65816::STX_DP))
+        .addImm(dstImg)
+        .addReg(W65816::X, RegState::Implicit);
     return;
   }
   if (DestReg == W65816::X && srcImg >= 0) {
-    BuildMI(MBB, I, DL, get(W65816::LDX_DP)).addImm(srcImg);
+    BuildMI(MBB, I, DL, get(W65816::LDX_DP))
+        .addImm(srcImg)
+        .addReg(W65816::X, RegState::ImplicitDefine);
     return;
   }
   // Y -> IMGn / IMGn -> Y: STY dp / LDY dp.  Symmetric with the X
@@ -486,11 +502,15 @@ void W65816InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   // by Wide32 pair copies that have one half in Y after the per-half
   // routing — see the lambda dispatch below.
   if (dstImg >= 0 && SrcReg == W65816::Y) {
-    BuildMI(MBB, I, DL, get(W65816::STY_DP)).addImm(dstImg);
+    BuildMI(MBB, I, DL, get(W65816::STY_DP))
+        .addImm(dstImg)
+        .addReg(W65816::Y, RegState::Implicit);
     return;
   }
   if (DestReg == W65816::Y && srcImg >= 0) {
-    BuildMI(MBB, I, DL, get(W65816::LDY_DP)).addImm(srcImg);
+    BuildMI(MBB, I, DL, get(W65816::LDY_DP))
+        .addImm(srcImg)
+        .addReg(W65816::Y, RegState::ImplicitDefine);
     return;
   }
   // Wide32 (AX32 or IMG-pair) <-> Wide32 copy: split on sub_lo / sub_hi

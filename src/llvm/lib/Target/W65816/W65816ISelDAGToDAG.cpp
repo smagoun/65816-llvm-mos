@@ -43,6 +43,10 @@ private:
   // it (plus a zero offset) so LDAfi / STAfi can fold the FI directly
   // into their operand list.
   bool SelectFrameIndex(SDValue N, SDValue &Base, SDValue &Offset);
+
+  bool SelectInlineAsmMemoryOperand(const SDValue &Op,
+                                    InlineAsm::ConstraintCode ConstraintID,
+                                    std::vector<SDValue> &OutOps) override;
 };
 
 class W65816DAGToDAGISelLegacy : public SelectionDAGISelLegacy {
@@ -121,6 +125,26 @@ void W65816DAGToDAGISel::Select(SDNode *Node) {
 
   // Defer to the auto-generated selector for everything else.
   SelectCode(Node);
+}
+
+// An "m" operand of an inline asm: its address goes in a pair of direct-page
+// words, and the asm printer writes it as `[dp]`.  That reaches any bank, and
+// every instruction with an accumulator operand takes it.
+bool W65816DAGToDAGISel::SelectInlineAsmMemoryOperand(
+    const SDValue &Op, InlineAsm::ConstraintCode ConstraintID,
+    std::vector<SDValue> &OutOps) {
+  if (ConstraintID != InlineAsm::ConstraintCode::m &&
+      ConstraintID != InlineAsm::ConstraintCode::o)
+    return true;
+  if (Op.getValueType() != MVT::i32)
+    return true;
+  SDLoc DL(Op);
+  SDValue RC =
+      CurDAG->getTargetConstant(W65816::Wide32RegClassID, DL, MVT::i32);
+  OutOps.push_back(SDValue(CurDAG->getMachineNode(TargetOpcode::COPY_TO_REGCLASS,
+                                                  DL, MVT::i32, Op, RC),
+                           0));
+  return false;
 }
 
 bool W65816DAGToDAGISel::SelectFrameIndex(SDValue N, SDValue &Base,

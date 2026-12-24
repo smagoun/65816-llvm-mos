@@ -161,6 +161,18 @@ public:
     return false;
   }
 
+  // An "m" operand: its address is in a direct-page pair.
+  bool PrintAsmMemoryOperand(const MachineInstr *MI, unsigned OpNo,
+                             const char *ExtraCode, raw_ostream &O) override {
+    if (ExtraCode && ExtraCode[0])
+      return true;
+    O << '[';
+    if (PrintAsmOperand(MI, OpNo, nullptr, O))
+      return true;
+    O << ']';
+    return false;
+  }
+
   // Emit `SEP #kPStatusM` — open an i8 wrap.  Shared by every i8-pseudo
   // expansion (LDAi8imm, STA8abs/long, LDA8abs/long/AbsX, CMPi8imm,
   // ADCi8imm/SBCi8imm, ANDi8imm/ORAi8imm/EORi8imm).

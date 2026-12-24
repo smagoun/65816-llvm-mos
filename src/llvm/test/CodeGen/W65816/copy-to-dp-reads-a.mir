@@ -1,0 +1,24 @@
+# RUN: llc -mtriple=w65816 -run-pass=postrapseudos,w65816-spill-to-x -o - %s | FileCheck %s
+
+# A copy from A to a direct-page register reads A, and must say so.  The
+# `sta 0xd0` it became did not, so spill-to-x took A for dead after the `tax`
+# and deleted the `txa` before it, and the direct page got what A held earlier.
+
+# CHECK-LABEL: name: f
+# CHECK:       STA_StackRel 15
+# CHECK-NEXT:  TXA
+# CHECK:       STA_DP 208, implicit $a
+---
+name: f
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $a, $x
+    STA_StackRel 15, implicit $a
+    TXA implicit-def $a, implicit $x
+    $x = COPY $a
+    $img0 = COPY killed $a
+    LDA_StackRel 15, implicit-def $a
+    $y = COPY killed $a
+    RTL implicit $x, implicit $y, implicit $img0
+...
