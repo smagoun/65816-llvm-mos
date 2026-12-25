@@ -1,6 +1,6 @@
 # C compiler quality and speed report
 
-First measured 2026-12-22 on branch `civ1-fixes` at `e7ce90a`, then again on
+First measured 2026-12-22 at `e7ce90a`, then again on
 2026-12-23 after fixing every bug in section A, plus B2, B3
 and B1. The fixes are in the
 compiler backend, the runtime and, for B1, LLVM itself. Repros, harness and benchmarks are in
