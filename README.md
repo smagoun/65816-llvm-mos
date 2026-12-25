@@ -7,6 +7,9 @@ links to a relocatable OMF binary, and runs under MAME's apple2gs.
 Tuned for speed: CoreMark runs about 4 times as fast as with Calypsi or
 ORCA/C.  Its code is larger than theirs.
 
+**This is a fork** of
+[AI_Slop/65816-llvm-mos](https://forge.duensing.digital/AI_Slop/65816-llvm-mos).
+
 ## What you get
 
 - **`clang --target=w65816`** — full C99 + parts of C11, optimized at
