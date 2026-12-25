@@ -616,14 +616,15 @@ define i32 @sel32_uge(i32 %a, i32 %b, i32 %x, i32 %y) {
 ; the chain and one bcc back to the top, and every i32 += 1 keeps the
 ; carry into its high half (the bne skips over it).  Both halves of the
 ; pointer and of i live in the direct page, the pointer's side by side,
-; so the store goes through it in place (no $E0 / $E2 staging).
+; so the store goes through it in place (no $E0 / $E2 staging), and Y takes
+; the pointer's steps.
 define void @loop_ult(ptr %dst, i32 %n) {
 ; CHECK-LABEL: loop_ult:
 ; CHECK:       [[TOP:.LBB[0-9_]+]]: ; %body
 ; CHECK-NOT:   php
 ; CHECK-NOT:   0xe0
 ; CHECK:       sta [0xd2], y
-; CHECK:       inc 0xd2
+; CHECK:       iny
 ; CHECK-NEXT:  bne
 ; CHECK-NEXT:  inc 0xd4
 ; CHECK:       inc 0xd6

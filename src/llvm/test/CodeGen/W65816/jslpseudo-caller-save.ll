@@ -17,11 +17,12 @@ declare i64 @ext_i64(i64 %x)
 define i64 @i64_libcall_uses_xy(i64 %x) {
 ; CHECK-LABEL: i64_libcall_uses_xy:
 ; CHECK:       jsl ext_i64
-; The post-call sequence stores the i64 return value (lo16 in A, mid16
-; in X, hi16 in Y, hh16 in DPF0) back to the caller's frame.  If
-; JSLpseudo did not Def X, the txa here would verifier-fail because X
-; would not be live across the call.
-; CHECK:       txa
+; The i64 return value (lo16 in A, mid16 in X, hi16 in Y, hh16 in DPF0)
+; goes back as it came: only A is saved while the arguments are dropped.
+; If JSLpseudo did not Def X, reading it here would verifier-fail because
+; X would not be live across the call.
+; CHECK-NOT:   {{ld|t.}}x
+; CHECK-NOT:   {{ld|t.}}y
 ; CHECK:       rtl
   %r = call i64 @ext_i64(i64 %x)
   ret i64 %r

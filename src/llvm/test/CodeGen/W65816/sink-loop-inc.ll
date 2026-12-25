@@ -97,7 +97,6 @@ define i16 @splitLatch(ptr %s, i16 %st0) {
 ; CHECK-LABEL: splitLatch:
 ; CHECK:       Loop Header
 ; CHECK:       lda [0x[[P:d[0-9a-f]]]], y
-; CHECK-NEXT:  tax
 ; CHECK-NEXT:  inc 0x[[P]]
 ; CHECK-NOT:   sta 0x[[P]]
 ; CHECK:       rtl

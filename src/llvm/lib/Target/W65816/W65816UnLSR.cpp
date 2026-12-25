@@ -37,8 +37,8 @@
 //  * The loop must have an existing trip-count counter so we don't
 //    introduce extra register pressure.
 //
-// Three more things LSR leaves behind are put right here; see orderTests,
-// reuseValues and shareIndex below.
+// Four more things LSR leaves behind are put right here; see orderTests,
+// reuseValues, shareIndex and dropCounters below.
 //
 //===---------------------------------------------------------------------===//
 
@@ -91,6 +91,7 @@ private:
   bool processCounterToPtrPHIs(Loop *L, DominatorTree &DT);
   bool reuseValues(Loop *L, DominatorTree &DT, ScalarEvolution &SE);
   bool shareIndex(Loop *L, ScalarEvolution &SE);
+  bool dropCounters(Loop *L, DominatorTree &DT, ScalarEvolution &SE);
 };
 
 } // namespace
@@ -132,12 +133,15 @@ bool W65816UnLSR::runOnFunction(Function &F) {
     SE.forgetAllLoops();
   static const bool NoReuse = getenv("W65816_DISABLE_REUSE_VALUES");
   static const bool NoShare = getenv("W65816_DISABLE_SHARE_INDEX");
+  static const bool NoDrop = getenv("W65816_DISABLE_DROP_COUNTERS");
   for (Loop *L : LI.getLoopsInPreorder()) {
     Changed |= orderTests(L);
     if (!NoReuse)
       Changed |= reuseValues(L, DT, SE);
     if (!NoShare)
       Changed |= shareIndex(L, SE);
+    if (!NoDrop)
+      Changed |= dropCounters(L, DT, SE);
   }
   return Changed;
 }
@@ -325,6 +329,108 @@ bool W65816UnLSR::shareIndex(Loop *L, ScalarEvolution &SE) {
       }
       eraseCounter(PN, Next, SE);
     }
+    Changed = true;
+  }
+  return Changed;
+}
+
+
+// `while (*p) p++; return p - s;` comes out of LSR with a counter for the
+// length next to the walking pointer, to save a subtraction once the loop is
+// over.  Here every counter is a word in memory, stepped each turn, so the
+// subtraction it is: a counter only read after the loop goes where a pointer
+// the loop reads or writes through takes the same steps.
+bool W65816UnLSR::dropCounters(Loop *L, DominatorTree &DT,
+                               ScalarEvolution &SE) {
+  BasicBlock *Pre = L->getLoopPreheader(), *Latch = L->getLoopLatch();
+  BasicBlock *Exit = L->getUniqueExitBlock();
+  if (!Pre || !Latch || !Exit || Exit->isEHPad() ||
+      !all_of(predecessors(Exit), [&](BasicBlock *B) { return L->contains(B); }))
+    return false;
+  auto stepOf = [&](PHINode &PN, Instruction *&Next) -> const APInt * {
+    if (PN.getNumIncomingValues() != 2)
+      return nullptr;
+    Next = dyn_cast<Instruction>(PN.getIncomingValueForBlock(Latch));
+    if (!Next || !L->contains(Next) || Next->getOperand(0) != &PN ||
+        Next->getNumOperands() != 2)
+      return nullptr;
+    auto *GEP = dyn_cast<GetElementPtrInst>(Next);
+    if (GEP ? !GEP->getSourceElementType()->isIntegerTy(8)
+            : Next->getOpcode() != Instruction::Add)
+      return nullptr;
+    auto *C = dyn_cast<ConstantInt>(Next->getOperand(1));
+    return C ? &C->getValue() : nullptr;
+  };
+
+  // The walking pointer.  An access in the header: every way out of the loop
+  // comes after one, so the pointer is neither undef nor poison there.
+  auto isWalk = [&](PHINode &PN) {
+    return PN.getType()->isPointerTy() &&
+           PN.getType()->getPointerAddressSpace() == 0 &&
+           any_of(PN.users(), [&](User *U) {
+             return getLoadStorePointerOperand(U) == &PN &&
+                    cast<Instruction>(U)->getParent() == L->getHeader();
+           });
+  };
+  bool Changed = false;
+  for (PHINode &PN : make_early_inc_range(L->getHeader()->phis())) {
+    Instruction *Next = nullptr;
+    if (!PN.getType()->isIntegerTy(16) && !PN.getType()->isIntegerTy(32))
+      continue;
+    const APInt *Step = stepOf(PN, Next);
+    if (!Step)
+      continue;
+    // Read outside only, where the exit block can stand in for it.
+    SmallVector<Use *, 4> Uses;
+    bool Ok = true;
+    for (Instruction *V : {cast<Instruction>(&PN), Next})
+      for (Use &U : V->uses()) {
+        auto *UI = cast<Instruction>(U.getUser());
+        if (UI == &PN || UI == Next)
+          continue;
+        auto *P = dyn_cast<PHINode>(UI);
+        BasicBlock *At = P ? P->getIncomingBlock(U) : UI->getParent();
+        // A PHI in the exit block itself takes the value on the edge.
+        Ok &= !L->contains(UI) && DT.dominates(Exit, At);
+        Uses.push_back(&U);
+      }
+    if (!Ok || Uses.empty())
+      continue;
+    PHINode *Walk = nullptr;
+    Instruction *WalkNext = nullptr;
+    for (PHINode &W : L->getHeader()->phis()) {
+      const APInt *S = isWalk(W) ? stepOf(W, WalkNext) : nullptr;
+      if (S && S->getSExtValue() == Step->getSExtValue() &&
+          DT.dominates(WalkNext, Exit)) {
+        Walk = &W;
+        break;
+      }
+    }
+    if (!Walk)
+      continue;
+
+    // counter = pointer - its start + the counter's start
+    WalkNext->dropPoisonGeneratingFlags();
+    IRBuilder<> B(Exit, Exit->getFirstInsertionPt());
+    Type *I32 = B.getInt32Ty(), *Ty = PN.getType();
+    auto number = [&](Value *Ptr) {
+      return B.CreateTrunc(B.CreatePtrToInt(Ptr, I32), Ty);
+    };
+    Value *From = number(Walk->getIncomingValueForBlock(Pre));
+    Value *Start = PN.getIncomingValueForBlock(Pre);
+    auto after = [&](Instruction *Ptr) {
+      return B.CreateAdd(B.CreateSub(number(Ptr), From), Start);
+    };
+    Value *OfPN = nullptr, *OfNext = nullptr;
+    for (Use *U : Uses) {
+      bool IsNext = U->get() == Next;
+      Value *&V = IsNext ? OfNext : OfPN;
+      if (!V)
+        V = after(IsNext ? WalkNext : Walk);
+      U->set(V);
+    }
+    eraseCounter(&PN, Next, SE);
+    SE.forgetLoop(L);
     Changed = true;
   }
   return Changed;

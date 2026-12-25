@@ -34,6 +34,9 @@
 // Rounds repeat until nothing changes, since each step exposes the next
 // (a deleted staging leaves the value spill/reload around it adjacent).
 //
+// Before the rounds, a loop that walks pointers through memory gets them
+// standing still, with Y as their common offset; see indexWalks.
+//
 // Measured on the C version of Space Taxi's sprite marshal (83 far
 // accesses through one struct pointer): 4183 -> 1603 cycles per call.
 // Regression test: test/CodeGen/W65816/far-ptr-stage-reuse.mir.
@@ -253,6 +256,14 @@ private:
   bool carryDeadFrom(MachineBasicBlock &Start,
                      MachineBasicBlock::iterator From) const;
   bool foldSavedCompare();
+  // The constant Y holds on entry to a block.
+  DenseMap<const MachineBasicBlock *, unsigned> EntryY;
+  unsigned liveBefore(MachineBasicBlock &MBB,
+                      MachineBasicBlock::iterator At) const;
+  bool imgWordRead(MachineBasicBlock &From, int64_t At) const;
+  bool indexWalk(MachineBasicBlock &Loop);
+  bool indexWalks();
+  bool dropFlagTransfers();
 };
 
 } // namespace
@@ -793,7 +804,9 @@ void W65816FarPtrStageReuse::transfer(MachineInstr &MI, FlowState &S,
     R = Sym;
     return;
   }
-  auto copyReg = [&](SymId &Dst, SymId Src, bool Ok) {
+  auto copyReg = [&](SymId &Dst, SymId &Src, bool Ok) {
+    if (Ok && !Src)
+      Src = fresh(MI, 2);  // name the unknown value, as for the stores
     SymId V = Ok ? Src : 0;
     if (Mark && V && Dst == V)
       RedundantLoads.insert(&MI);
@@ -924,7 +937,9 @@ void W65816FarPtrStageReuse::transfer(MachineInstr &MI, FlowState &S,
     S.M = S.XW = WUnknown;
     return;
   }
-  if (changesA(N) || MI.modifiesRegister(W65816::A, nullptr))
+  // The carry into a direct-page word leaves A alone, whatever it declares.
+  bool HighInDP = startsWithAny(N, {"INC_HI_IF_", "DEC_HI_IF_"}) && isDPDirect(N);
+  if (changesA(N) || (!HighInDP && MI.modifiesRegister(W65816::A, nullptr)))
     setA(0);
   if (changesX(N) || MI.modifiesRegister(W65816::X, nullptr))
     S.X = 0;
@@ -993,6 +1008,7 @@ void W65816FarPtrStageReuse::analyse() {
   RedundantLoads.clear();
   Redirects.clear();
   ModeAt.clear();
+  EntryY.clear();
 
   DenseMap<MachineBasicBlock *, FlowState> In, Out;
   ReversePostOrderTraversal<MachineFunction *> RPOT(MF);
@@ -1055,6 +1071,9 @@ void W65816FarPtrStageReuse::analyse() {
     if (It == In.end())
       continue;  // unreachable
     FlowState S = It->second;
+    for (auto &KV : ConstSyms)
+      if (S.Y && KV.second == S.Y)
+        EntryY[&MBB] = KV.first;
     BlockCtx C = enter(MBB, S);
     for (MachineInstr &MI : MBB)
       transfer(MI, S, C, true);
@@ -1805,12 +1824,13 @@ bool W65816FarPtrStageReuse::runOnMachineFunction(MachineFunction &Fn) {
   StackKnown = false;
   analyse();  // the register widths trackStack needs
   StackKnown = trackStack();
-  bool Changed = false;
+  bool Changed = !getenv("W65816_DISABLE_INDEX_WALKS") && indexWalks();
   for (unsigned Round = 0; Round < 6; ++Round) {
     if (!runRound())
       break;
     Changed = true;
   }
+  Changed |= dropFlagTransfers();
   Changed |= foldEmptyFlagSaves();
   if (foldSavedCompare()) {
     Changed = true;
@@ -1826,6 +1846,413 @@ bool W65816FarPtrStageReuse::runOnMachineFunction(MachineFunction &Fn) {
 // StackRelToImg before it) has deleted every one of those loads, what is
 // left is a no-op PHP ; PLP (7 cycles) or a TAX ; CPX #k that CMP #k does
 // in 3, when nothing reads X after it.
+// Registers and flags live just before At.
+unsigned W65816FarPtrStageReuse::liveBefore(
+    MachineBasicBlock &MBB, MachineBasicBlock::iterator At) const {
+  auto Out = LiveOut.find(&MBB);
+  unsigned Live = Out != LiveOut.end() ? Out->second : LiveAll;
+  for (auto It = MBB.end(); It != At;) {
+    --It;
+    if (It->isMetaInstruction() || It->isDebugInstr())
+      continue;
+    Effects E = effects(*It, modeM(*It));
+    Live = (Live & ~defs(E)) | uses(E);
+  }
+  return Live;
+}
+
+static bool readsImgWord(const MachineInstr &MI, int64_t At) {
+  static const MCPhysReg Img[16] = {
+      W65816::IMG8, W65816::IMG9, W65816::IMG10, W65816::IMG11,
+      W65816::IMG12, W65816::IMG13, W65816::IMG14, W65816::IMG15,
+      W65816::IMG0, W65816::IMG1, W65816::IMG2, W65816::IMG3,
+      W65816::IMG4, W65816::IMG5, W65816::IMG6, W65816::IMG7};
+  for (int I = 0; I < 16; ++I)
+    if (std::abs(int64_t(ImgLow + 2 * I) - At) < 2 &&
+        MI.readsRegister(Img[I], nullptr))
+      return true;
+  return false;
+}
+
+// Whether the IMG word at At may be read, before it is written, on some path
+// from the start of From.
+bool W65816FarPtrStageReuse::imgWordRead(MachineBasicBlock &From,
+                                         int64_t At) const {
+  SmallPtrSet<MachineBasicBlock *, 8> Seen = {&From};
+  SmallVector<MachineBasicBlock *, 8> Work = {&From};
+  while (!Work.empty()) {
+    MachineBasicBlock *MBB = Work.pop_back_val();
+    bool Written = false;
+    for (MachineInstr &MI : *MBB) {
+      if (MI.isMetaInstruction() || MI.isDebugInstr())
+        continue;
+      if (readsImgWord(MI, At))
+        return true;
+      if (MI.isCall())
+        continue;
+      if (MI.isReturn()) {
+        // $C0..$CF belong to the caller.
+        if (!isPlainReturn(MI) || At < ImgLow + 16)
+          return true;
+        Written = true;
+        break;
+      }
+      int64_t First = 0, Len = 0;
+      DPOperand Op = dpOperand(MI, First, Len);
+      if (Op == DPAny)
+        return true;
+      if (Op == DPNone || First >= At + 2 || First + Len <= At)
+        continue;
+      if (name(MI) != "STA_DP" || First != At || modeM(MI) != W16)
+        return true;
+      Written = true;
+      break;
+    }
+    if (Written)
+      continue;
+    if (MBB->succ_empty())
+      return true;
+    for (MachineBasicBlock *S : MBB->successors())
+      if (Seen.insert(S).second)
+        Work.push_back(S);
+  }
+  return false;
+}
+
+static bool reaches(MachineBasicBlock &From, const MachineBasicBlock &To) {
+  SmallPtrSet<MachineBasicBlock *, 16> Seen = {&From};
+  SmallVector<MachineBasicBlock *, 16> Work = {&From};
+  while (!Work.empty())
+    for (MachineBasicBlock *S : Work.pop_back_val()->successors()) {
+      if (S == &To)
+        return true;
+      if (Seen.insert(S).second)
+        Work.push_back(S);
+    }
+  return false;
+}
+
+// A loop of one block that reads or writes through pointers it steps itself,
+//
+//   L: ldy #0 ; lda [p],y ; ... ; inc p ; bne + ; inc p+2 ; + ... ; bne L
+//
+// steps Y instead and leaves the pointers where they are:
+//
+//      ldy #0
+//   L: lda [p],y ; ... ; iny ; bne + ; inc p+2 ; + ... ; bne L
+//
+// The processor adds Y to all 24 bits of p, so when Y comes round to 0 the
+// bank steps, as it did when p's low word came round: a walk may be of any
+// length and start anywhere.  (Y may also start from 1, where LSR has made
+// the pointer start one early.)  Several pointers that take the same step share
+// Y.  The same goes for 16-bit pointers in stack slots, `lda (d,s),y` with
+// `lda d,s ; inc a ; sta d,s`: those never had a bank to step.
+//
+// A pointer that is read after the loop gets Y added there.  With its bank that
+// costs what some five turns save, so an inner loop, which may well be over
+// sooner (the scans of a quicksort), is left alone then.
+bool W65816FarPtrStageReuse::indexWalk(MachineBasicBlock &Loop) {
+  if (!Loop.isSuccessor(&Loop) || Loop.pred_size() != 2 ||
+      Loop.succ_size() != 2)
+    return false;
+  MachineBasicBlock *Pre = nullptr, *Exit = nullptr;
+  for (MachineBasicBlock *P : Loop.predecessors())
+    if (P != &Loop)
+      Pre = P;
+  for (MachineBasicBlock *S : Loop.successors())
+    if (S != &Loop)
+      Exit = S;
+  if (!Pre || !Exit || Pre->succ_size() != 1 || Exit->isEHPad())
+    return false;
+
+  struct Walk {
+    bool Far;
+    int64_t At;                          // direct-page address or stack offset
+    SmallVector<MachineInstr *, 6> Step;
+    MachineInstr *High = nullptr;        // the bank's step, which stays
+  };
+  SmallVector<Walk, 4> Walks;
+  SmallVector<MachineInstr *, 16> Body;
+  for (MachineInstr &MI : Loop)
+    if (!MI.isMetaInstruction() && !MI.isDebugInstr())
+      Body.push_back(&MI);
+
+  // The steps.  All by the same amount; 2 keeps Y even, so that it cannot
+  // step over 0.
+  int64_t By = 0;
+  size_t FirstStep = Body.size();
+  SmallPtrSet<MachineInstr *, 16> InStep;
+  for (size_t I = 0; I < Body.size(); ++I) {
+    auto op = [&](size_t J) {
+      return I + J < Body.size() ? name(*Body[I + J]) : StringRef();
+    };
+    auto imm = [&](size_t J) {
+      int64_t V = -1;
+      for (const MachineOperand &MO : Body[I + J]->operands())
+        if (MO.isImm())
+          V = MO.getImm();
+      return V;
+    };
+    Walk W;
+    int64_t K = 1;
+    size_t Len;
+    if (op(0) == "INC_DP" && op(1) == "INC_HI_IF_CARRY_DP" &&
+        imm(1) == imm(0) + 2) {
+      W.Far = true;
+      Len = 2;
+    } else if (op(0) == "LDA_DP" && op(1) == "ADCi16imm" &&
+               op(2) == "STA_DP" && op(3) == "INC_HI_IF_CSET_DP" &&
+               imm(1) == 2 && imm(2) == imm(0) && imm(3) == imm(0) + 2) {
+      W.Far = true;
+      K = 2;
+      Len = 4;
+    } else if (op(0) == "LDA_StackRel" &&
+               (op(1) == "INA" || op(1) == "INA_PSEUDO" ||
+                (op(1) == "ADCi16imm" && (imm(1) == 1 || imm(1) == 2))) &&
+               op(2) == "STA_StackRel" && imm(2) == imm(0)) {
+      W.Far = false;
+      K = op(1) == "ADCi16imm" ? imm(1) : 1;
+      Len = 3;
+    } else {
+      continue;
+    }
+    W.At = imm(0);
+    // Only a pointer the loop goes through; it may count other things.
+    if (none_of(Body, [&](MachineInstr *MI) {
+          int64_t V;
+          return name(*MI).ends_with(W.Far ? "_DPIndLongY" : "_StackRelIndY") &&
+                 firstImm(*MI, V) && V == W.At;
+        }))
+      continue;
+    if (any_of(Walks, [&](const Walk &O) {
+          return O.Far == W.Far && std::abs(O.At - W.At) < 4;
+        }) ||
+        (By && By != K))
+      return false;
+    if (W.Far ? W.At < ImgLow || W.At + 4 > ImgLow + 32
+              : !StackKnown || !isPrivate(KeyAt.lookup(Body[I])) ||
+                    !isPrivate(KeyAt.lookup(Body[I]) + 1))
+      return false;
+    By = K;
+    FirstStep = std::min(FirstStep, I);
+    for (size_t J = 0; J < Len; ++J) {
+      if (J + 1 < Len || !W.Far)
+        W.Step.push_back(Body[I + J]);
+      if (modeM(*Body[I + J]) != W16 || modeX(*Body[I + J]) != W16)
+        return false;
+      InStep.insert(Body[I + J]);
+    }
+    if (W.Far)
+      W.High = Body[I + Len - 1];
+    // What the step leaves behind, in A, the flags and C, changes.
+    auto After = std::next(Body[I + Len - 1]->getIterator());
+    unsigned Gone = 8u | (Len > 2 ? 1u : 0u);
+    if ((liveBefore(Loop, After) & Gone) || !carryDeadFrom(Loop, After))
+      return false;
+    Walks.push_back(std::move(W));
+    I += Len - 1;
+  }
+  if (Walks.empty())
+    return false;
+
+  // Everything else: Y is one constant, and only for these pointers, ahead of
+  // their steps; and nothing else looks at them.
+  SmallVector<MachineInstr *, 2> Sets;
+  auto Enters = EntryY.find(&Loop);
+  int64_t From = Enters != EntryY.end() ? Enters->second : -1;
+  bool IsSet = From >= 0;
+  bool Accessed = false;
+  for (size_t I = 0; I < Body.size(); ++I) {
+    MachineInstr &MI = *Body[I];
+    if (InStep.count(&MI))
+      continue;
+    StringRef N = name(MI);
+    if (MI.isCall() || MI.isInlineAsm() ||
+        startsWithAny(N, {"PH", "PL", "PE", "PUSH", "TCS", "TXS", "TCD"}))
+      return false;
+    int64_t Imm = 0;
+    bool HasImm = firstImm(MI, Imm);
+    if (N == "LDY_Imm16" && HasImm) {
+      // One ahead of every access decides; what came in is not used then.
+      if (!IsSet || (From != Imm && Sets.empty() && !Accessed))
+        From = Imm;
+      if (From != Imm)
+        return false;
+      Sets.push_back(&MI);
+      IsSet = true;
+      continue;
+    }
+    bool ByFar = N.ends_with("_DPIndLongY"), ByNear = N.ends_with("_StackRelIndY");
+    if (HasImm && (ByFar || ByNear)) {
+      Accessed = true;
+      if (I > FirstStep || !IsSet || modeX(MI) != W16 ||
+          none_of(Walks, [&](const Walk &W) {
+            return W.Far == ByFar && W.At == Imm;
+          }))
+        return false;
+      continue;
+    }
+    if (effects(MI, modeM(MI)).UseY || changesY(N) || N == "TAY" ||
+        N == "TXY" || MI.modifiesRegister(W65816::Y, nullptr))
+      return false;
+    int64_t First = 0, Len = 0;
+    DPOperand Op = dpOperand(MI, First, Len);
+    if (Op == DPAny)
+      return false;
+    for (const Walk &W : Walks) {
+      if (W.Far) {
+        if ((Op == DPBytes && First < W.At + 4 && First + Len > W.At) ||
+            readsImgWord(MI, W.At) || readsImgWord(MI, W.At + 2))
+          return false;
+      } else if (isStackRel(N) && (!HasImm || std::abs(Imm - W.At) < 2)) {
+        return false;
+      }
+    }
+  }
+
+  if (From < 0 || From > 0xFF || From % By)
+    return false;
+
+  // Y and the flags around the loop.
+  if ((liveBefore(Loop, Loop.begin()) & 8u) ||
+      (liveBefore(*Exit, Exit->begin()) & 4u))
+    return false;
+  size_t Far = count_if(Walks, [](const Walk &W) { return W.Far; });
+  auto Tail = Pre->getFirstTerminator();
+  if (Tail != Pre->end() && (liveBefore(*Pre, Tail) & (4u | 8u)) & ~4u)
+    return false;
+
+  // The pointers wanted after the loop.
+  SmallVector<const Walk *, 4> Fix;
+  for (const Walk &W : Walks)
+    if (!W.Far || imgWordRead(*Exit, W.At) || imgWordRead(*Exit, W.At + 2))
+      Fix.push_back(&W);
+  if (any_of(Fix, [&](const Walk *W) {
+        return W->Far && imgWordRead(*Exit, W->At + 2);
+      }) && reaches(*Exit, Loop))
+    return false;
+  if (!Fix.empty()) {
+    auto Begin = Exit->getFirstNonDebugInstr();
+    if (Exit->pred_size() != 1 || Begin == Exit->end() ||
+        modeM(*Begin) != W16 || modeX(*Begin) != W16 ||
+        (liveBefore(*Exit, Begin) & (1u | 8u)) || !carryDeadFrom(*Exit, Begin))
+      return false;
+  }
+
+  DebugLoc DL = Body[FirstStep]->getDebugLoc();
+  auto At = Body[FirstStep]->getIterator();
+  for (int64_t I = 0; I < By; ++I)
+    BuildMI(Loop, At, DL, TII->get(W65816::INY))
+        .addReg(W65816::Y, RegState::ImplicitDefine)
+        .addReg(W65816::Y, RegState::Implicit);
+  size_t Done = 0;
+  for (Walk &W : Walks) {
+    if (W.Far) {
+      // The bank's own `inc` has changed Z since.
+      if (Done++)
+        BuildMI(Loop, At, DL, TII->get(W65816::CPY_Imm16))
+            .addImm(0)
+            .addReg(W65816::Y, RegState::Implicit);
+      BuildMI(Loop, At, DL, TII->get(W65816::INC_HI_IF_CARRY_DP))
+          .addImm(W.At + 2);
+      W.High->eraseFromParent();
+    }
+  }
+  assert(Done == Far);
+  (void)Far;
+  for (const Walk *W : Fix) {
+    auto Begin = Exit->getFirstNonDebugInstr();
+    auto add = [&](unsigned Opc, int64_t Imm) {
+      BuildMI(*Exit, Begin, DL, TII->get(Opc)).addImm(Imm);
+    };
+    bool High = W->Far && imgWordRead(*Exit, W->At + 2);
+    BuildMI(*Exit, Begin, DL, TII->get(W65816::TYA));
+    BuildMI(*Exit, Begin, DL, TII->get(W65816::CLC));
+    add(W->Far ? W65816::ADC_DP : W65816::ADC_StackRel, W->At);
+    if (From && !High) {
+      BuildMI(*Exit, Begin, DL, TII->get(W65816::SEC));
+      add(W65816::SBC_Imm16, From);
+    }
+    add(W->Far ? W65816::STA_DP : W65816::STA_StackRel, W->At);
+    if (!High)
+      continue;
+    add(W65816::LDA_DP, W->At + 2);
+    add(W65816::ADC_Imm16, 0);
+    add(W65816::STA_DP, W->At + 2);
+    if (From) {
+      add(W65816::LDA_DP, W->At);
+      BuildMI(*Exit, Begin, DL, TII->get(W65816::SEC));
+      add(W65816::SBC_Imm16, From);
+      add(W65816::STA_DP, W->At);
+      add(W65816::LDA_DP, W->At + 2);
+      add(W65816::SBC_Imm16, 0);
+      add(W65816::STA_DP, W->At + 2);
+    }
+  }
+  for (Walk &W : Walks)
+    for (MachineInstr *MI : W.Step)
+      MI->eraseFromParent();
+  for (MachineInstr *MI : Sets)
+    MI->eraseFromParent();
+  if (Enters == EntryY.end() || Enters->second != From)
+    BuildMI(*Pre, Pre->getFirstTerminator(), DL, TII->get(W65816::LDY_Imm16))
+        .addDef(W65816::Y, RegState::Implicit)
+        .addImm(From);
+  if (!Loop.isLiveIn(W65816::Y))
+    Loop.addLiveIn(W65816::Y);
+  if (!Fix.empty() && !Exit->isLiveIn(W65816::Y))
+    Exit->addLiveIn(W65816::Y);
+  return true;
+}
+
+bool W65816FarPtrStageReuse::indexWalks() {
+  if (MF->exposesReturnsTwice())
+    return false;
+  bool Changed = false;
+  for (MachineBasicBlock &MBB : *MF) {
+    if (!MBB.isSuccessor(&MBB))
+      continue;
+    analyse();
+    computeLiveness();
+    if (!indexWalk(MBB))
+      continue;
+    Changed = true;
+    StackKnown = trackStack();
+  }
+  if (Changed)
+    analyse();
+  return Changed;
+}
+
+// `and #255 ; tax ; txa ; bne`: the pair is there for its flags, which the
+// `and` has set already.
+bool W65816FarPtrStageReuse::dropFlagTransfers() {
+  analyse();
+  computeLiveness();
+  bool Changed = false;
+  for (MachineBasicBlock &MBB : *MF)
+    for (auto It = MBB.begin(); It != MBB.end();) {
+      MachineInstr &Tax = *It++;
+      if (It == MBB.end() || Tax.getOpcode() != W65816::TAX ||
+          It->getOpcode() != W65816::TXA || modeM(Tax) != W16 ||
+          modeX(Tax) != W16 || &Tax == &MBB.front())
+        continue;
+      MachineInstr &Txa = *It;
+      auto After = std::next(It);
+      StringRef Before = name(*std::prev(Tax.getIterator()));
+      if (!startsWithAny(Before, {"ANDi16imm", "ORAi16imm", "EORi16imm",
+                                  "AND_", "ORA_", "EOR_", "LDA_"}) ||
+          (liveBefore(MBB, After) & 2u))
+        continue;
+      keepAlive(Tax, W65816::A);
+      It = After;
+      Txa.eraseFromParent();
+      Tax.eraseFromParent();
+      Changed = true;
+    }
+  return Changed;
+}
+
 bool W65816FarPtrStageReuse::foldEmptyFlagSaves() {
   bool Changed = false;
   auto nextReal = [](MachineBasicBlock &MBB, MachineBasicBlock::iterator It) {
@@ -1902,6 +2329,7 @@ bool W65816FarPtrStageReuse::carryDeadFrom(
   while (!Work.empty()) {
     auto [MBB, It] = Work.pop_back_val();
     bool Set = false;
+    int64_t Imm = 0;
     for (; It != MBB->end() && !Set; ++It) {
       if (It->isDebugInstr() || It->isMetaInstruction())
         continue;
@@ -1918,7 +2346,12 @@ bool W65816FarPtrStageReuse::carryDeadFrom(
                                   "INC_DP", "DEC_DP", "PHA", "PLA", "PHX",
                                   "PLX", "PHY", "PLY", "AND_", "ORA_", "EOR_",
                                   "BRA", "BMI", "BPL", "BEQ", "BNE",
-                                  "LDAi16imm", "LDXi16imm"}))
+                                  "LDAi16imm", "LDXi16imm", "ANDi16imm",
+                                  "ORAi16imm", "EORi16imm",
+                                  "INC_HI_IF_CARRY_DP", "TSC",
+                                  "DEC_HI_IF_BORROW_DP"}) &&
+               !(N == "SEP" || N == "REP" ? firstImm(*It, Imm) && !(Imm & 1)
+                                          : false))
         return false;
     }
     if (Set)
