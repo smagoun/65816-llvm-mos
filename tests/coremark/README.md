@@ -80,8 +80,8 @@ compilers (2026-12-24, 1.023 MHz MAME, all CRCs right in both):
 
 | Pointers | Ours, cycles | Calypsi, cycles | Ratio |
 |---|---:|---:|---:|
-| 24-bit (our default) | 6,371,011 | 26,878,330 | 0.24× |
-| 16-bit (`--layer2`) | 6,700,004 | 22,424,706 | 0.30× |
+| 24-bit (our default) | 6,353,511 | 26,878,330 | 0.24× |
+| 16-bit (`--layer2`) | 6,699,392 | 22,424,706 | 0.30× |
 
 So `--layer2` no longer helps here.  Calypsi 5.19 hangs in `core_init_matrix`
 unless its loop counter is `volatile`; the script does that for both, in a copy.
@@ -91,12 +91,12 @@ Code and constants, bytes, `-O2` against `--speed`, 24-bit pointers
 
 | File | Ours | Calypsi | Ratio |
 |---|---:|---:|---:|
-| core_list_join | 4,696 | 3,276 | 1.43× |
-| core_main | 6,469 | 4,343 | 1.49× |
-| core_matrix | 3,531 | 2,991 | 1.18× |
-| core_state | 4,338 | 2,101 | 2.06× |
+| core_list_join | 4,695 | 3,276 | 1.43× |
+| core_main | 6,460 | 4,343 | 1.49× |
+| core_matrix | 3,525 | 2,991 | 1.18× |
+| core_state | 4,335 | 2,101 | 2.06× |
 | core_util | 844 | 615 | 1.37× |
-| **Total** | **19,878** | **13,326** | **1.49×** |
+| **Total** | **19,859** | **13,326** | **1.49×** |
 
 This page used to give 0.78×.  That was object files on disk, which hold
 mostly relocations and symbols.

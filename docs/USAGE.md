@@ -816,8 +816,8 @@ holds at runtime.
 
 Per-deref cost can drop from ~5 instructions to 1.  **Measure before
 you use it:** the default has caught up since the flag was added.  In
-December 2026 it made `dotProduct` 5% and `bubbleSort` 2% faster, but
-CoreMark 5%, `strcpy` 18% and `strLen` 34% slower, and Lua 1% larger.
+December 2026 it made `strLen` 12% and `dotProduct` 5% faster, but
+CoreMark 5% and `strcpy` 69% slower, and Lua 1% larger.
 
 **This is correct only when every pointer dereferenced in the TU
 points to memory inside DBR's current bank.**  Some examples:
@@ -1125,8 +1125,8 @@ It needs Python 3, MAME with the IIgs ROMs, and `cc65816` and `ln65816` on the
 `PATH` (or `CALYPSI=` their directory).  `MAME` names the MAME program and
 `MAME_ROMPATH` its ROMs.  It has been run on macOS only.
 
-With 24-bit pointers our code takes 0.58× Calypsi 5.19's time (geometric mean
-of ten small programs) and 0.24× on CoreMark; with 16-bit pointers, 0.65× and
+With 24-bit pointers our code takes 0.53× Calypsi 5.19's time (geometric mean
+of ten small programs) and 0.24× on CoreMark; with 16-bit pointers, 0.58× and
 0.30×.  It is larger: see the tables in [STATUS.md](../STATUS.md).
 
 `scripts/benchCyclesPrecise.sh` and `scripts/benchCyclesCalypsi.sh` are the

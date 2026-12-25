@@ -364,39 +364,39 @@ which runs correctly under MAME (apple2gs).
 
 | Benchmark | Ours, 24-bit | Calypsi, 24-bit | Ratio | Ours, 16-bit | Calypsi, 16-bit | Ratio | Published in May |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **CoreMark**, one iteration | 6,371,011 | 26,878,330 | **0.24×** | 6,700,004 | 22,424,706 | **0.30×** | – |
+| **CoreMark**, one iteration | 6,353,511 | 26,878,330 | **0.24×** | 6,699,392 | 22,424,706 | **0.30×** | – |
 | dotProduct | 1,154 | 6,013 | **0.19×** | 1,094 | 5,672 | **0.19×** | 0.27× |
 | bsearch | 428 | 2,616 | **0.16×** | 428 | 2,352 | **0.18×** | 0.29× |
 | sumOfSquares | 6,474 | 16,376 | **0.40×** | 6,474 | 16,268 | **0.40×** | 0.42× |
 | bubbleSort | 10,178 | 26,729 | **0.38×** | 9,938 | 11,582 | **0.86×** | 0.68× |
-| strLen | 1,624 | 1,098 | 1.48× | 2,182 | 893 | 2.44× | 0.75× |
-| djb2Hash | 1,716 | 2,409 | **0.71×** | 1,723 | 2,499 | **0.69×** | 0.77× |
+| strLen | 922 | 1,098 | **0.84×** | 814 | 893 | **0.91×** | 0.75× |
+| djb2Hash | 1,672 | 2,409 | **0.69×** | 1,723 | 2,499 | **0.69×** | 0.77× |
 | popcount | 1,163 | 1,762 | **0.66×** | 1,163 | 1,754 | **0.66×** | 0.78× |
-| strcpy | 930 | 1,003 | **0.93×** | 1,099 | 1,201 | **0.91×** | 0.93× |
+| strcpy | 616 | 1,003 | **0.61×** | 1,039 | 1,201 | **0.86×** | 0.93× |
 | memcmp | 663 | 464 | 1.43× | 663 | 663 | 1.00× | 0.95× |
 | fib | 11,516 | 11,402 | 1.01× | 11,516 | 11,041 | 1.04× | 1.06× |
-| **Geometric mean of these ten** | | | **0.58×** | | | **0.65×** | 0.62× |
-| crc32 | 4,333 | 7,349 | **0.59×** | 4,156 | 7,736 | **0.54×** | – |
+| **Geometric mean of these ten** | | | **0.53×** | | | **0.58×** | 0.62× |
+| crc32 | 4,308 | 7,349 | **0.59×** | 4,156 | 7,736 | **0.54×** | – |
 | globalArrSum | 2,669 | 3,431 | **0.78×** | 2,669 | 3,372 | **0.79×** | – |
 | globalArrFill | 2,373 | 2,567 | **0.92×** | 2,373 | 2,561 | **0.93×** | – |
 | globalArr8Sum | 2,129 | 3,130 | **0.68×** | 2,129 | 3,071 | **0.69×** | – |
 | particles | 4,763 | 7,435 | **0.64×** | 4,763 | 9,728 | **0.49×** | – |
-| dadd | 2,555 | 22,727 | **0.11×** | 2,555 | 21,902 | **0.12×** | – |
-| dmul | 13,429 | 36,225 | **0.37×** | 13,429 | 35,183 | **0.38×** | – |
-| ddiv | 45,108 | 59,642 | **0.76×** | 45,108 | 58,622 | **0.77×** | – |
+| dadd | 2,551 | 22,727 | **0.11×** | 2,551 | 21,902 | **0.12×** | – |
+| dmul | 13,425 | 36,225 | **0.37×** | 13,425 | 35,183 | **0.38×** | – |
+| ddiv | 45,104 | 59,642 | **0.76×** | 45,104 | 58,622 | **0.77×** | – |
 
   - **Published in May** is the earlier table (Calypsi 5.16, 16-bit pointers,
     `scripts/benchCyclesPrecise.sh` and `benchCyclesCalypsi.sh`).  Those
     scripts look at the clock once a video frame, 17,050 cycles, so a figure
     was a multiple of 17,050 over the number of calls: 85 for `strcpy`,
     called 200 times, and 1,705 for `bubbleSort` on Calypsi, called 10.
-    Run again with 5.19 they give Calypsi the same figures for fib, dotProduct, bsearch, sumOfSquares and strcpy; memcmp, djb2Hash,
-    popcount and strLen differ by up to 17%, and bubbleSort is 11,935 where
+    Run again with 5.19 they give Calypsi the same figures for fib,
+    dotProduct, bsearch, sumOfSquares and strcpy; memcmp, djb2Hash, popcount
+    and strLen differ by up to 17%, and bubbleSort is 11,935 where
     17,050 was published.
-  - **strLen got slower** on our side, 767 to 2,182 cycles, some time between
-    May and 2026-12-22.  The loop keeps its pointer and its count in memory.
-    Not fixed.  `memcmp` with 24-bit pointers and `fib` are the others where
-    Calypsi is level or ahead.
+  - `memcmp` with 24-bit pointers and `fib` are where Calypsi is level or
+    ahead.  `strLen` had gone from May's 767 cycles to 2,182 with 16-bit
+    pointers; see "string loops" under "What's next".
   - `bubbleSort` sorts an array that the first call already sorted, in both.
   - `mandelbrot` is not in the table: Calypsi 5.19 returns 125 where the right
     answer, ours and the host's, is 86.  It shifts a negative `long long`
@@ -409,12 +409,12 @@ which runs correctly under MAME (apple2gs).
 
 | Code and constants, bytes | Ours, 24-bit | Calypsi, 24-bit | Ratio | Ours, 16-bit | Calypsi, 16-bit | Ratio |
 |---|---:|---:|---:|---:|---:|---:|
-| CoreMark, 5 files, `-O2` | 19,878 | 13,326 | 1.49× | 19,839 | 10,626 | 1.87× |
-| CoreMark, 5 files, `-Os` | 17,309 | 13,215 | 1.31× | 17,303 | 10,602 | 1.63× |
-| Lua 5.1.5, 23 files, `-O2` | 185,478 | 123,870 | 1.50× | 187,200 | 92,500 | 2.02× |
-| Lua 5.1.5, 23 files, `-Os` | 183,472 | 121,768 | 1.51× | 185,199 | 91,524 | 2.02× |
-| `benchmarks/`, 19 files, `-O2` | 6,287 | 2,390 | 2.63× | 6,215 | 2,216 | 2.80× |
-| `benchmarks/`, 19 files, `-Os` | 2,306 | 2,381 | 0.97× | 2,233 | 2,204 | 1.01× |
+| CoreMark, 5 files, `-O2` | 19,859 | 13,326 | 1.49× | 19,816 | 10,626 | 1.86× |
+| CoreMark, 5 files, `-Os` | 17,291 | 13,215 | 1.31× | 17,281 | 10,602 | 1.63× |
+| Lua 5.1.5, 23 files, `-O2` | 184,904 | 123,870 | 1.49× | 186,678 | 92,500 | 2.02× |
+| Lua 5.1.5, 23 files, `-Os` | 182,895 | 121,768 | 1.50× | 184,678 | 91,524 | 2.02× |
+| `benchmarks/`, 19 files, `-O2` | 6,273 | 2,390 | 2.62× | 6,201 | 2,216 | 2.80× |
+| `benchmarks/`, 19 files, `-Os` | 2,294 | 2,381 | 0.96× | 2,219 | 2,204 | 1.01× |
 
   - These are bytes of code and constants, with Calypsi's large code model
     throughout, since Lua is over a bank.  The figures given before, 0.93× for
@@ -530,6 +530,26 @@ which runs correctly under MAME (apple2gs).
 Work is now optimization-focused; the toolchain is feature-complete
 for the common-case C / minimal-C++ workload.  Priority is speed
 (cycle counts), not size.
+
+**Recently landed (2026-12-24, string loops):**
+
+strLen 1624 -> 922 cycles, strcpy 930 -> 616 (Calypsi 5.19: 1098, 1003); with
+16-bit pointers strLen 2182 -> 814.  CoreMark -0.3%, the string benchmark
+21039 -> 17974; quicksort and the rest of the 20 benchmarks as before, to
+within 0.1%.  Fuzzer: tests/quality/walkfuzz.py.
+
+- **Walks step Y** (W65816FarPtrStageReuse::indexWalk; kill switch
+  W65816_DISABLE_INDEX_WALKS).  A one-block loop that steps the pointers it
+  reads and writes through leaves them still and steps their common offset:
+  `lda [p],y ; iny ; bne + ; inc p+2 ; + and #255 ; bne`.  [dp],Y carries into
+  the bank, so p's bank steps when Y comes round to 0 and a walk may have any
+  length.  A pointer read after the loop gets Y added there.  Tests
+  walk-index.ll, repro 42.
+- **No counter beside a walking pointer** (UnLSR::dropCounters;
+  W65816_DISABLE_DROP_COUNTERS).  LSR turns `p - s` after the loop into a
+  counter in it; it is a subtraction again.
+- The same late pass now names a value it cannot place when a transfer copies
+  it, so `tax ; ... ; txa` around code that leaves A alone goes.
 
 **Recently landed (2026-12-23, quicksort):**
 

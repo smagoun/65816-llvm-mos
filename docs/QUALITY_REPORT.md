@@ -14,7 +14,7 @@ compiler backend, the runtime and, for B1, LLVM itself. Repros, harness and benc
   `printf`, `strtol`, `strtod`, `sqrt`, subnormal numbers and others (section C).
   What is left open is in sections B and C below; the largest item is that
   `log`, `sin` and their relatives are good to only 7–11 digits (C9).
-- **Speed: good.** On 17 integer benchmarks `-O2` code is 2.15× as fast as
+- **Speed: good.** On 17 integer benchmarks `-O2` code is 2.17× as fast as
   ORCA/C (geometric mean), and CoreMark is 3.9× as fast. Loops over arrays got
   faster after the first measurement, the sieve by 2.5×. ORCA/C is about level
   on quicksort and on a `switch`-based VM, and slower on the rest. Software floating point is
@@ -23,7 +23,7 @@ compiler backend, the runtime and, for B1, LLVM itself. Repros, harness and benc
   CRC-16 at `-O2` (B1). Subnormals cost another 3% in both floating-point
   benchmarks (C4).
 - **Against Calypsi 5.19:** CoreMark takes 0.24× its time and ten small programs
-  0.58× (geometric mean, 24-bit pointers), but the code is 1.5× as large.
+  0.53× (geometric mean, 24-bit pointers), but the code is 1.5× as large.
 - **Reliability: random programs all compile.** "Ran out of registers" stopped
   about 2.5% of them at first; its three known causes are fixed (B1).
 
@@ -144,7 +144,7 @@ Every program printed the same answer from both compilers.
 | particles (structs) | 111,641 | 113,858 | 224,829 | 2.01 |
 | bubble sort | 189,308 | 188,388 | 353,986 | 1.87 |
 | matrix multiply | 792,313 | 1,072,144 | 1,479,812 | 1.87 |
-| string loops | 21,039 | 21,112 | 38,720 | 1.84 |
+| string loops | 17,974 | 18,046 | 38,720 | 2.15 |
 | 16-bit multiply/divide | 223,211 | 223,286 | 379,038 | 1.70 |
 | memcpy/memset/memcmp | 24,232 | 24,304 | 38,762 | 1.60 |
 | sieve | 474,798 | 477,770 | 729,267 | 1.54 |
@@ -171,24 +171,24 @@ in MAME at 1.023 MHz. The full tables, with 16-bit pointers and code sizes, are 
 
 | Benchmark | Ours | Calypsi | Ratio |
 |---|---:|---:|---:|
-| **CoreMark**, one iteration | 6,371,011 | 26,878,330 | **0.24×** |
+| **CoreMark**, one iteration | 6,353,511 | 26,878,330 | **0.24×** |
 | dotProduct | 1,154 | 6,013 | **0.19×** |
 | bsearch | 428 | 2,616 | **0.16×** |
 | sumOfSquares | 6,474 | 16,376 | **0.40×** |
 | bubbleSort | 10,178 | 26,729 | **0.38×** |
-| strLen | 1,624 | 1,098 | 1.48× |
-| djb2Hash | 1,716 | 2,409 | **0.71×** |
+| strLen | 922 | 1,098 | **0.84×** |
+| djb2Hash | 1,672 | 2,409 | **0.69×** |
 | popcount | 1,163 | 1,762 | **0.66×** |
-| strcpy | 930 | 1,003 | **0.93×** |
+| strcpy | 616 | 1,003 | **0.61×** |
 | memcmp | 663 | 464 | 1.43× |
 | fib | 11,516 | 11,402 | 1.01× |
-| **Geometric mean of the ten small ones** | | | **0.58×** |
+| **Geometric mean of the ten small ones** | | | **0.53×** |
 
 The published 0.62× is reproduced in substance: the same scripts give Calypsi the
-same figures for half of the programs and close ones for four, and the mean with
-16-bit pointers is 0.65×. `strLen` accounts for the difference; without it our side
-is faster than in May. The published *size* ratios are not: they compared object
-files. In code and constants CoreMark is 1.49× Calypsi's and Lua 1.50×.
+same figures for half of the programs and close ones for four. Our side came to
+0.65× with 16-bit pointers at first, since `strLen` had become slower, and to 0.58×
+now that it is fixed. The published *size* ratios are not: they compared object
+files. In code and constants CoreMark is 1.49× Calypsi's and Lua 1.49×.
 
 Three faults of Calypsi 5.19 came up: `>> 16` of a negative `long long` is wrong (so
 `mandelbrot` is left out), a loop counter is lost across a 32-bit multiply (CoreMark
@@ -228,9 +228,11 @@ error in the large data model.
    1,100, 2,700 and 4,200).
 5. **Locals whose address is taken** are reached through `[dp]` with
    `tsc; clc; adc; sta` before each access. A stack-relative access would do.
-6. **`strLen`**, `while (*p) p++`, takes 1,624 cycles for 44 characters, or 2,182
-   with `-w65816-dbr-safe-ptrs`; Calypsi takes 1,098 and 893, and we took 767 in
-   May. It was already slow at `e7ce90a`. Pointer and count stay in memory.
+6. **Done: string loops.** `while (*p) p++` over 44 characters took 1,624 cycles, or
+   2,182 with `-w65816-dbr-safe-ptrs`, and takes 922 and 814; Calypsi takes 1,098 and
+   893. The loop steps an index in Y instead of the pointer and no longer counts
+   beside it. `strcpy` went from 930 to 616. Only loops without branches in them
+   get this: `memcmp` and `strcmp` do not.
 7. **Code size**: 1.5× Calypsi's on CoreMark and Lua with 24-bit pointers, 1.9–2.0×
    with 16-bit ones.
 8. **`-w65816-omit-entry-rep`** makes the demos 2.3% larger; it once saved 0.17%.
@@ -242,7 +244,7 @@ error in the large data model.
 
 | Suite | Before | After the fixes |
 |---|---|---|
-| GCC C torture, 1,684 tests: O0 / O1 / O2 | 1,477 / 1,487 / 1,491 pass | 1,518 / 1,523 / 1,522 |
+| GCC C torture, 1,684 tests: O0 / O1 / O2 | 1,477 / 1,487 / 1,491 pass | 1,518 / 1,523 / 1,522 (one passes in 21 s at O0, over the limit of 20) |
 | Same: O3 / Os / O2 with the basic allocator | 1,492 / 1,486 / 1,495 | 1,512 / 1,512 / 1,512 |
 | GCC IEEE, 69 tests: O0 / O1 / O2 / Os | 62 / 65 / 64 / 65 | 65 / 66 / 66 / 66 |
 | ORCA/C conformance, 272 tests: O0 / O1 / O2 / Os | 165 / 170 / 171 / 170 | 193 / 201 / 201 / 201 |
@@ -253,11 +255,12 @@ error in the large data model.
 | Same tool: `float` and `double` `+ - * /`, compares and conversions with many subnormals, `strtod` and `strtof`, and the exact functions of `math.h`, 3,276 checks a seed | 48 of 48 programs wrong for the first two | All correct |
 | Random array loops, optimized builds against `-O0` (`loopfuzz.py`) | – | 0 wrong of 600 builds at O1, O2 and Os, once A16 was patched |
 | Random inline asm mixing `"a"`, `"x"`, `"y"`, `"r"` and `"m"` operands, against values worked out in Python (`asmfuzz.py`) | – | 0 wrong of 800 builds at O0, O1, O2, Os and O2 with the basic allocator, 3 functions each |
+| Random loops that walk pointers to an end mark, across bank boundaries, optimized builds against `-O0` (`walkfuzz.py`) | – | 0 wrong of 500 builds at O1, O2, Os, O2 with the basic allocator and O2 with 16-bit pointers |
 | Random quicksort-like nests of scan loops, optimized builds against `-O0` (`scanfuzz.py`) | – | 0 wrong of 507 builds at O1, O2 and Os |
 | Random operations on GCC vectors against the host compiler (`vecfuzz.py`) | – | 0 wrong in 300 programs of 12 operations, half at O0 and O1, half at O2 and Os. About 3% of the operations hit B1 at O1 and above and were left out; since its last fixes none does, and 480 more operations are right |
 | Random links, every symbol's alignment, address and bytes (`linkfuzz.py`) | 0 of 60 right | 300 of 300 right |
-| The 41 repros | – | All pass at O0, O1, O2, Os and O2 with the basic allocator |
-| The repo's FileCheck tests | 86 of 86 pass | 112 of 112 pass (26 are new) |
+| The 42 repros | – | All pass at O0, O1, O2, Os and O2 with the basic allocator |
+| The repo's FileCheck tests | 86 of 86 pass | 113 of 113 pass (27 are new) |
 
 No test that passed before now fails.
 
@@ -300,7 +303,7 @@ python3 tests/quality/runRepros.py
 
 Other tools in the same folder: `suite.py torture|ieee|orca CONFIG WORKERS`,
 `ops.py`, `lib.py SEED WORKERS`, `fuzz.py SEED COUNT CONFIGS WORKERS SIZE`,
-`loopfuzz.py SEED COUNT CONFIGS WORKERS`, `scanfuzz.py` (same arguments),
+`loopfuzz.py SEED COUNT CONFIGS WORKERS`, `scanfuzz.py` and `walkfuzz.py` (same arguments),
 `asmfuzz.py SEED COUNT CONFIGS WORKERS`,
 `reduce.py`,
 `bench/bench.py CONFIGS WORKERS` (with `W65_BENCH=loops.c` and `W65_BSS=` for the

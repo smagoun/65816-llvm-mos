@@ -118,29 +118,28 @@ pointers on both sides, `-O2` against `-O 2 --speed`; lower is better:
 
 | Benchmark | Ours | Calypsi | Ratio |
 |---|---:|---:|---:|
-| **CoreMark**, one iteration | 6,371,011 | 26,878,330 | **0.24×** |
+| **CoreMark**, one iteration | 6,353,511 | 26,878,330 | **0.24×** |
 | dotProduct | 1,154 | 6,013 | **0.19×** |
 | bsearch | 428 | 2,616 | **0.16×** |
 | sumOfSquares | 6,474 | 16,376 | **0.40×** |
 | bubbleSort | 10,178 | 26,729 | **0.38×** |
-| strLen | 1,624 | 1,098 | 1.48× |
-| djb2Hash | 1,716 | 2,409 | **0.71×** |
+| strLen | 922 | 1,098 | **0.84×** |
+| djb2Hash | 1,672 | 2,409 | **0.69×** |
 | popcount | 1,163 | 1,762 | **0.66×** |
-| strcpy | 930 | 1,003 | **0.93×** |
+| strcpy | 616 | 1,003 | **0.61×** |
 | memcmp | 663 | 464 | 1.43× |
 | fib | 11,516 | 11,402 | 1.01× |
-| **Geometric mean of the ten small ones** | | | **0.58×** |
+| **Geometric mean of the ten small ones** | | | **0.53×** |
 
 Calypsi's default is 16-bit data pointers, which are faster but reach one
 bank.  With those on both sides (`-mllvm -w65816-dbr-safe-ptrs` here) the mean
-is 0.65× and CoreMark 0.30×.  `strLen` is a known regression: it was 0.75× in
-May.  Both compilers' programs gave the same answers, except that Calypsi 5.19
-gets `benchmarks/mandelbrot.c` wrong and needed one line of CoreMark's setup
-changed.  [STATUS.md](STATUS.md) has all the figures.
+is 0.58× and CoreMark 0.30×.  Both compilers' programs gave the same answers,
+except that Calypsi 5.19 gets `benchmarks/mandelbrot.c` wrong and needed one
+line of CoreMark's setup changed.  [STATUS.md](STATUS.md) has all the figures.
 
 **Size against Calypsi 5.19**: ours is larger, more so than this page used to
 say.  With 24-bit pointers CoreMark is 1.49× at `-O2` and 1.31× at `-Os`, and Lua
-5.1.5 1.50×; with 16-bit pointers CoreMark is 1.87× and Lua 2.02×.  The earlier
+5.1.5 1.49×; with 16-bit pointers CoreMark is 1.86× and Lua 2.02×.  The earlier
 0.73× and 0.93× compared object files on disk, which are mostly relocations
 and symbols.
 
@@ -153,7 +152,7 @@ python3 tests/quality/bench/calypsi.py coremark
 python3 tests/quality/bench/calypsi.py size
 ```
 
-**Speed against ORCA/C 2.3**: 2.15 times as fast on 17 integer benchmarks,
+**Speed against ORCA/C 2.3**: 2.17 times as fast on 17 integer benchmarks,
 3.9 times on CoreMark.
 
 On real programs:
